@@ -93,6 +93,25 @@ pub fn bm_conn_on_relay(engine: u64, conn: u64, data: [u8], now_ns: u64) -> i32 
     bm_conn_on_relay_impl(engine, conn, data, now_ns)
 }
 
+/// Allocates a 0-RTT bidirectional stream ID (even for initiator, odd for responder).
+/// Returns the stream ID (`0..=65535`) or a negative error code.
+@export("bm_conn_open_stream")
+pub fn bm_conn_open_stream(engine: u64, conn: u64) -> i32 {
+    bm_conn_open_stream_impl(engine, conn)
+}
+
+/// Half-closes the local send side of `stream_id`, fencing earlier DATA on that stream.
+@export("bm_conn_close_stream")
+pub fn bm_conn_close_stream(engine: u64, conn: u64, stream_id: u16, now_ns: u64) -> i32 {
+    bm_conn_close_stream_impl(engine, conn, stream_id, now_ns)
+}
+
+/// Abruptly resets `stream_id` in both directions with `code`, releasing buffered credit.
+@export("bm_conn_reset_stream")
+pub fn bm_conn_reset_stream(engine: u64, conn: u64, stream_id: u16, code: u16, now_ns: u64) -> i32 {
+    bm_conn_reset_stream_impl(engine, conn, stream_id, code, now_ns)
+}
+
 /// Sends a single frame on `stream_id`. Returns `0` (`Sent`), `-4` (`Full`),
 /// `-5` (`WouldBlock`), `-6` (`Closed`), or another negative error code.
 @export("bm_conn_send")

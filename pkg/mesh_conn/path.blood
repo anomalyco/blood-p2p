@@ -178,7 +178,7 @@ priv fn mn_switched(mut c: MeshConn, mode: mesh_core.PathMode, now: u64, mut out
         mn_event(mut out, .PathChanged { mode, rtt_ms: mn_rtt(c.path) })
     }
     if mode == .None {
-        c.carrier.next_rtx_ns = .None
+        mn_car_clear_rtx(mut c.carrier)
         return
     }
     if c.raw { return }
@@ -253,12 +253,12 @@ priv fn mn_probe(mut c: MeshConn, now: u64, mut out: Vec<MeshAction>) {
         mn_choose(mut c, now, mut out)
     }
     if c.path.direct_up {
-        let ping = mn_car_control(c.carrier, 4)
+        let ping = mn_car_control(4)
         let _ = mn_write(mut c, true, move ping, now, mut out)
         c.direct_probe = .Some(now)
     }
     if c.path.relay_up {
-        let ping = mn_car_control(c.carrier, 4)
+        let ping = mn_car_control(4)
         let _ = mn_write(mut c, false, move ping, now, mut out)
         c.relay_probe = .Some(now)
     }

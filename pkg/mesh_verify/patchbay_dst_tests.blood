@@ -283,7 +283,7 @@ priv fn mv_drain() -> (bool, bool) {
 priv fn mv_full() -> bool {
     let c = mesh_conn.mn_car_new(1, 1)
     assert mesh_conn.mn_car_enqueue(mut c, 0, "X", 1) is .Ok(_)
-    mesh_conn.mn_car_enqueue(mut c, 1, "Y", 1) is .Err(.Full) && c.tx_bytes == 1 && c.next_tx_seq == 1
+    mesh_conn.mn_car_enqueue(mut c, 1, "Y", 1) is .Err(.Full) && c.tx_bytes == 1 && mesh_conn.mn_car_next_tx_seq(c, 0) == 1
 }
 
 priv fn mv_stale() -> bool {

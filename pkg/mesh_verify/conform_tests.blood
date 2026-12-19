@@ -55,9 +55,9 @@ priv fn mv_active_of(m: mesh_core.PathMode) -> MVActive {
 
 priv fn mv_capture_a(mut t: MVPathSut, actions: Vec<mesh_conn.MeshAction>, is_send: bool) {
     let base_seq: u32 = if is_send {
-        t.a.carrier.next_tx_seq.wrapping_sub(1)
-    } else if t.a.carrier.unacked.front() is .Some(tx) {
-        tx.seq
+        mesh_conn.mn_car_next_tx_seq(t.a.carrier, 1).wrapping_sub(1)
+    } else if mesh_conn.mn_car_first_unacked_seq(t.a.carrier, 1) is .Some(seq) {
+        seq
     } else {
         0
     }
@@ -70,7 +70,7 @@ priv fn mv_capture_a(mut t: MVPathSut, actions: Vec<mesh_conn.MeshAction>, is_se
                         let seq = base_seq.wrapping_add(data_idx).to_u64()
                         if seq < 2 { t.wire[seq] = bytes.clone() }
                         data_idx += 1
-                    } else if bytes.len() == MV_RELAY_OVERHEAD + MV_CARRIER_HEADER {
+                    } else if t.a.phase == .Draining && (bytes.len() == MV_RELAY_OVERHEAD + MV_CARRIER_HEADER || bytes.len() == MV_RELAY_OVERHEAD + MV_CARRIER_HEADER + 6) {
                         t.fin_wire = .Some(bytes.clone())
                     }
                 }
@@ -134,8 +134,8 @@ impl verify.Sut<MVPath, MVPathAct, bool> for MVPathSut {
             aborted: false,
             close_unacked: false,
             pending: t.pending,
-            sent: t.a.carrier.next_tx_seq,
-            delivered: t.b.carrier.expected_rx_seq,
+            sent: mesh_conn.mn_car_next_tx_seq(t.a.carrier, 1),
+            delivered: mesh_conn.mn_car_expected_rx_seq(t.b.carrier, 1),
             buffered: t.b.carrier.rx_bytes != 0,
             flap: t.flap,
         }
@@ -193,7 +193,7 @@ impl verify.Sut<MVPath, MVPathAct, bool> for MVPathSut {
                 mv_capture_a(mut t, out, false)
             }
             .Send => {
-                let payload = [t.a.carrier.next_tx_seq.to_u8()]
+                let payload = [mesh_conn.mn_car_next_tx_seq(t.a.carrier, 1).to_u8()]
                 let (status, out) = mesh_conn.mn_send(mut t.a, 1, payload, t.now)
                 if status != .Sent || out.is_empty() { fail verify.Refused {} }
                 mv_capture_a(mut t, out, true)
@@ -207,7 +207,7 @@ impl verify.Sut<MVPath, MVPathAct, bool> for MVPathSut {
             }
             .Ack => {
                 if mesh_conn.mn_car_has_unacked(t.a.carrier) {
-                    let i = t.b.carrier.expected_rx_seq.to_u64()
+                    let i = mesh_conn.mn_car_expected_rx_seq(t.b.carrier, 1).to_u64()
                     if i >= 2 || t.wire[i].is_empty() { fail verify.Refused {} }
                     let rb = mesh_conn.mn_on_relay_data(mut t.b, t.wire[i], t.now)
                     let j: u64 = 0

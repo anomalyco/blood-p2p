@@ -264,6 +264,7 @@ priv fn ctl_handle_events(mut st: CtlState) needs { std.sys.Stdio } {
             .HalfClosed => ctl_emit("HALF_CLOSED")
             .Closed { reason, retryable } => ctl_emit("CLOSED $reason $retryable")
             .NeedIceRestart => ctl_emit("NEED_RESTART")
+            .StreamOpened { .. } | .StreamHalfClosed { .. } | .StreamReset { .. } => ()
         }
     }
 }

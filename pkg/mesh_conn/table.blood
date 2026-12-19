@@ -117,6 +117,21 @@ pub fn mn_table_update_relay(mut t: ConnTable, id: mesh_core.ConnId, ready: bool
     mn_update_relay(mut t.slots[i].conn, ready, now_ns)
 }
 
+pub fn mn_table_open_stream(mut t: ConnTable, id: mesh_core.ConnId) -> Result<u16, mesh_core.MeshErr> {
+    let .Some(i) = mn_slot(t, id) else { return .Err(.NotFound) }
+    mn_open_stream(mut t.slots[i].conn)
+}
+
+pub fn mn_table_close_stream(mut t: ConnTable, id: mesh_core.ConnId, stream_id: u16, now_ns: u64) -> Vec<MeshAction> {
+    let .Some(i) = mn_slot(t, id) else { return [] }
+    mn_close_stream(mut t.slots[i].conn, stream_id, now_ns)
+}
+
+pub fn mn_table_reset_stream(mut t: ConnTable, id: mesh_core.ConnId, stream_id: u16, code: u16, now_ns: u64) -> Vec<MeshAction> {
+    let .Some(i) = mn_slot(t, id) else { return [] }
+    mn_reset_stream(mut t.slots[i].conn, stream_id, code, now_ns)
+}
+
 pub fn mn_table_wipe(mut t: ConnTable) {
     for slot in mut t.slots { mn_wipe(mut slot.conn) }
     t.slots = []
