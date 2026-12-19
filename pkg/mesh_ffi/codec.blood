@@ -35,6 +35,9 @@ pub const BM_ACT_EVENT_HALF_CLOSED: u8 = 6u8
 pub const BM_ACT_EVENT_CLOSED: u8 = 7u8
 pub const BM_ACT_EVENT_NEED_ICE_RESTART: u8 = 8u8
 pub const BM_ACT_SEND_SIGNAL: u8 = 9u8
+pub const BM_ACT_EVENT_STREAM_OPENED: u8 = 10u8
+pub const BM_ACT_EVENT_STREAM_HALF_CLOSED: u8 = 11u8
+pub const BM_ACT_EVENT_STREAM_RESET: u8 = 12u8
 
 /// Header lengths for `bm_conn_poll_batch` (output) and `bm_conn_send_batch` (input).
 priv const BM_POLL_HDR_LEN: u64 = 7u64
@@ -227,6 +230,9 @@ priv fn bm_action_payload_len(a: mesh_conn.MeshAction) -> u64 {
             .Connected { peer_key, .. } => if peer_key is .Some(_) { 34u64 } else { 2u64 }
             .PathChanged { .. } => 9u64
             .Frame { bytes, .. } => bytes.len()
+            .StreamOpened { .. } => 0u64
+            .StreamHalfClosed { .. } => 0u64
+            .StreamReset { .. } => 2u64
             .HalfClosed => 0u64
             .Closed { .. } => 2u64
             .NeedIceRestart => 0u64
@@ -299,6 +305,16 @@ priv fn bm_encode_action_at(mut out: [u8], at: u64, move a: mesh_conn.MeshAction
                 bm_put_header(mut out, at, BM_ACT_EVENT_FRAME, stream_id, payload_len)
                 bm_copy_bytes_at(mut out, p, bytes)
                 mesh_core.mc_wipe_vec(mut bytes)
+            }
+            .StreamOpened { stream_id } => {
+                bm_put_header(mut out, at, BM_ACT_EVENT_STREAM_OPENED, stream_id, 0u32)
+            }
+            .StreamHalfClosed { stream_id } => {
+                bm_put_header(mut out, at, BM_ACT_EVENT_STREAM_HALF_CLOSED, stream_id, 0u32)
+            }
+            .StreamReset { stream_id, code } => {
+                bm_put_header(mut out, at, BM_ACT_EVENT_STREAM_RESET, stream_id, 2u32)
+                bm_put_u16_le(mut out, p, code)
             }
             .HalfClosed => {
                 bm_put_header(mut out, at, BM_ACT_EVENT_HALF_CLOSED, 0u16, 0u32)

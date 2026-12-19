@@ -593,3 +593,35 @@ test "bm_conn_abort emits typed reason/retryable and bm_conn_update_relay refres
     assert sig4 == 1u64 && tot4 == 2u64
     assert bm_conn_update_relay(eng, c3, 0u32, 300u64) == BM_OK
 }
+
+test "bm_conn stream lifecycle exports and event batch encoding" {
+    let eng = bm_engine_new(8u32)
+    assert eng != 0u64
+    defer { let _ = bm_engine_free(eng) }
+
+    let a = bm_conn_new(eng, 1u32, 0u32, t_seed(101u8), T_SECS, 100u64)
+    let b = bm_conn_new(eng, 0u32, 0u32, t_seed(102u8), T_SECS, 100u64)
+    let raw = bm_conn_new(eng, 1u32, 1u32, t_seed(103u8), T_SECS, 100u64)
+    assert bm_conn_open_stream(eng, a) == 0i32
+    assert bm_conn_open_stream(eng, a) == 2i32
+    assert bm_conn_open_stream(eng, b) == 1i32
+    assert bm_conn_open_stream(eng, raw) == BM_ERR_BAD_STATE
+    assert bm_conn_close_stream(eng, a, 0u16, 101u64) == BM_OK
+    assert bm_conn_reset_stream(eng, a, 2u16, 0x0201u16, 102u64) == BM_OK
+    assert bm_conn_abort(eng, a, 8u8) == BM_OK
+    assert bm_conn_open_stream(eng, a) == BM_ERR_CLOSED
+
+    let q: std.VecDeque<mesh_conn.MeshAction> = std.VecDeque.new()
+    q.push_back(.Event { ev: .StreamOpened { stream_id: 2u16 } })
+    q.push_back(.Event { ev: .StreamHalfClosed { stream_id: 2u16 } })
+    q.push_back(.Event { ev: .StreamReset { stream_id: 2u16, code: 0x0201u16 } })
+    let buf = std.bytes.Bytes.zeroed(64u64)
+    let dst = buf.slice_mut(0u64, 64u64)
+    let n = bm_drain_queue(mut q, mut dst)
+    assert n == 23i32
+    let v = buf.view_range(0u64, 23u64)
+    assert v[0] == BM_ACT_EVENT_STREAM_OPENED && v[1] == 2u8 && v[3] == 0u8
+    assert v[7] == BM_ACT_EVENT_STREAM_HALF_CLOSED && v[8] == 2u8 && v[10] == 0u8
+    assert v[14] == BM_ACT_EVENT_STREAM_RESET && v[15] == 2u8 && v[17] == 2u8
+    assert v[21] == 1u8 && v[22] == 2u8
+}

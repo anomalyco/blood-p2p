@@ -1,0 +1,341 @@
+/// Per-stream carrier state, bounded stream-table bookkeeping, and 0-RTT
+/// bidirectional stream lifecycle helpers (`mn_open_stream`, `mn_close_stream`,
+/// `mn_reset_stream`).
+namespace mesh_conn
+
+priv const MN_HEADER: u64 = 14
+priv const MN_RTO_MS: u64 = 500
+priv const MN_HALF_ACK: u8 = 1
+priv const MN_RST_ACK: u8 = 2
+priv const MN_CONN_HALF_ACK: u8 = 4
+priv const MN_NO_STREAM_ACK: u8 = 8
+priv const MN_DEFAULT_MAX_STREAMS: u64 = 1024
+priv const MN_DEFAULT_MAX_STREAM_TX: u64 = 524288
+priv const MN_DEFAULT_MAX_STREAM_RX: u64 = 524288
+priv const MN_DEFAULT_MAX_STREAM_MSGS: u64 = 1024
+priv const MN_MAX_FENCE_ENTRIES: u64 = 4096
+
+pub struct CarrierTx {
+    seq: u32
+    bytes: Vec<u8>
+}
+
+pub struct CarrierPending {
+    seq: u32
+    payload: Vec<u8>
+}
+
+pub struct CarrierStream {
+    id: u16
+    next_tx_seq: u32
+    expected_rx_seq: u32
+    unacked: std.VecDeque<CarrierTx>
+    rx_ooo: Vec<CarrierPending>
+    tx_bytes: u64
+    rx_bytes: u64
+    local_fin: bool
+    fin_acked: bool
+    local_reset: bool
+    reset_code: u16
+    reset_acked: bool
+    remote_end: Option<u32>
+    remote_fin: bool
+    remote_reset: bool
+    rx_announced: bool
+    done: bool
+    done_seq: u64
+}
+
+priv fn mn_st_new(id: u16, announced: bool) -> CarrierStream {
+    CarrierStream {
+        id, next_tx_seq: 0, expected_rx_seq: 0, unacked: std.VecDeque.new(), rx_ooo: [],
+        tx_bytes: 0, rx_bytes: 0, local_fin: false, fin_acked: false,
+        local_reset: false, reset_code: 0, reset_acked: false,
+        remote_end: .None, remote_fin: false, remote_reset: false,
+        rx_announced: announced, done: false, done_seq: 0,
+    }
+}
+
+priv fn mn_st_find(cs: CarrierState, sid: u16) -> Option<u64> { cs.stream_index.get_cloned(sid) }
+
+priv fn mn_st_wipe_queues(mut cs: CarrierState, i: u64) {
+    let qn = cs.streams[i].unacked.len()
+    while cs.streams[i].unacked.pop_front() is .Some(tx) { mesh_core.mc_wipe_vec(mut tx.bytes) }
+    cs.tx_bytes -= cs.streams[i].tx_bytes
+    cs.tx_msgs -= qn
+    cs.streams[i].tx_bytes = 0
+    let rn = cs.streams[i].rx_ooo.len()
+    for part in mut cs.streams[i].rx_ooo { mesh_core.mc_wipe_vec(mut part.payload) }
+    cs.streams[i].rx_ooo = []
+    cs.rx_bytes -= cs.streams[i].rx_bytes
+    cs.rx_msgs -= rn
+    cs.streams[i].rx_bytes = 0
+}
+
+priv fn mn_st_in_fence(cs: CarrierState, sid: u16) -> bool {
+    for (fid, _) in cs.remote_fence { if fid == sid { return true } }
+    false
+}
+
+priv fn mn_st_remove(mut cs: CarrierState, i: u64) {
+    let last = cs.streams.len() - 1
+    let sid = cs.streams[i].id
+    let _ = cs.stream_index.remove(sid)
+    if i == last {
+        let _ = cs.streams.pop() catch { std.NotFound => return }
+        return
+    }
+    let moved = cs.streams.pop() catch { std.NotFound => return }
+    let moved_id = moved.id
+    cs.streams[i] = move moved
+    cs.stream_index.insert(moved_id, i)
+}
+
+priv fn mn_st_evict_done(mut cs: CarrierState) -> bool {
+    let best: Option<u64> = .None
+    let best_seq: u64 = std.u64.MAX
+    for i in 0u64..cs.streams.len() {
+        let st = cs.streams[i]
+        if st.done && st.unacked.is_empty() && st.rx_ooo.is_empty() && !mn_st_in_fence(cs, st.id) {
+            if best is .None || st.done_seq < best_seq {
+                best = .Some(i)
+                best_seq = st.done_seq
+            }
+        }
+    }
+    let .Some(idx) = best else { return false }
+    mn_st_remove(mut cs, idx)
+    true
+}
+
+priv fn mn_st_ensure_room(mut cs: CarrierState) -> bool {
+    let cap = std.num.max(cs.max_streams, 1u64).saturating_mul(2)
+    while cs.streams.len() >= cap {
+        if !mn_st_evict_done(mut cs) { return false }
+    }
+    true
+}
+
+priv fn mn_st_create(mut cs: CarrierState, sid: u16, announced: bool) -> Option<u64> {
+    if cs.active_streams >= cs.max_streams || !mn_st_ensure_room(mut cs) { return .None }
+    let idx = cs.streams.len()
+    cs.streams.push(mn_st_new(sid, announced))
+    cs.stream_index.insert(sid, idx)
+    cs.active_streams += 1
+    .Some(idx)
+}
+
+/// Record a completed tombstone for an unsolicited/early reset so a late
+/// reordered DATA frame for the cancelled stream cannot reopen it.
+priv fn mn_st_record_reset_tombstone(mut cs: CarrierState, sid: u16) {
+    if cs.max_streams == 0 || mn_st_find(cs, sid) is .Some(_) { return }
+    if !mn_st_ensure_room(mut cs) { return }
+    let st = mn_st_new(sid, true)
+    st.remote_reset = true
+    st.done = true
+    cs.next_done_seq = cs.next_done_seq.saturating_add(1)
+    st.done_seq = cs.next_done_seq
+    let idx = cs.streams.len()
+    cs.streams.push(move st)
+    cs.stream_index.insert(sid, idx)
+}
+
+priv fn mn_st_maybe_done(mut cs: CarrierState, i: u64) {
+    let st = cs.streams[i]
+    if st.done { return }
+    let tx_done = st.unacked.is_empty() && if st.local_reset { st.reset_acked }
+        else if st.remote_reset { true }
+        else { st.local_fin && st.fin_acked }
+    if tx_done && (st.remote_fin || st.remote_reset) {
+        cs.streams[i].done = true
+        cs.next_done_seq = cs.next_done_seq.saturating_add(1)
+        cs.streams[i].done_seq = cs.next_done_seq
+        if cs.active_streams > 0 { cs.active_streams -= 1 }
+    }
+}
+
+priv fn mn_st_prune_ooo(mut cs: CarrierState, i: u64, limit: Option<u32>) {
+    let keep: Vec<CarrierPending> = []
+    let old = std.mem.take(mut cs.streams[i].rx_ooo)
+    let dropped_bytes: u64 = 0
+    let dropped_msgs: u64 = 0
+    for part in mut old {
+        let ok = if limit is .Some(end) { mesh_core.mc_seq32_lt(part.seq, end) } else { false }
+        if ok {
+            keep.push(std.mem.replace(mut part, CarrierPending { seq: 0, payload: [] }))
+        } else {
+            dropped_bytes += part.payload.len()
+            dropped_msgs += 1
+            mesh_core.mc_wipe_vec(mut part.payload)
+        }
+    }
+    cs.streams[i].rx_ooo = move keep
+    cs.streams[i].rx_bytes -= dropped_bytes
+    cs.rx_bytes -= dropped_bytes
+    cs.rx_msgs -= dropped_msgs
+}
+
+priv fn mn_st_cap(conn_lim: u64, stream_lim: u64) -> u64 {
+    if stream_lim > 0 { std.num.min(conn_lim, stream_lim) } else { conn_lim }
+}
+
+priv fn mn_car_fence_of(cs: CarrierState, sid: u16) -> Option<u32> {
+    for (fid, end) in cs.remote_fence { if fid == sid { return .Some(end) } }
+    .None
+}
+
+priv fn mn_car_check_fence(mut cs: CarrierState) -> bool {
+    if !cs.remote_end_set || cs.remote_half_closed { return false }
+    let keep: Vec<(u16, u32)> = []
+    let old = std.mem.take(mut cs.remote_fence)
+    for (sid, end) in old {
+        let done = match mn_st_find(cs, sid) {
+            .None => end == 0
+            .Some(i) => cs.streams[i].remote_reset || mesh_core.mc_seq32_le(end, cs.streams[i].expected_rx_seq)
+        }
+        if !done { keep.push((sid, end)) }
+    }
+    cs.remote_fence = move keep
+    if cs.remote_fence.is_empty() {
+        cs.remote_half_closed = true
+        return true
+    }
+    false
+}
+
+priv fn mn_car_apply_fence(mut cs: CarrierState, raw: [u8]) {
+    if cs.remote_end_set { return }
+    let count = (raw.len() - MN_HEADER) / 6
+    let fence: Vec<(u16, u32)> = []
+    for k in 0u64..count {
+        let off = MN_HEADER + k * 6
+        let sid = std.bytes.load_u16_be(raw, off)
+        let end = std.bytes.load_u32_be(raw, off + 2)
+        let cur: u32 = 0
+        let reset = false
+        let fin = false
+        if mn_st_find(cs, sid) is .Some(i) {
+            cur = cs.streams[i].expected_rx_seq
+            reset = cs.streams[i].remote_reset
+            fin = cs.streams[i].remote_fin
+        }
+        if reset || mesh_core.mc_seq32_le(end, cur) { continue }
+        if fin || !mesh_core.mc_seq32_le(cur, end) { return }
+        let dup = false
+        for (fid, _) in fence { if fid == sid { dup = true; break } }
+        if dup { return }
+        fence.push((sid, end))
+    }
+    cs.remote_fence = move fence
+    cs.remote_end_set = true
+    for i in 0u64..cs.streams.len() {
+        if !cs.streams[i].rx_ooo.is_empty() {
+            let sid = cs.streams[i].id
+            mn_st_prune_ooo(mut cs, i, mn_car_fence_of(cs, sid))
+        }
+    }
+}
+
+pub fn mn_car_next_tx_seq(cs: CarrierState, stream_id: u16) -> u32 {
+    if mn_st_find(cs, stream_id) is .Some(i) { cs.streams[i].next_tx_seq } else { 0 }
+}
+
+pub fn mn_car_expected_rx_seq(cs: CarrierState, stream_id: u16) -> u32 {
+    if mn_st_find(cs, stream_id) is .Some(i) { cs.streams[i].expected_rx_seq } else { 0 }
+}
+
+pub fn mn_car_first_unacked_seq(cs: CarrierState, stream_id: u16) -> Option<u32> {
+    let .Some(i) = mn_st_find(cs, stream_id) else { return .None }
+    if cs.streams[i].unacked.front() is .Some(tx) { .Some(tx.seq) } else { .None }
+}
+
+/// Allocate a fresh 0-RTT bidirectional stream ID using RFC 8832 parity
+/// (even for the initiator, odd for the responder) without collisions.
+pub fn mn_open_stream(mut c: MeshConn) -> Result<u16, mesh_core.MeshErr> {
+    if c.phase == .Closed || c.phase == .Draining || c.carrier.local_half_closed { return .Err(.Closed) }
+    if c.raw { return .Err(.Unsupported) }
+    if c.carrier.active_streams >= c.carrier.max_streams { return .Err(.Full) }
+    // Pass 1: prefer IDs absent from the stream table so tombstones stay intact.
+    // Pass 2: only if every ID of this parity is occupied, reclaim a done tombstone.
+    for reuse_done in [false, true] {
+        let cand = c.carrier.next_local_stream
+        for _ in 0u64..32768u64 {
+            if !mn_st_in_fence(c.carrier, cand) {
+                if mn_st_find(c.carrier, cand) is .Some(i) {
+                    if !reuse_done || !c.carrier.streams[i].done {
+                        cand = cand.wrapping_add(2)
+                        continue
+                    }
+                    mn_st_remove(mut c.carrier, i)
+                }
+                if mn_st_create(mut c.carrier, cand, true) is .Some(_) {
+                    c.carrier.next_local_stream = cand.wrapping_add(2)
+                    return .Ok(cand)
+                }
+                return .Err(.Full)
+            }
+            cand = cand.wrapping_add(2)
+        }
+    }
+    .Err(.Full)
+}
+
+/// Half-close the local send side of `stream_id`, fencing all earlier DATA on
+/// that stream. Idempotent; returns empty actions if already closed or unknown.
+pub fn mn_close_stream(mut c: MeshConn, stream_id: u16, now_ns: u64) -> Vec<MeshAction> {
+    let out: Vec<MeshAction> = []
+    if c.phase == .Closed || c.phase == .Draining || c.raw { return out }
+    let .Some(i) = mn_st_find(c.carrier, stream_id) else { return out }
+    if c.carrier.streams[i].local_fin || c.carrier.streams[i].local_reset || c.carrier.streams[i].remote_reset {
+        return out
+    }
+    c.carrier.streams[i].local_fin = true
+    let frame = mn_car_header(7, stream_id, c.carrier.streams[i].next_tx_seq, c.carrier.streams[i].expected_rx_seq, 0).into_vec()
+    if c.path.active != .None {
+        if c.carrier.next_rtx_ns is .None { mn_car_arm(mut c.carrier, now_ns, MN_RTO_MS) }
+        let _ = mn_write(mut c, c.path.via_channel, move frame, now_ns, mut out)
+    } else {
+        mesh_core.mc_wipe_vec(mut frame)
+    }
+    out
+}
+
+/// Abruptly reset `stream_id` in both directions, immediately wiping queued
+/// unacked TX and out-of-order RX bytes and releasing credit to other streams.
+pub fn mn_reset_stream(mut c: MeshConn, stream_id: u16, code: u16, now_ns: u64) -> Vec<MeshAction> {
+    let out: Vec<MeshAction> = []
+    if c.phase == .Closed || c.raw { return out }
+    let .Some(i) = mn_st_find(c.carrier, stream_id) else { return out }
+    if c.carrier.streams[i].local_reset { return out }
+    mn_st_wipe_queues(mut c.carrier, i)
+    let already_remote = c.carrier.streams[i].remote_reset
+    let rx_seq = c.carrier.streams[i].expected_rx_seq
+    c.carrier.streams[i].local_reset = true
+    c.carrier.streams[i].local_fin = true
+    c.carrier.streams[i].reset_code = code
+    c.carrier.streams[i].remote_reset = true
+    c.carrier.streams[i].reset_acked = already_remote
+    mn_st_maybe_done(mut c.carrier, i)
+    let conn_half = mn_car_check_fence(mut c.carrier)
+    if !mn_car_has_pending_tx(c.carrier) { c.carrier.next_rtx_ns = .None }
+    if !already_remote {
+        let frame = mn_car_header(8, stream_id, code.to_u32(), rx_seq, 0).into_vec()
+        if c.path.active != .None {
+            if c.carrier.next_rtx_ns is .None { mn_car_arm(mut c.carrier, now_ns, MN_RTO_MS) }
+            let _ = mn_write(mut c, c.path.via_channel, move frame, now_ns, mut out)
+        } else {
+            mesh_core.mc_wipe_vec(mut frame)
+        }
+    }
+    if conn_half {
+        mn_event(mut out, .HalfClosed)
+        if c.path.active != .None {
+            let ack = mn_car_encode_ack(c.carrier)
+            let _ = mn_write(mut c, c.path.via_channel, move ack, now_ns, mut out)
+        }
+    }
+    mn_check_drain(mut c, mut out)
+    out
+}
+
+pub fn mn_stream_count(c: MeshConn) -> u64 { c.carrier.active_streams }

@@ -253,12 +253,12 @@ priv fn mn_probe(mut c: MeshConn, now: u64, mut out: Vec<MeshAction>) {
         mn_choose(mut c, now, mut out)
     }
     if c.path.direct_up {
-        let ping = mn_car_control(c.carrier, 4)
+        let ping = mn_car_control(4)
         let _ = mn_write(mut c, true, move ping, now, mut out)
         c.direct_probe = .Some(now)
     }
     if c.path.relay_up {
-        let ping = mn_car_control(c.carrier, 4)
+        let ping = mn_car_control(4)
         let _ = mn_write(mut c, false, move ping, now, mut out)
         c.relay_probe = .Some(now)
     }

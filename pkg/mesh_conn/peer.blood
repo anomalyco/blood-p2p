@@ -36,7 +36,10 @@ pub struct PathInfo {
 pub enum ConnEvent {
     Connected { mode: mesh_core.PathMode, peer_key: Option<[u8; 32]> }
     PathChanged { mode: mesh_core.PathMode, rtt_ms: u64 }
+    StreamOpened { stream_id: u16 }
     Frame { stream_id: u16, bytes: Vec<u8> }
+    StreamHalfClosed { stream_id: u16 }
+    StreamReset { stream_id: u16, code: u16 }
     HalfClosed
     Closed { reason: CloseReason, retryable: bool }
     NeedIceRestart
@@ -61,6 +64,9 @@ pub struct MeshConfig {
     tie_breaker: u64
     max_tx_bytes: u64
     max_rx_bytes: u64
+    max_stream_tx_bytes: u64
+    max_stream_rx_bytes: u64
+    max_streams: u64
     drain_timeout_ms: u64
     idle_timeout_ms: u64
     raw_datachannel_mode: bool
@@ -74,7 +80,9 @@ pub fn mn_config(id: mesh_core.ConnId, ed25519_seed: [u8; 32], is_initiator: boo
     MeshConfig {
         id, ed25519_seed, expected_peer_key: .None, is_initiator,
         ice_ufrag: ice_ufrag.clone(), ice_pwd: ice_pwd.clone(), tie_breaker,
-        max_tx_bytes: 2097152, max_rx_bytes: 2097152, drain_timeout_ms: 10000,
+        max_tx_bytes: 2097152, max_rx_bytes: 2097152,
+        max_stream_tx_bytes: MN_DEFAULT_MAX_STREAM_TX, max_stream_rx_bytes: MN_DEFAULT_MAX_STREAM_RX,
+        max_streams: MN_DEFAULT_MAX_STREAMS, drain_timeout_ms: 10000,
         idle_timeout_ms: 30000, raw_datachannel_mode: false, require_dtls_cookie: true,
         dtls_mtu: 1200, data_channel_label: "mesh", path: mn_path_config(),
     }
@@ -155,8 +163,15 @@ pub fn mn_new(cfg: MeshConfig, seed: [u8; 32], now_secs: u64, now_ns: u64) -> Me
     path.cfg.idle_timeout_ms = cfg.idle_timeout_ms
     let label = if cfg.data_channel_label.is_empty() { "mesh" } else { cfg.data_channel_label.clone() }
     let session_id = rng.next_u64() >> 1
+    let carrier = mn_car_new(cfg.max_tx_bytes, cfg.max_rx_bytes)
+    carrier.max_stream_tx_bytes = cfg.max_stream_tx_bytes
+    carrier.max_stream_rx_bytes = cfg.max_stream_rx_bytes
+    carrier.max_stream_tx_msgs = MN_DEFAULT_MAX_STREAM_MSGS
+    carrier.max_stream_rx_msgs = MN_DEFAULT_MAX_STREAM_MSGS
+    carrier.max_streams = cfg.max_streams
+    carrier.next_local_stream = if cfg.is_initiator { 0u16 } else { 1u16 }
     let c = MeshConn {
-        id: cfg.id, phase: .Init, path, carrier: mn_car_new(cfg.max_tx_bytes, cfg.max_rx_bytes),
+        id: cfg.id, phase: .Init, path, carrier,
         ice: mesh_ice.mi_new(ic, ice_seed), cert, rng, ed_seed: cfg.ed25519_seed,
         expected_peer_key: cfg.expected_peer_key, peer_key: .None, initiator: cfg.is_initiator,
         raw: cfg.raw_datachannel_mode, label, drain_ms: cfg.drain_timeout_ms,
@@ -284,7 +299,7 @@ priv fn mn_sctp_out(mut c: MeshConn, move events: Vec<mesh_sctp.SctpOut>, now: u
                 }
             }
             .Message { stream_id, bytes, .. } => {
-                if c.channel != .Some(stream_id) { continue }
+                if c.channel is .None || (c.raw && c.channel != .Some(stream_id)) { continue }
                 if c.raw {
                     if bytes.len() <= c.carrier.max_rx_bytes {
                         c.stats.bytes_rx_direct = c.stats.bytes_rx_direct.saturating_add(bytes.len())
@@ -434,16 +449,16 @@ priv fn mn_try_send(mut c: MeshConn, stream_id: u16, bytes: [u8], now_ns: u64) -
     // Every accepted envelope has to fit on the fallback path too.
     if bytes.len() > mn_message_limit(c) - MN_HEADER { return (.Full, []) }
     let via = c.path.via_channel
-    match mn_car_enqueue(mut c.carrier, stream_id, bytes, now_ns) {
+    match mn_car_enqueue_inner(mut c.carrier, stream_id, bytes, now_ns) {
         .Err(status) => (status, [])
-        .Ok(frame) => {
+        .Ok((frame, created)) => {
             if !via && !c.relay_verified {
                 mesh_core.mc_wipe_vec(mut frame)
                 c.carrier.next_rtx_ns = .None
                 return (.Sent, out)
             }
             let status = mn_write(mut c, via, move frame, now_ns, mut out)
-            if status != .Sent { mn_car_rollback(mut c.carrier) }
+            if status != .Sent { mn_car_rollback(mut c.carrier, stream_id, created) }
             (status, out)
         }
     }
@@ -472,7 +487,7 @@ pub fn mn_close(mut c: MeshConn, now_ns: u64) -> Vec<MeshAction> {
         c.carrier.local_half_closed = true
         if c.path.active != .None {
             if c.carrier.next_rtx_ns is .None { mn_car_arm(mut c.carrier, now_ns, MN_RTO_MS) }
-            let end = mn_car_control(c.carrier, 3)
+            let end = mn_car_encode_conn_fin(c.carrier)
             let _ = mn_write(mut c, via, move end, now_ns, mut out)
         }
     }

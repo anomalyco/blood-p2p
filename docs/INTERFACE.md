@@ -27,4 +27,4 @@
 ## 2. Wire/State-Machine Conventions
 - All packages return `Vec<Action>` (or explicit output structs) and `next_deadline_ns() -> Option<u64>`.
 - Single-poll reactor friendly; zero hidden threads, zero sleeping, zero ambient clock.
-- `Link.Carrier` framing: `send(stream_id, bytes) -> SendResult`, `poll_event() -> Option<ConnEvent>`, `describe() -> PathInfo`.
+- `Link.Carrier` framing: `open_stream() -> Result<u16, MeshErr>`, `close_stream(stream_id)`, `reset_stream(stream_id, code)`, `send(stream_id, bytes) -> SendResult`, `poll_event() -> Option<ConnEvent>`, `describe() -> PathInfo`.

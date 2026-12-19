@@ -397,7 +397,7 @@ priv fn mio_handle_events(
                 st.closed = true
                 std.sys.Stdio.eprintln("[mesh-peer] CLOSED reason=$reason")
             }
-            .HalfClosed | .NeedIceRestart => ()
+            .HalfClosed | .NeedIceRestart | .StreamOpened { .. } | .StreamHalfClosed { .. } | .StreamReset { .. } => ()
         }
     }
 }
