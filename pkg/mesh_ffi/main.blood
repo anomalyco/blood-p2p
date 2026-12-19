@@ -71,6 +71,13 @@ pub fn bm_conn_set_relay_ready(engine: u64, conn: u64, ready: u32, now_ns: u64) 
     bm_conn_set_relay_ready_impl(engine, conn, ready, now_ns)
 }
 
+/// Resets the relay session for a runtime relay endpoint swap without disturbing
+/// an active direct path; starts a fresh handshake immediately when `ready != 0`.
+@export("bm_conn_update_relay")
+pub fn bm_conn_update_relay(engine: u64, conn: u64, ready: u32, now_ns: u64) -> i32 {
+    bm_conn_update_relay_impl(engine, conn, ready, now_ns)
+}
+
 /// Delivers an inbound IPv4 UDP datagram and queues any resulting actions.
 @export("bm_conn_on_udp_v4")
 pub fn bm_conn_on_udp_v4(
@@ -125,6 +132,13 @@ pub fn bm_conn_next_deadline_ns(engine: u64, conn: u64) -> u64 {
 @export("bm_conn_close")
 pub fn bm_conn_close(engine: u64, conn: u64, now_ns: u64) -> i32 {
     bm_conn_close_impl(engine, conn, now_ns)
+}
+
+/// Terminates `conn` immediately without draining, emitting `Closed` with `reason_code`
+/// (`0..=11`; `9=Revoked`, `10=PolicyDenied`, `11=Transient`).
+@export("bm_conn_abort")
+pub fn bm_conn_abort(engine: u64, conn: u64, reason_code: u8) -> i32 {
+    bm_conn_abort_impl(engine, conn, reason_code)
 }
 
 /// Returns connection phase (`0=Init, 1=Connecting, 2=RelayOnly, 3=Connected, 4=Draining,

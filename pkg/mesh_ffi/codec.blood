@@ -138,6 +138,27 @@ priv fn bm_close_reason_code(r: mesh_conn.CloseReason) -> u8 {
         .SctpFailed => 6u8
         .IdentityMismatch => 7u8
         .Aborted => 8u8
+        .Revoked => 9u8
+        .PolicyDenied => 10u8
+        .Transient => 11u8
+    }
+}
+
+priv fn bm_close_reason_from_code(code: u8) -> Option<mesh_conn.CloseReason> {
+    match code {
+        0u8 => .Some(.LocalClose)
+        1u8 => .Some(.RemoteClose)
+        2u8 => .Some(.DrainTimeout)
+        3u8 => .Some(.IdleTimeout)
+        4u8 => .Some(.IceFailed)
+        5u8 => .Some(.DtlsFailed)
+        6u8 => .Some(.SctpFailed)
+        7u8 => .Some(.IdentityMismatch)
+        8u8 => .Some(.Aborted)
+        9u8 => .Some(.Revoked)
+        10u8 => .Some(.PolicyDenied)
+        11u8 => .Some(.Transient)
+        _ => .None
     }
 }
 

@@ -343,6 +343,21 @@ priv fn bm_conn_set_relay_ready_impl(engine: u64, conn: u64, ready: u32, now_ns:
     BM_OK
 }
 
+priv fn bm_conn_update_relay_impl(engine: u64, conn: u64, ready: u32, now_ns: u64) -> i32 {
+    let eng = match std.hot.try_box_claim<BmEngine>(engine) {
+        .Claimed { value } => value
+        .Busy => return BM_ERR_BUSY
+        .Invalid => return BM_ERR_INVALID
+    }
+    defer { std.hot.box_put<BmEngine>(engine, move eng) }
+    let .Some(idx) = bm_find_slot(eng, conn) else { return BM_ERR_INVALID }
+    let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BM_ERR_INVALID }
+    let actions = mesh_conn.mn_update_relay(mut c, ready != 0u32, now_ns)
+    eng.slots[idx].conn = .Some(move c)
+    bm_enqueue(mut eng.slots[idx].queue, move actions)
+    BM_OK
+}
+
 priv fn bm_conn_on_udp_v4_impl(
     engine: u64, conn: u64, local_ip: u32, local_port: u16,
     remote_ip: u32, remote_port: u16, data: [u8], now_ns: u64,
@@ -514,6 +529,23 @@ priv fn bm_conn_close_impl(engine: u64, conn: u64, now_ns: u64) -> i32 {
     let .Some(idx) = bm_find_slot(eng, conn) else { return BM_ERR_INVALID }
     let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BM_ERR_INVALID }
     let actions = mesh_conn.mn_close(mut c, now_ns)
+    eng.slots[idx].conn = .Some(move c)
+    bm_clear_pending_sdp(mut eng.slots[idx])
+    bm_enqueue(mut eng.slots[idx].queue, move actions)
+    BM_OK
+}
+
+priv fn bm_conn_abort_impl(engine: u64, conn: u64, reason_code: u8) -> i32 {
+    let .Some(reason) = bm_close_reason_from_code(reason_code) else { return BM_ERR_INVALID }
+    let eng = match std.hot.try_box_claim<BmEngine>(engine) {
+        .Claimed { value } => value
+        .Busy => return BM_ERR_BUSY
+        .Invalid => return BM_ERR_INVALID
+    }
+    defer { std.hot.box_put<BmEngine>(engine, move eng) }
+    let .Some(idx) = bm_find_slot(eng, conn) else { return BM_ERR_INVALID }
+    let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BM_ERR_INVALID }
+    let actions = mesh_conn.mn_abort(mut c, reason)
     eng.slots[idx].conn = .Some(move c)
     bm_clear_pending_sdp(mut eng.slots[idx])
     bm_enqueue(mut eng.slots[idx].queue, move actions)

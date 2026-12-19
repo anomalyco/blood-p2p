@@ -454,13 +454,26 @@ priv fn mi_retransmit(mut a: IceAgent, now: u64) {
 
 priv fn mi_schedule(mut a: IceAgent, now: u64) {
     if now < a.pace { return }
-    while !a.triggered.is_empty() {
-        let id = a.triggered.remove(0) ?? 0
+    let n = a.triggered.len()
+    let drop_n: u64 = 0
+    let picked: Option<u64> = .None
+    while drop_n < n {
+        let id = a.triggered[drop_n]
+        drop_n += 1
         if mi_idx(a, id) is .Some(i) {
-            let nominate = a.role == IceRole.Controlling && (a.aggressive || a.pairs[i].state == PairState.Succeeded)
-            mi_check(mut a, i, nominate, false, now)
-            return
+            picked = .Some(i)
+            break
         }
+    }
+    if drop_n > 0 {
+        let keep = n - drop_n
+        for k in 0u64..keep { a.triggered[k] = a.triggered[k + drop_n] }
+        while a.triggered.len() > keep { try { let _ = a.triggered.pop()? } catch { std.NotFound {} => break } }
+    }
+    if picked is .Some(i) {
+        let nominate = a.role == IceRole.Controlling && (a.aggressive || a.pairs[i].state == PairState.Succeeded)
+        mi_check(mut a, i, nominate, false, now)
+        return
     }
     for i in 0u64..a.pairs.len() {
         if a.pairs[i].state == PairState.Waiting {

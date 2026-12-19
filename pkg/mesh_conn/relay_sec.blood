@@ -87,6 +87,18 @@ pub fn mn_set_relay_ready(mut c: MeshConn, ready: bool, now_ns: u64) -> Vec<Mesh
     out
 }
 
+/// Resets the relay session for a runtime relay endpoint swap, wiping ephemeral
+/// relay keys without disturbing an active direct path. When `ready` is `true`,
+/// immediately starts a fresh ephemeral X25519+Ed25519 handshake on the new relay.
+pub fn mn_update_relay(mut c: MeshConn, ready: bool, now_ns: u64) -> Vec<MeshAction> {
+    let out: Vec<MeshAction> = []
+    if c.phase == .Closed || c.raw { return out }
+    mn_relay_reset(mut c)
+    mn_choose(mut c, now_ns, mut out)
+    if ready { mn_relay_begin(mut c, now_ns, mut out) }
+    out
+}
+
 priv fn mn_relay_timer(mut r: MnRelay, now: u64, mut out: Vec<MeshAction>) {
     if r.retry is .Some(at) && now >= at {
         mn_relay_init(r, mut out)

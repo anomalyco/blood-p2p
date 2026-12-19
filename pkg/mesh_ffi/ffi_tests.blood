@@ -544,3 +544,46 @@ test "ffi: SDP create_offer and on_offer sizing retry caches without duplicating
     let ao_dst2 = alt_offer.slice_mut(0u64, 4096u64)
     assert bm_conn_create_offer(eng, a_alt, 132u64, mut ao_dst2) == BM_ERR_CLOSED
 }
+
+test "bm_conn_abort emits typed reason/retryable and bm_conn_update_relay refreshes handshake" {
+    let eng = bm_engine_new(8u32)
+    assert eng != 0u64
+    defer { let _ = bm_engine_free(eng) }
+
+    // Invalid reason code rejected without closing connection.
+    let c1 = bm_conn_new(eng, 1u32, 0u32, t_seed(91u8), T_SECS, 100u64)
+    assert bm_conn_abort(eng, c1, 99u8) == BM_ERR_INVALID
+    assert bm_conn_phase(eng, c1) == 0i32
+
+    // Revoked (9) -> retryable = 0; phase becomes Closed (5).
+    assert bm_conn_abort(eng, c1, 9u8) == BM_OK
+    assert bm_conn_phase(eng, c1) == 5i32
+    let buf = std.bytes.Bytes.zeroed(1024u64)
+    let dst = buf.slice_mut(0u64, 1024u64)
+    let n = bm_conn_poll_batch(eng, c1, mut dst)
+    assert n == 9i32
+    assert buf.view_range(0u64, 9u64)[0] == BM_ACT_EVENT_CLOSED
+    assert buf.view_range(0u64, 9u64)[7] == 9u8
+    assert buf.view_range(0u64, 9u64)[8] == 0u8
+
+    // Transient (11) -> retryable = 1.
+    let c2 = bm_conn_new(eng, 1u32, 0u32, t_seed(92u8), T_SECS, 100u64)
+    assert bm_conn_abort(eng, c2, 11u8) == BM_OK
+    let dst2 = buf.slice_mut(0u64, 1024u64)
+    let n2 = bm_conn_poll_batch(eng, c2, mut dst2)
+    assert n2 == 9i32
+    assert buf.view_range(0u64, 9u64)[7] == 11u8
+    assert buf.view_range(0u64, 9u64)[8] == 1u8
+
+    // bm_conn_update_relay(ready=1) emits a fresh SendRelay even while already ready.
+    let c3 = bm_conn_new(eng, 1u32, 0u32, t_seed(93u8), T_SECS, 100u64)
+    assert bm_conn_set_relay_ready(eng, c3, 1u32, 101u64) == BM_OK
+    let dst3 = buf.slice_mut(0u64, 1024u64)
+    let n3 = bm_conn_poll_batch(eng, c3, mut dst3)
+    assert n3 > 0i32
+    assert bm_conn_update_relay(eng, c3, 1u32, 200u64) == BM_OK
+    let dst4 = buf.slice_mut(0u64, 1024u64)
+    let n4 = bm_conn_poll_batch(eng, c3, mut dst4)
+    assert n4 > 0i32
+    assert bm_conn_update_relay(eng, c3, 0u32, 300u64) == BM_OK
+}
