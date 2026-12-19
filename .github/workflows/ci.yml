@@ -60,7 +60,10 @@ jobs:
           set -euo pipefail
           mkdir -p .build
           blood --no-color --frozen build mesh_io.main --release -o .build/mesh-peer
-          blood --no-color --frozen build mesh_ffi.main --target wasm32-unknown-unknown --cdylib --release -o .build/blood_mesh.wasm
+          # Workaround: Blood v0.0.12 LLVM 22.1 ThinLTO ISel crashes on Linux x86_64
+          # at default -O3 (llvm.wasm.anytrue in std.text.eq_ignore_ascii_case); full
+          # --release WASM32 is built and verified on macos-apple-slices below.
+          blood --no-color --frozen build mesh_ffi.main --target wasm32-unknown-unknown --cdylib --release --opt 1 -o .build/blood_mesh.wasm
           ls -lh .build/mesh-peer .build/blood_mesh.wasm
           node -e '
             const fs = require("fs");
@@ -164,4 +167,6 @@ jobs:
             -library .build/xcf/libblood_mesh-ios-arm64-simulator.a -headers .build/xcf/headers-ios-arm64-simulator \
             -output .build/xcf/BloodMesh.xcframework
           ls -lh .build/mesh-peer .build/libblood_mesh.dylib .build/blood_mesh.h .build/xcf/*.a
-          ls -la .build/xcf/BloodMesh.xcframework
+          ls -la .build/xcf/BloodMesh.xcframework          blood --no-color build mesh_ffi.main --target wasm32-unknown-unknown --cdylib --release -o .build/blood_mesh.wasm
+          ls -lh .build/blood_mesh.wasm
+          node -e 'const fs=require("fs"); const m=new WebAssembly.Module(fs.readFileSync(".build/blood_mesh.wasm")); console.log("wasm-release imports:", WebAssembly.Module.imports(m).length, "exports:", WebAssembly.Module.exports(m).length); if (WebAssembly.Module.imports(m).length !== 0) process.exit(1);'
