@@ -215,12 +215,16 @@ priv fn mn_detach(mut c: MeshConn, now: u64, mut out: Vec<MeshAction>) {
 
 priv fn mn_transport_failed(mut c: MeshConn, reason: CloseReason, now: u64, mut out: Vec<MeshAction>) {
     if c.phase == .Closed { return }
-    if !c.relay.ready && (c.raw || c.phase != .Draining) {
+    let recoverable = !c.raw && (c.phase == .Draining || (c.announced && (reason == .SctpFailed || reason == .IceFailed)))
+    if !c.relay.ready && !recoverable {
         mn_finish(mut c, reason, mut out)
         return
     }
     mn_forget_transport(mut c)
     mn_detach(mut c, now, mut out)
+    if !c.relay.ready && c.announced && c.phase != .Draining {
+        mn_event(mut out, .NeedIceRestart)
+    }
 }
 
 priv fn mn_received(mut c: MeshConn, channel: bool, pong: bool, now: u64, mut out: Vec<MeshAction>) {
