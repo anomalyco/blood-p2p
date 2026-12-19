@@ -56,3 +56,18 @@ Both offer and answer SDP host candidates are rewritten onto the proxy's two soc
 | 4 | `poor_cell` (300 ms, 40 ms jit, 5.0%, burst 12) | Pass (1,750 ms / 10.52 s, `mtu=0`) | — |
 | 5 | `edge` (450 ms, 60 ms jit, 8.0%, burst 20) | Pass (2,623 ms / 11.77 s, `mtu=0`) | — |
 | 6 | `satellite` (600 ms, 40 ms jit, 1.5%, burst 6) | Pass (4,077 ms / 13.59 s, `mtu=0`) | — |
+
+## Real Linux Kernel `n0-computer/patchbay` `0.8.0` Suite (`interop/patchbay-runner`)
+
+Drives `mesh-peer control` (full `mesh_conn` carrier mode: authenticated ephemeral X25519+Ed25519 relay + ChaCha20-Poly1305 AEAD + lossless 14-byte seq-numbered carrier envelope + DTLS 1.2 + SCTP/DCEP) and `mesh-peer doctor` inside unprivileged `patchbay` Linux network namespaces against a real RFC 5389 STUN responder and blind TCP relay (verifying every delivered frame's IEEE CRC-32):
+
+| Suite | Cases | Result |
+|---|---:|---|
+| `doctor` (`None` → `DIRECT`, `Moderate` → `EIM`, `Strict` → `EDM` + TCP relay) | 1 | **Pass** (0.41 s) |
+| `nat` (4×4 `None`/`Open`/`Moderate`/`Strict`: 13 direct + 3 relay, plus `cgnat_x_cgnat` & host-stripped `hairpin_same_nat`) | 18 | **18 / 18** |
+| `relay` (UDP blocked both/client/server on port 443, `Strict×Strict` link outage client/server, relay server kill/restart, runtime relay hot-swap) | 7 | **7 / 7** |
+| `switch` (`switch-uplink` client & server `replug` across routers with ICE restart) | 2 | **2 / 2** |
+| `nowan` (`network-switch-no-wan`, double LAN switch with zero relay & zero stale-IP leak, `< 8 s`) | 1 | **1 / 1** (1.18 s) |
+| `affinity` (`Firewall::Corporate` TCP relay + LAN UDP direct, `link_down` failover → `link_up` re-upgrade) | 1 | **1 / 1** (25.36 s, `upgrades=2 failovers=1`) |
+| `bench` (2 MiB encrypted direct transfer over `veth`) | 1 | **1 / 1** (`50.71 MB/s` on CI; 8 MiB loopback `56.15 MiB/s` Linux, `71.23 MiB/s` macOS arm64) |
+| `degrade` (`tc netem` Gilbert-Elliott bursty loss rungs 0–6, `Moderate×Moderate`) | 7 | **7 / 7** on `ubuntu-latest` (all 7 reached `DirectV4`, 8/8 CRC-verified frames) |

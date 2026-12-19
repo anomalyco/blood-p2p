@@ -1,0 +1,662 @@
+/// Scriptable live peer runner (`mesh-ctl`) exercising full `mesh_conn` carrier mode
+/// (authenticated X25519+Ed25519 relay + lossless direct upgrade/failover + ICE restart)
+/// over real OS UDP and TCP sockets. Drives `interop/patchbay-runner` and throughput benchmarks.
+namespace mesh_io
+
+priv const CTL_MAX_LINE: u64 = 1048576
+priv const CTL_MAX_PENDING_SEND: u64 = 4096
+priv const CTL_POLL_CAP_MS: u64 = 25
+priv const CTL_MAX_CARRIER_PAYLOAD: u64 = 65497
+priv const CTL_MAX_RAW_PAYLOAD: u64 = 262144
+priv const CTL_MAX_BENCH_BYTES: u64 = 1073741824
+
+priv struct CtlArgs {
+    is_offer: bool
+    bind: mesh_core.SocketAddr
+    srflx: Option<mesh_core.SocketAddr>
+    stun: Option<mesh_core.SocketAddr>
+    relay: Option<mesh_core.SocketAddr>
+    seed: [u8; 32]
+    has_seed: bool
+    remote_pub: [u8; 32]
+    has_remote: bool
+    timeout_secs: u64
+    cookie: bool
+    raw: bool
+    relay_only: bool
+    echo: bool
+    quiet_rx: bool
+}
+
+priv struct CtlSendItem {
+    seq: u64
+    size: u64
+}
+
+priv struct CtlState {
+    is_offer: bool
+    raw: bool
+    echo: bool
+    quiet_rx: bool
+    relay_only: bool
+    stun: Option<mesh_core.SocketAddr>
+    stdin_buf: std.bytes.Bytes
+    stdin_eof: bool
+    send_q: std.VecDeque<CtlSendItem>
+    echo_q: std.VecDeque<Vec<u8>>
+    pending_events: Vec<mesh_conn.ConnEvent>
+    bench_active: bool
+    bench_start_ns: u64
+    bench_total_frames: u64
+    bench_sent_frames: u64
+    bench_frame_size: u64
+    rx_frames: u64
+    rx_bytes: u64
+    relay_up_reported: bool
+    quit: bool
+}
+
+priv fn ctl_parse_hex32(s: str) -> Option<[u8; 32]> {
+    let raw = mesh_core.mc_hex_decode(s) catch { e => { let _ = e; return .None } }
+    if raw.len() != 32 { return .None }
+    let out = [0u8; 32]
+    for i in 0u64..32 { out[i] = raw[i] }
+    .Some(out)
+}
+
+priv fn ctl_parse_args(raw_args: [str]) -> CtlArgs fails { mesh_core.MeshErr } {
+    let out = CtlArgs {
+        is_offer: false,
+        bind: mesh_core.SocketAddr { ip: mesh_core.IpAddr.from_v4_u32(0), port: 0 },
+        srflx: .None,
+        stun: .None,
+        relay: .None,
+        seed: [0u8; 32],
+        has_seed: false,
+        remote_pub: [0u8; 32],
+        has_remote: false,
+        timeout_secs: 60,
+        cookie: true,
+        raw: false,
+        relay_only: false,
+        echo: false,
+        quiet_rx: false,
+    }
+    let has_role = false
+    let i: u64 = if raw_args.len() > 0 && raw_args[0] == "control" { 1u64 } else { 0u64 }
+    while i < raw_args.len() {
+        let f = raw_args[i]
+        if f == "--no-cookie" { out.cookie = false; i += 1; continue }
+        if f == "--raw" { out.raw = true; i += 1; continue }
+        if f == "--relay-only" { out.relay_only = true; i += 1; continue }
+        if f == "--echo" { out.echo = true; i += 1; continue }
+        if f == "--quiet-rx" { out.quiet_rx = true; i += 1; continue }
+        if i + 1 >= raw_args.len() { fail .InvalidFormat }
+        let v = raw_args[i + 1]
+        if f == "--role" {
+            if v == "offer" { out.is_offer = true; has_role = true }
+            else if v == "answer" { out.is_offer = false; has_role = true }
+            else { fail .InvalidFormat }
+        } else if f == "--bind" {
+            let .Some(a) = mio_parse_sockaddr(v) else { fail .InvalidFormat }
+            out.bind = a
+        } else if f == "--srflx" {
+            let .Some(a) = mio_parse_sockaddr(v) else { fail .InvalidFormat }
+            out.srflx = .Some(a)
+        } else if f == "--stun" {
+            let .Some(a) = mio_parse_sockaddr(v) else { fail .InvalidFormat }
+            out.stun = .Some(a)
+        } else if f == "--relay" {
+            let .Some(a) = mio_parse_sockaddr(v) else { fail .InvalidFormat }
+            out.relay = .Some(a)
+        } else if f == "--seed" {
+            let .Some(b) = ctl_parse_hex32(v) else { fail .InvalidFormat }
+            out.seed = b
+            out.has_seed = true
+        } else if f == "--remote-pub" {
+            let .Some(b) = ctl_parse_hex32(v) else { fail .InvalidFormat }
+            out.remote_pub = b
+            out.has_remote = true
+        } else if f == "--timeout" {
+            out.timeout_secs = std.text.parse_u64(v) catch { std.Malformed { .. } | std.Overflow => fail .InvalidFormat }
+        } else {
+            fail .InvalidFormat
+        }
+        i += 2
+    }
+    if !has_role { fail .InvalidFormat }
+    out
+}
+
+priv fn ctl_emit(line: str) needs { std.sys.Stdio } {
+    let out = "$line\n"
+    let _ = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { kind, .. } => { let _ = kind; false } }
+}
+
+priv fn ctl_send_udp_soft(sock: UdpSocket, to: mesh_core.SocketAddr, bytes: [u8]) needs { std.sys.Net } {
+    // Soft send: ENETUNREACH/EHOSTUNREACH during simulated link_down must not abort the peer.
+    let _ = mio_send_to(sock, to, bytes)
+}
+
+priv fn ctl_dispatch(
+    sock: Option<UdpSocket>,
+    mut rt: RelayTcp,
+    move actions: Vec<mesh_conn.MeshAction>,
+    mut events: Vec<mesh_conn.ConnEvent>,
+) needs { std.sys.Net } {
+    for item in mut actions {
+        let act = std.mem.replace(mut item, mesh_conn.MeshAction.SendRelay { bytes: [] })
+        match move act {
+            .SendUdp { to, bytes, .. } => {
+                if sock is .Some(s) { ctl_send_udp_soft(s, to, bytes) }
+                mesh_core.mc_wipe_vec(mut bytes)
+            }
+            .SendRelay { bytes } => {
+                ctl_relay_queue(mut rt, bytes)
+                mesh_core.mc_wipe_vec(mut bytes)
+            }
+            .Event { ev } => events.push(move ev)
+            .SendSignal { .. } => ()
+        }
+    }
+}
+
+priv fn ctl_build_cands(local: mesh_core.SocketAddr, srflx: Option<mesh_core.SocketAddr>) -> Vec<mesh_ice.Candidate> {
+    let out: Vec<mesh_ice.Candidate> = []
+    if local.ip.to_v4_u32() != .Some(0) && local.port != 0 {
+        out.push(mesh_ice.Candidate {
+            foundation: "1",
+            component: 1,
+            priority: mesh_ice.mi_candidate_priority(.Host, 1, local.ip),
+            addr: local,
+            kind: .Host,
+            related: .None,
+            generation: 0,
+        })
+    }
+    if srflx is .Some(sa) {
+        out.push(mesh_ice.Candidate {
+            foundation: "2",
+            component: 1,
+            priority: mesh_ice.mi_candidate_priority(.Srflx, 1, sa.ip),
+            addr: sa,
+            kind: .Srflx,
+            related: .Some(local),
+            generation: 0,
+        })
+    }
+    out
+}
+
+priv fn ctl_make_payload(seq: u64, size: u64) -> Vec<u8> {
+    let n = std.num.max(8u64, size)
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for k in 0u64..8 {
+        let shift = (7 - k) * 8
+        buf.push_byte(((seq >> shift) & 0xff).to_u8())
+    }
+    for i in 8u64..n {
+        buf.push_byte(((seq.wrapping_add(i)) & 0xff).to_u8())
+    }
+    buf.into_vec()
+}
+
+priv fn ctl_read_u64_be(bytes: [u8]) -> u64 {
+    if bytes.len() < 8 { return 0 }
+    let v: u64 = 0
+    for i in 0u64..8 { v = (v << 8) | bytes[i].to_u64() }
+    v
+}
+
+priv fn ctl_emit_stats(conn: mesh_conn.MeshConn, st: CtlState) needs { std.sys.Stdio } {
+    let d = mesh_conn.mn_describe(conn)
+    let s = mesh_conn.mn_stats(conn)
+    ctl_emit("STATS phase=${d.phase} mode=${d.mode} upgrades=${s.direct_upgrades} failovers=${s.relay_failovers} restarts=${s.ice_restarts} tx_dir=${s.bytes_tx_direct} tx_rel=${s.bytes_tx_relay} rx_dir=${s.bytes_rx_direct} rx_rel=${s.bytes_rx_relay} dups=${s.dup_frames_dropped} tx_full=${s.tx_full_count} unacked=${d.unacked_bytes} gen=${d.ice_gen} rx_frames=${st.rx_frames} rx_bytes=${st.rx_bytes}")
+}
+
+priv fn ctl_split_ws(line: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let len = line.len()
+    let i: u64 = 0
+    while i < len {
+        while i < len && (line.byte(i) == 32 || line.byte(i) == 9 || line.byte(i) == 13) { i += 1 }
+        if i >= len { break }
+        let start = i
+        while i < len && line.byte(i) != 32 && line.byte(i) != 9 && line.byte(i) != 13 { i += 1 }
+        parts.push(line[start..i].clone())
+    }
+    parts
+}
+
+priv fn ctl_rand_ice() -> (str, str, u64) needs { std.sys.Random } fails { mesh_core.MeshErr } {
+    let ent = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail .Crypto }
+    defer mesh_core.mc_wipe_vec(mut ent)
+    if ent.len() < 32 { fail .Crypto }
+    let ufrag = mesh_core.mc_hex_encode(ent[0..8])
+    let pwd = mesh_core.mc_hex_encode(ent[8..24])
+    let tie: u64 = 0
+    for i in 0u64..8 { tie = (tie << 8) | ent[24 + i].to_u64() }
+    (ufrag, pwd, tie)
+}
+
+priv fn ctl_handle_events(mut st: CtlState) needs { std.sys.Stdio } {
+    let batch = std.mem.take(mut st.pending_events)
+    for item in mut batch {
+        let ev = std.mem.replace(mut item, mesh_conn.ConnEvent.HalfClosed)
+        match move ev {
+            .Connected { mode, .. } => ctl_emit("CONNECTED $mode")
+            .PathChanged { mode, rtt_ms } => ctl_emit("PHASE $mode $rtt_ms")
+            .Frame { bytes, .. } => {
+                st.rx_frames += 1
+                st.rx_bytes += bytes.len()
+                if !st.quiet_rx {
+                    let seq = ctl_read_u64_be(bytes)
+                    let crc = mesh_core.mc_crc32_ieee(bytes)
+                    ctl_emit("RECV $seq ${bytes.len()} $crc")
+                }
+                if st.echo {
+                    if st.echo_q.len() < CTL_MAX_PENDING_SEND { st.echo_q.push_back(move bytes) }
+                    else { mesh_core.mc_wipe_vec(mut bytes) }
+                } else {
+                    mesh_core.mc_wipe_vec(mut bytes)
+                }
+            }
+            .HalfClosed => ctl_emit("HALF_CLOSED")
+            .Closed { reason, retryable } => ctl_emit("CLOSED $reason $retryable")
+            .NeedIceRestart => ctl_emit("NEED_RESTART")
+        }
+    }
+}
+
+priv fn ctl_handle_cmd(
+    line: str,
+    mut conn: mesh_conn.MeshConn,
+    mut sock_opt: Option<UdpSocket>,
+    mut rt: RelayTcp,
+    mut poller: std.sys.Poller,
+    mut st: CtlState,
+    now_ns: u64,
+) needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    let t = line.trim_view()
+    if t.is_empty() { return }
+    if t.starts_with("CAND ") {
+        let acts = mesh_conn.mn_on_remote_candidate(mut conn, t[5..], now_ns)
+        ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+        return
+    }
+    let parts = ctl_split_ws(t)
+    if parts.is_empty() { return }
+    let cmd = parts[0]
+    if cmd == "PING" {
+        ctl_emit("PONG")
+    } else if cmd == "QUIT" {
+        st.quit = true
+    } else if cmd == "STATS" {
+        ctl_emit_stats(conn, st)
+    } else if cmd == "CLOSE" {
+        let acts = mesh_conn.mn_close(mut conn, now_ns)
+        ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+    } else if cmd == "ABORT" {
+        let why: mesh_conn.CloseReason = .Aborted
+        if parts.len() >= 2 {
+            if parts[1] == "revoked" { why = .Revoked }
+            else if parts[1] == "policy" { why = .PolicyDenied }
+            else if parts[1] == "transient" { why = .Transient }
+        }
+        let acts = mesh_conn.mn_abort(mut conn, why)
+        ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+    } else if cmd == "SDP" && parts.len() >= 2 {
+        let sdp = mio_sdp_decode_line(parts[1]) catch { e => { ctl_emit("ERR bad_sdp $e"); return } }
+        let d = mesh_conn.mn_describe(conn)
+        let _ = d
+        let is_offer_msg = sdp.contains("a=setup:actpass")
+        if is_offer_msg {
+            match mesh_conn.mn_on_offer(mut conn, sdp, now_ns) {
+                .Ok((ans, acts)) => {
+                    ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+                    ctl_emit("SDP ${mio_b64_encode(ans)}")
+                }
+                .Err(e) => ctl_emit("ERR on_offer $e")
+            }
+        } else {
+            match mesh_conn.mn_on_answer(mut conn, sdp, now_ns) {
+                .Ok(acts) => ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+                .Err(e) => ctl_emit("ERR on_answer $e")
+            }
+        }
+    } else if cmd == "SEND" && parts.len() >= 3 {
+        let seq = std.text.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow => { ctl_emit("ERR bad_seq"); return } }
+        let sz = std.text.parse_u64(parts[2]) catch { std.Malformed { .. } | std.Overflow => { ctl_emit("ERR bad_size"); return } }
+        let limit = if st.raw { CTL_MAX_RAW_PAYLOAD } else { CTL_MAX_CARRIER_PAYLOAD }
+        if sz > limit { ctl_emit("ERR payload_too_large"); return }
+        if st.send_q.len() < CTL_MAX_PENDING_SEND {
+            st.send_q.push_back(CtlSendItem { seq, size: sz })
+        } else {
+            ctl_emit("ERR send_q_full")
+        }
+    } else if cmd == "BENCH" && parts.len() >= 3 {
+        let cnt = std.text.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow => { ctl_emit("ERR bad_bench"); return } }
+        let sz = std.text.parse_u64(parts[2]) catch { std.Malformed { .. } | std.Overflow => { ctl_emit("ERR bad_bench"); return } }
+        let limit = if st.raw { CTL_MAX_RAW_PAYLOAD } else { CTL_MAX_CARRIER_PAYLOAD }
+        if cnt == 0 || sz > limit || sz.saturating_mul(cnt) > CTL_MAX_BENCH_BYTES {
+            ctl_emit("ERR bad_bench_bounds")
+            return
+        }
+        st.bench_active = true
+        st.bench_start_ns = now_ns
+        st.bench_total_frames = cnt
+        st.bench_sent_frames = 0
+        st.bench_frame_size = sz
+    } else if cmd == "RELAY" && parts.len() >= 2 {
+        ctl_relay_close(mut rt, mut poller, true)
+        if st.relay_up_reported {
+            st.relay_up_reported = false
+            ctl_emit("RELAY_DOWN")
+        }
+        if parts[1] == "off" {
+            rt.target = .None
+            rt.fail_count = 0
+            let acts = mesh_conn.mn_update_relay(mut conn, false, now_ns)
+            ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+        } else {
+            let .Some(ra) = mio_parse_sockaddr(parts[1]) else { ctl_emit("ERR bad_relay"); return }
+            rt.target = .Some(ra)
+            rt.next_retry_ns = 0
+            rt.fail_count = 0
+            let acts = mesh_conn.mn_update_relay(mut conn, false, now_ns)
+            ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+        }
+    } else if cmd == "RESTART" && parts.len() >= 2 {
+        let .Some(new_bind) = mio_parse_sockaddr(parts[1]) else { ctl_emit("ERR bad_bind"); return }
+        let probe: Option<mesh_core.SocketAddr> = if parts.len() >= 3 && parts[2] == "stun" { st.stun } else { .None }
+        let explicit: Option<mesh_core.SocketAddr> = if parts.len() >= 3 && parts[2] != "none" && parts[2] != "stun" {
+            mio_parse_sockaddr(parts[2])
+        } else { .None }
+        let (local_addr, probed) = ctl_rebind_udp(new_bind, probe, mut sock_opt, mut poller) catch {
+            e => { ctl_emit("ERR rebind $e"); return }
+        }
+        let srflx = if explicit is .Some(_) { explicit } else { probed }
+        ctl_emit("LOCAL ${mio_format_sockaddr(local_addr)}")
+        if srflx is .Some(sa) { ctl_emit("SRFLX ${mio_format_sockaddr(sa)}") }
+        let (ufrag, pwd, tie) = ctl_rand_ice() catch { e => { ctl_emit("ERR rng $e"); return } }
+        let fresh = ctl_build_cands(local_addr, srflx)
+        let (offer, acts) = mesh_conn.mn_on_network_change(mut conn, ufrag, pwd, tie, now_ns)
+        ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+        let rep = mesh_conn.mn_replace_local_candidates(mut conn, fresh.clone(), now_ns)
+        ctl_dispatch(sock_opt, mut rt, move rep, mut st.pending_events)
+        if !offer.is_empty() { ctl_emit("SDP ${mio_b64_encode(offer)}") }
+        for c in fresh { ctl_emit("CAND ${mesh_ice.mi_candidate_encode(c)}") }
+        ctl_emit("CAND a=end-of-candidates")
+    } else if cmd == "REFRESH_CANDS" && parts.len() >= 2 {
+        let .Some(new_bind) = mio_parse_sockaddr(parts[1]) else { ctl_emit("ERR bad_bind"); return }
+        let (local_addr, _) = ctl_rebind_udp(new_bind, .None, mut sock_opt, mut poller) catch {
+            e => { ctl_emit("ERR rebind $e"); return }
+        }
+        let fresh = ctl_build_cands(local_addr, .None)
+        let rep = mesh_conn.mn_replace_local_candidates(mut conn, fresh.clone(), now_ns)
+        ctl_dispatch(sock_opt, mut rt, move rep, mut st.pending_events)
+        for c in fresh { ctl_emit("CAND ${mesh_ice.mi_candidate_encode(c)}") }
+        ctl_emit("CAND a=end-of-candidates")
+    } else {
+        ctl_emit("ERR unknown_cmd $cmd")
+    }
+}
+
+priv fn ctl_drop_sock_opt(move s: Option<UdpSocket>) needs { std.sys.Net } {
+    match move s { .Some(sock) => mio_close(move sock), .None => () }
+}
+
+priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } fails { mesh_core.MeshErr } {
+    let poller = std.sys.Poll.open() catch { e => fail mio_map_io_err(e) }
+    defer mio_close_poller(mut poller)
+
+    let ent = std.sys.Random.bytes(64) catch { std.os.Errno { .. } => fail .Crypto }
+    defer mesh_core.mc_wipe_vec(mut ent)
+    if ent.len() < 64 { fail .Crypto }
+    let ed_seed = [0u8; 32]
+    let conn_seed = [0u8; 32]
+    defer mesh_core.mc_wipe(mut ed_seed)
+    defer mesh_core.mc_wipe(mut conn_seed)
+    if args.has_seed { ed_seed = args.seed }
+    else { for i in 0u64..32 { ed_seed[i] = ent[i] } }
+    for i in 0u64..32 { conn_seed[i] = ent[32 + i] }
+    let local_pub = mesh_core.mc_ed25519_public(ed_seed)
+    ctl_emit("PUB ${mesh_core.mc_hex_encode(local_pub)}")
+
+    let (ufrag, pwd, tie) = ctl_rand_ice()?
+    let now_ns = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall()
+    let now_secs: u64 = if wall.ns <= 0 { 0 } else { (wall.ns / 1000000000).to_u64() }
+    let cfg = mesh_conn.mn_config(mesh_core.ConnId { slot: 0, gen: 1 }, ed_seed, args.is_offer, ufrag, pwd, tie)
+    cfg.raw_datachannel_mode = args.raw
+    cfg.require_dtls_cookie = args.cookie
+    cfg.dtls_mtu = 1200
+    if args.has_remote { cfg.expected_peer_key = .Some(args.remote_pub) }
+    let conn = mesh_conn.mn_new(cfg, conn_seed, now_secs, now_ns)
+    defer mesh_conn.mn_wipe(mut conn)
+
+    let sock_opt: Option<UdpSocket> = .None
+    defer ctl_drop_sock_opt(move sock_opt)
+    let srflx = args.srflx
+    if !args.relay_only {
+        let s = mio_bind_udp(args.bind)?
+        let tok = std.sys.Token { raw: MIO_SOCK_TOKEN }
+        std.sys.Poll.register(mut poller, mio_raw_fd(s), tok, std.sys.interest(std.sys.READABLE)) catch {
+            e => { mio_close(move s); fail mio_map_io_err(e) }
+        }
+        ctl_emit("LOCAL ${mio_format_sockaddr(s.local)}")
+        if srflx is .None && args.stun is .Some(sa) {
+            if mio_stun_probe(s, sa, 1500) is .Some((m, _)) {
+                srflx = .Some(m)
+                ctl_emit("SRFLX ${mio_format_sockaddr(m)}")
+            }
+        }
+        for c in ctl_build_cands(s.local, srflx) {
+            mesh_conn.mn_add_local_candidate(mut conn, c, now_ns)
+        }
+        if std.mem.replace(mut sock_opt, .Some(move s)) is .Some(o) { mio_close(move o) }
+    }
+
+    let stdin_tok = std.sys.Token { raw: MIO_STDIN_TOKEN }
+    let _ = try { std.sys.Poll.register(mut poller, 0, stdin_tok, std.sys.interest(std.sys.READABLE))?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let rt = ctl_relay_new(args.relay, local_pub, args.remote_pub)
+    defer ctl_relay_drop(move rt)
+
+    let st = CtlState {
+        is_offer: args.is_offer,
+        raw: args.raw,
+        echo: args.echo,
+        quiet_rx: args.quiet_rx,
+        relay_only: args.relay_only,
+        stun: args.stun,
+        stdin_buf: std.bytes.Bytes.with_capacity(4096),
+        stdin_eof: false,
+        send_q: std.VecDeque.new(),
+        echo_q: std.VecDeque.new(),
+        pending_events: [],
+        bench_active: false,
+        bench_start_ns: 0,
+        bench_total_frames: 0,
+        bench_sent_frames: 0,
+        bench_frame_size: 0,
+        rx_frames: 0,
+        rx_bytes: 0,
+        relay_up_reported: false,
+        quit: false,
+    }
+
+    if args.is_offer {
+        let (offer, acts) = mesh_conn.mn_create_offer(mut conn, std.sys.Clock.now())
+        ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+        ctl_emit("SDP ${mio_b64_encode(offer)}")
+    }
+
+    let deadline_ns = mesh_core.mc_sat_add(now_ns, args.timeout_secs.saturating_mul(1000000000))
+    let rx_udp = std.bytes.Bytes.with_capacity(MIO_MAX_UDP_BYTES)
+    let pevs: Vec<std.sys.PollEvent> = []
+    while !st.quit {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { ctl_emit("ERR timeout"); return 1 }
+
+        // 1. Relay connect / flush
+        if !ctl_relay_is_connected(rt) && rt.target is .Some(_) && now >= rt.next_retry_ns {
+            let has_path = mesh_conn.mn_describe(conn).mode != .None
+            let connected = ctl_relay_try_connect(mut rt, mut poller, now, has_path)
+            now = std.sys.Clock.now()
+            if connected {
+                st.relay_up_reported = true
+                ctl_emit("RELAY_UP")
+                let acts = mesh_conn.mn_set_relay_ready(mut conn, true, now)
+                ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+            }
+        }
+        if ctl_relay_is_connected(rt) && !ctl_relay_flush(mut rt, mut poller) {
+            ctl_relay_close(mut rt, mut poller, true)
+            if st.relay_up_reported { st.relay_up_reported = false; ctl_emit("RELAY_DOWN") }
+            let acts = mesh_conn.mn_set_relay_ready(mut conn, false, now)
+            ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+        }
+
+        // 2. Drain UDP
+        if sock_opt is .Some(s) {
+            for _ in 0u64..256 {
+                let got = mio_recv_from(s, mut rx_udp) catch { e => { let _ = e; break } }
+                let .Some((remote, n)) = got else { break }
+                let acts = mesh_conn.mn_on_udp(mut conn, s.local, remote, rx_udp.view_range(0, n), now)
+                ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+            }
+        }
+
+        // 3. Drain Relay RX
+        if ctl_relay_is_connected(rt) {
+            let frames: Vec<Vec<u8>> = []
+            let alive = ctl_relay_recv(mut rt, mut frames)
+            for f in frames {
+                let acts = mesh_conn.mn_on_relay_data(mut conn, f, now)
+                ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+            }
+            if !alive {
+                ctl_relay_close(mut rt, mut poller, true)
+                if st.relay_up_reported { st.relay_up_reported = false; ctl_emit("RELAY_DOWN") }
+                let acts = mesh_conn.mn_set_relay_ready(mut conn, false, now)
+                ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+            }
+        }
+
+        // 4. Timers
+        let t_acts = mesh_conn.mn_on_timer(mut conn, now)
+        ctl_dispatch(sock_opt, mut rt, move t_acts, mut st.pending_events)
+        ctl_handle_events(mut st)
+
+        // 5. Drain echoes, send_q, bench
+        while st.echo_q.pop_front() is .Some(ef) {
+            let (res, acts) = mesh_conn.mn_send(mut conn, 0, ef, now)
+            ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+            if res != .Sent {
+                if res != .Closed { st.echo_q.push_front(move ef) }
+                else { mesh_core.mc_wipe_vec(mut ef) }
+                break
+            }
+            mesh_core.mc_wipe_vec(mut ef)
+        }
+        while st.send_q.pop_front() is .Some(si) {
+            let payload = ctl_make_payload(si.seq, si.size)
+            let (res, acts) = mesh_conn.mn_send(mut conn, 0, payload, now)
+            ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+            if res != .Sent {
+                if res != .Closed { st.send_q.push_front(si) }
+                break
+            }
+        }
+        if st.bench_active {
+            while st.bench_sent_frames < st.bench_total_frames {
+                let payload = ctl_make_payload(st.bench_sent_frames + 1, st.bench_frame_size)
+                let (res, acts) = mesh_conn.mn_send(mut conn, 0, payload, now)
+                ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+                if res != .Sent { break }
+                st.bench_sent_frames += 1
+            }
+            if st.bench_sent_frames == st.bench_total_frames {
+                let d = mesh_conn.mn_describe(conn)
+                if d.unacked_bytes == 0 {
+                    let el_ns = std.num.max(1u64, mesh_core.mc_sat_sub(now, st.bench_start_ns))
+                    let total_b = st.bench_total_frames.saturating_mul(std.num.max(8u64, st.bench_frame_size))
+                    let el_ms = el_ns / 1000000
+                    // bytes/s -> MB/s * 100 = bytes * 100000 / el_ns
+                    let mbps_x100 = (total_b.saturating_mul(100000)) / el_ns
+                    ctl_emit("BENCH_DONE $total_b $el_ms $mbps_x100")
+                    st.bench_active = false
+                }
+            }
+        }
+        ctl_handle_events(mut st)
+
+        if ctl_relay_is_connected(rt) {
+            if !ctl_relay_flush(mut rt, mut poller) {
+                ctl_relay_close(mut rt, mut poller, true)
+                if st.relay_up_reported { st.relay_up_reported = false; ctl_emit("RELAY_DOWN") }
+                let acts = mesh_conn.mn_set_relay_ready(mut conn, false, now)
+                ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+            }
+        }
+
+        if mesh_conn.mn_phase(conn) == .Closed { break }
+        if st.stdin_eof && st.send_q.is_empty() && st.echo_q.is_empty() && !st.bench_active { break }
+
+        // 6. Wait on poll
+        let after = std.sys.Clock.now()
+        let busy = !st.send_q.is_empty() || !st.echo_q.is_empty() || st.bench_active
+        let cap = if busy { 2u64 } else { CTL_POLL_CAP_MS }
+        let wait_ms = mio_next_wait_ms(conn, after, cap)
+        if !ctl_relay_is_connected(rt) && rt.target is .Some(_) {
+            let r_rem = mesh_core.mc_sat_add(mesh_core.mc_sat_sub(rt.next_retry_ns, after), 999999) / 1000000
+            wait_ms = std.num.min(wait_ms, r_rem)
+        }
+        if wait_ms > 0 {
+            let _ = mio_poll_wait(mut poller, mut pevs, wait_ms * 1000000)?
+            let stdin_ready = false
+            for ev in pevs {
+                if ev.token.raw == MIO_STDIN_TOKEN && (ev.readable || ev.hangup) { stdin_ready = true }
+            }
+            if stdin_ready && !st.stdin_eof {
+                let n = std.sys.Stdio.read_in(mut st.stdin_buf) catch { std.sys.IoError { .. } => 0 }
+                if n == 0 {
+                    st.stdin_eof = true
+                    let _ = try { std.sys.Poll.deregister(mut poller, 0)?; true } catch { std.sys.IoError { .. } => false }
+                } else {
+                    let scan_off: u64 = 0
+                    let blen = st.stdin_buf.len()
+                    while scan_off < blen {
+                        let nl = scan_off
+                        let found = false
+                        while nl < blen {
+                            if st.stdin_buf.view_range(nl, nl + 1)[0] == 10 { found = true; break }
+                            nl += 1
+                        }
+                        if !found { break }
+                        let line = st.stdin_buf.to_str_range(scan_off, nl) catch { std.Malformed { .. } => { ctl_emit("ERR bad_utf8"); "" } }
+                        scan_off = nl + 1
+                        ctl_handle_cmd(line, mut conn, mut sock_opt, mut rt, mut poller, mut st, std.sys.Clock.now())
+                        if st.quit { break }
+                    }
+                    if scan_off > 0 { ctl_bytes_consume(mut st.stdin_buf, scan_off) }
+                    if st.stdin_buf.len() > CTL_MAX_LINE { ctl_emit("ERR line_too_long"); return 2 }
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Entry point for `mesh-peer control ...` (scriptable live peer).
+pub fn ctl_entry(raw_args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    let args = ctl_parse_args(raw_args) catch {
+        e => { std.sys.Stdio.eprintln("[mesh-ctl] bad args: $e"); return 2 }
+    }
+    ctl_run(args) catch {
+        e => { std.sys.Stdio.eprintln("[mesh-ctl] error: $e"); 1 }
+    }
+}

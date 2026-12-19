@@ -547,6 +547,8 @@ pub fn main() -> u8 {
         std.sys.SystemPoll,
     } {
         let raw_args = std.os.args()
+        if raw_args.len() > 0 && raw_args[0] == "control" { return ctl_entry(raw_args) }
+        if raw_args.len() > 0 && raw_args[0] == "doctor" { return doc_entry(raw_args) }
         let args = mio_parse_args(raw_args) catch {
             e => {
                 std.sys.Stdio.eprintln("[mesh-peer] bad arguments: $e")

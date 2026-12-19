@@ -1,0 +1,148 @@
+/// Real-network diagnostic CLI (`mesh-doctor`): enumerates local IPv4 addresses via
+/// `std.sys.Net.local_addrs`, probes 1–2 STUN servers from one bound socket to classify
+/// NAT mapping (direct / EIM cone / EDM symmetric), and checks TCP relay reachability.
+namespace mesh_io
+
+priv fn doc_usage() -> str {
+    "usage: mesh-doctor [--bind IP:PORT] [--stun IP:PORT] [--stun2 IP:PORT] [--relay IP:PORT] [--timeout-ms MS]"
+}
+
+priv fn doc_run(raw_args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    let bind = mesh_core.SocketAddr { ip: mesh_core.IpAddr.from_v4_u32(0), port: 0 }
+    let stun1: Option<mesh_core.SocketAddr> = .None
+    let stun2: Option<mesh_core.SocketAddr> = .None
+    let relay: Option<mesh_core.SocketAddr> = .None
+    let timeout_ms: u64 = 1500
+    let i: u64 = if raw_args.len() > 0 && raw_args[0] == "doctor" { 1u64 } else { 0u64 }
+    while i < raw_args.len() {
+        let f = raw_args[i]
+        if f == "--help" || f == "-h" {
+            ctl_emit(doc_usage())
+            return 0
+        }
+        if i + 1 >= raw_args.len() {
+            std.sys.Stdio.eprintln(doc_usage())
+            return 2
+        }
+        let v = raw_args[i + 1]
+        if f == "--bind" {
+            let .Some(a) = mio_parse_sockaddr(v) else { std.sys.Stdio.eprintln("bad --bind: $v"); return 2 }
+            bind = a
+        } else if f == "--stun" {
+            let .Some(a) = mio_parse_sockaddr(v) else { std.sys.Stdio.eprintln("bad --stun: $v"); return 2 }
+            stun1 = .Some(a)
+        } else if f == "--stun2" {
+            let .Some(a) = mio_parse_sockaddr(v) else { std.sys.Stdio.eprintln("bad --stun2: $v"); return 2 }
+            stun2 = .Some(a)
+        } else if f == "--relay" {
+            let .Some(a) = mio_parse_sockaddr(v) else { std.sys.Stdio.eprintln("bad --relay: $v"); return 2 }
+            relay = .Some(a)
+        } else if f == "--timeout-ms" {
+            let parsed = std.text.parse_u64(v) catch { std.Malformed { .. } | std.Overflow => { std.sys.Stdio.eprintln("bad --timeout-ms: $v"); return 2 } }
+            timeout_ms = parsed
+        } else {
+            std.sys.Stdio.eprintln("unknown flag: $f\n${doc_usage()}")
+            return 2
+        }
+        i += 2
+    }
+
+    let addrs = std.sys.Net.local_addrs() catch { std.sys.IoError { .. } => [] }
+    let local_list = ""
+    for k in 0u64..addrs.len() {
+        if k > 0 { local_list.push(",") }
+        let ip = mesh_core.IpAddr.from_v4_u32(addrs[k])
+        local_list.push("$ip")
+    }
+    ctl_emit("LOCAL_ADDRS $local_list")
+
+    let sock = mio_bind_udp(bind) catch {
+        e => { std.sys.Stdio.eprintln("bind failed: $e"); return 1 }
+    }
+    defer mio_close(move sock)
+    ctl_emit("UDP_BIND ${mio_format_sockaddr(sock.local)}")
+
+    let mapped1: Option<mesh_core.SocketAddr> = .None
+    let mapped2: Option<mesh_core.SocketAddr> = .None
+    let any_probe = false
+    let any_ok = false
+
+    if stun1 is .Some(s1) {
+        any_probe = true
+        match mio_stun_probe(sock, s1, timeout_ms) {
+            .Some((m, rtt)) => {
+                mapped1 = .Some(m)
+                any_ok = true
+                ctl_emit("STUN1 ok mapped=${mio_format_sockaddr(m)} rtt_ms=$rtt")
+            }
+            .None => ctl_emit("STUN1 fail")
+        }
+    }
+    if stun2 is .Some(s2) {
+        any_probe = true
+        match mio_stun_probe(sock, s2, timeout_ms) {
+            .Some((m, rtt)) => {
+                mapped2 = .Some(m)
+                any_ok = true
+                ctl_emit("STUN2 ok mapped=${mio_format_sockaddr(m)} rtt_ms=$rtt")
+            }
+            .None => ctl_emit("STUN2 fail")
+        }
+    }
+
+    let nat = "UNKNOWN"
+    match (mapped1, mapped2) {
+        (.Some(m1), .Some(m2)) => {
+            if m1.ip == m2.ip && m1.port == m2.port {
+                let is_direct = false
+                if m1.ip.to_v4_u32() is .Some(mu) {
+                    for a in addrs { if a == mu { is_direct = true } }
+                }
+                nat = if is_direct { "DIRECT" } else { "EIM" }
+            } else {
+                nat = "EDM"
+            }
+        }
+        (.Some(m1), .None) => {
+            let is_direct = false
+            if m1.ip.to_v4_u32() is .Some(mu) {
+                for a in addrs { if a == mu { is_direct = true } }
+            }
+            nat = if is_direct { "DIRECT" } else { "NAT_SINGLE_STUN" }
+        }
+        (.None, .None) => {
+            if stun1 is .Some(_) || stun2 is .Some(_) { nat = "UDP_BLOCKED" }
+        }
+        (.None, .Some(_)) => { nat = "NAT_SINGLE_STUN" }
+    }
+    ctl_emit("NAT $nat")
+
+    if relay is .Some(ra) {
+        any_probe = true
+        let .Some(ru) = ra.ip.to_v4_u32() else { ctl_emit("RELAY fail bad_ip"); return 1 }
+        let t0 = std.sys.Clock.now()
+        let ts = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * 1000000).to_i64() }
+        let r_ok = try {
+            let fd = std.sys.Net.connect(ru, ra.port, .Some(ts))?
+            std.sys.Net.close_quiet(move fd)
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if r_ok {
+            let rtt = mesh_core.mc_sat_sub(std.sys.Clock.now(), t0) / 1000000
+            any_ok = true
+            ctl_emit("RELAY ok addr=${mio_format_sockaddr(ra)} rtt_ms=$rtt")
+        } else {
+            ctl_emit("RELAY fail addr=${mio_format_sockaddr(ra)}")
+        }
+    }
+
+    if any_probe && !any_ok { return 1 }
+    0
+}
+
+/// Entry point for `mesh-peer doctor ...` (real-network NAT/STUN/relay diagnostic CLI).
+pub fn doc_entry(raw_args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    doc_run(raw_args)
+}

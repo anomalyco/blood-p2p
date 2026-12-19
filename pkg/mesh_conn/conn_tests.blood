@@ -985,3 +985,29 @@ test "asymmetric hairpin accepts DTLS on secondary validated ICE pair and reject
         }
     }
 }
+
+test "carrier defers duplicate retransmit while SCTP TX queue is in flight" {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_upgrade(mut p)
+    let (st, sent) = mn_send(mut p.a, 1, "hello", p.now)
+    assert st == .Sent && !sent.is_empty()
+    let tx_before = mn_stats(p.a).bytes_tx_direct
+    assert tx_before == 5
+    // SCTP still holds the unacked DATA chunk; carrier RTO at +500ms must not duplicate-inject.
+    let .Some(rtx_at) = p.a.carrier.next_rtx_ns else { assert false; return }
+    assert mn_next_deadline_ns(p.a) != .Some(rtx_at)
+    let _ = mn_on_timer(mut p.a, rtx_at)
+    assert mn_stats(p.a).bytes_tx_direct == tx_before
+    // Once SCTP TX drains without a carrier ACK, carrier deadline surfaces and retransmits once.
+    if std.mem.take(mut p.a.sctp) is .Some(s) {
+        s.tx.queue.clear()
+        s.tx.buffered = 0
+        s.tx.flight = 0
+        s.tx.outstanding = 0
+        p.a.sctp = .Some(move s)
+    }
+    assert mn_next_deadline_ns(p.a) == .Some(rtx_at)
+    let retry_acts = mn_on_timer(mut p.a, rtx_at)
+    assert !retry_acts.is_empty() && mn_stats(p.a).bytes_tx_direct == tx_before + 5
+}

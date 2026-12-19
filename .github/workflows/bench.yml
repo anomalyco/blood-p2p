@@ -1,0 +1,76 @@
+name: Bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      blood_version:
+        description: "Optional label/override for the Blood toolchain row (default: scripts/blood-rev)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "0 6 * * 1"
+  push:
+    branches: [dev]
+    paths:
+      - scripts/blood-rev
+      - scripts/bench.sh
+  pull_request:
+    branches: [dev]
+    paths:
+      - scripts/blood-rev
+      - scripts/bench.sh
+
+permissions:
+  contents: read
+
+jobs:
+  bench-linux:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BLOOD_DEV_JIT: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Blood toolchain
+        run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
+      - name: Select clang-23 + wasm-ld-23 for WASM32 (matches blood2; avoids LLVM 21/22 ThinLTO crash)
+        run: |
+          if ! command -v clang-23 >/dev/null 2>&1 || ! command -v wasm-ld-23 >/dev/null 2>&1; then
+            codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
+              sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+            echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-23 main" |
+              sudo tee /etc/apt/sources.list.d/apt-llvm-23.list >/dev/null
+            sudo apt-get update -qq
+            sudo apt-get install -yqq --no-install-recommends clang-23 lld-23 >/dev/null
+          fi
+          echo "BLOOD_WASM_CC=$(command -v clang-23)" >> "$GITHUB_ENV"
+          echo "BLOOD_WASM_LD=$(command -v wasm-ld-23)" >> "$GITHUB_ENV"
+      - name: Run blood.app-bench/1 suite (Linux x86_64)
+        env:
+          BLOOD_VERSION_OVERRIDE: ${{ inputs.blood_version }}
+        run: bash scripts/bench.sh --out .build/bench-linux.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-linux-jsonl
+          path: .build/bench-linux.jsonl
+
+  bench-macos:
+    runs-on: macos-15
+    continue-on-error: true
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BLOOD_DEV_JIT: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Blood toolchain
+        run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
+      - name: Run blood.app-bench/1 suite (macOS arm64 + ios-arm64 size)
+        env:
+          BLOOD_VERSION_OVERRIDE: ${{ inputs.blood_version }}
+        run: bash scripts/bench.sh --out .build/bench-macos.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-macos-jsonl
+          path: .build/bench-macos.jsonl

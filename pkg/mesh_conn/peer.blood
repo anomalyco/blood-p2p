@@ -502,11 +502,17 @@ pub fn mn_on_timer(mut c: MeshConn, now_ns: u64) -> Vec<MeshAction> {
         c.sctp = .Some(move s)
         mn_sctp_out(mut c, move events, now_ns, mut out)
     }
-    if c.path.active != .None && !c.raw {
+    if c.path.active != .None && !c.raw && !mn_sctp_tx_busy(c) {
         let retry = mn_car_collect_retransmits(mut c.carrier, now_ns)
         mn_replay(mut c, move retry, now_ns, mut out)
     }
     out
+}
+
+/// SCTP already retransmits queued frames reliably; skip injecting duplicate
+/// carrier copies while the association still has unacknowledged TX data.
+priv fn mn_sctp_tx_busy(c: MeshConn) -> bool {
+    c.path.via_channel && c.sctp is .Some(s) && !s.tx.queue.is_empty()
 }
 
 pub fn mn_next_deadline_ns(c: MeshConn) -> Option<u64> {
@@ -517,7 +523,7 @@ pub fn mn_next_deadline_ns(c: MeshConn) -> Option<u64> {
         if c.dtls is .Some(d) { next = mn_earlier(next, mesh_dtls.md_next_deadline_ns(d)) }
         if c.sctp is .Some(s) { next = mn_earlier(next, mesh_sctp.sc_next_deadline_ns(s)) }
     }
-    next = mn_earlier(next, c.carrier.next_rtx_ns)
+    if !mn_sctp_tx_busy(c) { next = mn_earlier(next, c.carrier.next_rtx_ns) }
     next = mn_earlier(next, c.relay.retry)
     // A normally scheduled idle timer must not look like a suspended process.
     let jump = c.path.cfg.clock_jump_threshold_ms.saturating_mul(1000000)
