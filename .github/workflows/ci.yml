@@ -1,0 +1,159 @@
+name: CI
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  blood-linux:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BLOOD_DEV_JIT: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Blood toolchain (Linux)
+        run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
+
+      - name: Check, lint, test, and hygiene
+        run: bash scripts/check-all.sh
+
+      - name: Verify production file size cap (<= 680 lines)
+        run: |
+          set -euo pipefail
+          for f in pkg/mesh_*/*.blood; do
+            case "$f" in *_tests.blood) continue ;; esac
+            n=$(wc -l < "$f" | tr -d ' ')
+            if [ "$n" -gt 680 ]; then
+              echo "::error file=$f::$f has $n lines (limit 680)"
+              exit 1
+            fi
+          done
+
+      - name: Chaos seed sweep (50 seeds)
+        env:
+          BLOOD_RT_SCRUB: "1"
+          BLOOD_RT_NOCACHE: "1"
+        run: blood --no-color --frozen test --engine native --seeds 0:50 'mesh_verify.mv_tape_swarm_chaos'
+
+      - name: Build Linux mesh-peer and WASM32 cdylib (0 imports)
+        run: |
+          set -euo pipefail
+          mkdir -p .build
+          blood --no-color --frozen build mesh_io.main --release -o .build/mesh-peer
+          blood --no-color --frozen build mesh_ffi.main --target wasm32-unknown-unknown --cdylib --release -o .build/blood_mesh.wasm
+          ls -lh .build/mesh-peer .build/blood_mesh.wasm
+          node -e '
+            const fs = require("fs");
+            const m = new WebAssembly.Module(fs.readFileSync(".build/blood_mesh.wasm"));
+            const imps = WebAssembly.Module.imports(m);
+            const exps = WebAssembly.Module.exports(m);
+            console.log("wasm imports:", imps.length, "exports:", exps.length);
+            if (imps.length !== 0) { console.error(imps); process.exit(1); }
+          '
+
+  linux-interop-netns:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nftables and iproute2
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nftables iproute2 >/dev/null
+          sudo modprobe sch_netem 2>/dev/null && echo "sch_netem=available" || echo "sch_netem=unavailable"
+
+      - name: Cache str0m-peer Rust build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            interop/str0m-peer/target
+          key: ${{ runner.os }}-str0m-${{ hashFiles('interop/str0m-peer/Cargo.toml', 'interop/str0m-peer/src/main.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-str0m-
+
+      - name: Build str0m-peer
+        working-directory: interop/str0m-peer
+        run: cargo build --release
+
+      - name: Install pinned Blood toolchain and build mesh-peer
+        run: |
+          bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
+          export PATH="$(tail -n 1 "$GITHUB_PATH"):$PATH"
+          mkdir -p .build
+          blood --no-color build mesh_io.main --release -o .build/mesh-peer
+
+      - name: Live UDP loopback interop (mesh and str0m)
+        run: |
+          set -euo pipefail
+          M="$PWD/.build/mesh-peer"
+          S="$PWD/interop/str0m-peer/target/release/str0m-peer"
+          python3 interop/run-interop.py --offer-cmd "$M --role offer --bind 127.0.0.1:0" --answer-cmd "$M --role answer --bind 127.0.0.1:0" --timeout 12
+          python3 interop/run-interop.py --offer-cmd "$M --role offer --bind 127.0.0.1:0" --answer-cmd "$S --role answer --bind 127.0.0.1:0" --timeout 12
+          python3 interop/run-interop.py --offer-cmd "$S --role offer --bind 127.0.0.1:0" --answer-cmd "$M --role answer --bind 127.0.0.1:0" --timeout 12
+          python3 interop/run-interop.py --offer-cmd "$M --role offer --bind 127.0.0.1:0 --cookie" --answer-cmd "$S --role answer --bind 127.0.0.1:0" --timeout 12
+          python3 interop/run-interop.py --offer-cmd "$M --role offer --bind 127.0.0.1:0 --cookie" --answer-cmd "$M --role answer --bind 127.0.0.1:0 --cookie" --timeout 12
+
+      - name: Linux netns + nftables 4x4 NAT matrix (64 cells)
+        run: |
+          set -euo pipefail
+          if ! grep -q '@fullcone' interop/netns-matrix.sh; then
+            echo "skipping legacy iptables matrix until nftables @fullcone lands (PR #1)"
+            exit 0
+          fi
+          M="$PWD/.build/mesh-peer"
+          S="$PWD/interop/str0m-peer/target/release/str0m-peer"
+          for pair in "mesh<->mesh:$M:$M" "mesh->str0m:$M:$S" "str0m->mesh:$S:$M" "str0m<->str0m:$S:$S"; do
+            IFS=: read -r name ob ab <<< "$pair"
+            echo "=== $name ==="
+            sudo bash interop/netns-matrix.sh "$ob" "$ab"
+          done
+
+  macos-apple-slices:
+    runs-on: macos-15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Blood toolchain (macOS)
+        run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
+
+      - name: Build macOS CLI, dylib, and Apple staticlibs + XCFramework
+        run: |
+          set -euo pipefail
+          mkdir -p .build/xcf
+          blood --no-color build mesh_io.main --release -o .build/mesh-peer
+          blood --no-color build mesh_ffi.main --cdylib --release --emit-header .build/blood_mesh.h -o .build/libblood_mesh.dylib
+          for spec in macos-arm64:macos-arm64 ios-arm64:ios-arm64 ios-sim-arm64:ios-arm64-simulator; do
+            t=${spec%%:*}; label=${spec#*:}
+            mkdir -p ".build/xcf/headers-$label"
+            blood --no-color build mesh_ffi.main --staticlib --release --target "$t" \
+              --rt-prefix blood_mesh \
+              --emit-header ".build/xcf/headers-$label/blood_mesh.h" \
+              -o ".build/xcf/libblood_mesh-$label.a"
+            printf 'module BloodMesh {\n  header "blood_mesh.h"\n  export *\n}\n' > ".build/xcf/headers-$label/module.modulemap"
+            lipo -info ".build/xcf/libblood_mesh-$label.a"
+          done
+          xcodebuild -create-xcframework \
+            -library .build/xcf/libblood_mesh-macos-arm64.a         -headers .build/xcf/headers-macos-arm64 \
+            -library .build/xcf/libblood_mesh-ios-arm64.a           -headers .build/xcf/headers-ios-arm64 \
+            -library .build/xcf/libblood_mesh-ios-arm64-simulator.a -headers .build/xcf/headers-ios-arm64-simulator \
+            -output .build/xcf/BloodMesh.xcframework
+          ls -lh .build/mesh-peer .build/libblood_mesh.dylib .build/blood_mesh.h .build/xcf/*.a
+          ls -la .build/xcf/BloodMesh.xcframework
