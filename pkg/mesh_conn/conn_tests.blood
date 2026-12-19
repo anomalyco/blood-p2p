@@ -488,7 +488,10 @@ test "half-close fences missing data, preserves reverse TX and always has a drai
     let _ = mn_close(mut p.b, p.now)
     assert mn_phase(p.b) == .Draining && p.b.path.cfg.idle_timeout_ms == 0
     let retry = mn_on_timer(mut p.b, p.now)
-    assert retry.len() == 3 && retry[0] is .SendRelay { .. }
+    assert retry.len() == 2 && retry[0] is .SendRelay { .. }
+    // The connection FIN just sent at p.now retries once its own 500 ms RTO fires.
+    let retry_fin = mn_on_timer(mut p.b, mn_after_ms(p.now, 500))
+    assert retry_fin.len() == 1 && retry_fin[0] is .SendRelay { .. }
     let end = mn_after_ms(p.now, cfg.drain_timeout_ms)
     let _ = mn_on_timer(mut p.b, end - 1)
     assert mn_next_deadline_ns(p.b) == .Some(end) && mn_phase(p.b) == .Draining

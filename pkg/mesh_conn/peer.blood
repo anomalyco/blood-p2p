@@ -454,7 +454,7 @@ priv fn mn_try_send(mut c: MeshConn, stream_id: u16, bytes: [u8], now_ns: u64) -
         .Ok((frame, created)) => {
             if !via && !c.relay_verified {
                 mesh_core.mc_wipe_vec(mut frame)
-                c.carrier.next_rtx_ns = .None
+                mn_car_clear_rtx(mut c.carrier)
                 return (.Sent, out)
             }
             let status = mn_write(mut c, via, move frame, now_ns, mut out)
@@ -486,7 +486,7 @@ pub fn mn_close(mut c: MeshConn, now_ns: u64) -> Vec<MeshAction> {
         let via = c.path.via_channel
         c.carrier.local_half_closed = true
         if c.path.active != .None {
-            if c.carrier.next_rtx_ns is .None { mn_car_arm(mut c.carrier, now_ns, MN_RTO_MS) }
+            mn_car_arm_conn(mut c.carrier, now_ns, MN_RTO_MS)
             let end = mn_car_encode_conn_fin(c.carrier)
             let _ = mn_write(mut c, via, move end, now_ns, mut out)
         }

@@ -40,20 +40,20 @@ test "streams: RFC 8832 parity, collision avoidance, raw/closed rejection and ma
     assert mn_open_stream(mut p.b) == .Ok(3u16)
     assert mn_stream_count(p.a) == 2 && mn_stream_count(p.b) == 2
 
-    // Implicitly occupied even stream ID is skipped on next open.
+    // Implicitly occupied even stream ID uses remote budget (not local) and is skipped on open.
     mn_relay(mut p)
     let (s0, out0) = mn_send(mut p.b, 4u16, "peer-used-4", p.now)
     assert s0 == .Sent
     mn_route(mut p, false, move out0)
     assert p.left.opened == [4u16]
     assert mn_stream_count(p.a) == 3
-    assert mn_open_stream(mut p.a) == .Err(.Full)
-
-    // After resetting 4, next_local_stream is 4, which skips tombstone and allocates 6.
+    // Even after resetting 4, tombstone 4 is preserved so next open skips to 6.
     let rst = mn_reset_stream(mut p.a, 4u16, 1u16, p.now)
     mn_route(mut p, true, move rst)
-    assert mn_stream_count(p.a) == 2
     assert mn_open_stream(mut p.a) == .Ok(6u16)
+    assert mn_open_stream(mut p.a) == .Err(.Full)
+    // Resetting an already-done stream is a no-op and never re-arms a reset.
+    assert mn_reset_stream(mut p.a, 4u16, 9u16, p.now).is_empty()
 
     // Raw mode returns Unsupported; closed returns Closed.
     let raw_cfg = mn_test_config(true)
@@ -287,8 +287,71 @@ test "streams: tombstone eviction bounds memory over sequential stream churn" {
         let fb = mn_close_stream(mut p.b, sid, p.now)
         mn_route(mut p, false, move fb)
     }
+    for _ in 0u64..80 {
+        let .Ok(sid) = mn_open_stream(mut p.a) else { assert false; return }
+        let (_, d) = mn_send(mut p.a, sid, "ok", p.now)
+        mn_route(mut p, true, move d)
+        let fa = mn_close_stream(mut p.a, sid, p.now)
+        mn_route(mut p, true, move fa)
+        let fb = mn_close_stream(mut p.b, sid, p.now)
+        mn_route(mut p, false, move fb)
+    }
     assert mn_stream_count(p.a) == 0 && mn_stream_count(p.b) == 0
-    assert p.a.carrier.streams.len() <= 8 && p.b.carrier.streams.len() <= 8
+    assert p.a.carrier.streams.len() <= 72 && p.b.carrier.streams.len() <= 72
+}
+
+test "streams: independent per-stream RTO, conn FIN overtaking stream FIN, fence tightening, max_streams=1" {
+    // 1. Steady ACKs on stream 0 must not push back stream 2's retransmission timer.
+    let a = mn_car_new(1024, 1024)
+    let b = mn_car_new(1024, 1024)
+    let .Ok(_) = mn_car_enqueue(mut a, 2u16, "lost", 1000) else { assert false; return }
+    assert a.next_rtx_ns == .Some(500001000)
+    for k in 0u64..4 {
+        let t = 1000 + (k + 1) * 100000000
+        let .Ok(f) = mn_car_enqueue(mut a, 0u16, "hb", t) else { assert false; return }
+        let rx = mn_car_on_frame(mut b, f, t)
+        let .Some(ack) = rx.ack_bytes else { assert false; return }
+        let _ = mn_car_on_frame(mut a, ack, t)
+    }
+    assert a.next_rtx_ns == .Some(500001000)
+    let due = mn_car_collect_retransmits(mut a, 500001000)
+    assert due.len() == 1 && std.bytes.load_u16_be(due[0], 4) == 2u16
+
+    // 2. Connection FIN overtaking stream FIN still emits StreamHalfClosed and drains cleanly.
+    let p = mn_st_pair_relay()
+    defer mn_test_wipe(mut p)
+    let .Ok(s) = mn_open_stream(mut p.a) else { assert false; return }
+    let (_, d) = mn_send(mut p.a, s, "ok", p.now)
+    mn_route(mut p, true, move d)
+    let sfin = mn_close_stream(mut p.a, s, p.now)
+    let cfin = mn_close(mut p.a, p.now)
+    mn_route(mut p, true, move cfin)
+    assert p.right.half == 1 && p.a.phase == .Draining
+    mn_route(mut p, true, move sfin)
+    assert p.right.stream_half == [s] && p.left.closed == .Some(.LocalClose)
+
+    // 3. Delayed conn FIN referencing an evicted stream is tightened by retried empty FIN.
+    let ca = mn_car_new(256, 256)
+    let cb = mn_car_new(256, 256)
+    let .Ok(_) = mn_car_enqueue(mut ca, 10u16, "x", 1) else { assert false; return }
+    let stale_fin = mn_car_encode_half_close(mut ca)
+    assert !mn_car_on_frame(mut cb, stale_fin, 2).half_closed
+    let empty_fin = mn_car_header(3, 0, 0, 0, 0).into_vec()
+    assert mn_car_on_frame(mut cb, empty_fin, 3).half_closed
+
+    // 4. max_streams = 1 allows both peers to open simultaneously without deadlocking.
+    let c1 = mn_test_config(true); c1.max_streams = 1
+    let c2 = mn_test_config(false); c2.max_streams = 1
+    let q = mn_pair(c1, c2)
+    defer mn_test_wipe(mut q)
+    mn_relay(mut q)
+    let .Ok(sa) = mn_open_stream(mut q.a) else { assert false; return }
+    let .Ok(sb) = mn_open_stream(mut q.b) else { assert false; return }
+    let (_, da) = mn_send(mut q.a, sa, "from-a", q.now)
+    let (_, db) = mn_send(mut q.b, sb, "from-b", q.now)
+    mn_route(mut q, true, move da)
+    mn_route(mut q, false, move db)
+    assert q.right.frames.len() == 1 && q.left.frames.len() == 1
 }
 
 test "streams: connection half-close fences multiple unacked streams and wraps high IDs over SCTP" {

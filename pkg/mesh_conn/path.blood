@@ -178,7 +178,7 @@ priv fn mn_switched(mut c: MeshConn, mode: mesh_core.PathMode, now: u64, mut out
         mn_event(mut out, .PathChanged { mode, rtt_ms: mn_rtt(c.path) })
     }
     if mode == .None {
-        c.carrier.next_rtx_ns = .None
+        mn_car_clear_rtx(mut c.carrier)
         return
     }
     if c.raw { return }
