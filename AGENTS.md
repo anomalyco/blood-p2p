@@ -8,7 +8,7 @@ relay-first -> direct path migration, Ed25519 identity pinning, `Link.Carrier` c
 - **Pure sans-IO core (`caps: []`):** `mesh_core`, `mesh_stun`, `mesh_dtls`, `mesh_sctp`,
   `mesh_ice`, `mesh_relay`, and `mesh_conn` have `caps: []`, `test_caps: []`, zero `unsafe`,
   zero `@intrinsic`, zero `std.rt.*`, zero C FFI (`allow_ffi` forbidden).
-- **Verified Blood `v0.0.11` discipline:**
+- **Verified Blood `v0.0.12` discipline:**
   - Never call `str.clear()` in pure code (taints `Pure` to `HostEffectful`); use `Bytes` or `""`.
   - Never put `@budget(max_heap_allocs: 0)` on production hot leaves (only on `priv fn` test wrappers).
   - Never use `/* */` comments (Blood uses `//` and `///` only).

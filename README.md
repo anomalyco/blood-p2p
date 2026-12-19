@@ -19,7 +19,7 @@ Standalone, pure-Blood P2P transport replacing `iroh` for OpenCode (`Link.Carrie
 
 ## Quickstart
 
-Requires Blood `v0.0.11` (see `scripts/blood-rev`).
+Requires Blood `v0.0.12` (see `scripts/blood-rev`).
 
 ```sh
 # Sync staged pkg/{tls,diff,verify} from anomalyco/blood-private (gitignored)

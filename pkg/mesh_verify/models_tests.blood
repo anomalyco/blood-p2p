@@ -8,7 +8,7 @@ priv fn mv_counts<A>(proof: verify.Proof<A>, ns: u64, ne: u64) {
 }
 
 priv fn mv_bad(mut errors: Vec<verify.FailureId>, op: str, kind: str) {
-    errors.push(verify.FailureId { suite: "mesh", op: op.clone(), kind: kind.clone() })
+    errors.push(verify.FailureId.invariant(op, verify.FailureKind.Custom(kind.clone())))
 }
 
 @derive(Copy, Eq, Hash, Show)

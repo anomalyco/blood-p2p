@@ -6,7 +6,7 @@ Gap map against `opencode-devices-plan` (Dec 2026) for dropping `mesh` in under 
 - **Raw Ed25519 identity (`remoteId`):** `mesh_conn` pins the peer's raw Ed25519 key to the DTLS certificate fingerprint (direct) and to an ephemeral X25519+Ed25519 handshake transcript (relay), so paired devices migrate off `iroh` without re-pairing.
 - **Per-instance state:** `ConnTable` and `mesh_ffi` take explicit engine/connection handles with no global singleton (`OnceLock`), supporting clean failed-bind retry.
 - **Zero-per-chunk-hop FFI:** `mesh_ffi` exposes batched `bm_send_batch` / `bm_poll_batch` over caller-owned buffers (avoiding the ~69 MB/s per-chunk `napi-rs` copy/Promise bottleneck), plus `--rt-prefix` for co-linking multiple Blood libraries.
-- **Compact client artifacts:** iOS arm64 staticlib (`--staticlib --release --rt-prefix blood_mesh`, `minos 17.0`) is ~1.5 MB, iOS simulator arm64 ~1.5 MB, macOS arm64 ~1.5 MB, and WASM32 ~767 KB with 0 imports.
+- **Compact client artifacts:** iOS arm64 staticlib (`--staticlib --release --rt-prefix blood_mesh`, `minos 17.0`) is ~1.8 MB (no leftover `.prelink` files in `v0.0.12`), macOS arm64 dylib ~892 KB, and WASM32 ~982 KB with 0 imports and 24 exports.
 - **Hard abort & path telemetry:** `mn_abort` terminates immediately without draining; `mn_stats` reports payload-free path-transition and delivery counters (`direct_upgrades`, `relay_failovers`, `ice_restarts`, `clock_jumps`, direct/relay bytes, first-connected/first-direct timestamps, duplicate drops, `tx_full_count`).
 
 ## Open Gaps
@@ -17,5 +17,5 @@ Gap map against `opencode-devices-plan` (Dec 2026) for dropping `mesh` in under 
 5. **Runtime relay/TURN URL updates & strict Ed25519 validation:** Allow swapping relay/TURN URLs on live instances without restarting the endpoint; verify strict non-canonical/small-order Ed25519 rejection at every boundary.
 6. **Platform targets & OS UDP IPv6:**
    - `aarch64-linux-android` (`--cdylib` `.so`, 16 KB page alignment) is not yet in Blood's compiler (`target.blood`, Bionic `std/os`/`std/sys`, NDK `link_policy`).
-   - `x86_64-apple-darwin` `--cdylib` currently fails at link time (`unsupported relocation with subtraction expression`) on Blood `v0.0.11`.
+   - `x86_64-apple-darwin` `--cdylib` currently fails at link time (`unsupported relocation with subtraction expression`) on Blood `v0.0.12` (and `--staticlib` supports arm64 Apple slices only).
    - Native IPv6 UDP and UDP sockopts (`IP_DONTFRAG`/`IP_PKTINFO`) await Blood `b134` Part 2 (`mesh_*` core is already dual-stack IPv4/IPv6).
