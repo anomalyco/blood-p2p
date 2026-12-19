@@ -60,10 +60,15 @@ jobs:
           set -euo pipefail
           mkdir -p .build
           blood --no-color --frozen build mesh_io.main --release -o .build/mesh-peer
-          # Workaround: Blood v0.0.12 LLVM 22.1 ThinLTO ISel crashes on Linux x86_64
-          # at default -O3 (llvm.wasm.anytrue in std.text.eq_ignore_ascii_case); --opt 2
-          # builds cleanly with ThinLTO and passes the 0-import check.
-          blood --no-color --frozen build mesh_ffi.main --target wasm32-unknown-unknown --cdylib --release --opt 2 -o .build/blood_mesh.wasm
+          wasm-ld --version || true
+          # Workaround: LLD 22.1 wasm-ld ThinLTO ISel crashes on ubuntu-latest
+          # (llvm.wasm.anytrue in std.text.eq_ignore_ascii_case); LLD 18 links cleanly.
+          if wasm-ld --version 2>/dev/null | grep -qE 'LLD 22\.'; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq lld-18 >/dev/null
+            export BLOOD_WASM_LD="$(command -v wasm-ld-18)"
+            "$BLOOD_WASM_LD" --version
+          fi
+          blood --no-color --frozen build mesh_ffi.main --target wasm32-unknown-unknown --cdylib --release -o .build/blood_mesh.wasm
           ls -lh .build/mesh-peer .build/blood_mesh.wasm
           node -e '
             const fs = require("fs");
