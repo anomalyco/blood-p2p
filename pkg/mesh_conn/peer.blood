@@ -16,6 +16,9 @@ pub enum CloseReason {
     SctpFailed
     IdentityMismatch
     Aborted
+    Revoked
+    PolicyDenied
+    Transient
 }
 
 @derive(Eq)
@@ -214,7 +217,7 @@ priv fn mn_event(mut out: Vec<MeshAction>, move ev: ConnEvent) { out.push(.Event
 
 priv fn mn_finish(mut c: MeshConn, reason: CloseReason, mut out: Vec<MeshAction>) {
     if c.phase == .Closed { return }
-    let retryable = reason == .IdleTimeout || reason == .IceFailed || reason == .DtlsFailed || reason == .SctpFailed
+    let retryable = reason == .IdleTimeout || reason == .IceFailed || reason == .DtlsFailed || reason == .SctpFailed || reason == .Transient
     mn_wipe(mut c)
     mn_event(mut out, .Closed { reason, retryable })
 }

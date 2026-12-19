@@ -107,6 +107,16 @@ pub fn mn_table_close(mut t: ConnTable, id: mesh_core.ConnId, now_ns: u64) -> Ve
     mn_close(mut t.slots[i].conn, now_ns)
 }
 
+pub fn mn_table_abort(mut t: ConnTable, id: mesh_core.ConnId, reason: CloseReason) -> Vec<MeshAction> {
+    let .Some(i) = mn_slot(t, id) else { return [] }
+    mn_abort(mut t.slots[i].conn, reason)
+}
+
+pub fn mn_table_update_relay(mut t: ConnTable, id: mesh_core.ConnId, ready: bool, now_ns: u64) -> Vec<MeshAction> {
+    let .Some(i) = mn_slot(t, id) else { return [] }
+    mn_update_relay(mut t.slots[i].conn, ready, now_ns)
+}
+
 pub fn mn_table_wipe(mut t: ConnTable) {
     for slot in mut t.slots { mn_wipe(mut slot.conn) }
     t.slots = []

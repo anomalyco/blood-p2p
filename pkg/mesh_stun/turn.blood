@@ -225,8 +225,8 @@ priv fn turn_enqueue(mut c: TurnClient, kind: TurnTxKind, now_ns: u64, auth_retr
     let sent_realm: Vec<u8> = if sent_auth { c.realm.clone() } else { [] }
     if sent_auth {
         attrs.push(StunAttr.Username { value: c.username.clone() })
-        attrs.push(StunAttr.Realm { value: turn_vec_to_str(c.realm.clone()) })
-        attrs.push(StunAttr.Nonce { value: turn_vec_to_str(c.nonce.clone()) })
+        attrs.push(StunAttr.Realm { value: turn_vec_to_str(c.realm) })
+        attrs.push(StunAttr.Nonce { value: turn_vec_to_str(c.nonce) })
     }
     let msg = StunMsg { class: StunClass.Request, method: turn_tx_method(kind), tx_id, attrs }
     let encoded = if sent_auth { ms_try_encode_signed(msg, .Some(c.key), true) } else { ms_try_encode_signed(msg, .None, true) }

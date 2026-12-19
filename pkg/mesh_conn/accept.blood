@@ -1,0 +1,164 @@
+/// Bounded pre-handshake accept pool with per-protocol (ALPN / DataChannel label)
+/// and per-source budgets so floods on one protocol cannot starve reconnects on another.
+namespace mesh_conn
+
+/// Capacity ceiling for a single registered protocol (ALPN / label).
+@derive(Eq, Show)
+pub struct ProtoBudget {
+    protocol: str
+    max_pending: u64
+}
+
+/// Configuration for `AcceptPool`.
+@derive(Eq, Show)
+pub struct AcceptConfig {
+    budgets: Vec<ProtoBudget>
+    max_total: u64
+    ttl_ns: u64
+    max_per_source: u64
+}
+
+/// Result of admitting a pre-handshake connection into `AcceptPool`.
+/// Unknown protocols return `PolicyDenied`; saturated budgets return `Transient`.
+@derive(Copy, Eq, Show)
+pub enum AcceptDecision {
+    Accepted { token: u64 }
+    Rejected { reason: CloseReason }
+}
+
+@derive(Eq)
+priv struct AcceptEntry {
+    token: u64
+    budget_idx: u64
+    source_tag: u64
+    expires_ns: u64
+}
+
+/// Sans-IO bounded pre-handshake admission tracker.
+pub struct AcceptPool {
+    config: AcceptConfig
+    entries: Vec<AcceptEntry>
+    counts: Vec<u64>
+    next_token: u64
+}
+
+/// Default OpenCode devices-plan budgets separating pairing from live link/HTTP/peer reconnects.
+pub fn mn_accept_opencode_defaults() -> AcceptConfig {
+    AcceptConfig {
+        budgets: [
+            ProtoBudget { protocol: "opencode-pair/1", max_pending: 16 },
+            ProtoBudget { protocol: "opencode-link/1", max_pending: 128 },
+            ProtoBudget { protocol: "opencode-http/1", max_pending: 128 },
+            ProtoBudget { protocol: "opencode-peer/1", max_pending: 64 },
+        ],
+        max_total: 256,
+        ttl_ns: 15000000000,
+        max_per_source: 8,
+    }
+}
+
+/// Constructs an empty `AcceptPool` from `config`.
+pub fn mn_accept_new(config: AcceptConfig) -> AcceptPool {
+    let counts: Vec<u64> = []
+    for _b in config.budgets { counts.push(0) }
+    AcceptPool { config: config.clone(), entries: [], counts, next_token: 1 }
+}
+
+priv fn mn_accept_find_budget(pool: AcceptPool, protocol: str) -> Option<u64> {
+    for i in 0u64..pool.config.budgets.len() {
+        if pool.config.budgets[i].protocol == protocol { return .Some(i) }
+    }
+    .None
+}
+
+/// Removes all expired entries (`now_ns >= expires_ns`) in a single linear pass.
+/// Returns the number of evicted entries.
+pub fn mn_accept_evict(mut pool: AcceptPool, now_ns: u64) -> u64 {
+    let write: u64 = 0
+    let evicted: u64 = 0
+    let len = pool.entries.len()
+    for read in 0u64..len {
+        let e = pool.entries[read]
+        if now_ns >= e.expires_ns {
+            pool.counts[e.budget_idx] = mesh_core.mc_sat_sub(pool.counts[e.budget_idx], 1)
+            evicted += 1
+        } else {
+            if write != read { pool.entries[write] = e }
+            write += 1
+        }
+    }
+    while pool.entries.len() > write { try { let _ = pool.entries.pop()? } catch { std.NotFound {} => break } }
+    evicted
+}
+
+/// Returns `true` if `protocol` is registered in `pool`.
+pub fn mn_accept_allows(pool: AcceptPool, protocol: str) -> bool {
+    mn_accept_find_budget(pool, protocol) is .Some(_)
+}
+
+/// Returns the current number of pending entries for `protocol` (`0` if unknown).
+pub fn mn_accept_pending(pool: AcceptPool, protocol: str) -> u64 {
+    let .Some(idx) = mn_accept_find_budget(pool, protocol) else { return 0 }
+    pool.counts[idx]
+}
+
+/// Returns the total number of pending entries across all protocols.
+pub fn mn_accept_total(pool: AcceptPool) -> u64 { pool.entries.len() }
+
+/// Returns the current number of pending entries associated with `source_tag`.
+pub fn mn_accept_source_pending(pool: AcceptPool, source_tag: u64) -> u64 {
+    let n: u64 = 0
+    for e in pool.entries {
+        if e.source_tag == source_tag { n += 1 }
+    }
+    n
+}
+
+/// Attempts to reserve a pre-handshake slot for `(protocol, source_tag)` at `now_ns`.
+pub fn mn_accept_admit(mut pool: AcceptPool, protocol: str, source_tag: u64, now_ns: u64) -> AcceptDecision {
+    let .Some(idx) = mn_accept_find_budget(pool, protocol) else {
+        return .Rejected { reason: .PolicyDenied }
+    }
+    let _ = mn_accept_evict(mut pool, now_ns)
+    if pool.config.ttl_ns == 0 || pool.config.max_total == 0 {
+        return .Rejected { reason: .Transient }
+    }
+    if pool.entries.len() >= pool.config.max_total {
+        return .Rejected { reason: .Transient }
+    }
+    if pool.counts[idx] >= pool.config.budgets[idx].max_pending {
+        return .Rejected { reason: .Transient }
+    }
+    if pool.config.max_per_source > 0 && mn_accept_source_pending(pool, source_tag) >= pool.config.max_per_source {
+        return .Rejected { reason: .Transient }
+    }
+    let token = pool.next_token
+    while token == 0 || mn_accept_has_token(pool, token) { token = token.wrapping_add(1) }
+    pool.next_token = token.wrapping_add(1)
+    if pool.next_token == 0 { pool.next_token = 1 }
+    let expires_ns = mesh_core.mc_sat_add(now_ns, pool.config.ttl_ns)
+    pool.entries.push(AcceptEntry { token, budget_idx: idx, source_tag, expires_ns })
+    pool.counts[idx] += 1
+    .Accepted { token }
+}
+
+priv fn mn_accept_has_token(pool: AcceptPool, token: u64) -> bool {
+    for e in pool.entries { if e.token == token { return true } }
+    false
+}
+
+/// Releases the slot previously reserved by `token`. Returns `false` if unknown or already freed.
+pub fn mn_accept_release(mut pool: AcceptPool, token: u64) -> bool {
+    if token == 0 { return false }
+    for i in 0u64..pool.entries.len() {
+        if pool.entries[i].token == token {
+            let b = pool.entries[i].budget_idx
+            pool.counts[b] = mesh_core.mc_sat_sub(pool.counts[b], 1)
+            let last = pool.entries.len() - 1
+            if i != last { pool.entries[i] = pool.entries[last] }
+            try { let _ = pool.entries.pop()? } catch { std.NotFound {} => return false }
+            return true
+        }
+    }
+    false
+}

@@ -566,8 +566,8 @@ test "controlled failover skips un-nominated backup and selects only nominated b
     let r3 = mi_addr("192.0.2.51", 7004)
     let cl3 = Candidate { foundation: "f3a", component: 2, addr: l3, priority: 10, kind: .Relay, related: .None, generation: 0 }
     let cr3 = Candidate { foundation: "f3b", component: 2, addr: r3, priority: 10, kind: .Relay, related: .None, generation: 0 }
-    mi_add_local_candidate(mut a, cl3.clone(), 30002000000)
-    mi_add_remote_candidate(mut a, cr3.clone(), 30002000000)
+    mi_add_local_candidate(mut a, cl3, 30002000000)
+    mi_add_remote_candidate(mut a, cr3, 30002000000)
     mi_add_local_candidate(mut b, cr3, 30002000000)
     mi_add_remote_candidate(mut b, cl3, 30002000000)
     let bx3 = mi_on_timer(mut b, 30002000000)
