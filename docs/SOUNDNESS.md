@@ -22,7 +22,7 @@ Inspired by Rattle/AnTT's soundness ledger, Blood's `pkg/verify`, and `n0-comput
 
 ## Verification Layers & Ledger
 
-Full workspace gate (`scripts/check-all.sh` on Blood `v0.0.11`, `BLOOD_DEV_JIT=0 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`): `check --all-errors` pass, **0 lint findings** across all 10 packages, **188/188** native tests pass (15 core, 19 stun, 23 dtls, 25 sctp, 25 ice, 10 relay, 32 conn, 23 verify, 10 io, 6 ffi), plus **100/100** randomized seeds on `mesh_verify.mv_tape_swarm_chaos`.
+Full workspace gate (`scripts/check-all.sh` on Blood `v0.0.11`, `BLOOD_DEV_JIT=0 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`): `check --all-errors` pass, **0 lint findings** across all 10 packages, **189/189** native tests pass (15 core, 19 stun, 24 dtls, 25 sctp, 25 ice, 10 relay, 32 conn, 23 verify, 10 io, 6 ffi), plus **100/100** randomized seeds on `mesh_verify.mv_tape_swarm_chaos`.
 
 | Layer | Engine | Target | Status |
 |---|---|---|---|
@@ -32,5 +32,5 @@ Full workspace gate (`scripts/check-all.sh` on Blood `v0.0.11`, `BLOOD_DEV_JIT=0
 | 4. Antithesis reachability + NAT/WAN DST | `verify.ReachTracker` + `std.Tape` | 16-cell NAT (13 direct, 3 TURN) + 6 ext (incl. `DoubleNat` inner APDF) + 9 `degrade.rs` rungs + signed `prflx` 3× cap + post-`ConsentLost`/`ClockJumpRestart` eviction + 100/100 chaos seeds | **Pass** |
 | 5. Differential codecs & tamper matrices | `verify.compare` + bit-flip + splits | CRC-32C vs oracle (256 trials), chunk splits, STUN/DTLS/SCTP bit-flip tamper, 700 fuzz inputs (200 random + 500 header-valid/above-header-length incl. valid SCTP CRC-32C), zero-alloc wrappers | **Pass** |
 | 6. Planted-bug mutation gate | `verify.break_gate` | 33 real mutants (17 formal `explore`/`conform_edges`/`check_liveness` + 16 real `mesh_*` `simulate`/`compare`, 26 distinct `FailureId`s) | **Pass (33/33 killed)** |
-| 7. Live interop + Linux `netns` + `v0.0.12` | OpenSSL 3/4, `str0m 0.26.0`, Brave, `ip netns` + `nftables` | Dual-role WebRTC, 5/5 Brave (incl. `--cookie` & default mDNS), 64/64 `netns` NAT matrix, 8/8 `ge-proxy` `mtu=1200` (see `docs/INTEROP.md`) | **Partial** (Safari, `patchbay` CI & `v0.0.12` next) |
+| 7. Live interop + Linux `netns` + `v0.0.12` | OpenSSL 3/4, `str0m 0.26.0`, Brave, `ip netns` + `nftables` | Dual-role WebRTC, 5/5 Brave (incl. `--cookie` & default mDNS), 72/72 `netns` NAT matrix (incl. CGNAT & hairpin), 7/7 `ge-proxy` rungs 0–6 `mtu=1200` (see `docs/INTEROP.md`) | **Partial** (Safari, `patchbay` CI & `v0.0.12` next) |
 | 8. External human crypto audit | Independent firm | Pre-production gate | Open (pre-1.0) |

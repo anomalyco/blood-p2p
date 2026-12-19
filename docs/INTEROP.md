@@ -30,26 +30,29 @@ Pinned toolchain: Blood `v0.0.11` (`8b268275`).
 | Brave (Chromium) headless | `mesh` offer ↔ Brave answer (**default mDNS, no flags**) | 15 B, 18 B, 16,384 B | Pass | `mdns: 2` `.local` candidates; discovered via inbound `prflx` during 5 s grace window |
 | Safari / WebKit | — | — | Pending | Requires `safaridriver` Remote Automation or CI WebKit host |
 
-## Linux `ip netns` + `nftables` 4×4 NAT Matrix (`interop/netns-matrix.sh`)
+## Linux `ip netns` + `nftables` NAT Matrix (`interop/netns-matrix.sh`)
 
-Uses `n0-computer/patchbay`'s `nftables` `@fullcone` EIM map (`open` = EIM/EIF, `moderate` = EIM/APDF, `strict` = `masquerade random` + APDF) with a 1-packet STUN-gather prime into the WAN router. Covers all 13 direct-punchable cells (expected pass) plus the 3 `moderate×strict`, `strict×moderate`, `strict×strict` cells (expected fail without relay, verifying the NAT does not leak):
+Uses `n0-computer/patchbay`'s `nftables` `@fullcone` EIM map (`open` = EIM/EIF, `moderate` = EIM/APDF, `strict` = `masquerade random` + APDF) with a 1-packet STUN-gather prime into the WAN router. Covers all 13 direct-punchable cells (expected pass), the 3 `moderate×strict` / `strict×moderate` / `strict×strict` cells (expected fail without relay), plus `cgnat_x_cgnat` (2-hop `100.64.x.0/24` ISP + `moderate` home router on both sides) and `hairpin_same_nat` (two isolated LAN subnets behind one hairpinning NAT):
 
 | Pairing | Passed | Failed |
 |---|---:|---:|
-| `mesh ↔ mesh` | 16 | 0 |
-| `mesh → str0m` | 16 | 0 |
-| `str0m → mesh` | 16 | 0 |
-| `str0m ↔ str0m` (control) | 16 | 0 |
+| `mesh ↔ mesh` | 18 | 0 |
+| `mesh → str0m` | 18 | 0 |
+| `str0m → mesh` | 18 | 0 |
+| `str0m ↔ str0m` (control) | 18 | 0 |
 
-**Total: 64 / 64 passed.**
+**Total: 72 / 72 passed.**
 
 ## Bidirectional Gilbert-Elliott Loss Proxy (`interop/ge-proxy.py`, `mtu=1200`, `seed=42`)
 
-Both offer and answer SDP host candidates are rewritten onto the proxy's two sockets so neither peer can bypass impairment. After tightening `mesh_conn`'s SCTP MTU headroom (`mtu - 96`) and `INIT-ACK` `ssthresh`, zero packets were dropped for MTU overflow (`mtu=0`):
+Both offer and answer SDP host candidates are rewritten onto the proxy's two sockets so neither peer can bypass impairment. With `COOKIE-ACK` emitted before `Connected`, DTLS 1.2 flight coalescing + bounded early `CCS`/`Finished` buffering, `mtu - 96` headroom, and `--flush-ms 8000` graceful `mn_close` drain on the answerer (`mtu=0` drops on every rung):
 
-| Rung | Profile | `mesh ↔ mesh` | `mesh → str0m` |
+| Rung | Profile | `mesh ↔ mesh` (connect / total) | `mesh → str0m` |
 |---|---|---|---|
-| 0 | `broadband` (16 ms, 0.1%) | Pass (0.77 s, 223 ms connect, `mtu=0`) | Pass (0.62 s, `mtu=0`) |
-| 1 | `wifi_4g` (40 ms, 12 ms jit, 1.0%, burst 6) | Pass (5.45 s, 1 drop recovered, `mtu=0`) | Pass (0.88 s, `mtu=0`) |
-| 2 | `cong_4g` (90 ms, 15 ms jit, 2.0%, burst 8) | Pass (6.06 s, `mtu=0`) | Pass (1.32 s, `mtu=0`) |
-| 3 | `weak_3g` (200 ms, 30 ms jit, 3.0%, burst 10) | Pass (6.12 s, `mtu=0`) | Pass (3.30 s, `mtu=0`) |
+| 0 | `broadband` (16 ms, 0.1%) | Pass (352 ms / 0.59 s, `mtu=0`) | Pass (0.62 s, `mtu=0`) |
+| 1 | `wifi_4g` (40 ms, 12 ms jit, 1.0%, burst 6) | Pass (243 ms / 0.54 s, `mtu=0`) | Pass (0.88 s, `mtu=0`) |
+| 2 | `cong_4g` (90 ms, 15 ms jit, 2.0%, burst 8) | Pass (584 ms / 1.25 s, `mtu=0`) | Pass (1.32 s, `mtu=0`) |
+| 3 | `weak_3g` (200 ms, 30 ms jit, 3.0%, burst 10) | Pass (1,174 ms / 2.63 s, `mtu=0`) | Pass (3.30 s, `mtu=0`) |
+| 4 | `poor_cell` (300 ms, 40 ms jit, 5.0%, burst 12) | Pass (1,750 ms / 10.52 s, `mtu=0`) | — |
+| 5 | `edge` (450 ms, 60 ms jit, 8.0%, burst 20) | Pass (2,623 ms / 11.77 s, `mtu=0`) | — |
+| 6 | `satellite` (600 ms, 40 ms jit, 1.5%, burst 6) | Pass (4,077 ms / 13.59 s, `mtu=0`) | — |

@@ -109,6 +109,22 @@ priv fn md_retransmit(mut s: DtlsSession, prev: Vec<Vec<u8>>, mut now: u64) -> V
     retry
 }
 
+priv fn md_split_records(packets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for pkt in packets {
+        let pos: u64 = 0
+        while pos + 13 <= pkt.len() {
+            let n = std.bytes.load_u16_be(pkt, pos + 11).to_u64()
+            if pos + 13 + n > pkt.len() { break }
+            let b = std.bytes.Bytes.with_capacity(13 + n)
+            b.push_bytes(pkt.view_of()[pos..pos + 13 + n])
+            out.push(b.into_vec())
+            pos += 13 + n
+        }
+    }
+    out
+}
+
 // A P-256 ServerKeyExchange is smaller than even the minimum path MTU.
 // Simulate a peer splitting it further, with overlapping bytes and fresh
 // record numbers. Deliver the end first, alongside the reversed cert.
@@ -146,17 +162,19 @@ priv fn md_connect(mut p: DtlsPair, lost: u8, reorder: bool) fails { mesh_core.M
     let response = md_deliver(mut p.server, hello, now)
     if lost == 3 { response = md_retransmit(mut p.server, response, mut now) }
     if reorder {
-        assert response.len() > 5
+        for pkt in response { assert pkt.len() <= p.server.mtu }
+        let recs = md_split_records(response)
+        assert recs.len() > 5
         let reversed: Vec<Vec<u8>> = []
-        for i in 0..response.len() {
-            let j = response.len() - 1 - i
-            assert response[j].len() <= p.server.mtu
-            if response[j][13] == 12 {
-                md_cut_key(mut p.server, response[j], mut reversed)?
+        for i in 0..recs.len() {
+            let j = recs.len() - 1 - i
+            assert recs[j].len() <= p.server.mtu
+            if recs[j][13] == 12 {
+                md_cut_key(mut p.server, recs[j], mut reversed)?
                 continue
             }
-            reversed.push(response[j].clone())
-            reversed.push(response[j].clone())
+            reversed.push(recs[j].clone())
+            reversed.push(recs[j].clone())
         }
         response = reversed
     }
@@ -164,12 +182,12 @@ priv fn md_connect(mut p: DtlsPair, lost: u8, reorder: bool) fails { mesh_core.M
     if lost == 4 { exchange = md_retransmit(mut p.client, exchange, mut now) }
     let fp = if p.auth { p.client_fp } else { [0u8; 32] }
     let final_packets = md_transfer(mut p.server, exchange, now, fp, p.suite, p.ems)
-    assert final_packets.len() == 2
+    assert final_packets.len() == 1 && md_split_records(final_packets).len() == 2
     if lost == 5 {
         exchange = md_retransmit(mut p.client, exchange, mut now)
         let retry = md_deliver(mut p.server, exchange, now)
-        assert retry.len() == 2
-        assert !mesh_core.mc_ct_eq(final_packets[1], retry[1])
+        assert retry.len() == 1 && md_split_records(retry).len() == 2
+        assert !mesh_core.mc_ct_eq(md_split_records(final_packets)[1], md_split_records(retry)[1])
         final_packets = retry
     }
     assert md_transfer(mut p.client, final_packets, now, p.server_fp, p.suite, p.ems).len() == 0
@@ -359,7 +377,7 @@ test "md_verify rejects invalid client CertificateVerify before CCS" {
     let _ = md_start(mut p.server, 0)
     let hello = md_packets(md_start(mut p.client, 0))
     let packets = md_deliver(mut p.server, hello, 1)
-    let reply = md_deliver(mut p.client, packets, 2)
+    let reply = md_split_records(md_deliver(mut p.client, packets, 2))
     let failed = false
     for message in mut reply {
         if message[0] == 22 && message[4] == 0 && message[13] == 15 {
@@ -384,7 +402,7 @@ test "md_finished rejects authenticated but incorrect verify_data" {
     let _ = md_start(mut p.server, 0)
     let hello = md_packets(md_start(mut p.client, 0))
     let response = md_deliver(mut p.server, hello, 1)
-    let reply = md_deliver(mut p.client, response, 2)
+    let reply = md_split_records(md_deliver(mut p.client, response, 2))
     for wire in reply {
         if wire[4] == 0 {
             assert md_on_datagram(mut p.server, "peer", wire, 3).len() == 0
@@ -537,7 +555,8 @@ test "md_epoch0_hardening discards spoofed seq, malformed headers, conflicts and
         assert md_on_datagram(mut p.server, "peer", junk, 3).len() == 0
     }
     // Seed a real tail slice of Certificate, then hit it with a conflicting overlapping fragment.
-    let cert_pkt = exchange[0].view_of()[13..]
+    let cert_rec = md_split_records(exchange)[0]
+    let cert_pkt = cert_rec.view_of()[13..]
     let cert_body = cert_pkt[12..]
     assert cert_pkt[0] == 11 && cert_body.len() > 80
     let num: u16 = p.server.recv_number
@@ -590,7 +609,7 @@ test "md_cookie_expiry expires after 60s window" {
     defer md_pair_wipe(mut q)
     let _ = md_start(mut q.server, 0)
     let ok = md_packets(md_on_datagram(mut q.server, "peer", ch1[0], 59000000000))
-    assert ok.len() > 1 && q.server.cookie_verified
+    assert ok.len() == 1 && md_split_records(ok).len() > 1 && q.server.cookie_verified
 }
 
 test "md_untrusted_seq on valid cookie does not poison server seq" {
@@ -603,7 +622,7 @@ test "md_untrusted_seq on valid cookie does not poison server seq" {
     for i in 5u64..11 { ch1[0][i] = 0xff }
     let response = md_deliver(mut p.server, ch1, 3)
     assert p.server.cookie_verified && response.len() > 0
-    assert p.server.seq[0] == 1 + response.len()
+    assert p.server.seq[0] == 1 + md_split_records(response).len()
     let exchange = md_deliver(mut p.client, response, 4)
     let done = md_deliver(mut p.server, exchange, 5)
     let _ = md_deliver(mut p.client, done, 6)
@@ -719,7 +738,7 @@ test "md_p256_scalar_valid bounds and short finished rejection" {
     let _ = md_start(mut p.server, 0)
     let hello = md_packets(md_start(mut p.client, 0))
     let response = md_deliver(mut p.server, hello, 1)
-    let reply = md_deliver(mut p.client, response, 2)
+    let reply = md_split_records(md_deliver(mut p.client, response, 2))
     for wire in reply {
         if wire[4] == 0 {
             assert md_on_datagram(mut p.server, "peer", wire, 3).len() == 0
@@ -730,4 +749,26 @@ test "md_p256_scalar_valid bounds and short finished rejection" {
     let short_fin = md_emit(p.client.tx, p.client.suite, mut p.client.seq, 1, 22, f)?
     let ev = md_on_datagram(mut p.server, "peer", short_fin, 4)
     assert ev.len() == 1 && md_has_err(ev, .BadAuth) && md_state(p.server) == DtlsState.Failed
+}
+
+test "md_coalesce packs flight and reversed Finished/CCS finishes without retransmit" {
+    let p = md_pair(MD_AES, MD_X25519, false, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    let _ = md_start(mut p.server, 0)
+    let hello = md_packets(md_start(mut p.client, 0))
+    let resp = md_deliver(mut p.server, hello, 1)
+    assert resp.len() == 1 && resp[0].len() <= 1200 && md_split_records(resp).len() == 5
+    let exchange = md_deliver(mut p.client, resp, 2)
+    assert exchange.len() == 1 && exchange[0].len() <= 1200
+    let recs = md_split_records(exchange)
+    assert recs.len() == 5
+    // Deliver completely reversed (Finished, CCS, CertVerify, CKE, Cert): must complete with 0 retransmits!
+    let done: Vec<Vec<u8>> = []
+    for i in 0..recs.len() {
+        let j = recs.len() - 1 - i
+        md_collect(mut done, md_on_datagram(mut p.server, "peer", recs[j], 3))
+    }
+    assert md_state(p.server) == DtlsState.Established && done.len() == 1
+    let _ = md_deliver(mut p.client, md_split_records(done), 4)
+    assert md_state(p.client) == DtlsState.Established
 }
