@@ -1,6 +1,6 @@
 # Live Interop & Linux Namespace Receipts
 
-Pinned toolchain: Blood `v0.0.11` (`8b268275`).
+Pinned toolchain: Blood `v0.0.12` (`0b543387`).
 
 ## Built Artifacts
 

@@ -22,7 +22,7 @@ Inspired by Rattle/AnTT's soundness ledger, Blood's `pkg/verify`, and `n0-comput
 
 ## Verification Layers & Ledger
 
-Full workspace gate (`scripts/check-all.sh` on Blood `v0.0.11`, `BLOOD_DEV_JIT=0 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`): `check --all-errors` pass, **0 lint findings** across all 10 packages, **189/189** native tests pass (15 core, 19 stun, 24 dtls, 25 sctp, 25 ice, 10 relay, 32 conn, 23 verify, 10 io, 6 ffi), plus **100/100** randomized seeds on `mesh_verify.mv_tape_swarm_chaos`.
+Full workspace gate (`scripts/check-all.sh` on Blood `v0.0.12`, `BLOOD_DEV_JIT=0 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`): `check --all-errors` pass, **0 lint findings** across all 10 packages, **189/189** native tests pass (15 core, 19 stun, 24 dtls, 25 sctp, 25 ice, 10 relay, 32 conn, 23 verify, 10 io, 6 ffi), plus **100/100** randomized seeds on `mesh_verify.mv_tape_swarm_chaos`.
 
 | Layer | Engine | Target | Status |
 |---|---|---|---|

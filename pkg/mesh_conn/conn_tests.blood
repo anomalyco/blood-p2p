@@ -931,3 +931,57 @@ test "restart retires a selected reflexive socket by base and keeps a staged rep
     assert offer.contains("host45000") && p.a.ice.local_candidates.len() == 1
     assert p.a.ice.local_candidates[0].addr == next
 }
+
+test "asymmetric hairpin accepts DTLS on secondary validated ICE pair and rejects unvalidated or detached" {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_upgrade(mut p)
+    let .Some(bl) = p.b.local_addr else { assert false; return }
+    let .Some(al) = p.a.local_addr else { assert false; return }
+    let alt = mn_test_addr(true, 44999)
+    // Add lower-priority secondary remote srflx candidate on B and validate it via STUN.
+    let alt_c = mesh_ice.Candidate { foundation: "srflx_hp", component: 1, addr: alt, priority: 100, kind: .Srflx, related: .Some(al), generation: 0 }
+    // Drive a real STUN check from A arriving at B as alt (or add remote & pace).
+    let check_t = mesh_core.mc_sat_add(p.now, 100000000)
+    mesh_ice.mi_add_remote_candidate(mut p.b.ice, alt_c, check_t)
+    let stun_pkt: Vec<u8> = []
+    let t = check_t
+    for _ in 0u64..8 {
+        let bx = mesh_ice.mi_on_timer(mut p.b.ice, t)
+        for e in bx { if e is .SendStun { to, bytes, .. } && to == alt { stun_pkt = bytes.clone() } }
+        if !stun_pkt.is_empty() { break }
+        t = mesh_core.mc_sat_add(t, 100000000)
+    }
+    assert !stun_pkt.is_empty()
+    let ar = mesh_ice.mi_on_stun(mut p.a.ice, al, bl, stun_pkt, t + 1)
+    for e in ar { if e is .SendStun { bytes, .. } { let _ = mesh_ice.mi_on_stun(mut p.b.ice, bl, alt, bytes, t + 2) } }
+    p.now = t + 2
+    assert p.b.remote_addr == .Some(al)
+    assert mesh_ice.mi_pair_validated(p.b.ice, bl, alt)
+    let (st, sent) = mn_send(mut p.a, 10, "hairpin", p.now + 3)
+    assert st == .Sent
+    // Rewrite source address to unvalidated peer: must be dropped.
+    let unval = mn_test_addr(true, 44888)
+    for act in sent {
+        if act is .SendUdp { bytes, .. } {
+            assert mn_on_udp(mut p.b, bl, unval, bytes, p.now + 4).is_empty()
+        }
+    }
+    assert p.right.frames.is_empty()
+    // Rewrite source address to secondary validated pair: must be accepted.
+    for act in sent {
+        if act is .SendUdp { bytes, .. } {
+            let reply = mn_on_udp(mut p.b, bl, alt, bytes, p.now + 5)
+            mn_route(mut p, false, move reply)
+        }
+    }
+    assert p.right.frames.len() == 1 && mesh_core.mc_ct_eq(p.right.frames[0], "hairpin")
+    // After detaching, DTLS on alt must be rejected.
+    let mut dout: Vec<MeshAction> = []
+    mn_detach(mut p.b, p.now + 6, mut dout)
+    for act in sent {
+        if act is .SendUdp { bytes, .. } {
+            assert mn_on_udp(mut p.b, bl, alt, bytes, p.now + 7).is_empty()
+        }
+    }
+}
