@@ -51,6 +51,22 @@ priv fn bm_enqueue(mut q: std.VecDeque<mesh_conn.MeshAction>, move actions: Vec<
     }
 }
 
+priv fn bm_drain_and_wipe(mut q: std.VecDeque<mesh_conn.MeshAction>) {
+    while q.pop_front() is .Some(item) { bm_wipe_action(move item) }
+}
+
+priv fn bm_drop_relay_actions(mut q: std.VecDeque<mesh_conn.MeshAction>) {
+    let n = q.len()
+    for _ in 0u64..n {
+        let .Some(item) = q.pop_front() else { break }
+        if item is .SendRelay { .. } {
+            bm_wipe_action(move item)
+        } else {
+            q.push_back(move item)
+        }
+    }
+}
+
 priv fn bm_clear_pending_sdp(mut slot: BmConnSlot) {
     if std.mem.take(mut slot.pending_sdp) is .Some(bytes) {
         mesh_core.mc_wipe_vec(mut bytes)
@@ -354,6 +370,7 @@ priv fn bm_conn_update_relay_impl(engine: u64, conn: u64, ready: u32, now_ns: u6
     let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BM_ERR_INVALID }
     let actions = mesh_conn.mn_update_relay(mut c, ready != 0u32, now_ns)
     eng.slots[idx].conn = .Some(move c)
+    bm_drop_relay_actions(mut eng.slots[idx].queue)
     bm_enqueue(mut eng.slots[idx].queue, move actions)
     BM_OK
 }
@@ -548,6 +565,7 @@ priv fn bm_conn_abort_impl(engine: u64, conn: u64, reason_code: u8) -> i32 {
     let actions = mesh_conn.mn_abort(mut c, reason)
     eng.slots[idx].conn = .Some(move c)
     bm_clear_pending_sdp(mut eng.slots[idx])
+    bm_drain_and_wipe(mut eng.slots[idx].queue)
     bm_enqueue(mut eng.slots[idx].queue, move actions)
     BM_OK
 }
