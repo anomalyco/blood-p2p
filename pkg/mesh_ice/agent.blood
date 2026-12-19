@@ -127,6 +127,19 @@ priv fn mi_prflx(addr: mesh_core.SocketAddr, component: u16, priority: u32, base
         related: base, priority, generation: (gen & 0xffffffff).to_u32() }
 }
 
+/// Returns true if `(local, remote)` is a validated, non-revoked ICE pair while
+/// an active pair is selected (RFC 8445 §11.1 media reception, e.g. asymmetric NAT hairpin).
+pub fn mi_pair_validated(a: IceAgent, local: mesh_core.SocketAddr, remote: mesh_core.SocketAddr) -> bool {
+    if a.state == IceState.Closed || a.selected is .None { return false }
+    if a.revoked.contains(MiRoute { local, remote }) { return false }
+    for p in a.pairs {
+        if p.state == PairState.Succeeded && mi_from(a, p) == local && mi_to(a, p) == remote {
+            return true
+        }
+    }
+    false
+}
+
 priv fn mi_incoming_pair(a: IceAgent, local: mesh_core.SocketAddr, remote: mesh_core.SocketAddr) -> Option<u64> {
     for i in 0u64..a.pairs.len() {
         if mi_from(a, a.pairs[i]) == local && mi_to(a, a.pairs[i]) == remote { return .Some(i) }

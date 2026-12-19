@@ -692,3 +692,26 @@ test "487 on currently selected pair keeps it Succeeded" {
     assert out.contains(IceOut.RoleChanged { role: .Controlled })
     assert mi_selected_pair(a) is .Some(sp) && sp.state == PairState.Succeeded
 }
+
+test "mi_pair_validated accepts Succeeded non-revoked pairs only while selected" {
+    let a = mi_peer(true, .Controlling)
+    let b = mi_peer(false, .Controlled)
+    defer mi_wipe(mut a)
+    defer mi_wipe(mut b)
+    mi_link(mut a, mut b, mi_a(), mi_b(), .Host, 0)
+    assert mi_round(mut a, mut b, 0, .DirectV4)
+    let alt_r = mi_addr("198.51.100.77", 5555)
+    let alt_c = Candidate { foundation: "srflx77", component: 1, addr: alt_r, priority: 100, kind: .Srflx, related: .Some(mi_b()), generation: 0 }
+    mi_add_remote_candidate(mut a, alt_c, 10000000)
+    let ax = mi_on_timer(mut a, 10000000)
+    let br = mi_on_stun(mut b, mi_b(), mi_a(), mi_packet(ax), 10000001)
+    let _ = mi_on_stun(mut a, mi_a(), alt_r, mi_packet(br), 10000002)
+    assert mi_selected_pair(a) is .Some(sp) && a.remote_candidates[sp.remote_idx.to_u64()].addr == mi_b()
+    assert mi_pair_validated(a, mi_a(), mi_b())
+    assert mi_pair_validated(a, mi_a(), alt_r)
+    assert !mi_pair_validated(a, mi_a(), mi_addr("203.0.113.99", 9999))
+    a.revoked.push(MiRoute { local: mi_a(), remote: alt_r })
+    assert !mi_pair_validated(a, mi_a(), alt_r)
+    a.selected = .None
+    assert !mi_pair_validated(a, mi_a(), mi_b())
+}

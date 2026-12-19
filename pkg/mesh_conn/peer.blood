@@ -395,7 +395,9 @@ pub fn mn_on_udp(mut c: MeshConn, local: mesh_core.SocketAddr, remote: mesh_core
             }
         }
         .Dtls => {
-            if c.local_addr == .Some(local) && c.remote_addr == .Some(remote) && std.mem.take(mut c.dtls) is .Some(d) {
+            let ok = c.remote_addr is .Some(_) && ((c.local_addr == .Some(local) && c.remote_addr == .Some(remote))
+                || mesh_ice.mi_pair_validated(c.ice, local, remote))
+            if ok && std.mem.take(mut c.dtls) is .Some(d) {
                 let events = mesh_dtls.md_on_datagram(mut d, "$remote", raw, now_ns)
                 c.dtls = .Some(move d)
                 mn_dtls_out(mut c, move events, now_ns, mut out)
