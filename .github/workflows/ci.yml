@@ -51,8 +51,8 @@ jobs:
         run: |
           set -euo pipefail
           PKGS="pkg/mesh_core pkg/mesh_stun pkg/mesh_dtls pkg/mesh_sctp pkg/mesh_ice pkg/mesh_relay pkg/mesh_conn pkg/mesh_verify pkg/mesh_io pkg/mesh_ffi"
-          blood --no-color --frozen test --engine native --asan $PKGS
-          blood --no-color --frozen test --engine native --ubsan $PKGS
+          blood --no-color --frozen test --engine native --asan --timeout 180 $PKGS
+          blood --no-color --frozen test --engine native --ubsan --timeout 180 $PKGS
           blood --no-color --frozen test --engine native --guard pkg/mesh_core pkg/mesh_dtls pkg/mesh_sctp pkg/mesh_ice pkg/mesh_conn pkg/mesh_ffi
 
       - name: Build Linux mesh-peer and WASM32 cdylib (0 imports)
@@ -61,9 +61,9 @@ jobs:
           mkdir -p .build
           blood --no-color --frozen build mesh_io.main --release -o .build/mesh-peer
           # Workaround: Blood v0.0.12 LLVM 22.1 ThinLTO ISel crashes on Linux x86_64
-          # at default -O3 (llvm.wasm.anytrue in std.text.eq_ignore_ascii_case); full
-          # --release WASM32 is built and verified on macos-apple-slices below.
-          blood --no-color --frozen build mesh_ffi.main --target wasm32-unknown-unknown --cdylib --release --opt 1 -o .build/blood_mesh.wasm
+          # at default -O3 (llvm.wasm.anytrue in std.text.eq_ignore_ascii_case); --opt 2
+          # builds cleanly with ThinLTO and passes the 0-import check.
+          blood --no-color --frozen build mesh_ffi.main --target wasm32-unknown-unknown --cdylib --release --opt 2 -o .build/blood_mesh.wasm
           ls -lh .build/mesh-peer .build/blood_mesh.wasm
           node -e '
             const fs = require("fs");
