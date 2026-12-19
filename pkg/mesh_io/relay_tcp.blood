@@ -3,7 +3,6 @@ namespace mesh_io
 
 priv const CTL_RELAY_MAX_FRAME: u64 = 131072
 priv const CTL_RELAY_MAX_TX: u64 = 4194304
-priv const CTL_RELAY_RETRY_NS: u64 = 250000000
 priv const CTL_RELAY_TOKEN: u64 = 3
 priv const CTL_STUN_TOKEN: u64 = 4
 
@@ -19,6 +18,7 @@ pub struct RelayTcp {
     tx_off: u64
     want_writable: bool
     next_retry_ns: u64
+    fail_count: u32
 }
 
 pub fn ctl_relay_new(target: Option<mesh_core.SocketAddr>, local_pub: [u8; 32], remote_pub: [u8; 32]) -> RelayTcp {
@@ -32,7 +32,20 @@ pub fn ctl_relay_new(target: Option<mesh_core.SocketAddr>, local_pub: [u8; 32], 
         tx_off: 0,
         want_writable: false,
         next_retry_ns: 0,
+        fail_count: 0,
     }
+}
+
+/// Returns `(connect_timeout_ms, backoff_ms)` for a relay dial attempt after `fails` prior failures.
+/// Escalates the connect timeout when no path is active so high-RTT links (3G/EDGE/satellite) can
+/// finish TCP handshake without stalling a live direct path or spinning at high duty cycle.
+pub fn ctl_relay_retry_params(fails: u32, has_active_path: bool) -> (u64, u64) {
+    let timeout_ms: u64 = if has_active_path { 200 }
+        else if fails == 0 { 250 }
+        else if fails == 1 { 800 }
+        else { 1500 }
+    let shift: u64 = if fails >= 4 { 4 } else { fails.to_u64() }
+    (timeout_ms, 250u64 << shift)
 }
 
 pub fn ctl_relay_is_connected(rt: RelayTcp) -> bool { rt.fd is .Some(_) }
@@ -69,24 +82,37 @@ priv fn ctl_bytes_consume(mut buf: std.bytes.Bytes, n: u64) {
     buf.push_bytes(tmp.view_of())
 }
 
-/// Attempts a short-timeout TCP connect when `target` is set, disconnected, and `now_ns >= next_retry_ns`.
+priv fn ctl_relay_mark_failed(mut rt: RelayTcp, backoff_ms: u64) needs { std.sys.Clock } {
+    rt.fail_count = rt.fail_count.saturating_add(1)
+    rt.next_retry_ns = mesh_core.mc_sat_add(std.sys.Clock.now(), backoff_ms.saturating_mul(1000000))
+}
+
+/// Attempts a bounded TCP connect when `target` is set, disconnected, and `now_ns >= next_retry_ns`.
 /// Returns `true` if a new connection was just established.
 pub fn ctl_relay_try_connect(
     mut rt: RelayTcp,
     mut poller: std.sys.Poller,
     now_ns: u64,
-) -> bool needs { std.sys.Net, std.sys.Poll } {
+    has_active_path: bool,
+) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     if rt.fd is .Some(_) || now_ns < rt.next_retry_ns { return false }
     let .Some(addr) = rt.target else { return false }
     let .Some(ip_u32) = addr.ip.to_v4_u32() else { return false }
-    rt.next_retry_ns = mesh_core.mc_sat_add(now_ns, CTL_RELAY_RETRY_NS)
-    let timeout = std.os.Timespec { sec: 0, nsec: 150000000 }
+    let (timeout_ms, backoff_ms) = ctl_relay_retry_params(rt.fail_count, has_active_path)
+    let timeout = std.os.Timespec {
+        sec: (timeout_ms / 1000).to_i64(),
+        nsec: ((timeout_ms % 1000) * 1000000).to_i64(),
+    }
     let fd = std.sys.Net.connect(ip_u32, addr.port, .Some(timeout)) catch {
-        std.sys.IoError { .. } => return false
+        std.sys.IoError { .. } => {
+            ctl_relay_mark_failed(mut rt, backoff_ms)
+            return false
+        }
     }
     try { std.sys.Net.set_nonblocking(fd, true)? } catch {
         std.sys.IoError { .. } => {
             std.sys.Net.close_quiet(move fd)
+            ctl_relay_mark_failed(mut rt, backoff_ms)
             return false
         }
     }
@@ -95,6 +121,7 @@ pub fn ctl_relay_try_connect(
     try { std.sys.Poll.register(mut poller, raw, tok, std.sys.interest(std.sys.READABLE | std.sys.WRITABLE))? } catch {
         std.sys.IoError { .. } => {
             std.sys.Net.close_quiet(move fd)
+            ctl_relay_mark_failed(mut rt, backoff_ms)
             return false
         }
     }
@@ -104,6 +131,8 @@ pub fn ctl_relay_try_connect(
     rt.tx.push_bytes(rt.local_pub)
     rt.tx.push_bytes(rt.remote_pub)
     rt.want_writable = true
+    rt.fail_count = 0
+    rt.next_retry_ns = 0
     if std.mem.replace(mut rt.fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
     true
 }

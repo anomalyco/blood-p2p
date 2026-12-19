@@ -169,11 +169,11 @@ async fn run_degrade_rung(bin: &Path, cond: LinkCondition, require_direct: bool)
     let mut ob = default_opts(false);
     ob.stun = Some(dc.stun1.addr());
     ob.relay = Some(relay.addr());
-    ob.timeout_secs = 60;
+    ob.timeout_secs = 90;
     let mut oa = default_opts(true);
     oa.stun = Some(dc.stun1.addr());
     oa.relay = Some(relay.addr());
-    oa.timeout_secs = 60;
+    oa.timeout_secs = 90;
     let mut pb = MeshPeer::spawn(&db, bin, "b", ob).await?;
     let mut pa = MeshPeer::spawn(&da, bin, "a", oa).await?;
     exchange_sdp(&mut pa, &mut pb, false).await?;
@@ -196,8 +196,16 @@ async fn run_degrade_rung(bin: &Path, cond: LinkCondition, require_direct: bool)
     for seq in 1..=8u64 {
         pa.send(&format!("SEND {seq} 2048")).await?;
     }
+    // Severe lossy rungs (require_direct = false) allow room for a 3-miss (15-20s) failover to relay.
+    let recv_wait = Duration::from_secs(if require_direct { 25 } else { 35 });
     for seq in 1..=8u64 {
-        pb.wait_recv_verified(seq, 2048, Duration::from_secs(25)).await?;
+        if let Err(e) = pb.wait_recv_verified(seq, 2048, recv_wait).await {
+            let a_stats = pa.stats().await.ok();
+            let b_stats = pb.stats().await.ok();
+            pa.kill().await;
+            pb.kill().await;
+            return Err(anyhow!("{e}; a_stats={a_stats:?} b_stats={b_stats:?}"));
+        }
     }
     pa.kill().await;
     pb.kill().await;

@@ -56,6 +56,7 @@ Both offer and answer SDP host candidates are rewritten onto the proxy's two soc
 | 4 | `poor_cell` (300 ms, 40 ms jit, 5.0%, burst 12) | Pass (1,750 ms / 10.52 s, `mtu=0`) | — |
 | 5 | `edge` (450 ms, 60 ms jit, 8.0%, burst 20) | Pass (2,623 ms / 11.77 s, `mtu=0`) | — |
 | 6 | `satellite` (600 ms, 40 ms jit, 1.5%, burst 6) | Pass (4,077 ms / 13.59 s, `mtu=0`) | — |
+
 ## Real Linux Kernel `n0-computer/patchbay` `0.8.0` Suite (`interop/patchbay-runner`)
 
 Drives `mesh-peer control` (full `mesh_conn` carrier mode: authenticated ephemeral X25519+Ed25519 relay + ChaCha20-Poly1305 AEAD + lossless 14-byte seq-numbered carrier envelope + DTLS 1.2 + SCTP/DCEP) and `mesh-peer doctor` inside unprivileged `patchbay` Linux network namespaces against a real RFC 5389 STUN responder and blind TCP relay (verifying every delivered frame's IEEE CRC-32):

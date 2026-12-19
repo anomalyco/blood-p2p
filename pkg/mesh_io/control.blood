@@ -355,12 +355,14 @@ priv fn ctl_handle_cmd(
         }
         if parts[1] == "off" {
             rt.target = .None
+            rt.fail_count = 0
             let acts = mesh_conn.mn_update_relay(mut conn, false, now_ns)
             ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
         } else {
             let .Some(ra) = mio_parse_sockaddr(parts[1]) else { ctl_emit("ERR bad_relay"); return }
             rt.target = .Some(ra)
             rt.next_retry_ns = 0
+            rt.fail_count = 0
             let acts = mesh_conn.mn_update_relay(mut conn, false, now_ns)
             ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
         }
@@ -500,11 +502,16 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
         if now >= deadline_ns { ctl_emit("ERR timeout"); return 1 }
 
         // 1. Relay connect / flush
-        if !ctl_relay_is_connected(rt) && ctl_relay_try_connect(mut rt, mut poller, now) {
-            st.relay_up_reported = true
-            ctl_emit("RELAY_UP")
-            let acts = mesh_conn.mn_set_relay_ready(mut conn, true, now)
-            ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+        if !ctl_relay_is_connected(rt) && rt.target is .Some(_) && now >= rt.next_retry_ns {
+            let has_path = mesh_conn.mn_describe(conn).mode != .None
+            let connected = ctl_relay_try_connect(mut rt, mut poller, now, has_path)
+            now = std.sys.Clock.now()
+            if connected {
+                st.relay_up_reported = true
+                ctl_emit("RELAY_UP")
+                let acts = mesh_conn.mn_set_relay_ready(mut conn, true, now)
+                ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+            }
         }
         if ctl_relay_is_connected(rt) && !ctl_relay_flush(mut rt, mut poller) {
             ctl_relay_close(mut rt, mut poller, true)
