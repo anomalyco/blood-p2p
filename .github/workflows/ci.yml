@@ -109,7 +109,7 @@ jobs:
           python3 interop/run-interop.py --offer-cmd "$M --role offer --bind 127.0.0.1:0 --cookie" --answer-cmd "$S --role answer --bind 127.0.0.1:0" --timeout 12
           python3 interop/run-interop.py --offer-cmd "$M --role offer --bind 127.0.0.1:0 --cookie" --answer-cmd "$M --role answer --bind 127.0.0.1:0 --cookie" --timeout 12
 
-      - name: Linux netns + nftables 4x4 NAT matrix (64 cells)
+      - name: Linux netns + nftables NAT matrix (72 cells)
         run: |
           set -euo pipefail
           if ! grep -q '@fullcone' interop/netns-matrix.sh; then

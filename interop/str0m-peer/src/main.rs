@@ -53,6 +53,8 @@ fn main() {
     let mut bind = "127.0.0.1:0".to_string();
     let mut srflx: Option<String> = None;
     let mut expect_msgs: usize = 3;
+    let mut flush_ms: u64 = 400;
+    let mut timeout_secs: u64 = 15;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -60,6 +62,8 @@ fn main() {
             "--bind" => { i += 1; bind = args[i].clone(); }
             "--srflx" => { i += 1; srflx = Some(args[i].clone()); }
             "--expect" => { i += 1; expect_msgs = args[i].parse().unwrap(); }
+            "--flush-ms" => { i += 1; flush_ms = args[i].parse().unwrap(); }
+            "--timeout" => { i += 1; timeout_secs = args[i].parse().unwrap(); }
             _ => {}
         }
         i += 1;
@@ -102,7 +106,7 @@ fn main() {
         stdout.flush().unwrap();
     }
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut buf = vec![0u8; 65535];
     let mut received: usize = 0;
     let mut sent_burst = false;
@@ -144,7 +148,7 @@ fn main() {
                             stdout.flush().unwrap();
                             if role == "offer" { return; }
                             // answerer loops briefly to flush echoes & SACKs
-                            let flush_end = Instant::now() + Duration::from_millis(400);
+                            let flush_end = Instant::now() + Duration::from_millis(flush_ms);
                             while Instant::now() < flush_end {
                                 match rtc.poll_output().unwrap() {
                                     Output::Timeout(_) => {

@@ -99,7 +99,7 @@ priv fn mv_degrade(mut rt: verify.ReachTracker) -> u64 {
         if mv_direct(f) { highest = rung }
         else { assert rung >= 7 && f.a.phase == .RelayOnly }
         for _ in 0u64..48 { mv_send(mut f) }
-        mv_run(mut f, 9000, false)
+        mv_run(mut f, if rung == 8 { 30000 } else { 9000 }, false)
         assert f.got_b == 48
         mv_flush(mut f)
         mv_account(mut rt, f)
@@ -362,8 +362,8 @@ test "mv_patchbay_reachability" {
     let rt = mv_sites()
     mv_unvalidated(mut rt)
     mv_matrix(mut rt)
-    // Seeds 191..199: direct at 0..7, relay at 8. All 48 frames arrive per rung.
-    assert mv_degrade(mut rt) == 7
+    // Seeds 191..199: coalesced DTLS reaches direct through rung 8; all 48 frames arrive per rung.
+    assert mv_degrade(mut rt) == 8
     mv_restart_relay(mut rt)
     mv_switch(mut rt, .None)
     mv_switch(mut rt, .IPv6Only)

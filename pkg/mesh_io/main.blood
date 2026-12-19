@@ -18,6 +18,7 @@ pub struct PeerArgs {
     srflx: Option<mesh_core.SocketAddr>
     expect: u64
     timeout_secs: u64
+    flush_ms: u64
     cookie: bool
 }
 
@@ -30,6 +31,8 @@ priv struct PeerState {
     echo_accepted: u64
     done: bool
     closed: bool
+    close_sent: bool
+    flush_ms: u64
     flush_until_ns: u64
     echo_queue: std.VecDeque<Vec<u8>>
     pending_events: Vec<mesh_conn.ConnEvent>
@@ -59,6 +62,7 @@ pub fn mio_parse_args(args: [str]) -> PeerArgs fails { mesh_core.MeshErr } {
         srflx: .None,
         expect: 3,
         timeout_secs: 15,
+        flush_ms: 0,
         cookie: false,
     }
     let i: u64 = 0
@@ -89,6 +93,12 @@ pub fn mio_parse_args(args: [str]) -> PeerArgs fails { mesh_core.MeshErr } {
                 std.Malformed { .. } => fail .InvalidFormat
                 std.Overflow => fail .InvalidFormat
             }
+        } else if flag == "--flush-ms" {
+            let v = mio_next_arg(args, mut i)?
+            out.flush_ms = std.text.parse_u64(v) catch {
+                std.Malformed { .. } => fail .InvalidFormat
+                std.Overflow => fail .InvalidFormat
+            }
         } else if flag == "--cookie" {
             out.cookie = true
         } else {
@@ -100,7 +110,7 @@ pub fn mio_parse_args(args: [str]) -> PeerArgs fails { mesh_core.MeshErr } {
 }
 
 priv fn mio_usage() -> str {
-    "usage: mesh-peer --role offer|answer [--bind IP:PORT] [--srflx IP:PORT] [--expect N] [--timeout SECS] [--cookie]"
+    "usage: mesh-peer --role offer|answer [--bind IP:PORT] [--srflx IP:PORT] [--expect N] [--timeout SECS] [--flush-ms MS] [--cookie]"
 }
 
 priv fn mio_write_line(line: str) needs { std.sys.Stdio } fails { mesh_core.MeshErr } {
@@ -296,7 +306,7 @@ priv fn mio_mark_done(mut st: PeerState, now_ns: u64) needs { std.sys.Stdio } fa
     if !mio_can_mark_done(st) { return }
     st.done = true
     mio_write_line("INTEROP_OK received=${st.received}")?
-    let flush_ms = if st.is_offer { MIO_OFFER_FLUSH_MS } else { MIO_ANSWER_FLUSH_MS }
+    let flush_ms = if st.flush_ms > 0 { st.flush_ms } else if st.is_offer { MIO_OFFER_FLUSH_MS } else { MIO_ANSWER_FLUSH_MS }
     st.flush_until_ns = mesh_core.mc_sat_add(now_ns, flush_ms * 1000000)
 }
 
@@ -439,6 +449,13 @@ priv fn mio_run_loop(
         let extra = std.mem.take(mut st.pending_events)
         mio_handle_events(mut conn, sock, mut out_q, move extra, mut st, now)?
         mio_mark_done(mut st, now)?
+        if st.done && !st.is_offer && !st.close_sent {
+            st.close_sent = true
+            let close_acts = mesh_conn.mn_close(mut conn, now)
+            mio_dispatch_actions(sock, mut out_q, move close_acts, mut st.pending_events)?
+            let cev = std.mem.take(mut st.pending_events)
+            mio_handle_events(mut conn, sock, mut out_q, move cev, mut st, now)?
+        }
         if st.closed {
             if st.done {
                 mio_flush_udp(sock, mut out_q)?
@@ -496,6 +513,8 @@ priv fn mio_run_peer(args: PeerArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock,
         echo_accepted: 0,
         done: false,
         closed: false,
+        close_sent: false,
+        flush_ms: args.flush_ms,
         flush_until_ns: 0,
         echo_queue: std.VecDeque.new(),
         pending_events: [],

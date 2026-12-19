@@ -345,6 +345,8 @@ test "mio_can_mark_done gates answerer completion on echo acceptance" {
         echo_accepted: 1,
         done: false,
         closed: false,
+        close_sent: false,
+        flush_ms: 0,
         flush_until_ns: 0,
         echo_queue: std.VecDeque.new(),
         pending_events: [],
