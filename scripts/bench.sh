@@ -78,7 +78,7 @@ BIN_BYTES="$(wc -c < "$WORK/mesh-peer-stripped" | tr -d ' ')"
 # 4. WASM32 cdylib release size (when wasm-ld is available)
 WASM_BYTES="null"
 if command -v wasm-ld >/dev/null 2>&1 || [[ -n "${BLOOD_WASM_LD:-}" ]]; then
-  if "$BLOOD" --db "$WORK/db-bld" --no-color build mesh_ffi.main --target wasm32-unknown-unknown --cdylib --release --opt "$WASM_OPT" -o "$WORK/blood_mesh.wasm" >/dev/null 2>&1; then
+  if BLOOD_CC="${BLOOD_WASM_CC:-${BLOOD_CC:-}}" "$BLOOD" --db "$WORK/db-bld" --no-color build mesh_ffi.main --target wasm32-unknown-unknown --cdylib --release --opt "$WASM_OPT" -o "$WORK/blood_mesh.wasm" >/dev/null 2>&1; then
     WASM_BYTES="$(wc -c < "$WORK/blood_mesh.wasm" | tr -d ' ')"
   fi
 fi

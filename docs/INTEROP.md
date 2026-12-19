@@ -67,6 +67,6 @@ Drives `mesh-peer control` (full `mesh_conn` carrier mode: authenticated ephemer
 | `relay` (UDP blocked both/client/server on port 443, `Strict×Strict` link outage client/server, relay server kill/restart, runtime relay hot-swap) | 7 | **7 / 7** |
 | `switch` (`switch-uplink` client & server `replug` across routers with ICE restart) | 2 | **2 / 2** |
 | `nowan` (`network-switch-no-wan`, double LAN switch with zero relay & zero stale-IP leak, `< 8 s`) | 1 | **1 / 1** (1.18 s) |
-| `affinity` (`Firewall::Corporate` TCP relay + LAN UDP direct, `link_down` failover → `link_up` re-upgrade) | 1 | **1 / 1** (23.43 s) |
-| `bench` (2 MiB encrypted direct transfer over `veth`) | 1 | **1 / 1** (`49–54 MB/s`; 8 MiB loopback `56.15 MiB/s` Linux, `71.23 MiB/s` macOS arm64) |
-| `degrade` (`tc netem` Gilbert-Elliott bursty loss rungs 0–6, `Moderate×Moderate`) | 7 | Runs on Linux CI (`sch_netem`) |
+| `affinity` (`Firewall::Corporate` TCP relay + LAN UDP direct, `link_down` failover → `link_up` re-upgrade) | 1 | **1 / 1** (25.36 s, `upgrades=2 failovers=1`) |
+| `bench` (2 MiB encrypted direct transfer over `veth`) | 1 | **1 / 1** (`50.71 MB/s` on CI; 8 MiB loopback `56.15 MiB/s` Linux, `71.23 MiB/s` macOS arm64) |
+| `degrade` (`tc netem` Gilbert-Elliott bursty loss rungs 0–6, `Moderate×Moderate`) | 7 | **7 / 7** on `ubuntu-latest` (all 7 reached `DirectV4`, 8/8 CRC-verified frames) |

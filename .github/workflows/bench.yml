@@ -34,12 +34,19 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install pinned Blood toolchain
         run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
-      - name: Select wasm-ld (avoid LLVM 22.1 ThinLTO ISel crash on ubuntu-latest)
+      - name: Select clang-23 + wasm-ld-23 for WASM32 (matches blood2; avoids LLVM 21/22 ThinLTO crash)
         run: |
-          if wasm-ld --version 2>/dev/null | grep -qE 'LLD 22\.'; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq lld-18 >/dev/null
-            echo "BLOOD_WASM_LD=$(command -v wasm-ld-18)" >> "$GITHUB_ENV"
+          if ! command -v clang-23 >/dev/null 2>&1 || ! command -v wasm-ld-23 >/dev/null 2>&1; then
+            codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
+              sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+            echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-23 main" |
+              sudo tee /etc/apt/sources.list.d/apt-llvm-23.list >/dev/null
+            sudo apt-get update -qq
+            sudo apt-get install -yqq --no-install-recommends clang-23 lld-23 >/dev/null
           fi
+          echo "BLOOD_WASM_CC=$(command -v clang-23)" >> "$GITHUB_ENV"
+          echo "BLOOD_WASM_LD=$(command -v wasm-ld-23)" >> "$GITHUB_ENV"
       - name: Run blood.app-bench/1 suite (Linux x86_64)
         env:
           BLOOD_VERSION_OVERRIDE: ${{ inputs.blood_version }}
