@@ -108,11 +108,14 @@ pub struct SpawnOpts {
     pub quiet_rx: bool,
 }
 
+const MAX_STDOUT_CHAN: usize = 1024;
+const MAX_BUFFERED_LINES: usize = 2048;
+
 pub struct MeshPeer {
     pub name: String,
     child: Child,
     stdin: ChildStdin,
-    rx: mpsc::UnboundedReceiver<String>,
+    rx: mpsc::Receiver<String>,
     buffered: Vec<String>,
 }
 
@@ -155,12 +158,14 @@ impl MeshPeer {
             .with_context(|| format!("spawn mesh-peer {name}"))?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(MAX_STDOUT_CHAN);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                if tx.send(line).is_err() {
-                    break;
+                match tx.try_send(line) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
                 }
             }
         });
@@ -178,6 +183,13 @@ impl MeshPeer {
         self.stdin.write_all(b"\n").await?;
         self.stdin.flush().await?;
         Ok(())
+    }
+
+    fn push_buffered(&mut self, line: String) {
+        if self.buffered.len() >= MAX_BUFFERED_LINES {
+            self.buffered.remove(0);
+        }
+        self.buffered.push(line);
     }
 
     pub async fn wait_prefix(&mut self, prefix: &str, timeout: Duration) -> Result<String> {
@@ -201,7 +213,7 @@ impl MeshPeer {
                     if line.starts_with(prefix) {
                         return Ok(line);
                     }
-                    self.buffered.push(line);
+                    self.push_buffered(line);
                 }
                 Ok(None) => return Err(anyhow!("{}: stdout EOF waiting for {:?}", self.name, prefix)),
                 Err(_) => continue,
@@ -211,7 +223,7 @@ impl MeshPeer {
 
     pub fn take_prefix(&mut self, prefix: &str) -> Vec<String> {
         while let Ok(l) = self.rx.try_recv() {
-            self.buffered.push(l);
+            self.push_buffered(l);
         }
         let mut matched = Vec::new();
         let mut keep = Vec::new();

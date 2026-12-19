@@ -183,13 +183,16 @@ pub fn ctl_relay_recv(mut rt: RelayTcp, mut out: Vec<Vec<u8>>) -> bool needs { s
         }
     }
     if std.mem.replace(mut rt.fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
-    if !ok { return false }
+    // Always extract complete buffered frames before surfacing EOF/error.
     let off: u64 = 0
     let len = rt.rx.len()
     while off + 4 <= len {
         let v = rt.rx.view_range(off, off + 4)
         let flen: u64 = (v[0].to_u64() << 24) | (v[1].to_u64() << 16) | (v[2].to_u64() << 8) | v[3].to_u64()
-        if flen > CTL_RELAY_MAX_FRAME { return false }
+        if flen > CTL_RELAY_MAX_FRAME {
+            if off > 0 { ctl_bytes_consume(mut rt.rx, off) }
+            return false
+        }
         if off + 4 + flen > len { break }
         let frame = std.bytes.Bytes.with_capacity(flen)
         frame.push_bytes(rt.rx.view_range(off + 4, off + 4 + flen))
@@ -197,7 +200,33 @@ pub fn ctl_relay_recv(mut rt: RelayTcp, mut out: Vec<Vec<u8>>) -> bool needs { s
         off += 4 + flen
     }
     if off > 0 { ctl_bytes_consume(mut rt.rx, off) }
-    true
+    ok
+}
+
+/// Binds and registers `new_bind` before retiring the previous UDP socket so a bind/register
+/// failure leaves the active socket intact. When `probe_stun` is `.Some(sa)`, probes STUN on
+/// the new socket and returns `(local, srflx)`.
+pub fn ctl_rebind_udp(
+    new_bind: mesh_core.SocketAddr,
+    probe_stun: Option<mesh_core.SocketAddr>,
+    mut sock_opt: Option<UdpSocket>,
+    mut poller: std.sys.Poller,
+) -> (mesh_core.SocketAddr, Option<mesh_core.SocketAddr>) needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } fails { mesh_core.MeshErr } {
+    let new_s = mio_bind_udp(new_bind)?
+    let tok = std.sys.Token { raw: MIO_SOCK_TOKEN }
+    std.sys.Poll.register(mut poller, mio_raw_fd(new_s), tok, std.sys.interest(std.sys.READABLE)) catch {
+        e => { mio_close(move new_s); fail mio_map_io_err(e) }
+    }
+    let srflx: Option<mesh_core.SocketAddr> = .None
+    if probe_stun is .Some(sa) {
+        if mio_stun_probe(new_s, sa, 1500) is .Some((m, _)) { srflx = .Some(m) }
+    }
+    let local_addr = new_s.local
+    if std.mem.replace(mut sock_opt, .Some(move new_s)) is .Some(old_s) {
+        let _ = try { std.sys.Poll.deregister_fd(mut poller, mio_fd(old_s))?; true } catch { std.sys.IoError { .. } => false }
+        mio_close(move old_s)
+    }
+    (local_addr, srflx)
 }
 
 /// Sends up to 4 RFC 5389 STUN Binding Requests from `sock` to `stun_addr` and returns

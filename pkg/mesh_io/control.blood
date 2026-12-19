@@ -6,6 +6,9 @@ namespace mesh_io
 priv const CTL_MAX_LINE: u64 = 1048576
 priv const CTL_MAX_PENDING_SEND: u64 = 4096
 priv const CTL_POLL_CAP_MS: u64 = 25
+priv const CTL_MAX_CARRIER_PAYLOAD: u64 = 65497
+priv const CTL_MAX_RAW_PAYLOAD: u64 = 262144
+priv const CTL_MAX_BENCH_BYTES: u64 = 1073741824
 
 priv struct CtlArgs {
     is_offer: bool
@@ -32,6 +35,7 @@ priv struct CtlSendItem {
 
 priv struct CtlState {
     is_offer: bool
+    raw: bool
     echo: bool
     quiet_rx: bool
     relay_only: bool
@@ -323,6 +327,8 @@ priv fn ctl_handle_cmd(
     } else if cmd == "SEND" && parts.len() >= 3 {
         let seq = std.text.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow => { ctl_emit("ERR bad_seq"); return } }
         let sz = std.text.parse_u64(parts[2]) catch { std.Malformed { .. } | std.Overflow => { ctl_emit("ERR bad_size"); return } }
+        let limit = if st.raw { CTL_MAX_RAW_PAYLOAD } else { CTL_MAX_CARRIER_PAYLOAD }
+        if sz > limit { ctl_emit("ERR payload_too_large"); return }
         if st.send_q.len() < CTL_MAX_PENDING_SEND {
             st.send_q.push_back(CtlSendItem { seq, size: sz })
         } else {
@@ -331,6 +337,11 @@ priv fn ctl_handle_cmd(
     } else if cmd == "BENCH" && parts.len() >= 3 {
         let cnt = std.text.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow => { ctl_emit("ERR bad_bench"); return } }
         let sz = std.text.parse_u64(parts[2]) catch { std.Malformed { .. } | std.Overflow => { ctl_emit("ERR bad_bench"); return } }
+        let limit = if st.raw { CTL_MAX_RAW_PAYLOAD } else { CTL_MAX_CARRIER_PAYLOAD }
+        if cnt == 0 || sz > limit || sz.saturating_mul(cnt) > CTL_MAX_BENCH_BYTES {
+            ctl_emit("ERR bad_bench_bounds")
+            return
+        }
         st.bench_active = true
         st.bench_start_ns = now_ns
         st.bench_total_frames = cnt
@@ -355,27 +366,14 @@ priv fn ctl_handle_cmd(
         }
     } else if cmd == "RESTART" && parts.len() >= 2 {
         let .Some(new_bind) = mio_parse_sockaddr(parts[1]) else { ctl_emit("ERR bad_bind"); return }
-        if std.mem.take(mut sock_opt) is .Some(old_s) {
-            let _ = try { std.sys.Poll.deregister_fd(mut poller, mio_fd(old_s))?; true } catch { std.sys.IoError { .. } => false }
-            mio_close(move old_s)
+        let probe: Option<mesh_core.SocketAddr> = if parts.len() >= 3 && parts[2] == "stun" { st.stun } else { .None }
+        let explicit: Option<mesh_core.SocketAddr> = if parts.len() >= 3 && parts[2] != "none" && parts[2] != "stun" {
+            mio_parse_sockaddr(parts[2])
+        } else { .None }
+        let (local_addr, probed) = ctl_rebind_udp(new_bind, probe, mut sock_opt, mut poller) catch {
+            e => { ctl_emit("ERR rebind $e"); return }
         }
-        let new_s = mio_bind_udp(new_bind) catch { e => { ctl_emit("ERR rebind $e"); return } }
-        let tok = std.sys.Token { raw: MIO_SOCK_TOKEN }
-        try { std.sys.Poll.register(mut poller, mio_raw_fd(new_s), tok, std.sys.interest(std.sys.READABLE))? } catch {
-            std.sys.IoError { .. } => { mio_close(move new_s); ctl_emit("ERR poll_reg"); return }
-        }
-        let srflx: Option<mesh_core.SocketAddr> = .None
-        if parts.len() >= 3 && parts[2] != "none" {
-            if parts[2] == "stun" {
-                if st.stun is .Some(sa) {
-                    if mio_stun_probe(new_s, sa, 1500) is .Some((m, _)) { srflx = .Some(m) }
-                }
-            } else if mio_parse_sockaddr(parts[2]) is .Some(sa) {
-                srflx = .Some(sa)
-            }
-        }
-        let local_addr = new_s.local
-        if std.mem.replace(mut sock_opt, .Some(move new_s)) is .Some(o) { mio_close(move o) }
+        let srflx = if explicit is .Some(_) { explicit } else { probed }
         ctl_emit("LOCAL ${mio_format_sockaddr(local_addr)}")
         if srflx is .Some(sa) { ctl_emit("SRFLX ${mio_format_sockaddr(sa)}") }
         let (ufrag, pwd, tie) = ctl_rand_ice() catch { e => { ctl_emit("ERR rng $e"); return } }
@@ -389,17 +387,9 @@ priv fn ctl_handle_cmd(
         ctl_emit("CAND a=end-of-candidates")
     } else if cmd == "REFRESH_CANDS" && parts.len() >= 2 {
         let .Some(new_bind) = mio_parse_sockaddr(parts[1]) else { ctl_emit("ERR bad_bind"); return }
-        if std.mem.take(mut sock_opt) is .Some(old_s) {
-            let _ = try { std.sys.Poll.deregister_fd(mut poller, mio_fd(old_s))?; true } catch { std.sys.IoError { .. } => false }
-            mio_close(move old_s)
+        let (local_addr, _) = ctl_rebind_udp(new_bind, .None, mut sock_opt, mut poller) catch {
+            e => { ctl_emit("ERR rebind $e"); return }
         }
-        let new_s = mio_bind_udp(new_bind) catch { e => { ctl_emit("ERR rebind $e"); return } }
-        let tok = std.sys.Token { raw: MIO_SOCK_TOKEN }
-        try { std.sys.Poll.register(mut poller, mio_raw_fd(new_s), tok, std.sys.interest(std.sys.READABLE))? } catch {
-            std.sys.IoError { .. } => { mio_close(move new_s); ctl_emit("ERR poll_reg"); return }
-        }
-        let local_addr = new_s.local
-        if std.mem.replace(mut sock_opt, .Some(move new_s)) is .Some(o) { mio_close(move o) }
         let fresh = ctl_build_cands(local_addr, .None)
         let rep = mesh_conn.mn_replace_local_candidates(mut conn, fresh.clone(), now_ns)
         ctl_dispatch(sock_opt, mut rt, move rep, mut st.pending_events)
@@ -475,6 +465,7 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
 
     let st = CtlState {
         is_offer: args.is_offer,
+        raw: args.raw,
         echo: args.echo,
         quiet_rx: args.quiet_rx,
         relay_only: args.relay_only,
@@ -535,16 +526,16 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
         // 3. Drain Relay RX
         if ctl_relay_is_connected(rt) {
             let frames: Vec<Vec<u8>> = []
-            if !ctl_relay_recv(mut rt, mut frames) {
+            let alive = ctl_relay_recv(mut rt, mut frames)
+            for f in frames {
+                let acts = mesh_conn.mn_on_relay_data(mut conn, f, now)
+                ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+            }
+            if !alive {
                 ctl_relay_close(mut rt, mut poller, true)
                 if st.relay_up_reported { st.relay_up_reported = false; ctl_emit("RELAY_DOWN") }
                 let acts = mesh_conn.mn_set_relay_ready(mut conn, false, now)
                 ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
-            } else {
-                for f in frames {
-                    let acts = mesh_conn.mn_on_relay_data(mut conn, f, now)
-                    ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
-                }
             }
         }
 
@@ -585,7 +576,7 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
                 let d = mesh_conn.mn_describe(conn)
                 if d.unacked_bytes == 0 {
                     let el_ns = std.num.max(1u64, mesh_core.mc_sat_sub(now, st.bench_start_ns))
-                    let total_b = st.bench_total_frames * st.bench_frame_size
+                    let total_b = st.bench_total_frames.saturating_mul(std.num.max(8u64, st.bench_frame_size))
                     let el_ms = el_ns / 1000000
                     // bytes/s -> MB/s * 100 = bytes * 100000 / el_ns
                     let mbps_x100 = (total_b.saturating_mul(100000)) / el_ns

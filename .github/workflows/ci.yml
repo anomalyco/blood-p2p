@@ -181,3 +181,48 @@ jobs:
             -output .build/xcf/BloodMesh.xcframework
           ls -lh .build/mesh-peer .build/libblood_mesh.dylib .build/blood_mesh.h .build/xcf/*.a
           ls -la .build/xcf/BloodMesh.xcframework
+  linux-patchbay:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nftables and iproute2 and enable netem/userns
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nftables iproute2 >/dev/null
+          sudo modprobe sch_netem 2>/dev/null && echo "sch_netem=available" || echo "sch_netem=unavailable"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
+
+      - name: Cache patchbay-runner Rust build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            interop/patchbay-runner/target
+          key: ${{ runner.os }}-patchbay-${{ hashFiles('interop/patchbay-runner/Cargo.toml', 'interop/patchbay-runner/src/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-patchbay-
+
+      - name: Build patchbay-runner
+        working-directory: interop/patchbay-runner
+        run: cargo build --release
+
+      - name: Install pinned Blood toolchain and build mesh-peer
+        run: |
+          bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
+          export PATH="$(tail -n 1 "$GITHUB_PATH"):$PATH"
+          mkdir -p .build
+          blood --no-color build mesh_io.main --release -o .build/mesh-peer
+
+      - name: Run n0 patchbay suite (doctor, nat, relay, switch, nowan, affinity, degrade, bench)
+        run: |
+          set -euo pipefail
+          EXTRA=""
+          if ! lsmod | grep -q '^sch_netem'; then
+            echo "warning: sch_netem unavailable; passing --no-netem"
+            EXTRA="--no-netem"
+          fi
+          ./interop/patchbay-runner/target/release/patchbay-runner --bin "$PWD/.build/mesh-peer" --suite all $EXTRA

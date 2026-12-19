@@ -1,0 +1,69 @@
+name: Bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      blood_version:
+        description: "Optional label/override for the Blood toolchain row (default: scripts/blood-rev)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "0 6 * * 1"
+  push:
+    branches: [dev]
+    paths:
+      - scripts/blood-rev
+      - scripts/bench.sh
+  pull_request:
+    branches: [dev]
+    paths:
+      - scripts/blood-rev
+      - scripts/bench.sh
+
+permissions:
+  contents: read
+
+jobs:
+  bench-linux:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BLOOD_DEV_JIT: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Blood toolchain
+        run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
+      - name: Select wasm-ld (avoid LLVM 22.1 ThinLTO ISel crash on ubuntu-latest)
+        run: |
+          if wasm-ld --version 2>/dev/null | grep -qE 'LLD 22\.'; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq lld-18 >/dev/null
+            echo "BLOOD_WASM_LD=$(command -v wasm-ld-18)" >> "$GITHUB_ENV"
+          fi
+      - name: Run blood.app-bench/1 suite (Linux x86_64)
+        env:
+          BLOOD_VERSION_OVERRIDE: ${{ inputs.blood_version }}
+        run: bash scripts/bench.sh --out .build/bench-linux.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-linux-jsonl
+          path: .build/bench-linux.jsonl
+
+  bench-macos:
+    runs-on: macos-15
+    continue-on-error: true
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BLOOD_DEV_JIT: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Blood toolchain
+        run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
+      - name: Run blood.app-bench/1 suite (macOS arm64 + ios-arm64 size)
+        env:
+          BLOOD_VERSION_OVERRIDE: ${{ inputs.blood_version }}
+        run: bash scripts/bench.sh --out .build/bench-macos.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-macos-jsonl
+          path: .build/bench-macos.jsonl

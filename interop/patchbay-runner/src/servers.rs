@@ -9,11 +9,13 @@ use patchbay::Device;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::oneshot,
-    task::JoinHandle,
+    sync::{mpsc, oneshot},
+    task::{JoinHandle, JoinSet},
 };
 
 const STUN_MAGIC: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
+const RELAY_CHAN_CAP: usize = 256;
+const RELAY_MAX_FRAME: usize = 131_072;
 
 /// Minimal RFC 5389 STUN Binding responder returning `XOR-MAPPED-ADDRESS`.
 pub struct StunGuard {
@@ -73,14 +75,14 @@ pub async fn spawn_stun(dev: &Device, bind: SocketAddr) -> Result<StunGuard> {
     Ok(StunGuard { addr: local, handle })
 }
 
-type PeerMap = Arc<Mutex<HashMap<[u8; 32], tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>>;
+type PeerMap = Arc<Mutex<HashMap<[u8; 32], mpsc::Sender<Vec<u8>>>>>;
 
 /// Blind TCP relay reading `[local_pub:32][remote_pub:32]` and forwarding `[u32_be len][payload]`.
-/// Calling `stop()` aborts the listener and every active peer task, closing all TCP sockets.
+/// All active connection tasks live in a `JoinSet` owned by `accept_task`, and each connection
+/// drives its reader and writer inside `tokio::select!`, so `stop()` aborts every socket atomically.
 pub struct RelayGuard {
     addr: SocketAddr,
     accept_task: JoinHandle<()>,
-    conn_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl RelayGuard {
@@ -96,18 +98,11 @@ impl RelayGuard {
 impl Drop for RelayGuard {
     fn drop(&mut self) {
         self.accept_task.abort();
-        if let Ok(mut tasks) = self.conn_tasks.lock() {
-            for t in tasks.drain(..) {
-                t.abort();
-            }
-        }
     }
 }
 
 pub async fn spawn_relay(dev: &Device, bind: SocketAddr) -> Result<RelayGuard> {
     let (tx, rx) = oneshot::channel();
-    let conn_tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
-    let tasks_ref = conn_tasks.clone();
     let accept_task = dev.spawn(move |_| async move {
         let listener = match TcpListener::bind(bind).await {
             Ok(l) => l,
@@ -119,21 +114,16 @@ pub async fn spawn_relay(dev: &Device, bind: SocketAddr) -> Result<RelayGuard> {
         let local = listener.local_addr().unwrap_or(bind);
         let _ = tx.send(Ok(local));
         let peers: PeerMap = Arc::new(Mutex::new(HashMap::new()));
+        let mut conns: JoinSet<()> = JoinSet::new();
         while let Ok((stream, _)) = listener.accept().await {
+            while conns.try_join_next().is_some() {}
             let pmap = peers.clone();
-            let jh = tokio::spawn(handle_relay_conn(stream, pmap));
-            if let Ok(mut list) = tasks_ref.lock() {
-                list.retain(|h| !h.is_finished());
-                list.push(jh);
-            }
+            conns.spawn(handle_relay_conn(stream, pmap));
         }
+        conns.abort_all();
     })?;
     let local = rx.await??;
-    Ok(RelayGuard {
-        addr: local,
-        accept_task,
-        conn_tasks,
-    })
+    Ok(RelayGuard { addr: local, accept_task })
 }
 
 async fn handle_relay_conn(stream: TcpStream, peers: PeerMap) {
@@ -148,38 +138,42 @@ async fn handle_relay_conn(stream: TcpStream, peers: PeerMap) {
     me.copy_from_slice(&hdr[0..32]);
     remote.copy_from_slice(&hdr[32..64]);
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    {
-        let mut map = peers.lock().unwrap();
-        map.insert(me, tx.clone());
-    }
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(RELAY_CHAN_CAP);
+    peers.lock().unwrap().insert(me, tx.clone());
 
-    let writer = tokio::spawn(async move {
+    let read_loop = async {
+        let mut lbuf = [0u8; 4];
+        while rd.read_exact(&mut lbuf).await.is_ok() {
+            let flen = u32::from_be_bytes(lbuf) as usize;
+            if flen > RELAY_MAX_FRAME {
+                break;
+            }
+            let mut body = vec![0u8; flen];
+            if rd.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let dst = peers.lock().unwrap().get(&remote).cloned();
+            if let Some(d) = dst {
+                // Non-blocking bounded enqueue; drop frame if receiver is overloaded.
+                let _ = d.try_send(body);
+            }
+        }
+    };
+
+    let write_loop = async {
         while let Some(frame) = rx.recv().await {
             let len = (frame.len() as u32).to_be_bytes();
             if wr.write_all(&len).await.is_err() || wr.write_all(&frame).await.is_err() {
                 break;
             }
         }
-    });
+    };
 
-    let mut lbuf = [0u8; 4];
-    while rd.read_exact(&mut lbuf).await.is_ok() {
-        let flen = u32::from_be_bytes(lbuf) as usize;
-        if flen > 131_072 {
-            break;
-        }
-        let mut body = vec![0u8; flen];
-        if rd.read_exact(&mut body).await.is_err() {
-            break;
-        }
-        let dst = peers.lock().unwrap().get(&remote).cloned();
-        if let Some(d) = dst {
-            let _ = d.send(body);
-        }
+    tokio::select! {
+        _ = read_loop => {}
+        _ = write_loop => {}
     }
 
-    writer.abort();
     let mut map = peers.lock().unwrap();
     if let Some(cur) = map.get(&me) {
         if cur.same_channel(&tx) {
