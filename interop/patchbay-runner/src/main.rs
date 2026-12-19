@@ -47,13 +47,13 @@ async fn setup_dc(lab: &Lab) -> Result<Dc> {
 
 fn degrade_levels() -> Vec<LinkCondition> {
     vec![
-        LinkCondition::new().rate_mbit(100).rtt_ms(16).bursty_loss(0.1).seed(42).label("0:good-wifi"),
-        LinkCondition::new().rate_mbit(25).rtt_ms(40).jitter_ms(12).loss_pct(1.0).loss_burst_pkts(6).seed(42).label("1:congested-wifi"),
-        LinkCondition::new().rate_mbit(8).rtt_ms(90).jitter_ms(15).loss_pct(2.0).loss_burst_pkts(8).seed(42).label("2:weak-4g"),
-        LinkCondition::new().rate_mbit(3).rtt_ms(200).jitter_ms(30).loss_pct(3.0).loss_burst_pkts(10).seed(42).label("3:slow-3g"),
-        LinkCondition::new().rate_kbit(1500).rtt_ms(300).jitter_ms(40).loss_pct(5.0).loss_burst_pkts(12).seed(42).label("4:poor-cell"),
-        LinkCondition::new().rate_kbit(800).rtt_ms(450).jitter_ms(60).loss_pct(8.0).loss_burst_pkts(20).seed(42).label("5:edge"),
-        LinkCondition::new().rate_mbit(25).rtt_ms(600).jitter_ms(40).loss_pct(1.5).loss_burst_pkts(6).seed(42).label("6:satellite"),
+        LinkCondition::new().rate_mbit(100).rtt_ms(16).bursty_loss(0.1).label("0:good-wifi"),
+        LinkCondition::new().rate_mbit(25).rtt_ms(40).jitter_ms(12).loss_pct(1.0).loss_burst_pkts(6).label("1:congested-wifi"),
+        LinkCondition::new().rate_mbit(8).rtt_ms(90).jitter_ms(15).loss_pct(2.0).loss_burst_pkts(8).label("2:weak-4g"),
+        LinkCondition::new().rate_mbit(3).rtt_ms(200).jitter_ms(30).loss_pct(3.0).loss_burst_pkts(10).label("3:slow-3g"),
+        LinkCondition::new().rate_kbit(1500).rtt_ms(300).jitter_ms(40).loss_pct(5.0).loss_burst_pkts(12).label("4:poor-cell"),
+        LinkCondition::new().rate_kbit(800).rtt_ms(450).jitter_ms(60).loss_pct(8.0).loss_burst_pkts(20).label("5:edge"),
+        LinkCondition::new().rate_mbit(25).rtt_ms(600).jitter_ms(40).loss_pct(1.5).loss_burst_pkts(6).label("6:satellite"),
     ]
 }
 
@@ -211,10 +211,10 @@ async fn run_relay_udp_blocked(bin: &Path, block_a: bool, block_b: bool) -> Resu
     let mut rba = lab.add_router("ra").nat(Nat::Moderate);
     let mut rbb = lab.add_router("rb").nat(Nat::Moderate);
     if block_a {
-        rba = rba.firewall_custom(|f| { f.block_udp().allow_udp(&[53]); });
+        rba = rba.firewall_custom(|f| f.block_udp().allow_udp(&[53]));
     }
     if block_b {
-        rbb = rbb.firewall_custom(|f| { f.block_udp().allow_udp(&[53]); });
+        rbb = rbb.firewall_custom(|f| f.block_udp().allow_udp(&[53]));
     }
     let ra = rba.build().await?;
     let rb = rbb.build().await?;
@@ -467,9 +467,11 @@ async fn run_stream_affinity(bin: &Path) -> Result<String> {
     let mut ob = default_opts(false);
     ob.bind = Some(SocketAddr::new(IpAddr::V4(lan_b), 0));
     ob.relay = Some(relay.addr());
+    ob.timeout_secs = 90;
     let mut oa = default_opts(true);
     oa.bind = Some(SocketAddr::new(IpAddr::V4(lan_a), 0));
     oa.relay = Some(relay.addr());
+    oa.timeout_secs = 90;
     let mut pb = MeshPeer::spawn(&db, bin, "b", ob).await?;
     let mut pa = MeshPeer::spawn(&da, bin, "a", oa).await?;
     exchange_sdp(&mut pa, &mut pb, false).await?;
@@ -477,9 +479,9 @@ async fn run_stream_affinity(bin: &Path) -> Result<String> {
     pa.send("SEND 1 1024").await?;
     pb.wait_recv_verified(1, 1024, Duration::from_secs(5)).await?;
 
-    // Drop direct LAN -> must fail over to TCP relay on eth0
+    // Drop direct LAN -> must fail over to TCP relay on eth0 (default 3 misses x 5s probe + initial interval = ~20s)
     da.iface("eth1").unwrap().link_down().await?;
-    pa.wait_relay_mode(Duration::from_secs(15)).await?;
+    pa.wait_relay_mode(Duration::from_secs(28)).await?;
     pa.send("SEND 2 1024").await?;
     pb.wait_recv_verified(2, 1024, Duration::from_secs(8)).await?;
 
@@ -574,16 +576,18 @@ where
             println!("  PASS {name:<28} ({:.2}s) {info}", t0.elapsed().as_secs_f64());
         }
         Err(e) => {
-            println!("  FAIL {name:<28} ({:.2}s) {e:#}");
+            println!("  FAIL {name:<28} ({:.2}s) {e:#}", t0.elapsed().as_secs_f64());
             failed.push(name.to_string());
         }
     }
 }
 
 fn main() -> Result<()> {
-    // Enter userns before spawning the tokio runtime unless already privileged.
-    if patchbay::check_caps().is_err() {
-        patchbay::init_userns().context("init_userns (run as root or enable unprivileged userns)")?;
+    // Enter userns before spawning the tokio runtime (patchbay 0.8 requires a userns).
+    if let Err(e) = patchbay::init_userns() {
+        if patchbay::check_caps().is_err() {
+            return Err(e).context("init_userns (run with unprivileged userns enabled)");
+        }
     }
     let _ = (SEED_A, SEED_B, PUB_A, PUB_B, Ipv4Addr::UNSPECIFIED);
 

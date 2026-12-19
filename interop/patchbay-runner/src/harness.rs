@@ -20,6 +20,7 @@ pub const SEED_B: &str = "222222222222222222222222222222222222222222222222222222
 pub const PUB_A: &str = "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737";
 pub const PUB_B: &str = "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0";
 
+#[allow(dead_code)]
 #[derive(Default, Debug, Clone)]
 pub struct PeerStats {
     pub phase: String,

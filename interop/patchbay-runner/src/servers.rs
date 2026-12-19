@@ -35,7 +35,7 @@ impl Drop for StunGuard {
 
 pub async fn spawn_stun(dev: &Device, bind: SocketAddr) -> Result<StunGuard> {
     let (tx, rx) = oneshot::channel();
-    let handle = dev.spawn(async move {
+    let handle = dev.spawn(move |_| async move {
         let sock = match UdpSocket::bind(bind).await {
             Ok(s) => s,
             Err(e) => {
@@ -108,7 +108,7 @@ pub async fn spawn_relay(dev: &Device, bind: SocketAddr) -> Result<RelayGuard> {
     let (tx, rx) = oneshot::channel();
     let conn_tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
     let tasks_ref = conn_tasks.clone();
-    let accept_task = dev.spawn(async move {
+    let accept_task = dev.spawn(move |_| async move {
         let listener = match TcpListener::bind(bind).await {
             Ok(l) => l,
             Err(e) => {
