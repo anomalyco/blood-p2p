@@ -74,6 +74,7 @@ struct ScFlight {
     transmissions: u32
     miss_count: u8
     gap_acked: bool
+    ever_gap_acked: bool
     retransmit: bool
     fast: bool
 }
@@ -83,6 +84,7 @@ pub struct ScTx {
     next_tsn: u32
     highest_sent: u32
     cum_ack: u32
+    highest_sack_tsn: u32
     peer_rwnd: u64
     next_ssn: Map<u16, u16>
     queue: Vec<ScFlight>
@@ -95,9 +97,10 @@ pub struct ScTx {
 }
 
 pub fn sc_tx(tsn: u32, mtu: u64, rwnd: u32) -> ScTx {
+    let prev = tsn.wrapping_sub(1)
     ScTx {
-        cc: sc_cong(mtu, rwnd), next_tsn: tsn, highest_sent: tsn.wrapping_sub(1),
-        cum_ack: tsn.wrapping_sub(1), peer_rwnd: rwnd.to_u64(), next_ssn: Map.new(),
+        cc: sc_cong(mtu, rwnd), next_tsn: tsn, highest_sent: prev,
+        cum_ack: prev, highest_sack_tsn: prev, peer_rwnd: rwnd.to_u64(), next_ssn: Map.new(),
         queue: [], max_tx_bytes: 2097152, buffered: 0, flight: 0, outstanding: 0,
         t3: .None, timeouts: 0,
     }
@@ -122,7 +125,7 @@ priv fn sc_enqueue(mut tx: ScTx, h: ScHeader, sid: u16, ppid: u32, data: [u8], u
         let packet = sc_one(h, .Data(move d))
         tx.queue.push(ScFlight {
             tsn, packet, payload: hi - lo, sent_at: 0, transmissions: 0, miss_count: 0,
-            gap_acked: false, retransmit: false, fast: false,
+            gap_acked: false, ever_gap_acked: false, retransmit: false, fast: false,
         })
         tx.next_tsn = tsn.wrapping_add(1)
     }
@@ -149,7 +152,7 @@ priv fn sc_flush(mut tx: ScTx, now: u64) -> Vec<Vec<u8>> {
     let packets: Vec<Vec<u8>> = []
     for f in mut tx.queue {
         if f.gap_acked || sc_active(f) { continue }
-        if !f.fast && tx.flight >= tx.cc.cwnd { break }
+        if !f.fast && tx.flight >= tx.cc.cwnd { continue }
         if f.transmissions == 0 {
             if tx.outstanding + f.payload > tx.peer_rwnd && tx.outstanding != 0 { break }
             tx.highest_sent = f.tsn
@@ -185,9 +188,20 @@ priv fn sc_in_gap(s: ScSack, tsn: u32) -> bool {
     false
 }
 
-/// Use the highest *newly* acknowledged TSN, so replaying an identical
-/// SACK cannot manufacture three missing reports.
 priv fn sc_ack(mut tx: ScTx, s: ScSack, now: u64) {
+    sc_ack_inner(mut tx, s, now, false)
+}
+
+priv fn sc_ack_cum_only(mut tx: ScTx, cum_tsn_ack: u32, now: u64) {
+    let s = ScSack {
+        cum_tsn_ack, a_rwnd: tx.peer_rwnd.to_u32(), gap_blocks: [], dup_tsns: [],
+    }
+    sc_ack_inner(mut tx, s, now, true)
+}
+
+/// Advance monotonically on newly acknowledged TSNs so reordered or alternating
+/// SACKs with the same cumulative ACK neither renege nor inflate miss_count.
+priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
     if !mesh_core.mc_seq32_le(tx.cum_ack, s.cum_tsn_ack)
         || !mesh_core.mc_seq32_le(s.cum_tsn_ack, tx.highest_sent) { return }
     if s.gap_blocks.len() > 0 {
@@ -197,15 +211,20 @@ priv fn sc_ack(mut tx: ScTx, s: ScSack, now: u64) {
     let advance = mesh_core.mc_seq32_lt(tx.cum_ack, s.cum_tsn_ack)
     tx.cum_ack = s.cum_tsn_ack
     tx.peer_rwnd = s.a_rwnd.to_u64()
-    let high = tx.cum_ack
+    let prev_high = tx.highest_sack_tsn
+    let new_high = prev_high
     let acked: u64 = 0
     let sampled = false
     for f in mut tx.queue {
         if f.transmissions == 0 { break }
         let cumulative = mesh_core.mc_seq32_le(f.tsn, tx.cum_ack)
-        let hit = cumulative || sc_in_gap(s, f.tsn)
-        if hit && !f.gap_acked {
-            high = f.tsn
+        let hit = cumulative || (!cum_only && sc_in_gap(s, f.tsn))
+        let newly = hit && !f.ever_gap_acked
+        if newly {
+            f.ever_gap_acked = true
+            if !cumulative && mesh_core.mc_seq32_lt(new_high, f.tsn) {
+                new_high = f.tsn
+            }
             acked += f.packet.len()
             if !sampled && f.transmissions == 1 {
                 sc_sample(mut tx.cc, now.saturating_sub(f.sent_at))
@@ -214,9 +233,20 @@ priv fn sc_ack(mut tx: ScTx, s: ScSack, now: u64) {
         }
         if cumulative {
             tx.buffered -= f.payload
+            f.gap_acked = true
+        } else if hit && (!f.retransmit || newly) {
+            f.gap_acked = true
+            f.retransmit = false
+        } else if !hit && f.gap_acked && advance && !cum_only {
+            f.retransmit = true
+            f.gap_acked = false
         }
-        if !hit && f.gap_acked { f.retransmit = true }
-        f.gap_acked = hit
+    }
+    if mesh_core.mc_seq32_lt(tx.highest_sack_tsn, new_high) {
+        tx.highest_sack_tsn = new_high
+    }
+    if mesh_core.mc_seq32_lt(tx.highest_sack_tsn, tx.cum_ack) {
+        tx.highest_sack_tsn = tx.cum_ack
     }
     if advance {
         sc_increase(mut tx.cc, acked, tx.flight)
@@ -225,17 +255,19 @@ priv fn sc_ack(mut tx: ScTx, s: ScSack, now: u64) {
         }
         tx.timeouts = 0
         tx.t3 = .None
+        tx.queue.retain(|f| !mesh_core.mc_seq32_le(f.tsn, s.cum_tsn_ack))
     }
-    if advance { tx.queue.retain(|f| !mesh_core.mc_seq32_le(f.tsn, s.cum_tsn_ack)) }
-    for f in mut tx.queue {
-        if !mesh_core.mc_seq32_lt(f.tsn, high) { break }
-        if !sc_active(f) || f.transmissions != 1 { continue }
-        f.miss_count += 1
-        if f.miss_count == 3 {
-            f.retransmit = true
-            f.fast = true
-            if tx.cc.recovery is .None { sc_loss(mut tx.cc, true, tx.highest_sent) }
-            tx.t3 = .None
+    if mesh_core.mc_seq32_lt(prev_high, new_high) {
+        for f in mut tx.queue {
+            if !mesh_core.mc_seq32_lt(f.tsn, new_high) { break }
+            if !sc_active(f) || f.transmissions != 1 { continue }
+            f.miss_count += 1
+            if f.miss_count == 3 {
+                f.retransmit = true
+                f.fast = true
+                if tx.cc.recovery is .None { sc_loss(mut tx.cc, true, tx.highest_sent) }
+                tx.t3 = .None
+            }
         }
     }
     sc_recount(mut tx)
@@ -253,8 +285,10 @@ priv fn sc_timeout(mut tx: ScTx) -> bool {
     sc_loss(mut tx.cc, false, tx.highest_sent)
     tx.t3 = .None
     for f in mut tx.queue {
-        if sc_active(f) {
+        if f.transmissions != 0 {
+            f.gap_acked = false
             f.retransmit = true
+            f.fast = false
             f.miss_count = 0
         }
     }

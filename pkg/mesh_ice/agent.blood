@@ -18,6 +18,7 @@ priv fn mi_select(mut a: IceAgent, i: u64, now: u64) {
     let p = a.pairs[i]
     if !mi_better(a, p) { return }
     if a.selected is .Some(id) { mi_cancel(mut a, id) }
+    mi_forget(mut a.nominated_by_peer, p.id)
     for item in mut a.pairs { item.nominated = item.id == p.id }
     a.recovering = false
     a.selected = .Some(p.id)
@@ -52,22 +53,65 @@ priv fn mi_flip(mut a: IceAgent, now: u64) {
     mi_sort(mut a)
 }
 
-priv fn mi_credit(mut a: IceAgent, remote: mesh_core.SocketAddr, n: u64) -> u64 {
+priv fn mi_is_signaled(a: IceAgent, remote: mesh_core.SocketAddr) -> bool {
+    if !a.signaled.contains(remote) { return false }
+    for c in a.remote_candidates {
+        if c.addr == remote { return true }
+    }
+    false
+}
+
+priv fn mi_credit(mut a: IceAgent, remote: mesh_core.SocketAddr, n: u64, now: u64) -> u64 {
     for i in 0u64..a.budgets.len() {
         if a.budgets[i].remote == remote {
             a.budgets[i].bytes_in = mesh_core.mc_sat_add(a.budgets[i].bytes_in, n)
+            a.budgets[i].last_ns = now
             return i
         }
     }
     if a.budgets.len() >= 1024 {
-        let _ = a.budgets.remove(0) catch { std.NotFound => return 0 }
+        let keep: Option<mesh_core.SocketAddr> = if mi_selected_pair(a) is .Some(p) {
+            .Some(mi_to(a, p))
+        } else { .None }
+        let victim: Option<u64> = .None
+        let victim_val = false
+        let victim_ns = std.u64.MAX
+        for i in 0u64..a.budgets.len() {
+            let entry = a.budgets[i]
+            if keep == .Some(entry.remote) { continue }
+            let take = if victim is .None { true }
+                else if entry.validated != victim_val { entry.validated }
+                else { entry.last_ns < victim_ns }
+            if take {
+                victim = .Some(i)
+                victim_val = entry.validated
+                victim_ns = entry.last_ns
+            }
+        }
+        let idx = victim ?? 0
+        a.budgets[idx] = MiBudget { remote, bytes_in: n, bytes_out: 0, validated: false, last_ns: now }
+        return idx
     }
-    a.budgets.push(MiBudget { remote, bytes_in: n, bytes_out: 0, validated: false })
+    a.budgets.push(MiBudget { remote, bytes_in: n, bytes_out: 0, validated: false, last_ns: now })
     a.budgets.len() - 1
 }
 
-/// Only ICE checks for signaled candidates and authenticated peer-reflexive
-/// candidates bypass this response budget.
+priv fn mi_spend(mut a: IceAgent, remote: mesh_core.SocketAddr, n: u64) -> bool {
+    for i in 0u64..a.budgets.len() {
+        if a.budgets[i].remote == remote {
+            let b = a.budgets[i]
+            if b.validated { return true }
+            let total = mesh_core.mc_sat_add(b.bytes_out, n)
+            if total > b.bytes_in.saturating_mul(3) { return false }
+            a.budgets[i].bytes_out = total
+            return true
+        }
+    }
+    false
+}
+
+/// Unvalidated peers are capped at 3x bytes received until a valid Binding
+/// Response proves return routability for that remote address.
 priv fn mi_reply(mut a: IceAgent, local: mesh_core.SocketAddr, b: u64, msg: mesh_stun.StunMsg, signed: bool) {
     let key: Option<[u8]> = if signed { .Some(a.local_pwd.view_of()) } else { .None }
     let bytes = mesh_stun.ms_encode_signed(msg, key, true)
@@ -101,7 +145,6 @@ priv fn mi_request(mut a: IceAgent, local: mesh_core.SocketAddr, b: u64, msg: me
         mi_reply(mut a, local, b, mesh_stun.ms_make_error_resp(.Binding, msg.tx_id, 403, "Forbidden"), true)
         return
     }
-    a.budgets[b].validated = true
     let unknown = mesh_stun.ms_unknown_comprehension_required(msg)
     if !unknown.is_empty() {
         let err = mesh_stun.ms_make_error_resp(.Binding, msg.tx_id, 420, "Unknown Attribute")
@@ -149,12 +192,11 @@ priv fn mi_request(mut a: IceAgent, local: mesh_core.SocketAddr, b: u64, msg: me
         mi_start(mut a, now)
     }
     if a.role == IceRole.Controlled && use_candidate {
-        if p.state == PairState.Succeeded || p.state == PairState.InProgress {
-            if p.state == PairState.InProgress {
-                a.pairs[i].state = .Succeeded
-                a.pairs[i].last_recv_ns = now
-            }
+        if p.state == PairState.Succeeded {
             mi_select(mut a, i, now)
+            if a.selected != .Some(p.id) && !a.nominated_by_peer.contains(p.id) {
+                a.nominated_by_peer.push(p.id)
+            }
         } else if !a.nominated_by_peer.contains(p.id) {
             a.nominated_by_peer.push(p.id)
         }
@@ -177,7 +219,12 @@ priv fn mi_emit(mut a: IceAgent, i: u64, tx: MiTx) {
         if tx.nominate { msg.attrs.push(.UseCandidate) }
     }
     let bytes = mesh_stun.ms_encode_signed(msg, .Some(a.remote_pwd.view_of()), true)
-    a.events.push(.SendStun { from: local, to: mi_to(a, p), bytes })
+    let remote = mi_to(a, p)
+    if a.limit && !mi_is_signaled(a, remote) && !mi_spend(mut a, remote, bytes.len()) {
+        if !tx.consent { a.pairs[i].tries = p.tries.saturating_add(1) }
+        return
+    }
+    a.events.push(.SendStun { from: local, to: remote, bytes })
     a.pairs[i].last_sent_ns = tx.sent
     if !tx.consent { a.pairs[i].tries = p.tries.saturating_add(1) }
 }
@@ -214,17 +261,33 @@ priv fn mi_failed(mut a: IceAgent, i: u64, now: u64) {
     mi_unfreeze(mut a)
     if a.selected == .Some(id) || (a.recovering && a.selected is .None) {
         a.selected = .None
-        for j in 0u64..a.pairs.len() {
-            let p = a.pairs[j]
-            if p.state == PairState.Succeeded && now < mesh_core.mc_sat_add(p.last_recv_ns, a.timeout) {
-                if a.role == IceRole.Controlling {
+        if a.role == IceRole.Controlling {
+            for j in 0u64..a.pairs.len() {
+                let p = a.pairs[j]
+                if p.state == PairState.Succeeded && now < mesh_core.mc_sat_add(p.last_recv_ns, a.timeout) {
                     a.recovering = true
                     mi_transition(mut a, .Connected)
                     mi_cancel(mut a, p.id)
                     mi_check(mut a, j, true, false, now)
-                } else {
-                    mi_select(mut a, j, now)
+                    return
                 }
+            }
+        } else {
+            let has_backup = false
+            for j in 0u64..a.pairs.len() {
+                let p = a.pairs[j]
+                if p.state == PairState.Succeeded && now < mesh_core.mc_sat_add(p.last_recv_ns, a.timeout) {
+                    has_backup = true
+                    if a.nominated_by_peer.contains(p.id) {
+                        mi_forget(mut a.nominated_by_peer, p.id)
+                        mi_select(mut a, j, now)
+                        return
+                    }
+                }
+            }
+            if has_backup {
+                a.recovering = true
+                mi_transition(mut a, .Connected)
                 return
             }
         }
@@ -247,7 +310,7 @@ priv fn mi_response(mut a: IceAgent, local: mesh_core.SocketAddr, b: u64, msg: m
     if msg.class == mesh_stun.StunClass.Error {
         let .Some(err) = mesh_stun.ms_find_error(msg) else { return }
         if err.code == 487 && !tx.consent {
-            a.pairs[i].state = .Waiting
+            if a.selected == .Some(p.id) { a.pairs[i].state = .Succeeded } else { a.pairs[i].state = .Waiting }
             mi_flip(mut a, now)
             a.tie_breaker = a.rng.next_u64()
             mi_trigger(mut a, p.id)
@@ -275,9 +338,13 @@ priv fn mi_response(mut a: IceAgent, local: mesh_core.SocketAddr, b: u64, msg: m
     if tx.consent { return }
     mi_unfreeze(mut a)
     if a.selected is .None { mi_transition(mut a, .Connected) }
-    if tx.nominate || a.nominated_by_peer.contains(p.id) {
+    let peer_nom = a.nominated_by_peer.contains(p.id)
+    if tx.nominate || peer_nom {
         mi_forget(mut a.nominated_by_peer, p.id)
         mi_select(mut a, i, now)
+        if peer_nom && a.role == IceRole.Controlled && a.selected != .Some(p.id) {
+            a.nominated_by_peer.push(p.id)
+        }
     } else if a.role == IceRole.Controlling && mi_better(a, p) {
         mi_check(mut a, i, true, false, now)
     }
@@ -300,9 +367,9 @@ priv fn mi_trailers(msg: mesh_stun.StunMsg, raw: [u8]) -> bool {
 
 pub fn mi_on_stun(mut a: IceAgent, local: mesh_core.SocketAddr, remote: mesh_core.SocketAddr, raw: [u8], now_ns: u64) -> Vec<IceOut> {
     if a.state == IceState.Closed || local.ip.is_v4() != remote.ip.is_v4() { return [] }
-    let b = mi_credit(mut a, remote, raw.len())
     let msg = mesh_stun.ms_decode(raw) catch { err => { let _ = err; return [] } }
     if msg.method != mesh_stun.StunMethod.Binding || !mi_trailers(msg, raw) { return [] }
+    let b = mi_credit(mut a, remote, raw.len(), now_ns)
     mi_expire(mut a, now_ns)
     match msg.class {
         .Request => mi_request(mut a, local, b, msg, raw, now_ns)
@@ -316,8 +383,12 @@ priv fn mi_min(prev: Option<u64>, next: u64) -> Option<u64> {
     if prev is .Some(t) && t < next { prev } else { .Some(next) }
 }
 
+priv fn mi_waiting_prflx(a: IceAgent) -> bool {
+    a.end_of_candidates && a.pairs.is_empty() && a.selected is .None && a.state != IceState.Failed
+}
+
 priv fn mi_exhausted(a: IceAgent) -> bool {
-    if !a.end_of_candidates || a.selected is .Some(_) || !a.triggered.is_empty() { return false }
+    if !a.end_of_candidates || a.selected is .Some(_) || !a.triggered.is_empty() || a.pairs.is_empty() { return false }
     for p in a.pairs { if p.state != PairState.Failed { return false } }
     true
 }
@@ -326,6 +397,10 @@ pub fn mi_next_deadline_ns(a: IceAgent) -> Option<u64> {
     if a.state == IceState.Closed || !mi_ready(a) { return .None }
     if !a.events.is_empty() || (a.state != IceState.Failed && mi_exhausted(a)) { return .Some(0) }
     let next: Option<u64> = .None
+    if mi_waiting_prflx(a) {
+        let .Some(until) = a.prflx_wait_until else { return .Some(0) }
+        next = mi_min(next, until)
+    }
     if mi_selected_pair(a) is .Some(p) {
         next = mi_min(.Some(a.next_consent), mesh_core.mc_sat_add(p.last_recv_ns, a.timeout))
     }
@@ -401,6 +476,17 @@ pub fn mi_on_timer(mut a: IceAgent, now_ns: u64) -> Vec<IceOut> {
         a.next_consent = mesh_core.mc_sat_add(now_ns, delay)
     }
     mi_schedule(mut a, now_ns)
+    if !a.pairs.is_empty() {
+        a.prflx_wait_until = .None
+    } else if mi_waiting_prflx(a) {
+        if a.prflx_wait_until is .None {
+            let grace = std.num.max(a.rto.saturating_mul(10), 5000000000)
+            a.prflx_wait_until = .Some(mesh_core.mc_sat_add(now_ns, grace))
+        }
+        if a.prflx_wait_until is .Some(until) && now_ns >= until {
+            mi_transition(mut a, .Failed)
+        }
+    }
     if mi_exhausted(a) { mi_transition(mut a, .Failed) }
     std.mem.take(mut a.events)
 }

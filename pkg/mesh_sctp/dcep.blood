@@ -85,11 +85,17 @@ pub fn sc_chunk_message(data: [u8], max_chunk: u64) -> Vec<Vec<u8>> {
     sc_chunk_with_id(data, max_chunk, mesh_core.mc_crc32c(data))
 }
 
+struct ScPiece {
+    idx: u16
+    data: Vec<u8>
+}
+
 struct ScPartial {
     id: u32
+    count: u64
     expires: u64
-    pieces: Vec<Vec<u8>>
-    received: u64
+    pieces: Vec<ScPiece>
+    index: Map<u16, u64>
     total: u64
 }
 
@@ -104,10 +110,16 @@ pub fn sc_chunk_reasm(max_chunk: u64) -> ScChunkReasm {
     ScChunkReasm { max_chunk: sc_frame_limit(max_chunk), partials: [], buffered: 0, slots: 0 }
 }
 
+priv fn sc_chunk_cap(max_chunk: u64) -> u64 {
+    let payload = max_chunk.saturating_sub(9)
+    if payload == 0 { return 1 }
+    std.num.min(65535u64, std.num.max(4096u64, (SC_MAX_FRAME + payload - 1) / payload))
+}
+
 priv fn sc_forget(mut rx: ScChunkReasm, i: u64) {
     rx.buffered -= rx.partials[i].total
     rx.slots -= rx.partials[i].pieces.len()
-    let _ = rx.partials.swap_remove(i) catch { std.NotFound => return }
+    let _ = rx.partials.remove(i) catch { std.NotFound {} => return }
 }
 
 pub fn sc_chunk_expire(mut rx: ScChunkReasm, now_ns: u64) {
@@ -118,46 +130,59 @@ pub fn sc_chunk_expire(mut rx: ScChunkReasm, now_ns: u64) {
 }
 
 /// Exact duplicates are idempotent. Conflicting duplicates never replace data.
-/// Cap both payload and slot metadata independently of the peer's chunk count.
+/// Store pieces lazily and count only actually received chunks in rx.slots.
 pub fn sc_chunk_push(mut rx: ScChunkReasm, raw: [u8], now_ns: u64) -> Option<Vec<u8>> fails { mesh_core.MeshErr } {
     sc_chunk_expire(mut rx, now_ns)
     if raw.len() > rx.max_chunk || raw.len() < 9 { fail .InvalidFormat }
     let r = mesh_core.mc_reader(raw)
     let id = mesh_core.mc_u32_be(mut r, raw)?
-    let idx = mesh_core.mc_u16_be(mut r, raw)?.to_u64()
+    let idx_u16 = mesh_core.mc_u16_be(mut r, raw)?
+    let idx = idx_u16.to_u64()
     let count = mesh_core.mc_u16_be(mut r, raw)?.to_u64()
-    if count == 0 || idx >= count || raw[8] != 0 { fail .InvalidFormat }
+    let max_count = sc_chunk_cap(rx.max_chunk)
+    if count == 0 || idx >= count || count > max_count || raw[8] != 0 { fail .InvalidFormat }
     let data = raw[9..]
     if count > 1 && data.len() == 0 { fail .InvalidFormat }
+    let min_piece = std.num.min(256u64, rx.max_chunk.saturating_sub(9))
+    if count > 64 && idx + 1 < count && data.len() < min_piece { fail .InvalidFormat }
     let i: u64 = 0
     while i < rx.partials.len() && rx.partials[i].id != id { i += 1 }
     if i < rx.partials.len() {
-        if rx.partials[i].pieces.len() != count { fail .InvalidFormat }
-        let old = rx.partials[i].pieces[idx].view_of()
-        if old.len() != 0 {
-            if !mesh_core.mc_ct_eq(old, data) { fail .InvalidFormat }
+        if rx.partials[i].count != count { fail .InvalidFormat }
+        let at = rx.partials[i].index.get(idx_u16) ?? rx.partials[i].pieces.len()
+        if at < rx.partials[i].pieces.len() {
+            if !mesh_core.mc_ct_eq(rx.partials[i].pieces[at].data, data) { fail .InvalidFormat }
             return .None
         }
     }
     if count == 1 { return .Some(sc_bytes(data)) }
-    if rx.buffered + data.len() > SC_MAX_FRAME { fail .Full }
+    let evict = i == rx.partials.len() && rx.partials.len() >= 16
+    let freed_bytes: u64 = if evict { rx.partials[0].total } else { 0 }
+    let freed_slots: u64 = if evict { rx.partials[0].pieces.len() } else { 0 }
+    if rx.buffered - freed_bytes + data.len() > SC_MAX_FRAME { fail .Full }
+    if rx.slots - freed_slots >= max_count { fail .Full }
+    if evict {
+        sc_forget(mut rx, 0)
+        i = rx.partials.len()
+    }
     if i == rx.partials.len() {
-        if i >= 16 || rx.slots + count > 65535 { fail .Full }
-        let pieces: Vec<Vec<u8>> = []
-        for _ in 0u64..count { pieces.push([]) }
-        rx.slots += count
         rx.partials.push(ScPartial {
-            id, expires: mesh_core.mc_sat_add(now_ns, SC_FRAME_TTL_NS),
-            pieces, received: 0, total: 0,
+            id, count, expires: mesh_core.mc_sat_add(now_ns, SC_FRAME_TTL_NS),
+            pieces: [], index: Map.new(), total: 0,
         })
     }
-    rx.partials[i].pieces[idx] = sc_bytes(data)
+    let at = rx.partials[i].pieces.len()
+    rx.partials[i].pieces.push(ScPiece { idx: idx_u16, data: sc_bytes(data) })
+    rx.partials[i].index.insert(idx_u16, at)
     rx.partials[i].total += data.len()
     rx.buffered += data.len()
-    rx.partials[i].received += 1
-    if rx.partials[i].received != count { return .None }
+    rx.slots += 1
+    if rx.partials[i].pieces.len() != count { return .None }
     let buf = std.bytes.Bytes.with_capacity(rx.partials[i].total)
-    for piece in rx.partials[i].pieces { buf.push_bytes(piece) }
+    for k in 0u64..count {
+        let pos = rx.partials[i].index.get(k.to_u16()) ?? fail .InvalidFormat
+        buf.push_bytes(rx.partials[i].pieces[pos].data)
+    }
     sc_forget(mut rx, i)
     .Some(buf.into_vec())
 }
@@ -168,6 +193,7 @@ struct ScChannel {
     label: str
     protocol: str
     open: bool
+    ack_pending: bool
     closing: bool
     reset_in: bool
     reset_out: bool
@@ -195,9 +221,37 @@ priv fn sc_closing(a: ScAssoc, sid: u16) -> bool {
 
 priv fn sc_local_sid(a: ScAssoc, sid: u16) -> bool { ((sid & 1) == 0) == a.client }
 
-priv fn sc_register(mut a: ScAssoc, sid: u16, label: str, protocol: str, open: bool) {
+priv fn sc_ack_pending(a: ScAssoc, sid: u16) -> bool {
+    if sc_channel(a, sid) is .Some(i) { return a.channels[i].ack_pending }
+    false
+}
+
+priv fn sc_enqueue_acks(mut a: ScAssoc) -> bool {
+    if a.state != .Established { return false }
+    let h = sc_header(a, a.peer.init_tag)
+    let limit = sc_out_streams(a)
+    let queued = false
+    let i: u64 = 0
+    while i < a.channels.len() {
+        if a.channels[i].ack_pending {
+            let sid = a.channels[i].sid
+            if a.channels[i].closing || sid >= limit {
+                a.channels[i].ack_pending = false
+            } else if sc_enqueue(mut a.tx, h, sid, PPID_DCEP, [2u8], false) {
+                a.channels[i].ack_pending = false
+                queued = true
+            } else {
+                break
+            }
+        }
+        i += 1
+    }
+    queued
+}
+
+priv fn sc_register(mut a: ScAssoc, sid: u16, label: str, protocol: str, open: bool, ack_pending: bool) {
     a.channels.push(ScChannel {
-        sid, label: label.clone(), protocol: protocol.clone(), open,
+        sid, label: label.clone(), protocol: protocol.clone(), open, ack_pending,
         closing: false, reset_in: false, reset_out: false,
     })
 }
@@ -208,13 +262,13 @@ pub fn sc_open_channel(mut a: ScAssoc, label: str, protocol: str, now_ns: u64) -
     if a.state != .Established { return .None }
     let data = sc_dcep_open(label, protocol, 256)
     if data.len() == 0 { return .None }
-    let count = std.num.min(sc_out_streams(a), a.local.in_streams)
+    let count = std.num.min(sc_out_streams(a), std.num.min(a.local.in_streams, a.peer.out_streams))
     for n in 0u64..count.to_u64() {
         let sid = n.to_u16()
         if !sc_local_sid(a, sid) || sc_channel(a, sid) is .Some(_) { continue }
         let (result, packets) = sc_send(mut a, sid, PPID_DCEP, data, false, now_ns)
         if result != .Sent { return .None }
-        sc_register(mut a, sid, label, protocol, false)
+        sc_register(mut a, sid, label, protocol, false, false)
         return .Some((sid, packets))
     }
     .None
@@ -233,9 +287,10 @@ priv fn sc_message(mut a: ScAssoc, mut d: ScData, now: u64, mut out: Vec<SctpOut
         .Open { label, protocol, .. } => {
             if sc_local_sid(a, sid) || sc_channel(a, sid) is .Some(_) { return }
             let (result, packets) = sc_send(mut a, sid, PPID_DCEP, [2u8], false, now)
-            if result != .Sent { return }
-            sc_register(mut a, sid, "", "", true)
-            sc_emit_all(mut out, move packets)
+            let pending = result == .Full
+            if result != .Sent && !pending { return }
+            sc_register(mut a, sid, "", "", true, pending)
+            if !pending { sc_emit_all(mut out, move packets) }
             out.push(.ChannelOpen { stream_id: sid, label: label.clone(), protocol: protocol.clone() })
         }
         .Ack => {
@@ -306,7 +361,7 @@ priv fn sc_reset_in(mut a: ScAssoc, sid: u16) {
 
 priv fn sc_request(mut a: ScAssoc, value: [u8]) -> u32 {
     let seq = std.bytes.load_u32_be(value, 0)
-    if seq == a.peer_seq.wrapping_sub(1) { return 1 }
+    if a.has_reset_seq && seq == a.peer_seq.wrapping_sub(1) { return 1 }
     if seq != a.peer_seq { return 5 }
     if !mesh_core.mc_seq32_le(std.bytes.load_u32_be(value, 8), a.rx.cum_tsn_ack) { return 6 }
     if value.len() == 12 {
@@ -323,6 +378,7 @@ priv fn sc_request(mut a: ScAssoc, value: [u8]) -> u32 {
         }
     }
     a.peer_seq = seq.wrapping_add(1)
+    a.has_reset_seq = true
     1
 }
 

@@ -1,0 +1,157 @@
+namespace mesh_conn
+
+priv fn mn_ice_config(role: mesh_ice.IceRole, ufrag: str, pwd: str, tie_breaker: u64) -> mesh_ice.IceConfig {
+    mesh_ice.IceConfig {
+        role, local_ufrag: ufrag.clone(), local_pwd: pwd.clone(), tie_breaker,
+        ta_ms: 50, rto_ms: 500, max_retransmits: 6, consent_interval_ms: 5000,
+        consent_timeout_ms: 30000, max_pairs: 100, aggressive_nomination: false,
+        enforce_anti_amplification: true,
+    }
+}
+
+pub fn mn_add_local_candidate(mut c: MeshConn, cand: mesh_ice.Candidate, now_ns: u64) {
+    if c.phase != .Closed { mesh_ice.mi_add_local_candidate(mut c.ice, cand, now_ns) }
+}
+
+priv fn mn_sdp(mut c: MeshConn, role: mesh_ice.SetupRole, kind: str, mut out: Vec<MeshAction>) -> str {
+    if c.phase == .Init { c.phase = .Connecting }
+    c.version = mesh_core.mc_sat_add(c.version, 1)
+    let desc = mesh_ice.SdpDesc {
+        ufrag: c.ice.local_ufrag.clone(), pwd: std.bytes.to_str(c.local_pwd) ?? "",
+        fingerprint: c.cert.fingerprint, setup: role, mid: c.mid.clone(), sctp_port: mesh_sctp.SC_PORT,
+        max_message_size: mn_message_limit(c), candidates: c.ice.local_candidates.clone(),
+        end_of_candidates: false, trickle: true,
+    }
+    let sdp = mesh_ice.mi_sdp_encode(desc, c.session_id, c.version)
+    out.push(.SendSignal { kind: kind.clone(), sdp_or_cand: sdp.clone() })
+    sdp
+}
+
+pub fn mn_create_offer(mut c: MeshConn, now_ns: u64) -> (str, Vec<MeshAction>) {
+    if c.phase == .Closed || c.phase == .Draining { return ("", []) }
+    c.awaiting_answer = true
+    let out: Vec<MeshAction> = []
+    let sdp = mn_sdp(mut c, .Actpass, "offer", mut out)
+    (sdp, out)
+}
+
+priv fn mn_remote(mut c: MeshConn, d: mesh_ice.SdpDesc, client: bool, now: u64, mut out: Vec<MeshAction>) {
+    let gen = mesh_ice.mi_gen(c.ice)
+    mesh_ice.mi_set_remote_credentials(mut c.ice, d.ufrag, d.pwd, now)
+    if gen != mesh_ice.mi_gen(c.ice) {
+        mesh_ice.mi_clear_remote_candidates(mut c.ice)
+        c.stats.ice_restarts = c.stats.ice_restarts.saturating_add(1)
+        mn_detach(mut c, now, mut out)
+    }
+    if c.remote_fp != .Some(d.fingerprint) || c.client != client || c.remote_port != d.sctp_port {
+        mn_forget_transport(mut c)
+        if c.remote_addr is .Some(_) {
+            c.path.direct_up = false
+            c.direct_probe = .None
+            mn_choose(mut c, now, mut out)
+        }
+    }
+    c.ice_paused = false
+    c.client = client
+    c.remote_fp = .Some(d.fingerprint)
+    c.remote_port = d.sctp_port
+    c.remote_limit = d.max_message_size
+    c.mid = d.mid.clone()
+    for cand in d.candidates { mesh_ice.mi_add_remote_candidate(mut c.ice, cand, now) }
+    if d.end_of_candidates { mesh_ice.mi_set_remote_end_of_candidates(mut c.ice, now) }
+    if c.remote_addr is .Some(_) { mn_start_dtls(mut c, now, mut out) }
+}
+
+pub fn mn_on_offer(mut c: MeshConn, sdp_raw: str, now_ns: u64) -> Result<(str, Vec<MeshAction>), mesh_core.MeshErr> {
+    if c.phase == .Closed || c.phase == .Draining { return .Err(.Closed) }
+    let d = mesh_ice.mi_sdp_decode(sdp_raw) catch { e => return .Err(e) }
+    // RFC 8841: zero means unlimited. The direct identity proof needs 110 bytes.
+    if !c.raw && d.max_message_size > 0 && d.max_message_size < MN_HEADER + 96 { return .Err(.InvalidFormat) }
+    let client = if d.setup == .Actpass && c.remote_fp is .Some(_) { c.client }
+        else { mesh_ice.mi_resolve_setup(false, .Actpass, d.setup) }
+    let out: Vec<MeshAction> = []
+    c.awaiting_answer = false
+    mn_remote(mut c, d, client, now_ns, mut out)
+    let sdp = mn_sdp(mut c, if client { .Active } else { .Passive }, "answer", mut out)
+    .Ok((sdp, out))
+}
+
+pub fn mn_on_answer(mut c: MeshConn, sdp_raw: str, now_ns: u64) -> Result<Vec<MeshAction>, mesh_core.MeshErr> {
+    if c.phase == .Closed || c.phase == .Draining { return .Err(.Closed) }
+    if !c.awaiting_answer { return .Err(.BadState) }
+    let d = mesh_ice.mi_sdp_decode(sdp_raw) catch { e => return .Err(e) }
+    // RFC 8841: zero means unlimited. The direct identity proof needs 110 bytes.
+    if !c.raw && d.max_message_size > 0 && d.max_message_size < MN_HEADER + 96 { return .Err(.InvalidFormat) }
+    if d.setup == .Actpass { return .Err(.InvalidFormat) }
+    if c.ice_paused { mesh_ice.mi_clear_remote_candidates(mut c.ice) }
+    c.awaiting_answer = false
+    let out: Vec<MeshAction> = []
+    mn_remote(mut c, d, mesh_ice.mi_resolve_setup(true, .Actpass, d.setup), now_ns, mut out)
+    .Ok(move out)
+}
+
+pub fn mn_on_remote_candidate(mut c: MeshConn, line: str, now_ns: u64) -> Vec<MeshAction> {
+    if c.phase == .Closed || c.ice_paused || c.awaiting_answer { return [] }
+    if line.is_empty() || line == "a=end-of-candidates" {
+        mesh_ice.mi_set_remote_end_of_candidates(mut c.ice, now_ns)
+    } else if mesh_ice.mi_candidate_decode(line) is .Some(candidate) {
+        mesh_ice.mi_add_remote_candidate(mut c.ice, candidate, now_ns)
+    }
+    let out: Vec<MeshAction> = []
+    mn_ice_timer(mut c, now_ns, mut out)
+    out
+}
+
+pub fn mn_replace_local_candidates(mut c: MeshConn, candidates: Vec<mesh_ice.Candidate>, now_ns: u64) -> Vec<MeshAction> {
+    if c.phase == .Closed || c.phase == .Draining { return [] }
+    let out: Vec<MeshAction> = []
+    if c.local_addr is .Some(_) { mn_detach(mut c, now_ns, mut out) }
+    mesh_ice.mi_clear_local_candidates(mut c.ice)
+    for cand in candidates { mesh_ice.mi_add_local_candidate(mut c.ice, cand, now_ns) }
+    mn_ice_timer(mut c, now_ns, mut out)
+    out
+}
+
+priv fn mn_retired_base(c: MeshConn) -> Option<mesh_core.SocketAddr> {
+    if mesh_ice.mi_selected_pair(c.ice) is .Some(pair) {
+        let cand = c.ice.local_candidates[pair.local_idx.to_u64()]
+        if (cand.kind == .Srflx || cand.kind == .Prflx) && cand.related is .Some(base) && base.port != 0 {
+            return .Some(base)
+        }
+        return .Some(cand.addr)
+    }
+    c.local_addr
+}
+
+/// Stage replacement addresses before restart, or trickle them afterwards.
+/// Never carry a retired local socket into the next generation's checklist.
+pub fn mn_on_network_change(mut c: MeshConn, new_ufrag: str, new_pwd: str, new_tie: u64, now_ns: u64) -> (str, Vec<MeshAction>) {
+    if c.phase == .Closed || c.phase == .Draining { return ("", []) }
+    // The remote password is private to ICE. Build a fresh generation so
+    // mi_wipe retires both passwords and all pending checks atomically.
+    let seed = [0u8; 32]
+    defer mesh_core.mc_wipe(mut seed)
+    c.rng.fill(mut seed)
+    let next = mesh_ice.mi_new(mn_ice_config(c.ice.role, "", "", 0), seed)
+    next.ice_gen = mesh_ice.mi_gen(c.ice)
+    mesh_ice.mi_restart(mut next, new_ufrag, new_pwd, new_tie, now_ns)
+    if next.state == .New { mesh_ice.mi_wipe(mut next); return ("", []) }
+    let out: Vec<MeshAction> = []
+    let old = mn_retired_base(c)
+    mn_detach(mut c, now_ns, mut out)
+    if old is .None { mesh_ice.mi_clear_local_candidates(mut c.ice) }
+    for cand in c.ice.local_candidates {
+        if cand.kind != .Prflx && old != .Some(cand.addr) && cand.related != old {
+            mesh_ice.mi_add_local_candidate(mut next, cand, now_ns)
+        }
+    }
+    mesh_ice.mi_wipe(mut c.ice)
+    c.ice = next
+    c.stats.ice_restarts = c.stats.ice_restarts.saturating_add(1)
+    mesh_core.mc_wipe_vec(mut c.local_pwd)
+    c.local_pwd = std.bytes.of_str(new_pwd)
+    c.awaiting_answer = true
+    c.ice_paused = true
+    let sdp = mn_sdp(mut c, .Actpass, "ice_restart", mut out)
+    (sdp, out)
+}

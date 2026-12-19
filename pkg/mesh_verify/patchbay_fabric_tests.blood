@@ -1,0 +1,415 @@
+namespace mesh_verify
+
+@derive(Copy, Eq, Show)
+priv enum MVNat {
+    None, Open, Moderate, Strict, SymmetricDelta1, Hairpin, DoubleNat, UdpBlocked, IPv6Only, DualStack, Lan
+}
+
+priv struct MVMapping {
+    inside: mesh_core.SocketAddr
+    outside: mesh_core.SocketAddr
+    dest: mesh_core.SocketAddr
+    expiry: u64
+}
+
+priv struct MVRouter {
+    kind: MVNat
+    ip: u32
+    port: u16
+    table: Vec<MVMapping> = []
+    inner: Vec<MVMapping> = []
+}
+
+priv fn mv_router(k: MVNat, left: bool) -> MVRouter {
+    MVRouter { kind: k, ip: if left || k == .Hairpin { 0xcb007101 } else { 0xcb007102 },
+        port: if left { 41000 } else { 42000 } }
+}
+
+priv fn mv_base(k: MVNat, left: bool, gen: u32, v6: bool) -> mesh_core.SocketAddr {
+    let port: u16 = (if left { 44001u16 } else { 44002u16 }) + gen.to_u16() * 10
+    if v6 {
+        let octets = [0u8; 16]
+        octets[0] = 0x20
+        octets[1] = 1
+        octets[2] = 0xd
+        octets[3] = 0xb8
+        octets[15] = if left { 1 } else { 2 }
+        return mesh_core.SocketAddr { ip: .V6 { octets }, port: port + 100 }
+    }
+    let ip = if k == .None || k == .DualStack { 0xc0000200u32 } else { 0x0a000000u32 }
+    mv_addr(ip + gen * 256 + (if left { 1u32 } else { 2u32 }), port)
+}
+
+priv fn mv_expire(mut r: MVRouter, now: u64) {
+    r.table.retain(|x| now < x.expiry)
+    r.inner.retain(|x| now < x.expiry)
+}
+
+priv fn mv_outbound(mut r: MVRouter, src: mesh_core.SocketAddr, dest: mesh_core.SocketAddr,
+    now: u64, mut tape: std.Tape) -> mesh_core.SocketAddr {
+    if src.ip.is_v6() || r.kind is .None | .Lan | .DualStack { return src }
+    mv_expire(mut r, now)
+    let expiry = mesh_core.mc_sat_add(now, 60000 * MV_MS)
+    let base = src
+    if r.kind == .DoubleNat {
+        base = mv_addr(0x64400001, src.port + 1000)
+        r.inner.retain(|x| x.dest != dest)
+        r.inner.push(MVMapping { inside: src, outside: base, dest, expiry })
+    }
+    let edm = r.kind == .Strict || r.kind == .SymmetricDelta1
+    let port = r.port
+    for x in mut r.table {
+        if x.inside != base { continue }
+        if !edm || x.dest == dest {
+            x.expiry = expiry
+            port = x.outside.port
+            if x.dest == dest { return x.outside }
+        }
+    }
+    if r.kind == .Strict {
+        port = 45000 + tape.pick(15000).to_u16()
+        for x in r.table { if x.outside.port == port { port = r.port } }
+    }
+    let outside = mv_addr(r.ip, port)
+    r.port += 1
+    r.table.push(MVMapping { inside: base, outside, dest, expiry })
+    outside
+}
+
+priv fn mv_inbound(r: MVRouter, src: mesh_core.SocketAddr, dest: mesh_core.SocketAddr, now: u64) -> Option<mesh_core.SocketAddr> {
+    if r.kind == .UdpBlocked { return .None }
+    if dest.ip.is_v6() || r.kind is .None | .Lan | .DualStack { return .Some(dest) }
+    for x in r.table {
+        if x.expiry <= now || x.outside != dest { continue }
+        if r.kind is .Moderate | .Strict | .SymmetricDelta1 && src != x.dest { continue }
+        if r.kind == .Hairpin && src.ip != dest.ip { continue }
+        if r.kind != .DoubleNat { return .Some(x.inside) }
+        // Inner NAT enforces address-and-port-dependent filtering (APDF).
+        for y in r.inner {
+            if y.expiry > now && y.outside == x.inside && y.dest == src { return .Some(y.inside) }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct MVProfile {
+    kbps: u64
+    rtt: u64
+    jitter: u64
+    permille: u64
+    burst: u64
+}
+
+priv fn mv_ladder(i: u64) -> MVProfile {
+    let rate = [100000u64, 25000, 8000, 3000, 1500, 800, 25000, 500, 256]
+    let rtt = [16u64, 40, 90, 200, 300, 450, 600, 450, 800]
+    let jitter = [0u64, 12, 15, 30, 40, 60, 40, 80, 150]
+    let loss = [1u64, 10, 20, 30, 50, 80, 15, 120, 250]
+    let burst = [1u64, 6, 8, 10, 12, 20, 6, 25, 40]
+    MVProfile { kbps: rate[i], rtt: rtt[i], jitter: jitter[i], permille: loss[i], burst: burst[i] }
+}
+
+priv struct MVPacket {
+    at: u64
+    left: bool
+    src: mesh_core.SocketAddr
+    dest: mesh_core.SocketAddr
+    relay: bool
+    copy: bool = false
+    bytes: Vec<u8>
+}
+
+priv struct mv_Fabric {
+    a: mesh_conn.MeshConn
+    b: mesh_conn.MeshConn
+    routers: Vec<MVRouter>
+    turn: Option<MVTurn> = .None
+    queue: Vec<MVPacket> = []
+    tape: std.Tape
+    now: u64 = 1
+    wan: MVProfile
+    free: [u64; 2] = [0u64; 2]
+    bad: [bool; 2] = [false; 2]
+    cut: [bool; 2] = [false; 2]
+    relay_up: bool = false
+    access: bool = true
+    duplicate: bool = false
+    mtu: u64 = 1500
+    sent_a: u64 = 0
+    got_b: u64 = 0
+    sent_b: u64 = 0
+    got_a: u64 = 0
+    drops: u64 = 0
+    burst_drops: u64 = 0
+    copies: u64 = 0
+    restarted: u64 = 0
+    consent_lost: u64 = 0
+    direct_packets: u64 = 0
+    relay_frames: u64 = 0
+    tampered_dropped: u64 = 0
+    last_relay_data: Vec<u8> = []
+    peak: u64 = 0
+    pins: bool = true
+    in_order: bool = true
+    key_a: [u8; 32]
+    key_b: [u8; 32]
+}
+
+priv fn mv_fabric(l: MVNat, r: MVNat, seed: u64) -> mv_Fabric {
+    let wan = mv_ladder(0)
+    wan.permille = 0
+    mv_Fabric {
+        a: mv_conn(true), b: mv_conn(false), routers: [mv_router(l, true), mv_router(r, false)],
+        tape: std.tape.fresh(seed), wan, key_a: mesh_core.mc_ed25519_public([21u8; 32]),
+        key_b: mesh_core.mc_ed25519_public([42u8; 32]),
+    }
+}
+
+priv fn mv_stop(mut f: mv_Fabric) {
+    mesh_conn.mn_wipe(mut f.a)
+    mesh_conn.mn_wipe(mut f.b)
+    if std.mem.take(mut f.turn) is .Some(t) { mv_turn_wipe(mut t) }
+}
+
+priv fn mv_frame_payload(from_left: bool, seq: u64) -> Vec<u8> {
+    let n = 16 + (seq % 48)
+    let out = Vec.with_capacity<u8>(n)
+    let tag: u8 = if from_left { 0x35 } else { 0xc9 }
+    for i in 0u64..n { out.push(((seq * 13 + i * 7) & 0xff).to_u8() ^ tag) }
+    out
+}
+
+priv fn mv_frame_matches(from_left: bool, seq: u64, bytes: [u8]) -> bool {
+    let want = mv_frame_payload(from_left, seq)
+    bytes.len() == want.len() && mesh_core.mc_ct_eq(bytes, want)
+}
+
+// Gilbert-Elliott with loss 0 in G, 1 in B. q=1/mean burst; p=loss*q/(1-loss).
+priv fn mv_ge(mut f: mv_Fabric, i: u64) -> bool {
+    let w = f.wan
+    if w.permille == 0 { return false }
+    if f.bad[i] {
+        f.bad[i] = f.tape.pick(w.burst) != 0
+        if f.bad[i] { f.burst_drops += 1 }
+    } else {
+        f.bad[i] = f.tape.pick((1000 - w.permille) * w.burst) < w.permille
+    }
+    f.bad[i]
+}
+
+priv fn mv_schedule(mut f: mv_Fabric, move p: MVPacket) {
+    let i = if p.left { 0u64 } else { 1u64 }
+    if p.relay {
+        if !f.relay_up || !f.access { return }
+        p.at = mesh_core.mc_sat_add(f.now, 20 * MV_MS)
+    } else {
+        assert p.src.ip.is_v4() == p.dest.ip.is_v4()
+        if f.cut[i] || f.routers[i].kind == .UdpBlocked || p.bytes.len() > f.mtu || mv_ge(mut f, i) {
+            f.drops += 1
+            return
+        }
+        p.src = mv_outbound(mut f.routers[i], p.src, p.dest, f.now, mut f.tape)
+        let cost = (p.bytes.len() * 8 * MV_MS + f.wan.kbps - 1) / f.wan.kbps
+        f.free[i] = mesh_core.mc_sat_add(std.num.max(f.free[i], f.now), cost)
+        let delay = f.wan.rtt / 2 - f.wan.jitter + f.tape.pick(1 + 2 * f.wan.jitter)
+        p.at = mesh_core.mc_sat_add(f.free[i], delay * MV_MS)
+    }
+    if f.duplicate {
+        let second = p.clone()
+        second.at = mesh_core.mc_sat_add(p.at, 7 * MV_MS)
+        second.copy = true
+        f.queue.push(move second)
+    }
+    f.queue.push(move p)
+    f.peak = std.num.max(f.peak, f.queue.len())
+    assert f.peak <= 512
+}
+
+priv fn mv_actions(mut f: mv_Fabric, left: bool, move out: Vec<mesh_conn.MeshAction>) {
+    for item in mut out {
+        let x = std.mem.replace(mut item, mesh_conn.MeshAction.SendRelay { bytes: [] })
+        match move x {
+            .SendSignal { .. } => ()
+            .Event { ev } => {
+                if ev is .Frame { stream_id, bytes } {
+                    if !left {
+                        let ok = stream_id == 9 && mv_frame_matches(true, f.got_b, bytes)
+                        f.in_order = f.in_order && ok
+                        assert f.in_order
+                        f.got_b += 1
+                        assert f.got_b <= f.sent_a
+                    } else {
+                        let ok = stream_id == 11 && mv_frame_matches(false, f.got_a, bytes)
+                        f.in_order = f.in_order && ok
+                        assert f.in_order
+                        f.got_a += 1
+                        assert f.got_a <= f.sent_b
+                    }
+                }
+                if ev is .NeedIceRestart { f.restarted += 1 }
+                if ev is .Closed { reason, .. } { assert reason != .IdentityMismatch; assert false }
+            }
+            .SendUdp { from, to, bytes } => {
+                let .Some(src) = from else { assert false; return }
+                mv_schedule(mut f, MVPacket { at: 0, left, src, dest: to, relay: false, bytes })
+            }
+            .SendRelay { bytes } => {
+                assert !bytes.is_empty() && (bytes[0] == 1 || bytes[0] == 2 || bytes[0] == 3)
+                if bytes[0] == 3 && bytes.len() > MV_RELAY_OVERHEAD + MV_CARRIER_HEADER {
+                    f.relay_frames += 1
+                    if left { f.last_relay_data = bytes.clone() }
+                }
+                let dummy = mv_addr(0, 0)
+                mv_schedule(mut f, MVPacket { at: 0, left, src: dummy, dest: dummy, relay: true, bytes })
+            }
+        }
+    }
+}
+
+priv fn mv_deliver(mut f: mv_Fabric, move p: MVPacket) {
+    let out: Vec<mesh_conn.MeshAction> = []
+    if p.relay {
+        if !f.relay_up || !f.access { return }
+        let bytes = p.bytes
+        if std.mem.take(mut f.turn) is .Some(t) {
+            bytes = mv_forward(mut t, p.left, bytes, f.now)
+            f.turn = .Some(move t)
+        }
+        out = if p.left { mesh_conn.mn_on_relay_data(mut f.b, bytes, f.now) }
+            else { mesh_conn.mn_on_relay_data(mut f.a, bytes, f.now) }
+    } else {
+        let i = if p.left { 1u64 } else { 0u64 }
+        let .Some(local) = mv_inbound(f.routers[i], p.src, p.dest, f.now) else { f.drops += 1; return }
+        if mesh_core.mc_demux(p.bytes) == .Dtls { f.direct_packets += 1 }
+        out = if p.left { mesh_conn.mn_on_udp(mut f.b, local, p.src, p.bytes, f.now) }
+            else { mesh_conn.mn_on_udp(mut f.a, local, p.src, p.bytes, f.now) }
+    }
+    let before = f.got_a + f.got_b
+    mv_actions(mut f, !p.left, move out)
+    if p.copy && before == f.got_a + f.got_b { f.copies += 1 }
+    let l = mesh_conn.mn_describe(f.a)
+    let r = mesh_conn.mn_describe(f.b)
+    if l.peer_key is .Some(k) && !mesh_core.mc_ct_eq(k, f.key_b) { f.pins = false }
+    if r.peer_key is .Some(k) && !mesh_core.mc_ct_eq(k, f.key_a) { f.pins = false }
+    assert f.pins
+}
+
+priv fn mv_tick(mut f: mv_Fabric, now: u64) {
+    f.now = now
+    let l = mesh_conn.mn_on_timer(mut f.a, now)
+    let r = mesh_conn.mn_on_timer(mut f.b, now)
+    mv_actions(mut f, true, move l)
+    mv_actions(mut f, false, move r)
+}
+
+priv fn mv_direct(f: mv_Fabric) -> bool { f.a.phase == .Connected && f.b.phase == .Connected }
+
+priv fn mv_run(mut f: mv_Fabric, ms: u64, until_direct: bool) {
+    let end = mesh_core.mc_sat_add(f.now, ms * MV_MS)
+    let steps: u64 = 0
+    while f.now < end {
+        if until_direct && mv_direct(f) { break }
+        steps += 1
+        assert steps < 40000
+        let at = std.num.min(end, mesh_core.mc_sat_add(f.now, 50 * MV_MS))
+        let first = f.queue.len()
+        for j in 0u64..f.queue.len() {
+            if f.queue[j].at < at || (f.queue[j].at == at && first == f.queue.len()) {
+                first = j
+                at = f.queue[j].at
+            }
+        }
+        if first < f.queue.len() {
+            let p = f.queue.remove(first) catch { std.NotFound => { assert false; return } }
+            f.now = std.num.max(at, f.now)
+            mv_deliver(mut f, move p)
+        } else { mv_tick(mut f, at) }
+    }
+}
+
+priv fn mv_relay(mut f: mv_Fabric, up: bool) {
+    f.relay_up = up
+    if !up { f.queue.retain(|p| !p.relay) }
+    let l = mesh_conn.mn_set_relay_ready(mut f.a, up, f.now)
+    let r = mesh_conn.mn_set_relay_ready(mut f.b, up, f.now)
+    mv_actions(mut f, true, move l)
+    mv_actions(mut f, false, move r)
+    if up && f.access {
+        for _ in 0u64..40 {
+            if f.a.path.relay_up && f.b.path.relay_up { break }
+            mv_run(mut f, 25, false)
+        }
+    }
+    mv_run(mut f, 50, false)
+}
+
+priv fn mv_build_cands(mut f: mv_Fabric, left: bool, gen: u32) -> Vec<mesh_ice.Candidate> {
+    let i = if left { 0u64 } else { 1u64 }
+    let kind = f.routers[i].kind
+    let out: Vec<mesh_ice.Candidate> = []
+    for v6 in [true, false] {
+        if kind != .DualStack && v6 != (kind == .IPv6Only) { continue }
+        let base = mv_base(kind, left, gen, v6)
+        let observed = mv_outbound(mut f.routers[i], base, mv_addr(0xc633640a, 3478), f.now, mut f.tape)
+        out.push(mv_cand(observed, base, gen))
+    }
+    out
+}
+
+priv fn mv_advertise(mut f: mv_Fabric, left: bool, gen: u32) {
+    let cands = mv_build_cands(mut f, left, gen)
+    for cand in cands {
+        if left { mesh_conn.mn_add_local_candidate(mut f.a, cand, f.now) }
+        else { mesh_conn.mn_add_local_candidate(mut f.b, cand, f.now) }
+    }
+}
+
+priv fn mv_exchange(mut f: mv_Fabric, offer: str, left: bool) {
+    let result = if left { mesh_conn.mn_on_offer(mut f.b, offer, f.now) }
+        else { mesh_conn.mn_on_offer(mut f.a, offer, f.now) }
+    let .Ok((answer, actions)) = result else { assert false; return }
+    mv_actions(mut f, !left, move actions)
+    let reply = if left { mesh_conn.mn_on_answer(mut f.a, answer, f.now) }
+        else { mesh_conn.mn_on_answer(mut f.b, answer, f.now) }
+    let .Ok(out) = reply else { assert false; return }
+    mv_actions(mut f, left, move out)
+}
+
+priv fn mv_offer(mut f: mv_Fabric) {
+    mv_advertise(mut f, true, 0)
+    mv_advertise(mut f, false, 0)
+    let (offer, actions) = mesh_conn.mn_create_offer(mut f.a, f.now)
+    mv_actions(mut f, true, move actions)
+    mv_exchange(mut f, offer, true)
+}
+
+priv fn mv_send_dir(mut f: mv_Fabric, from_left: bool) -> u64 {
+    let seq = if from_left { f.sent_a } else { f.sent_b }
+    let payload = mv_frame_payload(from_left, seq)
+    let n = payload.len()
+    let (status, out) = if from_left {
+        mesh_conn.mn_send(mut f.a, 9, payload, f.now)
+    } else {
+        mesh_conn.mn_send(mut f.b, 11, payload, f.now)
+    }
+    assert status == .Sent
+    if from_left { f.sent_a += 1 } else { f.sent_b += 1 }
+    mv_actions(mut f, from_left, move out)
+    n
+}
+
+priv fn mv_send(mut f: mv_Fabric) { let _ = mv_send_dir(mut f, true) }
+
+priv fn mv_flush(mut f: mv_Fabric) {
+    for _ in 0u64..120 {
+        let done_a = f.got_b == f.sent_a && !mesh_conn.mn_car_has_unacked(f.a.carrier)
+        let done_b = f.got_a == f.sent_b && !mesh_conn.mn_car_has_unacked(f.b.carrier)
+        if done_a && done_b { break }
+        mv_run(mut f, 200, false)
+    }
+    assert f.got_b == f.sent_a && f.got_a == f.sent_b && f.sent_a + f.sent_b > 0
+    assert !mesh_conn.mn_car_has_unacked(f.a.carrier) && !mesh_conn.mn_car_has_unacked(f.b.carrier)
+    assert mesh_conn.mn_describe(f.a).peer_key == .Some(f.key_b)
+    assert mesh_conn.mn_describe(f.b).peer_key == .Some(f.key_a)
+}

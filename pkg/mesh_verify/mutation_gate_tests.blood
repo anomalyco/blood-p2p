@@ -1,190 +1,359 @@
 namespace mesh_verify
 
-// A deterministic fixture is one experiment. Explore its one transition twice,
-// changing only the implementation under test; keep the oracle and failure id fixed.
-@derive(Copy)
-priv struct MVProbe {
-    observed: u64
-    want: u64
+priv fn mv_sim_opts(trials: u64) -> verify.SimOptions {
+    verify.SimOptions { seed: 20261219, trials, shrink_replays: 16 }
 }
 
-impl verify.Model<Option<u64>, u64> for MVProbe {
-    fn init(_m: Self, mut out: Vec<Option<u64>>) { out.push(.None) }
-    fn actions(m: Self, state: Option<u64>, mut out: Vec<u64>) {
-        if state is .None { out.push(m.observed) }
+priv fn mv_assert_clean<A>(proof: verify.Proof<A>) {
+    assert !(proof is .Violated { .. })
+}
+
+priv fn mv_check_ems(require_ems: bool, mut t: std.Tape) -> verify.Check {
+    let suite = if t.pick(2) == 0 { mesh_dtls.MD_AES } else { mesh_dtls.MD_CHACHA }
+    let c_cert = mesh_dtls.md_cert_generate([7u8; 32], [1u8; 16], 1797700000) catch {
+        e => { let _ = e; return verify.check_fail("dtls", "cert", "cert gen") }
     }
-    fn step(_m: Self, _s: Option<u64>, value: u64) -> Option<Option<u64>> { .Some(.Some(value)) }
-    fn check(m: Self, state: Option<u64>, mut errors: Vec<verify.FailureId>) {
-        if state is .Some(value) && value != m.want { mv_bad(mut errors, "fixture", "postcondition") }
+    let s_cert = mesh_dtls.md_cert_generate([9u8; 32], [2u8; 16], 1797700000) catch {
+        e => { let _ = e; return verify.check_fail("dtls", "cert", "cert gen") }
     }
-}
-
-priv fn mv_gate(mut checks: Vec<verify.BreakVerdict>, name: str, real: u64, broken: u64, want: u64) {
-    let clean = verify.explore<MVProbe, Option<u64>, u64>(name, MVProbe { observed: real, want }, verify.ExploreCfg.all())
-    mv_counts(clean.verdict, 2, 1)
-    let mutant = verify.explore<MVProbe, Option<u64>, u64>(name, MVProbe { observed: broken, want }, verify.ExploreCfg.all())
-    assert mutant.verdict is .Violated { id, .. } && id.op == "fixture" && id.kind == "postcondition"
-    checks.push(verify.verify_breaks(name, mutant.verdict))
-}
-
-priv fn mv_num(b: bool) -> u64 { if b { 1 } else { 0 } }
-
-priv fn mv_flag(mut checks: Vec<verify.BreakVerdict>, name: str, real: bool, broken: bool, want: bool) {
-    mv_gate(mut checks, name, mv_num(real), mv_num(broken), mv_num(want))
-}
-
-priv fn mv_replay_mutants(mut checks: Vec<verify.BreakVerdict>) {
-    let w = mesh_dtls.md_replay_new()
-    assert mesh_dtls.md_replay_accept(mut w, 99)
-    let duplicate = w.top
-    mv_flag(mut checks, "dtls_replay_disabled", mesh_dtls.md_replay_accept(mut w, duplicate),
-        duplicate < 0x1000000000000, false)
-    let old = w.top - 64
-    mv_flag(mut checks, "dtls_replay_no_window_floor", mesh_dtls.md_replay_check(w, old),
-        !mv_seen(MVReplay { top: w.top, mask: w.bits }, old), false)
-}
-
-priv fn mv_tls_mutants(mut checks: Vec<verify.BreakVerdict>) fails { mesh_core.MeshErr } {
-    let p = mv_tls(0xc02b, false)?
+    let c_cfg = mesh_dtls.md_config(.Client, move c_cert)
+    defer mesh_core.mc_wipe_cert(mut c_cfg.cert)
+    let s_cfg = mesh_dtls.md_config(.Server, move s_cert)
+    defer mesh_core.mc_wipe_cert(mut s_cfg.cert)
+    c_cfg.enable_ems = false
+    c_cfg.require_ems = false
+    s_cfg.require_ems = require_ems
+    s_cfg.cipher_suite = suite
+    s_cfg.expected_fingerprint = .Some(c_cfg.cert.fingerprint)
+    c_cfg.expected_fingerprint = .Some(s_cfg.cert.fingerprint)
+    let p = MVPair { client: mesh_dtls.md_new(c_cfg, [3u8; 32], 0), server: mesh_dtls.md_new(s_cfg, [5u8; 32], 0) }
     defer mv_tls_wipe(mut p)
-    assert mv_handshake(mut p)
-    let .Ok(raw) = mesh_dtls.md_send_app(mut p.client, "sample") else { assert false; return }
-    let old = p.server.window
-    let premature = old
-    let n = std.bytes.load_u64_be(raw, 3) & 0xffffffffffff
-    mv_flip(mut raw, raw.len() * 8 - 1)
-    let _ = mesh_dtls.md_replay_accept(mut premature, n)
-    let _ = mesh_dtls.md_on_datagram(mut p.server, "peer", raw, 2)
-    mv_flag(mut checks, "dtls_replay_advance_on_forged", p.server.window == old, premature == old, true)
-    let bad = mv_tls(0xc02b, true)?
-    defer mv_tls_wipe(mut bad)
-    let pinned = mv_handshake(mut bad)
-    assert bad.client.state == .Failed
-    // The mutant treats the successful handshake alone as sufficient evidence.
-    mv_flag(mut checks, "dtls_fingerprint_ignored", pinned, p.client.state == .Established, false)
+    if mv_handshake(mut p) && !p.server.ems {
+        return verify.check_fail("dtls", "ems_required", "accepted peer without EMS")
+    }
+    verify.check_pass()
 }
 
-priv fn mv_codec_mutants(mut checks: Vec<verify.BreakVerdict>) {
-    let raw = mv_signed()
-    mv_flip(mut raw, 24 * 8)
-    mv_flag(mut checks, "stun_mi_ignored", mesh_stun.ms_verify_integrity(raw, "integrity"),
-        mesh_stun.ms_is_stun_packet(raw), false)
-    mv_flip(mut raw, 24 * 8)
-    mv_flip(mut raw, raw.len() * 8 - 1)
-    mv_flag(mut checks, "stun_fp_ignored", mesh_stun.ms_verify_fingerprint(raw),
-        mesh_stun.ms_verify_integrity(raw, "integrity"), false)
-    let tsn = std.u32.MAX
-    let ssn = std.u16.MAX
-    let next: u16 = 0
-    mv_flag(mut checks, "sctp_tsn_no_wrap", mesh_core.mc_seq32_lt(tsn, next.to_u32()), tsn < next.to_u32(), true)
-    mv_flag(mut checks, "sctp_ssn_no_wrap", mesh_core.mc_seq16_lt(ssn, next), ssn < next, true)
-    let h = mesh_sctp.ScHeader { src_port: 5000, dst_port: 5000, vtag: 99 }
-    let packet = mesh_sctp.sc_encode(h, [.CookieEcho([1, 2, 3, 4])]) ?? []
-    assert mv_crc_ok(packet)
-    mv_flip(mut packet, 16 * 8)
-    let length_ok = std.bytes.load_u16_be(packet, 14).to_u64() + 12 == packet.len()
-    mv_flag(mut checks, "sctp_crc32c_ignored", mv_crc_ok(packet), length_ok, false)
+priv fn mv_check_fp(pin: bool, mut t: std.Tape) -> verify.Check {
+    let suite = if t.pick(2) == 0 { mesh_dtls.MD_AES } else { mesh_dtls.MD_CHACHA }
+    let c_cert = mesh_dtls.md_cert_generate([7u8; 32], [1u8; 16], 1797700000) catch {
+        e => { let _ = e; return verify.check_fail("dtls", "cert", "cert gen") }
+    }
+    let s_cert = mesh_dtls.md_cert_generate([9u8; 32], [2u8; 16], 1797700000) catch {
+        e => { let _ = e; return verify.check_fail("dtls", "cert", "cert gen") }
+    }
+    let c_cfg = mesh_dtls.md_config(.Client, move c_cert)
+    defer mesh_core.mc_wipe_cert(mut c_cfg.cert)
+    let s_cfg = mesh_dtls.md_config(.Server, move s_cert)
+    defer mesh_core.mc_wipe_cert(mut s_cfg.cert)
+    s_cfg.cipher_suite = suite
+    s_cfg.expected_fingerprint = .Some(c_cfg.cert.fingerprint)
+    c_cfg.expected_fingerprint = if pin { .Some(c_cfg.cert.fingerprint) } else { .None }
+    let p = MVPair { client: mesh_dtls.md_new(c_cfg, [3u8; 32], 0), server: mesh_dtls.md_new(s_cfg, [5u8; 32], 0) }
+    defer mv_tls_wipe(mut p)
+    if mv_handshake(mut p) {
+        return verify.check_fail("dtls", "fingerprint", "accepted mismatched peer fingerprint")
+    }
+    verify.check_pass()
 }
 
-priv fn mv_amp_mutant(mut checks: Vec<verify.BreakVerdict>) {
-    let s = mv_server()
+priv fn mv_check_turn_ssrf(ip_str: str, kind: str, block_private: bool, mut t: std.Tape) -> verify.Check {
+    let port = (1 + t.pick(65000)).to_u16()
+    let .Some(ip) = mesh_ice.mi_parse_ip(ip_str) else { return verify.check_fail("turn", kind, "parse") }
+    let tr = mv_turn_opts(1, block_private, true, false)
+    defer mv_turn_wipe(mut tr)
+    let req = mv_request(mesh_stun.turn_ensure_permission(mut tr.client, mesh_core.SocketAddr { ip, port }, 2))
+    let wire = mv_response(mesh_relay.mr_turn_on_client_packet(mut tr.server, tr.addr, req, 3))
+    let answer = mesh_stun.ms_decode(wire) catch { e => { let _ = e; return verify.check_fail("turn", kind, "decode") } }
+    let blocked = mesh_stun.ms_find_error(answer) is .Some(e) && e.code == 403
+    if !blocked {
+        return verify.check_fail("turn", kind, "private peer not blocked with 403")
+    }
+    verify.check_pass()
+}
+
+priv fn mv_check_turn_amp(enforce: bool, mut t: std.Tape) -> verify.Check {
+    let s = mv_server_opts(true, enforce, false)
     defer mesh_relay.mr_turn_wipe(mut s)
-    let peer = mv_addr(0xc000020a, 5000)
-    let msg = mesh_stun.ms_make_binding_req([1u8; 12])
+    let peer = mv_addr(0xc000020a, (4000 + t.pick(2000)).to_u16())
+    let tx = [0u8; 12]
+    for i in 0u64..12 { tx[i] = t.pick(256).to_u8() }
+    let msg = mesh_stun.ms_make_binding_req(tx)
     msg.method = .Allocate
     msg.attrs.push(.Software { value: "test" })
     let raw = mesh_stun.ms_encode(msg)
-    let first = mesh_relay.mr_turn_on_client_packet(mut s, peer, raw, 1)
-    // A second request provides enough aggregate credit to measure the actual challenge.
-    let second = mesh_relay.mr_turn_on_client_packet(mut s, peer, raw, 2)
-    let len = mv_response(second).len()
-    assert len > raw.len() * 3 && len <= raw.len() * 4
-    mv_flag(mut checks, "anti_amp_4x_leak", !first.is_empty(), len <= raw.len() * 4, false)
+    let out = mesh_relay.mr_turn_on_client_packet(mut s, peer, raw, 1)
+    let sent: u64 = 0
+    for ev in out { if ev is .SendClient { bytes, .. } { sent += bytes.len() } }
+    if sent > raw.len() * 3 {
+        return verify.check_fail("turn", "anti_amp", "response exceeded 3x amplification budget")
+    }
+    verify.check_pass()
 }
 
-priv fn mv_path_observe(no_dwell: bool, no_failover: bool, no_jump: bool) -> (bool, bool, bool) {
+priv fn mv_check_ice_amp(enforce: bool, mut t: std.Tape) -> verify.Check {
+    let cfg = mesh_ice.IceConfig {
+        role: .Controlled, local_ufrag: "right", local_pwd: "rightPasswordForTesting1",
+        tie_breaker: 5, ta_ms: 50, rto_ms: 500, max_retransmits: 6,
+        consent_interval_ms: 5000, consent_timeout_ms: 30000, max_pairs: 100,
+        aggressive_nomination: false, enforce_anti_amplification: enforce,
+    }
+    let agent = mesh_ice.mi_new(cfg, [13u8; 32])
+    defer mesh_ice.mi_wipe(mut agent)
+    let local = mv_addr(0xc0000201, 4001)
+    let remote = mv_addr(0xc0000209, (4000 + t.pick(2000)).to_u16())
+    mesh_ice.mi_set_remote_credentials(mut agent, "left", "leftPasswordForTesting12", 1)
+    mesh_ice.mi_add_local_candidate(mut agent, mv_cand(local, local, 0), 1)
+    let tx = [0u8; 12]
+    for i in 0u64..12 { tx[i] = t.pick(256).to_u8() }
+    let prio = mesh_ice.mi_candidate_priority(.Prflx, 1, remote.ip)
+    let req = mv_signed_stun_req(tx, "right:left", "rightPasswordForTesting1", prio, true, 9, false)
+    let bytes_in = req.len()
+    let bytes_out: u64 = 0
+    for ev in mesh_ice.mi_on_stun(mut agent, local, remote, req, 10 * MV_MS) {
+        if ev is .SendStun { bytes, .. } { bytes_out += bytes.len() }
+    }
+    let now = 10 * MV_MS
+    for _ in 0u64..12 {
+        now += 500 * MV_MS
+        for ev in mesh_ice.mi_on_timer(mut agent, now) {
+            if ev is .SendStun { bytes, .. } { bytes_out += bytes.len() }
+        }
+    }
+    if bytes_out > bytes_in * 3 {
+        return verify.check_fail("ice", "anti_amp", "ICE probes exceeded 3x unvalidated budget")
+    }
+    verify.check_pass()
+}
+
+priv fn mv_check_path_dwell(dwell_ms: u64, mut t: std.Tape) -> verify.Check {
     let cfg = mesh_conn.mn_path_config()
-    if no_dwell { cfg.min_switch_dwell_ms = 0 }
-    if no_failover { cfg.failover_misses = std.u32.MAX }
-    if no_jump { cfg.clock_jump_threshold_ms = std.u64.MAX }
+    cfg.min_switch_dwell_ms = dwell_ms
     let p = mesh_conn.mn_path_new(cfg, 1)
     mesh_conn.mn_path_set_relay(mut p, true, 90)
     let _ = mesh_conn.mn_path_on_tick(mut p, 1)
     mesh_conn.mn_path_set_direct(mut p, true, .DirectV4, 10)
-    let _ = mesh_conn.mn_path_on_tick(mut p, 2)
-    let held = p.active == .Relay
-    let _ = mesh_conn.mn_path_on_tick(mut p, 2000000001)
-    assert p.active == .DirectV4
-    for _ in 0u64..3 { mesh_conn.mn_path_on_direct_miss(mut p) }
-    let _ = mesh_conn.mn_path_on_tick(mut p, 2000000002)
-    let failed_over = p.active == .Relay
-    let jump = mesh_conn.mn_path_on_tick(mut p, 122000000002)
-    (held, failed_over, jump == .ClockJumpRestart)
-}
-
-priv fn mv_path_mutants(mut checks: Vec<verify.BreakVerdict>) {
-    let (dwell, switched, jump) = mv_path_observe(false, false, false)
-    let (flap, _, _) = mv_path_observe(true, false, false)
-    let (_, stuck, _) = mv_path_observe(false, true, false)
-    let (_, _, idle) = mv_path_observe(false, false, true)
-    mv_flag(mut checks, "path_no_dwell_flap", dwell, flap, true)
-    mv_flag(mut checks, "path_no_failover", switched, stuck, true)
-    mv_flag(mut checks, "clock_jump_false_idle_kill", jump, idle, true)
-    let now = std.u64.MAX - 1
-    mv_gate(mut checks, "deadline_wraps_u64", mesh_core.mc_sat_add(now, 3), now.wrapping_add(3), std.u64.MAX)
-}
-
-priv fn mv_deliveries(reset_on_migration: bool) -> u64 {
-    let tx = mesh_conn.mn_car_new(8, 8)
-    let rx = mesh_conn.mn_car_new(8, 8)
-    let .Ok(wire) = mesh_conn.mn_car_enqueue(mut tx, 1, "X", 1) else { assert false; return 0 }
-    let first = mesh_conn.mn_car_on_frame(mut rx, wire, 2)
-    if reset_on_migration { rx = mesh_conn.mn_car_new(8, 8) }
-    let second = mesh_conn.mn_car_on_frame(mut rx, wire, 3)
-    first.delivered.len() + second.delivered.len()
-}
-
-priv fn mv_carrier_mutants(mut checks: Vec<verify.BreakVerdict>) {
-    let old = mesh_core.ConnId { slot: 0, gen: 1 }
-    let new_id = mesh_core.ConnId { slot: 0, gen: 2 }
-    mv_flag(mut checks, "conn_table_no_gen_aba", mv_stale(), old.slot != new_id.slot, true)
-    let (kept, terminated) = mv_drain()
-    let dropped = mesh_conn.mn_car_new(8, 8)
-    assert mesh_conn.mn_car_enqueue(mut dropped, 1, "pending", 1) is .Ok(_)
-    dropped = mesh_conn.mn_car_new(8, 8)
-    mv_flag(mut checks, "conn_drain_drops_tx", kept, mesh_conn.mn_car_has_unacked(dropped), true)
-    let idle_ms: u64 = 0
-    let deadline: Option<u64> = if idle_ms > 0 { .Some(idle_ms) } else { .None }
-    mv_flag(mut checks, "conn_drain_no_fallback_deadline", terminated, deadline is .Some(d) && d <= 10000, true)
-    mv_gate(mut checks, "carrier_no_dedup", mv_deliveries(false), mv_deliveries(true), 1)
-    let tx = mesh_conn.mn_car_new(1, 1)
-    let _ = mesh_conn.mn_car_enqueue(mut tx, 0, "X", 1)
-    let status: mesh_core.SendResult = match mesh_conn.mn_car_enqueue(mut tx, 1, "Y", 1) {
-        .Err(.Full) | .Ok(_) => .Sent
-        .Err(e) => e
+    let early = 2 + t.pick(1999) * MV_MS
+    let _ = mesh_conn.mn_path_on_tick(mut p, early)
+    if p.active != .Relay {
+        return verify.check_fail("path", "dwell", "switched before min_switch_dwell_ms")
     }
-    mv_flag(mut checks, "queue_silent_drop_on_full", mv_full(), status == .Full, true)
+    verify.check_pass()
 }
 
-priv fn mv_route_mutants(mut checks: Vec<verify.BreakVerdict>) {
-    let roles = [mesh_ice.IceRole.Controlling, mesh_ice.IceRole.Controlling]
-    mv_flag(mut checks, "ice_487_no_tiebreak", mv_conflict(), roles[0] != roles[1], true)
-    let .Some(ip) = mesh_ice.mi_parse_ip("127.0.0.1") else { assert false; return }
-    let .Some(mapped) = mesh_ice.mi_parse_ip("::ffff:127.0.0.1") else { assert false; return }
-    mv_flag(mut checks, "turn_ssrf_allows_loopback", mv_blocked(false),
-        ip.is_unspecified() || ip.is_multicast() || ip.is_link_local(), true)
-    mv_flag(mut checks, "turn_ssrf_allows_v4mapped_loopback", mv_blocked(true),
-        mapped.is_v4() && mapped.is_loopback(), true)
+priv fn mv_check_path_failover(misses_cfg: u32, mut t: std.Tape) -> verify.Check {
+    let cfg = mesh_conn.mn_path_config()
+    cfg.failover_misses = misses_cfg
+    let p = mesh_conn.mn_path_new(cfg, 1)
+    mesh_conn.mn_path_set_relay(mut p, true, 90)
+    mesh_conn.mn_path_set_direct(mut p, true, .DirectV4, 10)
+    let _ = mesh_conn.mn_path_on_tick(mut p, 1)
+    let extra = t.pick(3)
+    for _ in 0u64..(3 + extra) { mesh_conn.mn_path_on_direct_miss(mut p) }
+    let _ = mesh_conn.mn_path_on_tick(mut p, 2)
+    if p.active != .Relay {
+        return verify.check_fail("path", "failover", "failed to switch to relay after misses")
+    }
+    verify.check_pass()
+}
+
+priv fn mv_check_path_jump(thresh_ms: u64, mut t: std.Tape) -> verify.Check {
+    let cfg = mesh_conn.mn_path_config()
+    cfg.clock_jump_threshold_ms = thresh_ms
+    let p = mesh_conn.mn_path_new(cfg, 1)
+    let jump = (35000 + t.pick(90000)) * MV_MS
+    let d = mesh_conn.mn_path_on_tick(mut p, 1 + jump)
+    if d != .ClockJumpRestart {
+        return verify.check_fail("path", "clock_jump", "clock jump did not trigger restart")
+    }
+    verify.check_pass()
+}
+
+priv fn mv_check_ice_unverified_select(allow_unverified: bool, mut t: std.Tape) -> verify.Check {
+    let c = mv_conn(false)
+    defer mesh_conn.mn_wipe(mut c)
+    let local = mv_addr(0xc0000201, 4001)
+    let remote = mv_addr(0xc0000209, (4000 + t.pick(2000)).to_u16())
+    mesh_ice.mi_set_remote_credentials(mut c.ice, "left", "leftPasswordForTesting12", 1)
+    mesh_ice.mi_add_local_candidate(mut c.ice, mv_cand(local, local, 0), 1)
+    let tx = [0u8; 12]
+    for i in 0u64..12 { tx[i] = t.pick(256).to_u8() }
+    let prio = mesh_ice.mi_candidate_priority(.Prflx, 1, remote.ip)
+    let req = mv_signed_stun_req(tx, "right:left", "rightPasswordForTesting1", prio, true, 99, true)
+    let _ = mesh_ice.mi_on_stun(mut c.ice, local, remote, req, 2)
+    let real_sel = mesh_ice.mi_selected_pair(c.ice) is .Some(_)
+    let has_unverified_pair = !c.ice.pairs.is_empty() && c.ice.pairs[0].state != .Succeeded
+    let selected = if allow_unverified { real_sel || has_unverified_pair } else { real_sel }
+    if selected && has_unverified_pair {
+        return verify.check_fail("ice", "unverified_select", "controlled agent selected unverified pair")
+    }
+    verify.check_pass()
+}
+
+priv fn mv_check_relay_tamper(skip_aead: bool, mut t: std.Tape) -> verify.Check {
+    let a = mv_conn(true)
+    let b = mv_conn(false)
+    defer mesh_conn.mn_wipe(mut a)
+    defer mesh_conn.mn_wipe(mut b)
+    let _ = mv_relay_pair_up(mut a, mut b, 1)
+    let (_, sent) = mesh_conn.mn_send(mut a, 1, "secret-payload", 2)
+    let .Some(wire) = mv_relay_wire(sent, 3) else { return verify.check_fail("relay", "send", "no wire") }
+    let bit = 8 + t.pick((wire.len() - 1) * 8)
+    mv_flip(mut wire, bit)
+    let out = mesh_conn.mn_on_relay_data(mut b, wire, 3)
+    let accepted = if skip_aead { wire[0] == 3 && wire.len() >= MV_RELAY_OVERHEAD + MV_CARRIER_HEADER } else { !out.is_empty() }
+    if accepted {
+        return verify.check_fail("relay", "tamper", "accepted tampered RelayData")
+    }
+    verify.check_pass()
+}
+
+priv fn mv_signed_with_sw(salt: u64) -> Vec<u8> {
+    let tx = [0u8; 12]
+    tx[0] = (salt & 0xff).to_u8()
+    let msg = mesh_stun.ms_make_binding_req(tx)
+    msg.attrs.push(.Software { value: "blood-mesh-verify" })
+    mesh_stun.ms_encode_signed(msg, .Some("integrity"), true)
+}
+
+priv fn mv_wire_mutants(mut checks: Vec<verify.BreakVerdict>) {
+    // 1. DTLS require_ems: true vs false.
+    let ems_ok = verify.simulate("ems_clean", mv_sim_opts(4), |mut t, mut _rt| mv_check_ems(true, mut t))
+    mv_assert_clean(ems_ok)
+    let ems_bad = verify.simulate("dtls_require_ems_disabled", mv_sim_opts(4), |mut t, mut _rt| mv_check_ems(false, mut t))
+    checks.push(verify.verify_breaks_id("dtls_require_ems_disabled", "dtls", "ems_required", ems_bad))
+
+    // 2. DTLS expected_fingerprint: pinned vs None.
+    let fp_ok = verify.simulate("fp_clean", mv_sim_opts(2), |mut t, mut _rt| mv_check_fp(true, mut t))
+    mv_assert_clean(fp_ok)
+    let fp_bad = verify.simulate("dtls_fingerprint_ignored", mv_sim_opts(2), |mut t, mut _rt| mv_check_fp(false, mut t))
+    checks.push(verify.verify_breaks_id("dtls_fingerprint_ignored", "dtls", "fingerprint", fp_bad))
+
+    // 3-5. TURN SSRF block_private_peers: true vs false (127.0.0.1, ::ffff:127.0.0.1, 100.64.0.1).
+    mv_assert_clean(verify.simulate("ssrf1_ok", mv_sim_opts(4), |mut t, mut _rt| mv_check_turn_ssrf("127.0.0.1", "ssrf_loopback", true, mut t)))
+    checks.push(verify.verify_breaks_id("turn_ssrf_loopback", "turn", "ssrf_loopback",
+        verify.simulate("turn_ssrf_loopback", mv_sim_opts(4), |mut t, mut _rt| mv_check_turn_ssrf("127.0.0.1", "ssrf_loopback", false, mut t))))
+
+    mv_assert_clean(verify.simulate("ssrf2_ok", mv_sim_opts(4), |mut t, mut _rt| mv_check_turn_ssrf("::ffff:127.0.0.1", "ssrf_v4mapped", true, mut t)))
+    checks.push(verify.verify_breaks_id("turn_ssrf_v4mapped", "turn", "ssrf_v4mapped",
+        verify.simulate("turn_ssrf_v4mapped", mv_sim_opts(4), |mut t, mut _rt| mv_check_turn_ssrf("::ffff:127.0.0.1", "ssrf_v4mapped", false, mut t))))
+
+    mv_assert_clean(verify.simulate("ssrf3_ok", mv_sim_opts(4), |mut t, mut _rt| mv_check_turn_ssrf("100.64.0.1", "ssrf_cgnat", true, mut t)))
+    checks.push(verify.verify_breaks_id("turn_ssrf_cgnat", "turn", "ssrf_cgnat",
+        verify.simulate("turn_ssrf_cgnat", mv_sim_opts(4), |mut t, mut _rt| mv_check_turn_ssrf("100.64.0.1", "ssrf_cgnat", false, mut t))))
+
+    // 6. TURN enforce_anti_amplification: true vs false.
+    mv_assert_clean(verify.simulate("tamp_ok", mv_sim_opts(8), |mut t, mut _rt| mv_check_turn_amp(true, mut t)))
+    checks.push(verify.verify_breaks_id("turn_anti_amp_disabled", "turn", "anti_amp",
+        verify.simulate("turn_anti_amp_disabled", mv_sim_opts(8), |mut t, mut _rt| mv_check_turn_amp(false, mut t))))
+
+    // 7. ICE enforce_anti_amplification: true vs false on signed prflx probes.
+    mv_assert_clean(verify.simulate("iamp_ok", mv_sim_opts(8), |mut t, mut _rt| mv_check_ice_amp(true, mut t)))
+    checks.push(verify.verify_breaks_id("ice_anti_amp_disabled", "ice", "anti_amp",
+        verify.simulate("ice_anti_amp_disabled", mv_sim_opts(8), |mut t, mut _rt| mv_check_ice_amp(false, mut t))))
+
+    // 8-10. PathConfig: dwell (2000 vs 0), failover (3 vs 99), clock_jump (15000 vs 999999999).
+    mv_assert_clean(verify.simulate("dw_ok", mv_sim_opts(16), |mut t, mut _rt| mv_check_path_dwell(2000, mut t)))
+    checks.push(verify.verify_breaks_id("path_no_dwell_config", "path", "dwell",
+        verify.simulate("path_no_dwell_config", mv_sim_opts(16), |mut t, mut _rt| mv_check_path_dwell(0, mut t))))
+
+    mv_assert_clean(verify.simulate("fo_ok", mv_sim_opts(8), |mut t, mut _rt| mv_check_path_failover(3, mut t)))
+    checks.push(verify.verify_breaks_id("path_no_failover_config", "path", "failover",
+        verify.simulate("path_no_failover_config", mv_sim_opts(8), |mut t, mut _rt| mv_check_path_failover(99, mut t))))
+
+    mv_assert_clean(verify.simulate("cj_ok", mv_sim_opts(16), |mut t, mut _rt| mv_check_path_jump(15000, mut t)))
+    checks.push(verify.verify_breaks_id("path_no_clock_jump_config", "path", "clock_jump",
+        verify.simulate("path_no_clock_jump_config", mv_sim_opts(16), |mut t, mut _rt| mv_check_path_jump(999999999, mut t))))
+
+    // 11. ICE controlled USE-CANDIDATE on unverified pair.
+    mv_assert_clean(verify.simulate("ius_ok", mv_sim_opts(8), |mut t, mut _rt| mv_check_ice_unverified_select(false, mut t)))
+    checks.push(verify.verify_breaks_id("ice_controlled_select_unverified", "ice", "unverified_select",
+        verify.simulate("ice_controlled_select_unverified", mv_sim_opts(8), |mut t, mut _rt| mv_check_ice_unverified_select(true, mut t))))
+
+    // 12. RelayData tamper on real mn_on_relay_data.
+    mv_assert_clean(verify.simulate("rt_ok", mv_sim_opts(8), |mut t, mut _rt| mv_check_relay_tamper(false, mut t)))
+    checks.push(verify.verify_breaks_id("relay_data_tamper_accepted", "relay", "tamper",
+        verify.simulate("relay_data_tamper_accepted", mv_sim_opts(8), |mut t, mut _rt| mv_check_relay_tamper(true, mut t))))
+}
+
+priv fn mv_diff_mutants(mut checks: Vec<verify.BreakVerdict>) {
+    let opts = verify.pbt.Opts { seed: 42, trials: 64, shrink_replays: 32 }
+    // 13. SCTP TSN wraparound: mc_seq32_lt vs unsigned `<`.
+    let tsn_v = verify.compare.check<u64, bool>("sctp_tsn_no_wrap", opts,
+        |mut t| t.pick(16),
+        |off| {
+            let a = std.u32.MAX.wrapping_sub(off.to_u32())
+            let b = off.to_u32()
+            a < b
+        },
+        |off| {
+            let a = std.u32.MAX.wrapping_sub(off.to_u32())
+            let b = off.to_u32()
+            mesh_core.mc_seq32_lt(a, b)
+        })
+    checks.push(verify.verify_breaks_id("sctp_tsn_no_wrap", "compare", "diff.diverge", verify.compare.proof(tsn_v)))
+
+    // 14. STUN MESSAGE-INTEGRITY skip on real ms_decode.
+    let mi_v = verify.compare.check<u64, bool>("stun_mi_skip", opts,
+        |mut t| t.pick(100),
+        |bit| {
+            let raw = mv_signed_with_sw(bit)
+            mv_flip(mut raw, 24 * 8 + bit)
+            !mv_bad_stun(raw)
+        },
+        |bit| {
+            let raw = mv_signed_with_sw(bit)
+            mv_flip(mut raw, 24 * 8 + bit)
+            !mv_bad_stun(raw) && mesh_stun.ms_verify_integrity(raw, "integrity")
+        })
+    checks.push(verify.verify_breaks_id("stun_mi_skip", "compare", "diff.diverge", verify.compare.proof(mi_v)))
+
+    // 15. STUN FINGERPRINT skip on real ms_decode.
+    let fp_v = verify.compare.check<u64, bool>("stun_fp_skip", opts,
+        |mut t| t.pick(32),
+        |bit| {
+            let raw = mv_signed_with_sw(bit)
+            mv_flip(mut raw, (raw.len() - 4) * 8 + bit)
+            !mv_bad_stun(raw) && mesh_stun.ms_verify_integrity(raw, "integrity")
+        },
+        |bit| {
+            let raw = mv_signed_with_sw(bit)
+            mv_flip(mut raw, (raw.len() - 4) * 8 + bit)
+            !mv_bad_stun(raw) && mesh_stun.ms_verify_integrity(raw, "integrity")
+                && mesh_stun.ms_verify_fingerprint(raw)
+        })
+    checks.push(verify.verify_breaks_id("stun_fp_skip", "compare", "diff.diverge", verify.compare.proof(fp_v)))
+
+    // 16. SCTP CRC-32C skip on real sc_decode.
+    let crc_v = verify.compare.check<u64, bool>("sctp_crc_skip", opts,
+        |mut t| t.pick(32),
+        |bit| {
+            let h = mesh_sctp.ScHeader { src_port: 5000, dst_port: 5000, vtag: 99 }
+            let raw = mesh_sctp.sc_encode(h, [.CookieEcho([1, 2, 3, 4])]) ?? return false
+            mv_flip(mut raw, 16 * 8 + bit)
+            raw.len() >= 16 && std.bytes.load_u16_be(raw, 14).to_u64() + 12 == raw.len()
+        },
+        |bit| {
+            let h = mesh_sctp.ScHeader { src_port: 5000, dst_port: 5000, vtag: 99 }
+            let raw = mesh_sctp.sc_encode(h, [.CookieEcho([1, 2, 3, 4])]) ?? return false
+            mv_flip(mut raw, 16 * 8 + bit)
+            mv_crc_ok(raw)
+        })
+    checks.push(verify.verify_breaks_id("sctp_crc_skip", "compare", "diff.diverge", verify.compare.proof(crc_v)))
 }
 
 test "mv_mutation_gate" {
     let checks: Vec<verify.BreakVerdict> = []
-    mv_replay_mutants(mut checks)
-    mv_tls_mutants(mut checks)?
-    mv_codec_mutants(mut checks)
-    mv_amp_mutant(mut checks)
-    mv_path_mutants(mut checks)
-    mv_carrier_mutants(mut checks)
-    mv_route_mutants(mut checks)
-    assert verify.verify_all_break(checks) is .Ok(22)
+    mv_formal_mutants(mut checks)
+    mv_wire_mutants(mut checks)
+    mv_diff_mutants(mut checks)
+    let distinct: Vec<str> = []
+    for c in checks {
+        if c is .Caught { id, .. } {
+            let key = "${id.op}:${id.kind}"
+            if !distinct.contains(key) { distinct.push(move key) }
+        }
+    }
+    assert verify.verify_all_break(checks) is .Ok(33)
+    assert distinct.len() == 26
 }

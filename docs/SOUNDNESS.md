@@ -22,15 +22,15 @@ Inspired by Rattle/AnTT's soundness ledger, Blood's `pkg/verify`, and `n0-comput
 
 ## Verification Layers & Ledger
 
-Full workspace gate (`scripts/check-all.sh` on Blood `v0.0.11`, `BLOOD_DEV_JIT=0 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`): `check --all-errors` pass, **0 lint findings** across all 10 packages, **136/136** native tests pass (15 core, 14 stun, 15 dtls, 20 sctp, 18 ice, 6 relay, 19 conn, 18 verify, 6 io, 5 ffi), plus **100/100** randomized seeds on `mesh_verify.mv_tape_swarm_chaos` (128 fault steps/seed).
+Full workspace gate (`scripts/check-all.sh` on Blood `v0.0.11`, `BLOOD_DEV_JIT=0 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`): `check --all-errors` pass, **0 lint findings** across all 10 packages, **188/188** native tests pass (15 core, 19 stun, 23 dtls, 25 sctp, 25 ice, 10 relay, 32 conn, 23 verify, 10 io, 6 ffi), plus **100/100** randomized seeds on `mesh_verify.mv_tape_swarm_chaos`.
 
 | Layer | Engine | Target | Status |
 |---|---|---|---|
-| 1. Exhaustive BFS model check | `verify.space.explore` | `PathConnModel` (836/2,617), `SlotAbaModel` (17/280), `DtlsReplayModel` (34/527), `SctpLifecycleModel` (17/47) | **Proved** (states/edges) |
-| 2. Temporal liveness proofs | `verify.liveness.check_liveness` | Drain termination, relay failover, direct upgrade, SCTP shutdown (weak fairness) | **Proved** (4/4) |
-| 3. Real-code conformance | `verify.conform` | Real `PathState`/`CarrierState`, `ConnTable`, `DtlsReplay` vs BFS models | **Proved** |
-| 4. Antithesis reachability + NAT/WAN DST | `verify.ReachTracker` + `std.Tape` | 16-cell NAT (13 direct, 3 TURN) + 6 ext + 9 `degrade.rs` rungs (direct to rung 7, relay on 8, 48/48 frames) + 4 always / 12 sometimes sites + 100/100 chaos seeds | **Pass** |
-| 5. Differential codecs & tamper matrices | `verify.compare` + bit-flip + splits | CRC-32C vs oracle (256 trials), chunk splits, STUN/DTLS/SCTP bit-flip tamper, malformed fuzz, zero-alloc wrappers | **Pass** |
-| 6. Planted-bug mutation gate | `verify.break_gate` | 22 real-world mutants (`verify_all_break`) | **Pass (22/22 killed)** |
-| 7. Live interop + Linux `netns` + `v0.0.12` | OpenSSL 3/4, `str0m 0.26.0`, Brave, `ip netns` | Dual-role real UDP WebRTC + NAT matrix (see `docs/INTEROP.md`) | **Partial** (OpenSSL, `str0m` dual-role+cookie, Brave pass; `netns` 5/7 matches `str0m` control; Safari, `patchbay` CI & `v0.0.12` next) |
+| 1. Exhaustive BFS model check | `verify.space.explore` | `PathConnModel` (774/3,945), `SlotAbaModel` (17/280), `DtlsReplayModel` (34/527), `SctpLifecycleModel` (13/48), `RelaySecModel` (41/287), `DeadlineModel` (6/36) | **Proved** (6/6, 0 `Bounded`) |
+| 2. Temporal liveness proofs | `verify.liveness.check_liveness` | Drain termination, relay failover, direct upgrade, failover-during-drain, SCTP `ShutdownPending`/`ShutdownReceived` termination | **Proved** (6/6) |
+| 3. Real-code conformance | `verify.conform_edges` | Real `MeshConn` pair (774/3,945), `ConnTable` (17/280), `DtlsReplay` (34/527), `ScAssoc` (13/48), `MeshConn` relay security (41/287), plus real `DtlsSession` replay | **Proved** (6/6) |
+| 4. Antithesis reachability + NAT/WAN DST | `verify.ReachTracker` + `std.Tape` | 16-cell NAT (13 direct, 3 TURN) + 6 ext (incl. `DoubleNat` inner APDF) + 9 `degrade.rs` rungs + signed `prflx` 3× cap + post-`ConsentLost`/`ClockJumpRestart` eviction + 100/100 chaos seeds | **Pass** |
+| 5. Differential codecs & tamper matrices | `verify.compare` + bit-flip + splits | CRC-32C vs oracle (256 trials), chunk splits, STUN/DTLS/SCTP bit-flip tamper, 700 fuzz inputs (200 random + 500 header-valid/above-header-length incl. valid SCTP CRC-32C), zero-alloc wrappers | **Pass** |
+| 6. Planted-bug mutation gate | `verify.break_gate` | 33 real mutants (17 formal `explore`/`conform_edges`/`check_liveness` + 16 real `mesh_*` `simulate`/`compare`, 26 distinct `FailureId`s) | **Pass (33/33 killed)** |
+| 7. Live interop + Linux `netns` + `v0.0.12` | OpenSSL 3/4, `str0m 0.26.0`, Brave, `ip netns` + `nftables` | Dual-role WebRTC, 5/5 Brave (incl. `--cookie` & default mDNS), 64/64 `netns` NAT matrix, 8/8 `ge-proxy` `mtu=1200` (see `docs/INTEROP.md`) | **Partial** (Safari, `patchbay` CI & `v0.0.12` next) |
 | 8. External human crypto audit | Independent firm | Pre-production gate | Open (pre-1.0) |

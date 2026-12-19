@@ -682,3 +682,309 @@ test "TURN capacity 508 wrong transport 442 duplicate 437 binding and malformed 
     assert srv.cfg.auth_secret == [0u8; 32] && srv.cfg.nonce_secret == [0u8; 32]
     assert mr_turn_alloc_count(srv) == 0
 }
+priv fn mrt_get_nonce(
+    mut srv: TurnServer,
+    client: mesh_core.SocketAddr,
+    now_ns: u64,
+    tx_seed: u8,
+) -> (str, [u8; 16]) fails { mesh_core.MeshErr } {
+    let key = mesh_stun.ms_long_term_key("alice", "turn.example", "s3cr3t")
+    let req = mesh_stun.StunMsg {
+        class: mesh_stun.StunClass.Request,
+        method: mesh_stun.StunMethod.Allocate,
+        tx_id: [tx_seed; 12],
+        attrs: [mesh_stun.StunAttr.RequestedTransport { proto: mesh_stun.TURN_TRANSPORT_UDP }],
+    }
+    let o1 = mr_turn_on_client_packet(mut srv, client, mesh_stun.ms_encode_signed(req, .None, true), now_ns)
+    let r1 = mesh_stun.ms_decode(mrt_srv_client_pkt(o1))?
+    let .Some(nonce) = mesh_stun.ms_find_nonce(r1) else { assert false; return ("", key) }
+    (nonce, key)
+}
+
+priv fn mrt_expect_err(outs: Vec<TurnSrvOut>, want_code: u16) fails { mesh_core.MeshErr } {
+    let r = mesh_stun.ms_decode(mrt_srv_client_pkt(outs))?
+    let .Some(e) = mesh_stun.ms_find_error(r) else { assert false; return }
+    assert e.code == want_code
+}
+
+test "TURN idempotent Allocate retransmit replays cached response and new tx_id returns 437" {
+    let srv = mr_turn_new(mrt_turn_cfg(), mrt_turn_users())
+    let cli = mrt_v4(192, 0, 2, 41, 51100)
+    let (nonce, key) = mrt_get_nonce(mut srv, cli, 0, 0x01)?
+    let raw = mrt_raw_signed_req(
+        mesh_stun.StunMethod.Allocate,
+        [0x02; 12],
+        move [mesh_stun.StunAttr.RequestedTransport { proto: mesh_stun.TURN_TRANSPORT_UDP }],
+        "alice", "turn.example", nonce, key,
+    )
+    let first = mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, raw, T_MS))
+    let r1 = mesh_stun.ms_decode(first)?
+    assert r1.class == mesh_stun.StunClass.Success
+    assert mr_turn_alloc_count(srv) == 1
+
+    // Exact same tx_id replays cached signed success response.
+    let replay = mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, raw, 2 * T_SEC))
+    assert mrt_bytes_eq(first, replay)
+    assert mr_turn_alloc_count(srv) == 1
+
+    // Different tx_id from same 5-tuple still returns 437.
+    let other = mrt_raw_signed_req(
+        mesh_stun.StunMethod.Allocate,
+        [0x03; 12],
+        move [mesh_stun.StunAttr.RequestedTransport { proto: mesh_stun.TURN_TRANSPORT_UDP }],
+        "alice", "turn.example", nonce, key,
+    )
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, other, 3 * T_SEC), 437)?
+}
+
+test "TURN Allocate address-family 440, EVEN-PORT/RESERVATION-TOKEN, and missing transport 400" {
+    let srv = mr_turn_new(mrt_turn_cfg(), mrt_turn_users())
+    let cli = mrt_v4(192, 0, 2, 42, 51200)
+    let (nonce, key) = mrt_get_nonce(mut srv, cli, 0, 0x10)?
+
+    // Missing REQUESTED-TRANSPORT -> 400 (TCP -> 442).
+    let no_tr = mrt_raw_signed_req(mesh_stun.StunMethod.Allocate, [0x11; 12], move [], "alice", "turn.example", nonce, key)
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, no_tr, T_MS), 400)?
+
+    // EVEN-PORT -> 508, RESERVATION-TOKEN -> 400, both -> 400.
+    let ev = mrt_raw_signed_req(
+        mesh_stun.StunMethod.Allocate, [0x12; 12],
+        move [mesh_stun.StunAttr.RequestedTransport { proto: 17 }, mesh_stun.StunAttr.EvenPort { reserve_next: false }],
+        "alice", "turn.example", nonce, key,
+    )
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, ev, T_MS), 508)?
+
+    let tok = mrt_raw_signed_req(
+        mesh_stun.StunMethod.Allocate, [0x13; 12],
+        move [mesh_stun.StunAttr.RequestedTransport { proto: 17 }, mesh_stun.StunAttr.ReservationToken { token: [7u8; 8] }],
+        "alice", "turn.example", nonce, key,
+    )
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, tok, T_MS), 400)?
+
+    let both = mrt_raw_signed_req(
+        mesh_stun.StunMethod.Allocate, [0x14; 12],
+        move [
+            mesh_stun.StunAttr.RequestedTransport { proto: 17 },
+            mesh_stun.StunAttr.EvenPort { reserve_next: true },
+            mesh_stun.StunAttr.ReservationToken { token: [7u8; 8] },
+        ],
+        "alice", "turn.example", nonce, key,
+    )
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, both, T_MS), 400)?
+
+    // REQUESTED-ADDRESS-FAMILY IPv6 on IPv4 relay -> 440; malformed length -> 400; IPv4 -> Success.
+    let raf_v6 = mrt_raw_signed_req(
+        mesh_stun.StunMethod.Allocate, [0x15; 12],
+        move [mesh_stun.StunAttr.RequestedTransport { proto: 17 }, mesh_stun.StunAttr.Raw { kind: 0x0017, value: [2u8, 0, 0, 0] }],
+        "alice", "turn.example", nonce, key,
+    )
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, raf_v6, T_MS), 440)?
+
+    let raf_bad = mrt_raw_signed_req(
+        mesh_stun.StunMethod.Allocate, [0x16; 12],
+        move [mesh_stun.StunAttr.RequestedTransport { proto: 17 }, mesh_stun.StunAttr.Raw { kind: 0x0017, value: [1u8, 0] }],
+        "alice", "turn.example", nonce, key,
+    )
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, raf_bad, T_MS), 400)?
+
+    let raf_v4 = mrt_raw_signed_req(
+        mesh_stun.StunMethod.Allocate, [0x17; 12],
+        move [mesh_stun.StunAttr.RequestedTransport { proto: 17 }, mesh_stun.StunAttr.Raw { kind: 0x0017, value: [1u8, 0, 0, 0] }],
+        "alice", "turn.example", nonce, key,
+    )
+    assert mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, raf_v4, T_MS)))?.class == mesh_stun.StunClass.Success
+
+    // Peer address-family mismatch (allowed IPv6 2001:db8::1 on IPv4 relay) -> 443.
+    let v6_pub = mrt_v6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 5000)
+    let cp_v6 = mrt_raw_signed_req(mesh_stun.StunMethod.CreatePermission, [0x18; 12], move [mesh_stun.StunAttr.XorPeerAddr { addr: v6_pub }], "alice", "turn.example", nonce, key)
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, cp_v6, T_MS), 443)?
+    let cb_v6 = mrt_raw_signed_req(
+        mesh_stun.StunMethod.ChannelBind, [0x19; 12],
+        move [mesh_stun.StunAttr.ChannelNumber { number: 0x4000 }, mesh_stun.StunAttr.XorPeerAddr { addr: v6_pub }],
+        "alice", "turn.example", nonce, key,
+    )
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, cb_v6, T_MS), 443)?
+
+    // IPv6 relay rejects omitted REQUESTED-ADDRESS-FAMILY (defaults IPv4) with 440, accepts 0x02, rejects IPv4 peer with 443.
+    let cfg6 = mrt_turn_cfg()
+    cfg6.relay_ip = mesh_core.IpAddr.V6 { octets: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9] }
+    let srv6 = mr_turn_new(cfg6, mrt_turn_users())
+    let (n6, k6) = mrt_get_nonce(mut srv6, cli, 0, 0x20)?
+    let def_v4 = mrt_raw_signed_req(mesh_stun.StunMethod.Allocate, [0x21; 12], move [mesh_stun.StunAttr.RequestedTransport { proto: 17 }], "alice", "turn.example", n6, k6)
+    mrt_expect_err(mr_turn_on_client_packet(mut srv6, cli, def_v4, T_MS), 440)?
+    let req6 = mrt_raw_signed_req(
+        mesh_stun.StunMethod.Allocate, [0x22; 12],
+        move [mesh_stun.StunAttr.RequestedTransport { proto: 17 }, mesh_stun.StunAttr.Raw { kind: 0x0017, value: [2u8, 0, 0, 0] }],
+        "alice", "turn.example", n6, k6,
+    )
+    assert mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv6, cli, req6, T_MS)))?.class == mesh_stun.StunClass.Success
+    let v4_pub = mrt_v4(198, 51, 100, 9, 5000)
+    let cp_v4 = mrt_raw_signed_req(mesh_stun.StunMethod.CreatePermission, [0x23; 12], move [mesh_stun.StunAttr.XorPeerAddr { addr: v4_pub }], "alice", "turn.example", n6, k6)
+    mrt_expect_err(mr_turn_on_client_packet(mut srv6, cli, cp_v4, T_MS), 443)?
+    let cp_v6_ok = mrt_raw_signed_req(mesh_stun.StunMethod.CreatePermission, [0x24; 12], move [mesh_stun.StunAttr.XorPeerAddr { addr: v6_pub }], "alice", "turn.example", n6, k6)
+    assert mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv6, cli, cp_v6_ok, T_MS)))?.class == mesh_stun.StunClass.Success
+}
+
+test "TURN lifetime floor preserves Refresh 0 delete, expired port reuse delivers first datagram" {
+    let cfg = mrt_turn_cfg()
+    cfg.port_min = 50000
+    cfg.port_max = 50000
+    cfg.max_allocs = 4
+    cfg.default_lifetime_secs = 20
+    cfg.max_lifetime_secs = 600
+    let srv = mr_turn_new(cfg, mrt_turn_users())
+    let cli1 = mrt_v4(192, 0, 2, 51, 51300)
+    let cli2 = mrt_v4(192, 0, 2, 52, 51301)
+    let peer1 = mrt_v4(198, 51, 100, 11, 7001)
+    let peer2 = mrt_v4(198, 51, 100, 12, 7002)
+
+    // Nonzero Allocate lifetime below default (5s) clamps up to default (20s).
+    let (n1, key) = mrt_get_nonce(mut srv, cli1, 0, 0x30)?
+    let a1 = mrt_raw_signed_req(
+        mesh_stun.StunMethod.Allocate, [0x31; 12],
+        move [mesh_stun.StunAttr.RequestedTransport { proto: 17 }, mesh_stun.StunAttr.Lifetime { secs: 5 }],
+        "alice", "turn.example", n1, key,
+    )
+    let ra1 = mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, a1, 0)))?
+    assert mesh_stun.ms_find_lifetime(ra1) == .Some(20)
+    let .Some(rel1) = mesh_stun.ms_find_xor_relayed(ra1) else { assert false; return }
+    assert rel1.port == 50000
+
+    // Nonzero Refresh lifetime below default (3s) clamps up to 20s.
+    let r_low = mrt_raw_signed_req(mesh_stun.StunMethod.Refresh, [0x32; 12], move [mesh_stun.StunAttr.Lifetime { secs: 3 }], "alice", "turn.example", n1, key)
+    let rr_low = mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, r_low, 0)))?
+    assert mesh_stun.ms_find_lifetime(rr_low) == .Some(20)
+
+    let cp1 = mrt_raw_signed_req(mesh_stun.StunMethod.CreatePermission, [0x33; 12], move [mesh_stun.StunAttr.XorPeerAddr { addr: peer1 }], "alice", "turn.example", n1, key)
+    assert mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, cp1, T_MS)))?.class == mesh_stun.StunClass.Success
+
+    // Expire cli1 at t=21s WITHOUT calling mr_turn_on_timer (max_allocs=4 so capacity reap skipped).
+    let (rel2, n2, _) = mrt_alloc_via_raw(mut srv, cli2, 21 * T_SEC, 0x34)?
+    assert rel2.port == 50000 && mr_turn_alloc_count(srv) == 1
+    let cp2 = mrt_raw_signed_req(mesh_stun.StunMethod.CreatePermission, [0x36; 12], move [mesh_stun.StunAttr.XorPeerAddr { addr: peer2 }], "alice", "turn.example", n2, key)
+    assert mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli2, cp2, 21 * T_SEC + T_MS)))?.class == mesh_stun.StunClass.Success
+
+    // First datagram from peer2 delivers to cli2; stale peer1 is dropped.
+    let d1 = mr_turn_on_peer_packet(mut srv, rel2, peer2, "first", 21 * T_SEC + 2 * T_MS)
+    assert d1.len() == 1 && (d1[0] is TurnSrvOut.SendClient { to, .. } && to == cli2)
+    assert mr_turn_on_peer_packet(mut srv, rel2, peer1, "stale", 21 * T_SEC + 3 * T_MS).len() == 0
+
+    // Refresh with lifetime=0 still deletes the allocation.
+    let r_zero = mrt_raw_signed_req(mesh_stun.StunMethod.Refresh, [0x37; 12], move [mesh_stun.StunAttr.Lifetime { secs: 0 }], "alice", "turn.example", n2, key)
+    let rr_zero = mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli2, r_zero, 22 * T_SEC)))?
+    assert mesh_stun.ms_find_lifetime(rr_zero) == .Some(0)
+    assert mr_turn_alloc_count(srv) == 0
+}
+
+test "TURN CreatePermission dedup, Send unknown attr, channel/size guards, IP hardening, and signal ns" {
+    let srv = mr_turn_new(mrt_turn_cfg(), mrt_turn_users())
+    let cli = mrt_v4(192, 0, 2, 61, 51400)
+    let (relayed, nonce, key) = mrt_alloc_via_raw(mut srv, cli, 0, 0x40)?
+
+    // Fill 63 distinct permissions (198.51.100.1..63).
+    for i in 1u8..64 {
+        let p = mrt_v4(198, 51, 100, i, 0)
+        let cp = mrt_raw_signed_req(mesh_stun.StunMethod.CreatePermission, [0x50, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], move [mesh_stun.StunAttr.XorPeerAddr { addr: p }], "alice", "turn.example", nonce, key)
+        assert mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, cp, T_MS)))?.class == mesh_stun.StunClass.Success
+    }
+    // Single request with 4 duplicate copies of 198.51.100.64 counts as 1 (63 + 1 == 64 -> Success).
+    let p64 = mrt_v4(198, 51, 100, 64, 0)
+    let cp_dup = mrt_raw_signed_req(
+        mesh_stun.StunMethod.CreatePermission, [0x60; 12],
+        move [
+            mesh_stun.StunAttr.XorPeerAddr { addr: p64 },
+            mesh_stun.StunAttr.XorPeerAddr { addr: p64 },
+            mesh_stun.StunAttr.XorPeerAddr { addr: p64 },
+            mesh_stun.StunAttr.XorPeerAddr { addr: p64 },
+        ],
+        "alice", "turn.example", nonce, key,
+    )
+    assert mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, cp_dup, T_MS)))?.class == mesh_stun.StunClass.Success
+    // 65th distinct IP fails with 508.
+    let p65 = mrt_v4(198, 51, 100, 65, 0)
+    let cp_over = mrt_raw_signed_req(mesh_stun.StunMethod.CreatePermission, [0x61; 12], move [mesh_stun.StunAttr.XorPeerAddr { addr: p65 }], "alice", "turn.example", nonce, key)
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, cp_over, T_MS), 508)?
+
+    // Send indication with unknown comprehension-required attr (< 0x8000) discarded; optional (>= 0x8000) forwarded.
+    let p1 = mrt_v4(198, 51, 100, 1, 8000)
+    let send_req_unk = mesh_stun.ms_encode(mesh_stun.StunMsg {
+        class: mesh_stun.StunClass.Indication, method: mesh_stun.StunMethod.Send, tx_id: [0x62; 12],
+        attrs: [
+            mesh_stun.StunAttr.XorPeerAddr { addr: p1 },
+            mesh_stun.StunAttr.Data { bytes: [1u8, 2] },
+            mesh_stun.StunAttr.Raw { kind: 0x0050, value: [0u8, 0, 0, 0] },
+        ],
+    })
+    assert mr_turn_on_client_packet(mut srv, cli, send_req_unk, T_MS).len() == 0
+    let send_opt_unk = mesh_stun.ms_encode(mesh_stun.StunMsg {
+        class: mesh_stun.StunClass.Indication, method: mesh_stun.StunMethod.Send, tx_id: [0x63; 12],
+        attrs: [
+            mesh_stun.StunAttr.XorPeerAddr { addr: p1 },
+            mesh_stun.StunAttr.Data { bytes: [1u8, 2] },
+            mesh_stun.StunAttr.Raw { kind: 0x8050, value: [0u8, 0, 0, 0] },
+        ],
+    })
+    assert mr_turn_on_client_packet(mut srv, cli, send_opt_unk, T_MS).len() == 1
+
+    // ChannelBind range 0x4000..=0x4FFF: 0x5000 rejected at STUN codec, 0x4FFF accepted; oversized Data/ChannelData dropped.
+    assert mesh_stun.ms_try_encode_channel_data(0x5000, [1u8]) == .Err(mesh_core.MeshErr.InvalidFormat)
+    let cb_hi = mrt_raw_signed_req(
+        mesh_stun.StunMethod.ChannelBind, [0x64; 12],
+        move [mesh_stun.StunAttr.Raw { kind: 0x000C, value: [0x50, 0x00, 0x00, 0x00] }, mesh_stun.StunAttr.XorPeerAddr { addr: p1 }],
+        "alice", "turn.example", nonce, key,
+    )
+    assert cb_hi.len() > 20 && mr_turn_on_client_packet(mut srv, cli, cb_hi, T_MS).len() == 0
+    let cb_ok = mrt_raw_signed_req(
+        mesh_stun.StunMethod.ChannelBind, [0x65; 12],
+        move [mesh_stun.StunAttr.ChannelNumber { number: 0x4FFF }, mesh_stun.StunAttr.XorPeerAddr { addr: p1 }],
+        "alice", "turn.example", nonce, key,
+    )
+    assert mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, cb_ok, T_MS)))?.class == mesh_stun.StunClass.Success
+    let big_ind = std.bytes.Bytes.with_capacity(65_001)
+    for _i in 0u64..65_001 { big_ind.push_byte(0xAA) }
+    let p2 = mrt_v4(198, 51, 100, 2, 8001)
+    assert mr_turn_on_peer_packet(mut srv, relayed, p2, big_ind.view_of(), T_MS).len() == 0
+    let big_send = mesh_stun.ms_encode(mesh_stun.StunMsg {
+        class: mesh_stun.StunClass.Indication, method: mesh_stun.StunMethod.Send, tx_id: [0x66; 12],
+        attrs: [mesh_stun.StunAttr.XorPeerAddr { addr: p2 }, mesh_stun.StunAttr.Data { bytes: big_ind.into_vec() }],
+    })
+    assert mr_turn_on_client_packet(mut srv, cli, big_send, T_MS).len() == 0
+    let big_cd = std.bytes.Bytes.with_capacity(65_536)
+    for _i in 0u64..65_536 { big_cd.push_byte(0xBB) }
+    assert mr_turn_on_peer_packet(mut srv, relayed, p1, big_cd.view_of(), T_MS).len() == 0
+
+    // Hardened IP filter: CGNAT, 0/8, 192.0.0/24, 198.18/15, 240/4, NAT64, and mapped v4 blocked; RFC 5737 & 2001:db8 allowed.
+    let blocked: [mesh_core.IpAddr; 15] = [
+        mesh_core.IpAddr.V6 { octets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 1, 2, 3] },
+        mesh_core.IpAddr.V6 { octets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 192, 0, 0, 1] },
+        mesh_core.IpAddr.V6 { octets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 198, 18, 0, 1] },
+        mesh_core.IpAddr.V6 { octets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 240, 0, 0, 1] },
+        mesh_core.IpAddr.V4 { octets: [0, 1, 2, 3] },
+        mesh_core.IpAddr.V4 { octets: [100, 64, 0, 1] },
+        mesh_core.IpAddr.V4 { octets: [100, 127, 255, 255] },
+        mesh_core.IpAddr.V4 { octets: [192, 0, 0, 1] },
+        mesh_core.IpAddr.V4 { octets: [198, 18, 0, 1] },
+        mesh_core.IpAddr.V4 { octets: [198, 19, 255, 255] },
+        mesh_core.IpAddr.V4 { octets: [240, 0, 0, 1] },
+        mesh_core.IpAddr.V4 { octets: [255, 255, 255, 255] },
+        mesh_core.IpAddr.V6 { octets: [0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] },
+        mesh_core.IpAddr.V6 { octets: [0x00, 0x64, 0xFF, 0x9B, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] },
+        mesh_core.IpAddr.V6 { octets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 100, 64, 0, 1] },
+    ]
+    for ip in blocked { assert mr_turn_is_blocked_peer(ip, 443) }
+    let allowed: [mesh_core.IpAddr; 6] = [
+        mesh_core.IpAddr.V4 { octets: [192, 0, 2, 1] },
+        mesh_core.IpAddr.V4 { octets: [198, 51, 100, 1] },
+        mesh_core.IpAddr.V4 { octets: [203, 0, 113, 1] },
+        mesh_core.IpAddr.V4 { octets: [100, 128, 0, 1] },
+        mesh_core.IpAddr.V6 { octets: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] },
+        mesh_core.IpAddr.V6 { octets: [0x00, 0x64, 0xFF, 0x9B, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] },
+    ]
+    for ip in allowed { assert !mr_turn_is_blocked_peer(ip, 443) }
+
+    // signal.blood ms/secs conversion exact boundary (no premature saturation).
+    let max_ms: u64 = std.u64.MAX / MR_NS_PER_MS
+    assert mr_ms_to_ns(max_ms) == max_ms * MR_NS_PER_MS && mr_ms_to_ns(max_ms + 1) == std.u64.MAX
+    let max_s: u64 = std.u64.MAX / MR_NS_PER_SEC
+    assert mr_secs_to_ns(max_s) == max_s * MR_NS_PER_SEC && mr_secs_to_ns(max_s + 1) == std.u64.MAX
+}

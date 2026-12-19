@@ -7,11 +7,21 @@
 /// with 16-bit engine-tag, non-wrapping 32-bit generation (`>= 1`), and 16-bit slot index.
 namespace mesh_ffi
 
+@derive(Eq, Copy)
+priv enum BmPendingSdpKind {
+    None
+    Offer
+    Answer
+}
+
 priv struct BmConnSlot {
     handle: u64
     conn: Option<mesh_conn.MeshConn>
     queue: std.VecDeque<mesh_conn.MeshAction>
     cand_seq: u32
+    pending_sdp: Option<Vec<u8>>
+    pending_sdp_kind: BmPendingSdpKind
+    pending_offer_hash: [u8; 32]
 }
 
 priv struct BmEngine {
@@ -41,6 +51,62 @@ priv fn bm_enqueue(mut q: std.VecDeque<mesh_conn.MeshAction>, move actions: Vec<
     }
 }
 
+priv fn bm_clear_pending_sdp(mut slot: BmConnSlot) {
+    if std.mem.take(mut slot.pending_sdp) is .Some(bytes) {
+        mesh_core.mc_wipe_vec(mut bytes)
+    }
+    slot.pending_sdp_kind = .None
+    mesh_core.mc_wipe(mut slot.pending_offer_hash)
+}
+
+priv fn bm_take_or_retry_sdp(
+    mut slot: BmConnSlot,
+    kind: BmPendingSdpKind,
+    offer_hash: [u8; 32],
+    mut out: [u8],
+) -> Option<i32> {
+    if slot.pending_sdp_kind != kind { return .None }
+    if kind == .Answer && !mesh_core.mc_ct_eq(slot.pending_offer_hash, offer_hash) { return .None }
+    let .Some(cached) = std.mem.take(mut slot.pending_sdp) else {
+        slot.pending_sdp_kind = .None
+        mesh_core.mc_wipe(mut slot.pending_offer_hash)
+        return .None
+    }
+    let n = cached.len()
+    if n > std.i32.MAX.to_u64() {
+        mesh_core.mc_wipe_vec(mut cached)
+        slot.pending_sdp_kind = .None
+        mesh_core.mc_wipe(mut slot.pending_offer_hash)
+        return .Some(BM_ERR_OVERFLOW)
+    }
+    if out.len() < n {
+        slot.pending_sdp = .Some(move cached)
+        return .Some(BM_ERR_BUF_TOO_SMALL)
+    }
+    let _ = std.slice.copy_bytes(mut out[0u64..n], cached)
+    mesh_core.mc_wipe_vec(mut cached)
+    slot.pending_sdp_kind = .None
+    mesh_core.mc_wipe(mut slot.pending_offer_hash)
+    .Some(n.to_i32())
+}
+
+priv fn bm_emit_or_cache_sdp(
+    mut slot: BmConnSlot,
+    kind: BmPendingSdpKind,
+    offer_hash: [u8; 32],
+    sdp: str,
+    mut out: [u8],
+) -> i32 {
+    bm_clear_pending_sdp(mut slot)
+    let rc = bm_copy_str_out(sdp, mut out)
+    if rc == BM_ERR_BUF_TOO_SMALL {
+        slot.pending_sdp = .Some(std.bytes.of_str(sdp))
+        slot.pending_sdp_kind = kind
+        slot.pending_offer_hash = offer_hash
+    }
+    rc
+}
+
 priv fn bm_slot_wipe(mut slot: BmConnSlot) {
     slot.handle = 0u64
     if std.mem.take(mut slot.conn) is .Some(c) {
@@ -51,6 +117,7 @@ priv fn bm_slot_wipe(mut slot: BmConnSlot) {
     }
     slot.queue = std.VecDeque.new()
     slot.cand_seq = 0u32
+    bm_clear_pending_sdp(mut slot)
 }
 
 priv fn bm_engine_new_impl(max_conns: u32) -> u64 {
@@ -118,6 +185,9 @@ priv fn bm_conn_new_impl(engine: u64, is_initiator: u32, raw_dc: u32, seed: [u8]
         conn: .Some(move conn),
         queue: std.VecDeque.new(),
         cand_seq: 0u32,
+        pending_sdp: .None,
+        pending_sdp_kind: .None,
+        pending_offer_hash: [0u8; 32],
     }
     if i == eng.slots.len() {
         eng.slots.push(move slot)
@@ -184,12 +254,18 @@ priv fn bm_conn_create_offer_impl(engine: u64, conn: u64, now_ns: u64, mut out: 
     let ph = mesh_conn.mn_phase(c)
     if ph == .Closed || ph == .Draining {
         eng.slots[idx].conn = .Some(move c)
+        bm_clear_pending_sdp(mut eng.slots[idx])
         return BM_ERR_CLOSED
+    }
+    let zero_hash: [u8; 32] = [0u8; 32]
+    if bm_take_or_retry_sdp(mut eng.slots[idx], .Offer, zero_hash, mut out) is .Some(rc) {
+        eng.slots[idx].conn = .Some(move c)
+        return rc
     }
     let (sdp, actions) = mesh_conn.mn_create_offer(mut c, now_ns)
     eng.slots[idx].conn = .Some(move c)
     bm_enqueue(mut eng.slots[idx].queue, move actions)
-    bm_copy_str_out(sdp, mut out)
+    bm_emit_or_cache_sdp(mut eng.slots[idx], .Offer, zero_hash, sdp, mut out)
 }
 
 priv fn bm_conn_on_offer_impl(engine: u64, conn: u64, sdp: [u8], now_ns: u64, mut out: [u8]) -> i32 {
@@ -202,13 +278,28 @@ priv fn bm_conn_on_offer_impl(engine: u64, conn: u64, sdp: [u8], now_ns: u64, mu
     defer { std.hot.box_put<BmEngine>(engine, move eng) }
     let .Some(idx) = bm_find_slot(eng, conn) else { return BM_ERR_INVALID }
     let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BM_ERR_INVALID }
+    let ph = mesh_conn.mn_phase(c)
+    if ph == .Closed || ph == .Draining {
+        eng.slots[idx].conn = .Some(move c)
+        bm_clear_pending_sdp(mut eng.slots[idx])
+        return BM_ERR_CLOSED
+    }
+    let offer_hash: [u8; 32] = std.hash.blake3(sdp)
+    defer mesh_core.mc_wipe(mut offer_hash)
+    if bm_take_or_retry_sdp(mut eng.slots[idx], .Answer, offer_hash, mut out) is .Some(rc) {
+        eng.slots[idx].conn = .Some(move c)
+        return rc
+    }
     let outcome = mesh_conn.mn_on_offer(mut c, sdp_str, now_ns)
     eng.slots[idx].conn = .Some(move c)
     match move outcome {
-        .Err(e) => bm_map_err(e)
+        .Err(e) => {
+            if e == .Closed { bm_clear_pending_sdp(mut eng.slots[idx]) }
+            bm_map_err(e)
+        }
         .Ok((ans, actions)) => {
             bm_enqueue(mut eng.slots[idx].queue, move actions)
-            bm_copy_str_out(ans, mut out)
+            bm_emit_or_cache_sdp(mut eng.slots[idx], .Answer, offer_hash, ans, mut out)
         }
     }
 }
@@ -228,6 +319,9 @@ priv fn bm_conn_on_answer_impl(engine: u64, conn: u64, sdp: [u8], now_ns: u64) -
     match move outcome {
         .Err(e) => bm_map_err(e)
         .Ok(actions) => {
+            if eng.slots[idx].pending_sdp_kind == .Offer {
+                bm_clear_pending_sdp(mut eng.slots[idx])
+            }
             bm_enqueue(mut eng.slots[idx].queue, move actions)
             BM_OK
         }
@@ -421,6 +515,7 @@ priv fn bm_conn_close_impl(engine: u64, conn: u64, now_ns: u64) -> i32 {
     let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BM_ERR_INVALID }
     let actions = mesh_conn.mn_close(mut c, now_ns)
     eng.slots[idx].conn = .Some(move c)
+    bm_clear_pending_sdp(mut eng.slots[idx])
     bm_enqueue(mut eng.slots[idx].queue, move actions)
     BM_OK
 }

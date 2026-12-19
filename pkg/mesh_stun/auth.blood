@@ -32,10 +32,10 @@ pub fn ms_is_stun_packet(raw: [u8]) -> bool {
     std.bytes.load_u32_be(raw, 4) == STUN_MAGIC
 }
 
-/// Encodes `msg` and optionally appends `MESSAGE-INTEGRITY` (HMAC-SHA1) and `FINGERPRINT` (CRC-32).
-/// Per RFC 5389 §15.4-15.5, `MESSAGE-INTEGRITY` covers the header length including itself (24 bytes)
-/// and excluding `FINGERPRINT`; `FINGERPRINT` covers the final header length including itself (8 bytes).
-pub fn ms_encode_signed(msg: StunMsg, integrity_key: Option<[u8]>, add_fingerprint: bool) -> Vec<u8> {
+/// Fallibly encodes `msg` and optionally appends `MESSAGE-INTEGRITY` and `FINGERPRINT`.
+/// Rejects oversized attributes, body lengths, keys, or total attribute counts (`> 64`) atomically.
+pub fn ms_try_encode_signed(msg: StunMsg, integrity_key: Option<[u8]>, add_fingerprint: bool) -> Result<Vec<u8>, mesh_core.MeshErr> {
+    if integrity_key is .Some(key) && key.len() >= (1u64 << 61) { return .Err(.TooLarge) }
     let tail: MsEncodeTail = if integrity_key is .Some(_) {
         if add_fingerprint { MsEncodeTail.Both } else { MsEncodeTail.Integrity }
     } else if add_fingerprint {
@@ -43,15 +43,15 @@ pub fn ms_encode_signed(msg: StunMsg, integrity_key: Option<[u8]>, add_fingerpri
     } else {
         MsEncodeTail.Plain
     }
-    let out = ms_encode_into(msg, tail)
+    let out = match ms_try_encode_into(msg, tail) {
+        .Ok(buf) => buf
+        .Err(err) => return .Err(err)
+    }
     if integrity_key is .Some(key) {
+        if key.len() >= (1u64 << 61) || out.len() >= (1u64 << 61) - 64 { return .Err(.TooLarge) }
         let len_with_mi: u64 = (out.len() - STUN_HDR_LEN) + 24
         ms_patch_u16_be(mut out, 2, len_with_mi.to_u16())
-        let mac: [u8; 20] = if key.len() < (1u64 << 61) && out.len() < (1u64 << 61) - 64 {
-            mesh_core.mc_hmac_sha1(key, out.view_of())
-        } else {
-            [0u8; 20]
-        }
+        let mac: [u8; 20] = mesh_core.mc_hmac_sha1(key, out.view_of())
         out.push_u16_be(ATTR_MESSAGE_INTEGRITY)
         out.push_u16_be(20)
         out.push_bytes(mac)
@@ -64,7 +64,16 @@ pub fn ms_encode_signed(msg: StunMsg, integrity_key: Option<[u8]>, add_fingerpri
         out.push_u16_be(4)
         out.push_u32_be(crc)
     }
-    out.into_vec()
+    .Ok(out.into_vec())
+}
+
+/// Encodes `msg` and optionally appends `MESSAGE-INTEGRITY` (HMAC-SHA1) and `FINGERPRINT` (CRC-32).
+/// Compatibility wrapper over `ms_try_encode_signed`; returns empty `Vec` if strict limits are exceeded.
+pub fn ms_encode_signed(msg: StunMsg, integrity_key: Option<[u8]>, add_fingerprint: bool) -> Vec<u8> {
+    match ms_try_encode_signed(msg, integrity_key, add_fingerprint) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
 }
 
 /// Verifies the `MESSAGE-INTEGRITY` HMAC-SHA1 in constant time using `integrity_key`.

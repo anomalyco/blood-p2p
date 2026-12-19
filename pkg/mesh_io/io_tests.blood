@@ -10,16 +10,6 @@ priv fn mio_test_close_poller(mut poller: std.sys.Poller) needs { std.sys.Stdio,
     }
 }
 
-priv fn mio_test_wait_readable(
-    mut poller: std.sys.Poller,
-    mut events: Vec<std.sys.PollEvent>,
-    timeout_ns: u64,
-) needs { std.sys.Poll } {
-    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch {
-        std.sys.IoError { kind, .. } => if kind == .WouldBlock { 0u64 } else { 0u64 }
-    }
-}
-
 test "mio_parse_sockaddr handles IPv4, ephemeral port, bracketed IPv6, and rejects bad inputs" {
     let .Some(v4) = mio_parse_sockaddr("127.0.0.1:40001") else { assert false; return }
     assert v4.ip == mesh_core.IpAddr.V4 { octets: [127, 0, 0, 1] }
@@ -125,17 +115,17 @@ test "loopback UDP bind, ephemeral port, WouldBlock, send, recv, and close" {
         let pevs: Vec<std.sys.PollEvent> = []
 
         let rx = std.bytes.Bytes.with_capacity(2048)
-        assert mio_recv_from(b, mut rx) is .None
+        assert mio_recv_from(b, mut rx)? is .None
 
         assert mio_send_to(a, b.local, "ping-mesh") == .Sent
-        mio_test_wait_readable(mut poller, mut pevs, 200000000)
-        let .Some((src, n)) = mio_recv_from(b, mut rx) else { assert false; return }
+        let _ = mio_poll_wait(mut poller, mut pevs, 200000000)?
+        let .Some((src, n)) = mio_recv_from(b, mut rx)? else { assert false; return }
         assert src == a.local && n == 9
         assert rx.to_str_range(0, n)? == "ping-mesh"
 
         assert mio_send_to(b, a.local, "pong") == .Sent
-        mio_test_wait_readable(mut poller, mut pevs, 200000000)
-        let .Some((rsrc, rn)) = mio_recv_from(a, mut rx) else { assert false; return }
+        let _ = mio_poll_wait(mut poller, mut pevs, 200000000)?
+        let .Some((rsrc, rn)) = mio_recv_from(a, mut rx)? else { assert false; return }
         assert rsrc == b.local && rn == 4
         assert rx.to_str_range(0, rn)? == "pong"
     }
@@ -175,14 +165,18 @@ test "mio_next_wait_ms clamps deadlines and mio_step_udp drives loopback handsha
         mio_add_candidates(mut cb, sb.local, .None, t0)
         assert mio_next_wait_ms(ca, t0, 25) <= 25
 
+        let qa = mio_out_queue_new(MIO_MAX_OUT_QUEUE)
+        defer mio_out_queue_clear(mut qa)
+        let qb = mio_out_queue_new(MIO_MAX_OUT_QUEUE)
+        defer mio_out_queue_clear(mut qb)
         let ev_a: Vec<mesh_conn.ConnEvent> = []
         let ev_b: Vec<mesh_conn.ConnEvent> = []
         let (offer, oa) = mesh_conn.mn_create_offer(mut ca, t0)
-        mio_dispatch_actions(sa, move oa, mut ev_a)
+        mio_dispatch_actions(sa, mut qa, move oa, mut ev_a)?
         let .Ok((answer, aa)) = mesh_conn.mn_on_offer(mut cb, offer, t0) else { assert false; return }
-        mio_dispatch_actions(sb, move aa, mut ev_b)
+        mio_dispatch_actions(sb, mut qb, move aa, mut ev_b)?
         let .Ok(ana) = mesh_conn.mn_on_answer(mut ca, answer, t0) else { assert false; return }
-        mio_dispatch_actions(sa, move ana, mut ev_a)
+        mio_dispatch_actions(sa, mut qa, move ana, mut ev_a)?
 
         let rx = std.bytes.Bytes.with_capacity(MIO_MAX_UDP_BYTES)
         let a_up = false
@@ -191,17 +185,17 @@ test "mio_next_wait_ms clamps deadlines and mio_step_udp drives loopback handsha
         let deadline = mesh_core.mc_sat_add(t0, 5000000000)
         while std.sys.Clock.now() < deadline {
             let now = std.sys.Clock.now()
-            for ev in mio_step_udp(mut ca, sa, now, mut rx) {
+            for ev in mio_step_udp(mut ca, sa, mut qa, now, mut rx)? {
                 if ev is .Connected { .. } { a_up = true }
             }
             if a_up && !sent {
                 let (res, acts) = mesh_conn.mn_send(mut ca, 0, "loopback-ok", now)
                 if res == .Sent {
                     sent = true
-                    mio_dispatch_actions(sa, move acts, mut ev_a)
+                    mio_dispatch_actions(sa, mut qa, move acts, mut ev_a)?
                 }
             }
-            for ev in mio_step_udp(mut cb, sb, now, mut rx) {
+            for ev in mio_step_udp(mut cb, sb, mut qb, now, mut rx)? {
                 if ev is .Frame { bytes, .. } {
                     let s = std.bytes.to_str(bytes)?
                     if s == "loopback-ok" { b_got = true }
@@ -211,8 +205,163 @@ test "mio_next_wait_ms clamps deadlines and mio_step_udp drives loopback handsha
             let wa = mio_next_wait_ms(ca, now, 20)
             let wb = mio_next_wait_ms(cb, now, 20)
             let w = std.num.min(wa, wb)
-            if w > 0 { mio_test_wait_readable(mut poller, mut pevs, w * 1000000) }
+            if w > 0 { let _ = mio_poll_wait(mut poller, mut pevs, w * 1000000)? }
         }
         assert a_up && b_got
     }
+}
+
+priv fn mio_test_read_chunks(chunks: [Vec<u8>], max_len: u64) -> str fails { mesh_core.MeshErr } {
+    let buf = std.bytes.Bytes.new()
+    for c in chunks {
+        if c.is_empty() { break }
+        let before = buf.len()
+        buf.push_bytes(c)
+        if mio_scan_line(buf, before, max_len)? is .Some(line) { return line }
+    }
+    mio_finish_line(buf, max_len)?
+}
+
+priv fn mio_test_err_of_chunks(chunks: [Vec<u8>], max_len: u64) -> Option<mesh_core.MeshErr> {
+    try {
+        let _ = mio_test_read_chunks(chunks, max_len)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+test "mio_scan_line and mio_finish_line enforce max_len on chunk and newline boundaries" {
+    assert mio_test_read_chunks([std.bytes.of_str("abcd\n")], 4)? == "abcd"
+    assert mio_test_read_chunks([std.bytes.of_str("abcd"), std.bytes.of_str("\n")], 4)? == "abcd"
+    assert mio_test_read_chunks([std.bytes.of_str("ab"), std.bytes.of_str("cd\n")], 4)? == "abcd"
+    assert mio_test_read_chunks([std.bytes.of_str("ab\nextra-bytes")], 4)? == "ab"
+    assert mio_test_read_chunks([std.bytes.of_str("abcd")], 4)? == "abcd"
+    assert mio_test_read_chunks([std.bytes.of_str("\n")], 0)? == ""
+
+    let too_large: Option<mesh_core.MeshErr> = .Some(.TooLarge)
+    assert mio_test_err_of_chunks([std.bytes.of_str("abcde\n")], 4) == too_large
+    assert mio_test_err_of_chunks([std.bytes.of_str("abc"), std.bytes.of_str("de\n")], 4) == too_large
+    assert mio_test_err_of_chunks([std.bytes.of_str("abcd"), std.bytes.of_str("e")], 4) == too_large
+    assert mio_test_err_of_chunks([std.bytes.of_str("abcde")], 4) == too_large
+    assert mio_test_err_of_chunks([std.bytes.of_str("a\n")], 0) == too_large
+    assert mio_test_err_of_chunks([], 4) == .Some(.Closed)
+    assert mio_test_err_of_chunks([[0xffu8, 0xfeu8, 0x0au8]], 4) == .Some(.InvalidFormat)
+
+    // Expired deadline rejects immediately before reading stdin.
+    provide { std.sys.SystemStdio, std.sys.SystemClock, std.sys.SystemPoll } {
+        let now = std.sys.Clock.now()
+        let exp: Option<mesh_core.MeshErr> = try {
+            let _ = mio_read_line(64, now)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert exp == .Some(.Expired)
+    }
+}
+
+test "UdpOutQueue preserves FIFO order, caps capacity, retries WouldBlock, and fails on Closed" {
+    let dst = mesh_core.SocketAddr { ip: mesh_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: 9999 }
+    let q = mio_out_queue_new(2)
+    defer mio_out_queue_clear(mut q)
+    assert mio_out_queue_is_empty(q) && mio_out_queue_len(q) == 0
+
+    // Direct send Sent leaves queue empty; WouldBlock enqueues.
+    assert mio_out_queue_record_send(mut q, dst, std.bytes.of_str("now"), .Sent)?
+    assert mio_out_queue_is_empty(q)
+    assert mio_out_queue_record_send(mut q, dst, std.bytes.of_str("p1"), .WouldBlock)?
+    assert mio_out_queue_push(mut q, dst, std.bytes.of_str("p2"))
+    // Third datagram exceeds max_len=2 and is dropped cleanly.
+    assert !mio_out_queue_push(mut q, dst, std.bytes.of_str("p3"))
+    assert mio_out_queue_len(q) == 2 && q.dropped == 1
+
+    // WouldBlock on flush restores front datagram in place.
+    let .Some(f1) = q.items.pop_front() else { assert false; return }
+    assert std.bytes.to_str(f1.bytes)? == "p1"
+    assert !mio_out_queue_apply_front(mut q, move f1, .WouldBlock)?
+    assert mio_out_queue_len(q) == 2
+
+    // Sent pops p1 and leaves p2 at the front.
+    let .Some(f2) = q.items.pop_front() else { assert false; return }
+    assert std.bytes.to_str(f2.bytes)? == "p1"
+    assert mio_out_queue_apply_front(mut q, move f2, .Sent)?
+    assert mio_out_queue_len(q) == 1
+
+    // Terminal Closed on flush drops the failed datagram and returns .Closed.
+    let .Some(f3) = q.items.pop_front() else { assert false; return }
+    assert std.bytes.to_str(f3.bytes)? == "p2"
+    let closed_flush: Option<mesh_core.MeshErr> = try {
+        let _ = mio_out_queue_apply_front(mut q, move f3, .Closed)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert closed_flush == .Some(.Closed) && mio_out_queue_is_empty(q)
+
+    // Terminal Closed on direct send also fails .Closed.
+    let closed_direct: Option<mesh_core.MeshErr> = try {
+        let _ = mio_out_queue_record_send(mut q, dst, std.bytes.of_str("p4"), .Closed)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert closed_direct == .Some(.Closed)
+}
+
+priv fn mio_test_io_err(kind: std.sys.IoKind) -> std.sys.IoError {
+    std.sys.IoError { kind, path: "<udp>" }
+}
+
+test "mio_check_recv_err and mio_check_poll_err propagate terminal I/O errors" {
+    mio_check_recv_err(mio_test_io_err(.WouldBlock))?
+    mio_check_poll_err(mio_test_io_err(.WouldBlock))?
+    mio_check_poll_err(mio_test_io_err(.TimedOut))?
+
+    let r_inv: Option<mesh_core.MeshErr> = try { mio_check_recv_err(mio_test_io_err(.Invalid))?; .None } catch { e => .Some(e) }
+    let r_den: Option<mesh_core.MeshErr> = try { mio_check_recv_err(mio_test_io_err(.Denied))?; .None } catch { e => .Some(e) }
+    let r_pipe: Option<mesh_core.MeshErr> = try { mio_check_recv_err(mio_test_io_err(.BrokenPipe))?; .None } catch { e => .Some(e) }
+    let r_to: Option<mesh_core.MeshErr> = try { mio_check_recv_err(mio_test_io_err(.TimedOut))?; .None } catch { e => .Some(e) }
+    let r_other: Option<mesh_core.MeshErr> = try { mio_check_recv_err(mio_test_io_err(.Other { code: 9 }))?; .None } catch { e => .Some(e) }
+    assert r_inv == .Some(.InvalidFormat)
+    assert r_den == .Some(.Forbidden)
+    assert r_pipe == .Some(.Closed)
+    assert r_to == .Some(.Expired)
+    assert r_other == .Some(.Closed)
+
+    let p_inv: Option<mesh_core.MeshErr> = try { mio_check_poll_err(mio_test_io_err(.Invalid))?; .None } catch { e => .Some(e) }
+    let p_pipe: Option<mesh_core.MeshErr> = try { mio_check_poll_err(mio_test_io_err(.BrokenPipe))?; .None } catch { e => .Some(e) }
+    assert p_inv == .Some(.InvalidFormat)
+    assert p_pipe == .Some(.Closed)
+}
+
+test "mio_can_mark_done gates answerer completion on echo acceptance" {
+    let st = PeerState {
+        is_offer: false,
+        expect: 2,
+        ready: true,
+        sent_count: 0,
+        received: 2,
+        echo_accepted: 1,
+        done: false,
+        closed: false,
+        flush_until_ns: 0,
+        echo_queue: std.VecDeque.new(),
+        pending_events: [],
+    }
+    st.echo_queue.push_back(std.bytes.of_str("pending"))
+    assert !mio_can_mark_done(st)
+
+    // Still gated if echo_accepted < received even when queue is emptied prematurely.
+    let _ = st.echo_queue.pop_front()
+    assert !mio_can_mark_done(st)
+
+    // Still gated if closed before completion.
+    st.echo_accepted = 2
+    st.closed = true
+    assert !mio_can_mark_done(st)
+
+    // Ready once open, all received, queue empty, and all echoes accepted.
+    st.closed = false
+    assert mio_can_mark_done(st)
 }

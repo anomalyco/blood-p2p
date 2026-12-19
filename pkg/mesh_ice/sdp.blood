@@ -21,6 +21,15 @@ pub fn mi_resolve_setup(is_offerer: bool, local: SetupRole, remote: SetupRole) -
     if local == SetupRole.Actpass { !is_offerer } else { local == SetupRole.Active }
 }
 
+pub fn mi_resolve_setup_checked(is_offerer: bool, local: SetupRole, remote: SetupRole) -> Option<bool> {
+    if (local == SetupRole.Active && remote == SetupRole.Active)
+        || (local == SetupRole.Passive && remote == SetupRole.Passive)
+    {
+        return .None
+    }
+    .Some(mi_resolve_setup(is_offerer, local, remote))
+}
+
 priv fn mi_token(s: str) -> bool {
     if s.is_empty() || s.len() > 256 { return false }
     for i in 0u64..s.len() {
@@ -29,9 +38,25 @@ priv fn mi_token(s: str) -> bool {
     true
 }
 
+priv fn mi_ice_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/'
+}
+
+priv fn mi_ice_chars(s: str, min_len: u64, max_len: u64) -> bool {
+    if s.len() < min_len || s.len() > max_len { return false }
+    for i in 0u64..s.len() {
+        if !mi_ice_char(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn mi_foundation(s: str) -> bool { mi_ice_chars(s, 1, 32) }
+priv fn mi_ufrag(s: str) -> bool { mi_ice_chars(s, 4, 256) }
+priv fn mi_pwd(s: str) -> bool { mi_ice_chars(s, 22, 256) }
+
 /// RTCIceCandidate.candidate string, without the SDP "a=" prefix.
 pub fn mi_candidate_encode(c: Candidate) -> str {
-    if !mi_token(c.foundation) { return "" }
+    if !mi_foundation(c.foundation) { return "" }
     let kind: str = match c.kind {
         .Host => "host"
         .Prflx => "prflx"
@@ -49,7 +74,7 @@ pub fn mi_candidate_decode(line: str) -> Option<Candidate> {
     let t = line.trim_view()
     let start: u64 = if t.starts_with("a=candidate:") { 12 } else if t.starts_with("candidate:") { 10 } else { 0 }
     let f = t[start..].split_whitespace()
-    if f.len() < 8 || !mi_token(f[0]) || !f[2].eq_ignore_ascii_case("udp") || f[6] != "typ" { return .None }
+    if f.len() < 8 || !mi_foundation(f[0]) || !f[2].eq_ignore_ascii_case("udp") || f[6] != "typ" { return .None }
     let .Some(component) = mi_decimal(f[1], 256) else { return .None }
     let .Some(priority) = mi_decimal(f[3], 2147483647) else { return .None }
     let .Some(ip) = mi_parse_ip(f[4]) else { return .None }
@@ -89,7 +114,7 @@ pub fn mi_candidate_decode(line: str) -> Option<Candidate> {
 }
 
 pub fn mi_sdp_encode(desc: SdpDesc, sess_id: u64, sess_ver: u64) -> str {
-    if !mi_token(desc.mid) || !mi_token(desc.ufrag) || !mi_token(desc.pwd) { return "" }
+    if !mi_token(desc.mid) || !mi_ufrag(desc.ufrag) || !mi_pwd(desc.pwd) { return "" }
     let s = "v=0\r\no=- $sess_id $sess_ver IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE ${desc.mid}\r\n"
     if desc.trickle { s.push("a=ice-options:trickle\r\n") }
     s.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n")
@@ -156,7 +181,7 @@ pub fn mi_sdp_decode(raw: str) -> SdpDesc fails { mesh_core.MeshErr } {
             match line[2..sep] {
                 "ice-ufrag" => d.ufrag = v.clone()
                 "ice-pwd" => d.pwd = v.clone()
-                "ice-options" => d.trickle = v.split_whitespace().contains("trickle")
+                "ice-options" => d.trickle = d.trickle || v.split_whitespace().contains("trickle")
                 "fingerprint" => {
                     let f = v.split_whitespace()
                     if f.len() > 0 && f[0].eq_ignore_ascii_case("sha-256") {
@@ -195,6 +220,6 @@ pub fn mi_sdp_decode(raw: str) -> SdpDesc fails { mesh_core.MeshErr } {
         }
     }
     if !version || !selected || !fingerprint || d.sctp_port == 0
-        || !mi_token(d.mid) || !mi_token(d.ufrag) || !mi_token(d.pwd) { fail .InvalidFormat }
+        || !mi_token(d.mid) || !mi_ufrag(d.ufrag) || !mi_pwd(d.pwd) { fail .InvalidFormat }
     d
 }

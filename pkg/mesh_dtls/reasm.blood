@@ -59,14 +59,17 @@ priv fn md_cover(mut p: DtlsPartial, f: DtlsFragment, part: [u8]) fails { mesh_c
     if p.data.len() != f.size || p.kind != f.kind { fail .InvalidFormat }
     for i in 0..part.len() {
         let pos = f.offset + i
+        let bit: u8 = 1u8 << (pos % 8).to_u8()
+        if (p.seen[pos / 8] & bit) != 0 && p.data[pos] != part[i] { fail .InvalidFormat }
+    }
+    for i in 0..part.len() {
+        let pos = f.offset + i
         let byte = pos / 8
         let bit: u8 = 1u8 << (pos % 8).to_u8()
         if (p.seen[byte] & bit) == 0 {
             p.data[pos] = part[i]
             p.seen[byte] = p.seen[byte] | bit
             p.missing -= 1
-        } else if p.data[pos] != part[i] {
-            fail .InvalidFormat
         }
     }
 }

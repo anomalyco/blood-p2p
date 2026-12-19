@@ -1,18 +1,104 @@
 namespace mesh_verify
 
 priv const MV_MS: u64 = 1000000
+priv const MV_RELAY_OVERHEAD: u64 = 25
+priv const MV_CARRIER_HEADER: u64 = 14
 
 priv fn mv_addr(ip: u32, port: u16) -> mesh_core.SocketAddr {
     mesh_core.SocketAddr { ip: mesh_core.IpAddr.from_v4_u32(ip), port }
 }
 
-priv fn mv_server() -> mesh_relay.TurnServer {
+priv fn mv_cfg(left: bool) -> mesh_conn.MeshConfig {
+    let seed = if left { [21u8; 32] } else { [42u8; 32] }
+    let other = if left { [42u8; 32] } else { [21u8; 32] }
+    let cfg = mesh_conn.mn_config(mesh_core.ConnId { slot: 0, gen: 1 }, seed, left,
+        if left { "left" } else { "right" }, if left { "leftPasswordForTesting12" } else { "rightPasswordForTesting1" },
+        if left { 9 } else { 5 })
+    cfg.expected_peer_key = .Some(mesh_core.mc_ed25519_public(other))
+    cfg
+}
+
+priv fn mv_conn(left: bool) -> mesh_conn.MeshConn {
+    let cfg = mv_cfg(left)
+    defer mesh_core.mc_wipe(mut cfg.ed25519_seed)
+    mesh_conn.mn_new(cfg, if left { [7u8; 32] } else { [13u8; 32] }, 1797700000, 1)
+}
+
+priv fn mv_relay_wire(actions: Vec<mesh_conn.MeshAction>, tag: u8) -> Option<Vec<u8>> {
+    for a in actions {
+        if a is .SendRelay { bytes } && !bytes.is_empty() && bytes[0] == tag {
+            return .Some(bytes.clone())
+        }
+    }
+    .None
+}
+
+priv fn mv_relay_pair_up(mut a: mesh_conn.MeshConn, mut b: mesh_conn.MeshConn, now: u64) -> Vec<mesh_conn.MeshAction> {
+    let qa: Vec<Vec<u8>> = []
+    let qb: Vec<Vec<u8>> = []
+    let extra: Vec<mesh_conn.MeshAction> = []
+    let oa = mesh_conn.mn_set_relay_ready(mut a, true, now)
+    let ob = mesh_conn.mn_set_relay_ready(mut b, true, now)
+    for x in mut oa {
+        let act = std.mem.replace(mut x, mesh_conn.MeshAction.SendRelay { bytes: [] })
+        match move act { .SendRelay { bytes } => qa.push(move bytes), _ => () }
+    }
+    for x in mut ob {
+        let act = std.mem.replace(mut x, mesh_conn.MeshAction.SendRelay { bytes: [] })
+        match move act { .SendRelay { bytes } => qb.push(move bytes), _ => () }
+    }
+    let steps: u64 = 0
+    while (!qa.is_empty() || !qb.is_empty()) && steps < 64 {
+        steps += 1
+        if !qa.is_empty() {
+            let msg = qa.remove(0) catch { std.NotFound => break }
+            let rb = mesh_conn.mn_on_relay_data(mut b, msg, now)
+            for x in mut rb {
+                let act = std.mem.replace(mut x, mesh_conn.MeshAction.SendRelay { bytes: [] })
+                match move act {
+                    .SendRelay { bytes } => {
+                        if !bytes.is_empty() && (bytes[0] == 1 || bytes[0] == 2) { qb.push(move bytes) }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        if !qb.is_empty() {
+            let msg = qb.remove(0) catch { std.NotFound => break }
+            let ra = mesh_conn.mn_on_relay_data(mut a, msg, now)
+            for x in mut ra {
+                let act = std.mem.replace(mut x, mesh_conn.MeshAction.SendRelay { bytes: [] })
+                match move act {
+                    .SendRelay { bytes } => {
+                        if !bytes.is_empty() && (bytes[0] == 1 || bytes[0] == 2) { qa.push(move bytes) }
+                        else { extra.push(.SendRelay { bytes }) }
+                    }
+                    other => extra.push(move other)
+                }
+            }
+        }
+    }
+    extra
+}
+
+priv fn mv_server_opts(block_private: bool, anti_amp: bool, v6: bool) -> mesh_relay.TurnServer {
+    let relay_ip = if v6 {
+        let oct = [0u8; 16]
+        oct[0] = 0x20
+        oct[1] = 0x01
+        oct[2] = 0x0d
+        oct[3] = 0xb8
+        oct[15] = 0x01
+        mesh_core.IpAddr.V6 { octets: oct }
+    } else {
+        mesh_core.IpAddr.from_v4_u32(0xc6336401)
+    }
     let cfg = mesh_relay.TurnSrvConfig {
         realm: "turn.example", auth_secret: [17u8; 32], nonce_secret: [34u8; 32],
-        relay_ip: mesh_core.IpAddr.from_v4_u32(0xc6336401), port_min: 49152, port_max: 49155,
+        relay_ip, port_min: 49152, port_max: 49155,
         max_allocs: 4, max_lifetime_secs: 600, default_lifetime_secs: 300,
         nonce_ttl_secs: 60, perm_ttl_secs: 300, chan_ttl_secs: 600,
-        block_private_peers: true, enforce_anti_amplification: true,
+        block_private_peers: block_private, enforce_anti_amplification: anti_amp,
     }
     defer mesh_core.mc_wipe(mut cfg.auth_secret)
     defer mesh_core.mc_wipe(mut cfg.nonce_secret)
@@ -20,6 +106,8 @@ priv fn mv_server() -> mesh_relay.TurnServer {
     defer mesh_core.mc_wipe(mut user.key)
     mesh_relay.mr_turn_new(cfg, [user.clone()])
 }
+
+priv fn mv_server() -> mesh_relay.TurnServer { mv_server_opts(true, true, false) }
 
 priv struct MVTurn {
     server: mesh_relay.TurnServer
@@ -57,9 +145,9 @@ priv fn mv_round(mut t: MVTurn, out: Vec<mesh_stun.TurnOut>, now: u64, validated
     mesh_stun.turn_on_packet(mut t.client, answer, now)
 }
 
-priv fn mv_turn(now: u64) -> MVTurn {
+priv fn mv_turn_opts(now: u64, block_private: bool, anti_amp: bool, v6: bool) -> MVTurn {
     let t = MVTurn {
-        server: mv_server(),
+        server: mv_server_opts(block_private, anti_amp, v6),
         client: mesh_stun.turn_new(mesh_core.AllocId { slot: 0, gen: 1 }, mv_addr(0xcb00710a, 3478),
             "alice", "testing", [85u8; 32]),
         addr: mv_addr(0xc000020a, 51000), peer: mv_addr(0xc0000263, 6000),
@@ -73,6 +161,8 @@ priv fn mv_turn(now: u64) -> MVTurn {
     assert ok.len() == 1 && ok[0] is .PermissionReady { .. }
     t
 }
+
+priv fn mv_turn(now: u64) -> MVTurn { mv_turn_opts(now, true, true, false) }
 
 priv fn mv_turn_wipe(mut t: MVTurn) {
     mesh_stun.turn_wipe(mut t.client)
@@ -141,4 +231,16 @@ priv fn mv_conflict() -> bool {
     assert mesh_stun.ms_find_error(decoded) is .Some(e) && e.code == 487
     let _ = mesh_ice.mi_on_stun(mut b.ice, r, l, answer, 3)
     a.ice.role == .Controlling && b.ice.role == .Controlled
+}
+
+priv fn mv_signed_stun_req(tx: [u8; 12], ufrag_pair: str, pwd: str, prio: u32,
+    controlling: bool, tie: u64, use_cand: bool) -> Vec<u8> {
+    let msg = mesh_stun.ms_make_binding_req(tx)
+    msg.attrs.push(.Username { value: ufrag_pair.clone() })
+    msg.attrs.push(.Priority { value: prio })
+    if controlling { msg.attrs.push(.IceControlling { tie_breaker: tie }) }
+    else { msg.attrs.push(.IceControlled { tie_breaker: tie }) }
+    if use_cand { msg.attrs.push(.UseCandidate) }
+    let key = std.bytes.of_str(pwd)
+    mesh_stun.ms_encode_signed(msg, .Some(key.view_of()), true)
 }
