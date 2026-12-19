@@ -41,6 +41,7 @@ pub struct DtlsConfig {
     require_cookie: bool
     require_client_cert: bool
     enable_ems: bool
+    require_ems: bool
     cipher_suite: u16
     group: u16
     mtu: u64
@@ -49,7 +50,8 @@ pub struct DtlsConfig {
 pub fn md_config(role: DtlsRole, move cert: mesh_core.McDtlsCert) -> DtlsConfig {
     DtlsConfig {
         role, cert, expected_fingerprint: .None, require_cookie: true,
-        require_client_cert: true, enable_ems: true, cipher_suite: 0, group: 0, mtu: 1200,
+        require_client_cert: true, enable_ems: true, require_ems: true,
+        cipher_suite: 0, group: 0, mtu: 1200,
     }
 }
 
@@ -59,8 +61,10 @@ pub struct DtlsSession {
     server: bool
     expected: Option<[u8; 32]>
     cookie_required: bool
+    cookie_verified: bool
     client_cert: bool
     allow_ems: bool
+    require_ems: bool
     suite_pref: u16
     group_pref: u16
     mtu: u64
@@ -83,17 +87,53 @@ pub struct DtlsSession {
     rx: DtlsTraffic
     seq: [u64; 2]
     epoch: u16
-    clear_window: DtlsReplay
     window: DtlsReplay
     transcript: std.bytes.Bytes
     send_number: u16
     recv_number: u16
+    hvr_count: u8
     pending: Vec<DtlsPartial>
     flight: Vec<DtlsFlightRecord>
     deadline: Option<u64>
     expiry: u64
     delay: u64
     last_finished: [u8; 12]
+}
+
+priv fn md_p256_scalar_valid(scalar: [u8; 32]) -> bool {
+    let order: [u8; 32] = [
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84,
+        0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+    ]
+    let nz = false
+    for b in scalar {
+        if b != 0 { nz = true; break }
+    }
+    if !nz { return false }
+    for i in 0u64..32 {
+        if scalar[i] < order[i] { return true }
+        if scalar[i] > order[i] { return false }
+    }
+    false
+}
+
+priv fn md_ephemeral(seed: [u8; 32], server: bool) -> [u8; 32] {
+    let label = if server { "server ecdhe" } else { "client ecdhe" }
+    let first = mesh_core.mc_hmac_sha256(seed, label)
+    if md_p256_scalar_valid(first) { return first }
+    mesh_core.mc_wipe(mut first)
+    for ctr in 0u64..256 {
+        let mac = std.crypto.HmacSha256.new(seed)
+        mac.update(label)
+        mac.update([ctr.to_u8()])
+        let cand: [u8; 32] = [0u8; 32]
+        mac.finish_into_wipe(mut cand)
+        if md_p256_scalar_valid(cand) { return cand }
+        mesh_core.mc_wipe(mut cand)
+    }
+    [0u8; 32]
 }
 
 /// Borrows the config. The caller retains responsibility for wiping its key
@@ -104,19 +144,20 @@ pub fn md_new(cfg: DtlsConfig, seed: [u8; 32], now_ns: u64) -> DtlsSession {
     DtlsSession {
         state: .New, phase: if server { .ClientHello } else { .ServerHello }, server,
         expected: cfg.expected_fingerprint, cookie_required: cfg.require_cookie,
-        client_cert: server && cfg.require_client_cert, allow_ems: cfg.enable_ems,
+        cookie_verified: false, client_cert: server && cfg.require_client_cert,
+        allow_ems: cfg.enable_ems, require_ems: cfg.require_ems,
         suite_pref: cfg.cipher_suite, group_pref: cfg.group,
         mtu: std.num.min(std.num.max(cfg.mtu, 256), 16397),
         cert: cfg.cert.cert_der.clone(), signing: cfg.cert.key_p256,
         cookie_secret: mesh_core.mc_hmac_sha256(seed, "dtls cookie"),
-        ephemeral: mesh_core.mc_hmac_sha256(seed, if server { "server ecdhe" } else { "client ecdhe" }),
+        ephemeral: md_ephemeral(seed, server),
         client_random: if server { [0u8; 32] } else { random },
         server_random: if server { random } else { [0u8; 32] },
         peer_key: [0u8; 65], peer_share: [], fingerprint: [0u8; 32],
         suite: 0, group: 0, ems: false, secure_reneg: false, formats: false,
         master: [], tx: md_empty_keys(), rx: md_empty_keys(), seq: [0u64; 2],
-        epoch: 0, clear_window: md_replay_new(), window: md_replay_new(),
-        transcript: std.bytes.Bytes.new(), send_number: 0, recv_number: 0,
+        epoch: 0, window: md_replay_new(),
+        transcript: std.bytes.Bytes.new(), send_number: 0, recv_number: 0, hvr_count: 0,
         pending: [], flight: [], deadline: .None, expiry: now_ns, delay: 0,
         last_finished: [0u8; 12],
     }
@@ -171,6 +212,7 @@ pub fn md_start(mut s: DtlsSession, now_ns: u64) -> Vec<DtlsOut> {
     s.state = .Handshaking
     if (s.suite_pref != 0 && s.suite_pref != MD_AES && s.suite_pref != MD_CHACHA)
         || (s.group_pref != 0 && s.group_pref != MD_X25519 && s.group_pref != MD_P256)
+        || (s.require_ems && !s.allow_ems)
         || (s.server && !s.client_cert && s.expected is .Some(_)) {
         md_abort(mut s, .Unsupported, mut out)
     } else if !s.server {
@@ -178,6 +220,9 @@ pub fn md_start(mut s: DtlsSession, now_ns: u64) -> Vec<DtlsOut> {
             md_client_hello(mut s, "")?
             md_send_flight(mut s, now_ns, mut out)?
         } catch { e => md_abort(mut s, e, mut out) }
+    } else {
+        s.expiry = mesh_core.mc_sat_add(now_ns, 60000000000)
+        s.deadline = .Some(s.expiry)
     }
     out
 }
@@ -190,6 +235,8 @@ pub fn md_on_timer(mut s: DtlsSession, now_ns: u64) -> Vec<DtlsOut> {
         md_forget_flight(mut s)
     } else if now_ns >= s.expiry {
         md_abort(mut s, .Expired, mut out)
+    } else if s.flight.is_empty() {
+        s.deadline = .Some(s.expiry)
     } else {
         s.delay = std.num.min(s.delay * 2, 32000000000)
         s.deadline = .Some(std.num.min(s.expiry, mesh_core.mc_sat_add(now_ns, s.delay)))
@@ -223,12 +270,54 @@ pub fn md_close(mut s: DtlsSession) -> Vec<DtlsOut> {
     out
 }
 
+priv fn md_kind_ok(s: DtlsSession, number: u16, kind: u8) -> bool {
+    if number == s.recv_number {
+        match s.phase {
+            .ClientHello => kind == 1
+            .ServerHello => kind == 2
+            .ClientCert | .ServerCert => kind == 11
+            .ServerKey => kind == 12
+            .RequestOrDone => kind == 13 || kind == 14
+            .Done => kind == 14
+            .ClientKey => kind == 16
+            .Verify => kind == 15
+            .Change | .Finished | .Complete => false
+        }
+    } else if s.phase == DtlsPhase.ClientHello || s.phase == DtlsPhase.Change {
+        false
+    } else if s.server {
+        kind == 11 || kind == 15 || kind == 16
+    } else {
+        kind == 11 || kind == 12 || kind == 13 || kind == 14
+    }
+}
+
 priv fn md_receive_handshake(mut s: DtlsSession, tag: [u8], seq: u64, data: [u8], now: u64, mut out: Vec<DtlsOut>) fails { mesh_core.MeshErr } {
     let r = mesh_core.mc_reader(data)
     while mesh_core.mc_rem(r) > 0 {
-        let f = md_header(mut r, data)?
-        let body = mesh_core.mc_span(data, mesh_core.mc_take(mut r, f.len)?)
-        if (f.kind == 20) != (s.epoch == 1) { fail .BadState }
+        let f = if s.epoch == 0 {
+            md_header(mut r, data) catch {
+                mesh_core.MeshErr.Truncated
+                    | mesh_core.MeshErr.TooLarge
+                    | mesh_core.MeshErr.InvalidFormat => return
+                e => fail e
+            }
+        } else {
+            md_header(mut r, data)?
+        }
+        let span = if s.epoch == 0 {
+            mesh_core.mc_take(mut r, f.len) catch {
+                mesh_core.MeshErr.Truncated => return
+                e => fail e
+            }
+        } else {
+            mesh_core.mc_take(mut r, f.len)?
+        }
+        let body = mesh_core.mc_span(data, span)
+        if (f.kind == 20) != (s.epoch == 1) {
+            if s.epoch == 0 { return }
+            fail .BadState
+        }
         if s.state == DtlsState.Established {
             if s.server && f.number == s.recv_number - 1 && f.len == 12
                 && f.size == 12 && mesh_core.mc_ct_eq(body, s.last_finished) {
@@ -238,44 +327,60 @@ priv fn md_receive_handshake(mut s: DtlsSession, tag: [u8], seq: u64, data: [u8]
             }
             return
         }
-        if s.phase == DtlsPhase.ClientHello && s.cookie_required {
-            if !md_cookie_check(mut s, tag, seq, f, body, mut out)? { return }
+        if s.phase == DtlsPhase.ClientHello && s.cookie_required && !s.cookie_verified {
+            if !md_cookie_check(mut s, tag, seq, f, body, now, mut out)? { return }
+        }
+        if !s.server && s.phase == DtlsPhase.ServerHello && f.kind == 3 && f.number == 0 {
+            if s.hvr_count < 4 && f.offset == 0 && f.size == f.len {
+                if md_handle_hvr(mut s, body, now, mut out)? { return }
+            }
+            continue
         }
         if f.number < s.recv_number || f.number - s.recv_number >= 16 { continue }
-        md_insert(mut s.pending, f, body)?
+        if s.epoch == 0 {
+            if !md_kind_ok(s, f.number, f.kind) { continue }
+            md_insert(mut s.pending, f, body) catch {
+                mesh_core.MeshErr.InvalidFormat | mesh_core.MeshErr.Full => continue
+                e => fail e
+            }
+        } else {
+            md_insert(mut s.pending, f, body)?
+        }
         while md_ready(mut s.pending, s.recv_number) is .Some(p) {
+            if s.epoch == 0 {
+                let ok = try {
+                    md_step(mut s, p, now, mut out)?
+                    true
+                } catch {
+                    mesh_core.MeshErr.InvalidFormat
+                        | mesh_core.MeshErr.Truncated
+                        | mesh_core.MeshErr.TooLarge
+                        | mesh_core.MeshErr.BadState
+                        | mesh_core.MeshErr.Full => false
+                    e => fail e
+                }
+                if !ok { continue }
+            } else {
+                md_step(mut s, p, now, mut out)?
+            }
             s.recv_number += 1
-            md_step(mut s, p, now, mut out)?
             if s.state == DtlsState.Established { return }
         }
     }
 }
 
 priv fn md_clear_record(mut s: DtlsSession, tag: [u8], seq: u64, kind: u8, data: [u8], now: u64, mut out: Vec<DtlsOut>) fails { mesh_core.MeshErr } {
-    if data.len() > 16384 || !md_replay_check(s.clear_window, seq) { return }
-    if s.phase == DtlsPhase.ClientHello && s.cookie_required {
-        if kind != 22 { return }
-        // Until the peer proves reachability no input advances replay state.
-        md_receive_handshake(mut s, tag, seq, data, now, mut out) catch {
-            e => {
-                if s.recv_number == 0 { return }
-                fail e
-            }
-        }
-        if s.recv_number == 0 { return }
-    } else if kind == 22 {
+    if data.len() > 16384 { return }
+    // Epoch-0 records are unauthenticated (RFC 6347 §4.1.2.7): never gate or
+    // advance a record replay window here, and discard plaintext alerts.
+    if kind == 22 {
         md_receive_handshake(mut s, tag, seq, data, now, mut out)?
     } else if kind == 20 {
         if s.phase != DtlsPhase.Change || data.len() != 1 || data[0] != 1 { return }
         s.epoch = 1
         s.phase = .Finished
         s.pending.clear()
-    } else if kind == 21 && data.len() == 2 && data[0] == 2 {
-        fail .BadAuth
-    } else {
-        return
     }
-    let _ = md_replay_accept(mut s.clear_window, seq)
 }
 
 priv fn md_sealed_record(mut s: DtlsSession, seq: u64, kind: u8, data: [u8], now: u64, mut out: Vec<DtlsOut>) fails { mesh_core.MeshErr } {

@@ -13,8 +13,8 @@ pub const STUN_MAX_BODY_LEN: u64 = 65532
 pub const STUN_FINGERPRINT_XOR: u32 = 0x5354_554E
 /// Lowest valid TURN ChannelData channel number (RFC 8656 §12).
 pub const STUN_CHANNEL_MIN: u16 = 0x4000
-/// Highest valid TURN ChannelData channel number (RFC 8656 §12).
-pub const STUN_CHANNEL_MAX: u16 = 0x7FFF
+/// Highest valid TURN ChannelData channel number (RFC 8656 §12 / RFC 7983).
+pub const STUN_CHANNEL_MAX: u16 = 0x4FFF
 /// RFC 8656 `REQUESTED-TRANSPORT` protocol number for UDP.
 pub const TURN_TRANSPORT_UDP: u8 = 17
 
@@ -235,15 +235,15 @@ priv fn ms_put_bytes_attr(mut out: std.bytes.Bytes, kind: u16, data: [u8]) {
     ms_put_pad(mut out, data.len())
 }
 
-priv fn ms_attr_wire_len(attr: StunAttr) -> u64 {
-    let vlen: u64 = match attr {
+priv fn ms_attr_value_len(attr: StunAttr) -> u64 {
+    match attr {
         StunAttr.MappedAddr { addr } | StunAttr.XorMappedAddr { addr } | StunAttr.XorPeerAddr { addr }
             | StunAttr.XorRelayedAddr { addr } | StunAttr.AlternateServer { addr } => if addr.ip.is_v4() { 8 } else { 20 }
         StunAttr.Username { value } | StunAttr.Realm { value } | StunAttr.Nonce { value }
             | StunAttr.Software { value } => value.len()
         StunAttr.MessageIntegrity { .. } => 20
-        StunAttr.ErrorCode { reason, .. } => 4 + reason.len()
-        StunAttr.UnknownAttrs { types } => types.len() * 2
+        StunAttr.ErrorCode { reason, .. } => reason.len().saturating_add(4)
+        StunAttr.UnknownAttrs { types } => types.len().saturating_mul(2)
         StunAttr.ChannelNumber { .. } | StunAttr.Lifetime { .. } | StunAttr.RequestedTransport { .. }
             | StunAttr.Priority { .. } | StunAttr.Fingerprint { .. } => 4
         StunAttr.Data { bytes } => bytes.len()
@@ -252,7 +252,6 @@ priv fn ms_attr_wire_len(attr: StunAttr) -> u64 {
         StunAttr.ReservationToken { .. } | StunAttr.IceControlled { .. } | StunAttr.IceControlling { .. } => 8
         StunAttr.Raw { value, .. } => value.len()
     }
-    4 + ms_pad4(vlen)
 }
 
 priv fn ms_encode_attr(mut out: std.bytes.Bytes, attr: StunAttr, tx_id: [u8; 12]) {
@@ -313,37 +312,76 @@ pub fn ms_patch_u16_be(mut buf: std.bytes.Bytes, off: u64, v: u16) {
 @derive(Copy, Eq)
 pub enum MsEncodeTail { Plain, Integrity, Fingerprint, Both }
 
-/// Writes the header and selected attributes of `msg` into a fresh `Bytes` buffer.
-pub fn ms_encode_into(msg: StunMsg, tail: MsEncodeTail) -> std.bytes.Bytes {
+priv fn ms_skip_tail_attr(attr: StunAttr, tail: MsEncodeTail) -> bool {
     let skip_mi: bool = tail == MsEncodeTail.Integrity || tail == MsEncodeTail.Both
     let skip_fp: bool = tail == MsEncodeTail.Fingerprint || tail == MsEncodeTail.Both
+    (skip_mi && (attr is StunAttr.MessageIntegrity { .. }))
+        || (skip_fp && (attr is StunAttr.Fingerprint { .. }))
+}
+
+/// Validates wire limits atomically (u16 attr values, `<= 65532`-byte body incl. trailers,
+/// valid `CHANNEL-NUMBER`, and `<= 64` total attributes) and writes `msg` into a fresh buffer.
+pub fn ms_try_encode_into(msg: StunMsg, tail: MsEncodeTail) -> Result<std.bytes.Bytes, mesh_core.MeshErr> {
     let reserve: u64 = match tail {
         MsEncodeTail.Plain => 0
         MsEncodeTail.Fingerprint => 8
         MsEncodeTail.Integrity => 24
         MsEncodeTail.Both => 32
     }
-    let out = std.bytes.Bytes.with_capacity(STUN_HDR_LEN + 64 + reserve)
-    out.push_u16_be(ms_encode_msg_type(msg.class, msg.method))
-    out.push_u16_be(0)
-    out.push_u32_be(STUN_MAGIC)
-    out.push_bytes(msg.tx_id)
+    let count: u64 = match tail {
+        MsEncodeTail.Plain => 0
+        MsEncodeTail.Both => 2
+        _ => 1
+    }
     let cap_body: u64 = STUN_MAX_BODY_LEN - reserve
+    let body_len: u64 = 0
     for attr in msg.attrs {
-        let skip: bool = (skip_mi && (attr is StunAttr.MessageIntegrity { .. }))
-            || (skip_fp && (attr is StunAttr.Fingerprint { .. }))
-        if !skip {
-            let need: u64 = ms_attr_wire_len(attr)
-            let cur: u64 = out.len() - STUN_HDR_LEN
-            if need <= cap_body && cur <= cap_body - need { ms_encode_attr(mut out, attr, msg.tx_id) }
+        if !ms_skip_tail_attr(attr, tail) {
+            if attr is StunAttr.ChannelNumber { number } && (number < STUN_CHANNEL_MIN || number > STUN_CHANNEL_MAX) {
+                return .Err(.InvalidFormat)
+            }
+            let vlen: u64 = ms_attr_value_len(attr)
+            if vlen > 65535 || count >= STUN_MAX_ATTRS { return .Err(.TooLarge) }
+            let need: u64 = 4 + ms_pad4(vlen)
+            if need > cap_body || body_len > cap_body - need { return .Err(.TooLarge) }
+            body_len += need
+            count += 1
         }
     }
-    ms_patch_u16_be(mut out, 2, (out.len() - STUN_HDR_LEN).to_u16())
-    out
+    let out = std.bytes.Bytes.with_capacity(STUN_HDR_LEN + body_len + reserve)
+    out.push_u16_be(ms_encode_msg_type(msg.class, msg.method))
+    out.push_u16_be(body_len.to_u16())
+    out.push_u32_be(STUN_MAGIC)
+    out.push_bytes(msg.tx_id)
+    for attr in msg.attrs {
+        if !ms_skip_tail_attr(attr, tail) { ms_encode_attr(mut out, attr, msg.tx_id) }
+    }
+    .Ok(out)
 }
 
-/// Encodes `msg` into its RFC 5389/8656 wire representation with zero-byte 4-byte padding.
-pub fn ms_encode(msg: StunMsg) -> Vec<u8> { ms_encode_into(msg, MsEncodeTail.Plain).into_vec() }
+/// Compatibility wrapper over `ms_try_encode_into`; returns an empty buffer if limits are exceeded.
+pub fn ms_encode_into(msg: StunMsg, tail: MsEncodeTail) -> std.bytes.Bytes {
+    match ms_try_encode_into(msg, tail) {
+        .Ok(buf) => buf
+        .Err(_) => std.bytes.Bytes.with_capacity(0)
+    }
+}
+
+/// Fallibly encodes `msg` into RFC 5389/8656 wire bytes with strict atomic limit checks.
+pub fn ms_try_encode(msg: StunMsg) -> Result<Vec<u8>, mesh_core.MeshErr> {
+    match ms_try_encode_into(msg, MsEncodeTail.Plain) {
+        .Ok(buf) => .Ok(buf.into_vec())
+        .Err(err) => .Err(err)
+    }
+}
+
+/// Encodes `msg` into RFC 5389/8656 wire bytes; returns empty `Vec` if strict limits are exceeded.
+pub fn ms_encode(msg: StunMsg) -> Vec<u8> {
+    match ms_try_encode(msg) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+}
 
 priv fn ms_vec_copy(src: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(src.len())
@@ -493,24 +531,38 @@ pub fn ms_unknown_comprehension_required(msg: StunMsg) -> Vec<u16> {
     out
 }
 
-/// Encodes a TURN ChannelData frame (RFC 8656 §12) without stream padding (UDP wire format).
+/// Fallibly encodes a TURN ChannelData frame (RFC 8656 §12) without stream padding (UDP wire format).
+pub fn ms_try_encode_channel_data(channel: u16, data: [u8]) -> Result<Vec<u8>, mesh_core.MeshErr> {
+    ms_try_encode_channel_data_framed(channel, data, false)
+}
+
+/// Fallibly encodes a TURN ChannelData frame, validating `0x4000..=0x4FFF` and `data.len() <= 65535`.
+pub fn ms_try_encode_channel_data_framed(channel: u16, data: [u8], is_stream_framed: bool) -> Result<Vec<u8>, mesh_core.MeshErr> {
+    if channel < STUN_CHANNEL_MIN || channel > STUN_CHANNEL_MAX { return .Err(.InvalidFormat) }
+    if data.len() > 65535 { return .Err(.TooLarge) }
+    let pad: u64 = if is_stream_framed { (4 - (data.len() % 4)) % 4 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(4 + data.len() + pad)
+    out.push_u16_be(channel)
+    out.push_u16_be(data.len().to_u16())
+    out.push_bytes(data)
+    for _i in 0u64..pad { out.push_byte(0) }
+    .Ok(out.into_vec())
+}
+
+/// Encodes a TURN ChannelData frame (RFC 8656 §12) without stream padding; returns empty `Vec` on error.
 pub fn ms_encode_channel_data(channel: u16, data: [u8]) -> Vec<u8> {
     ms_encode_channel_data_framed(channel, data, false)
 }
 
-/// Encodes a TURN ChannelData frame, optionally zero-padding to a 4-byte boundary for TCP/TLS streams.
+/// Encodes a TURN ChannelData frame, optionally zero-padding to 4 bytes; returns empty `Vec` on error.
 pub fn ms_encode_channel_data_framed(channel: u16, data: [u8], is_stream_framed: bool) -> Vec<u8> {
-    let n: u64 = if data.len() <= 65535 { data.len() } else { 65535 }
-    let pad: u64 = if is_stream_framed { (4 - (n % 4)) % 4 } else { 0 }
-    let out = std.bytes.Bytes.with_capacity(4 + n + pad)
-    out.push_u16_be(channel)
-    out.push_u16_be(n.to_u16())
-    out.push_bytes(data[0..n])
-    for _i in 0u64..pad { out.push_byte(0) }
-    out.into_vec()
+    match ms_try_encode_channel_data_framed(channel, data, is_stream_framed) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
 }
 
-/// Decodes a TURN ChannelData frame, validating channel range `0x4000..=0x7FFF` and framing bounds.
+/// Decodes a TURN ChannelData frame, validating channel range `0x4000..=0x4FFF` and framing bounds.
 pub fn ms_decode_channel_data(raw: [u8], is_stream_framed: bool) -> ChannelData fails { mesh_core.MeshErr } {
     if raw.len() < 4 { fail .Truncated }
     let r = mesh_core.mc_reader(raw)

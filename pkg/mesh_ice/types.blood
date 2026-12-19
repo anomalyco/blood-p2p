@@ -187,6 +187,7 @@ priv struct MiBudget {
     bytes_in: u64
     bytes_out: u64
     validated: bool
+    last_ns: u64
 }
 
 /// Stable pair IDs, never checklist offsets, identify transactions across sorting.
@@ -215,6 +216,7 @@ pub struct IceAgent {
     priv rng: mesh_core.McPrng
     priv revoked: Vec<MiRoute>
     priv budgets: Vec<MiBudget>
+    priv signaled: Vec<mesh_core.SocketAddr>
     priv pending: Vec<MiTx>
     priv triggered: Vec<u32>
     priv nominated_by_peer: Vec<u32>
@@ -223,6 +225,7 @@ pub struct IceAgent {
     priv next_id: u32
     priv pace: u64
     priv next_consent: u64
+    priv prflx_wait_until: Option<u64>
     priv events: Vec<IceOut>
 }
 
@@ -240,8 +243,9 @@ pub fn mi_new(cfg: IceConfig, seed: [u8; 32]) -> IceAgent {
         interval: mi_ms(cfg.consent_interval_ms, 5000), timeout: mi_ms(cfg.consent_timeout_ms, 30000),
         max_pairs: if cfg.max_pairs == 0 { 100 } else { cfg.max_pairs },
         aggressive: cfg.aggressive_nomination, limit: cfg.enforce_anti_amplification,
-        rng: mesh_core.mc_prng(seed), revoked: [], budgets: [], pending: [], triggered: [], nominated_by_peer: [],
-        selected: .None, recovering: false, next_id: 1, pace: 0, next_consent: 0, events: [],
+        rng: mesh_core.mc_prng(seed), revoked: [], budgets: [], signaled: [], pending: [], triggered: [],
+        nominated_by_peer: [], selected: .None, recovering: false, next_id: 1, pace: 0, next_consent: 0,
+        prflx_wait_until: .None, events: [],
     }
 }
 
@@ -265,19 +269,38 @@ priv fn mi_transition(mut a: IceAgent, state: IceState) {
     }
 }
 
+priv fn mi_clear_pairs(mut a: IceAgent) {
+    a.pairs.clear()
+    a.pending.clear()
+    a.triggered.clear()
+    a.nominated_by_peer.clear()
+    a.selected = .None
+    a.recovering = false
+    a.prflx_wait_until = .None
+}
+
+pub fn mi_clear_local_candidates(mut a: IceAgent) {
+    a.local_candidates.clear()
+    mi_clear_pairs(mut a)
+}
+
+pub fn mi_clear_remote_candidates(mut a: IceAgent) {
+    a.remote_candidates.clear()
+    a.signaled.clear()
+    a.end_of_candidates = false
+    mi_clear_pairs(mut a)
+}
+
 pub fn mi_wipe(mut a: IceAgent) {
     mesh_core.mc_wipe_vec(mut a.local_pwd)
     mesh_core.mc_wipe_vec(mut a.remote_pwd)
     a.rng.wipe()
     a.tie_breaker = 0
-    a.pending.clear()
     a.events.clear()
-    a.triggered.clear()
-    a.nominated_by_peer.clear()
     a.budgets.clear()
+    a.signaled.clear()
     a.revoked.clear()
-    a.selected = .None
-    a.pairs.clear()
+    mi_clear_pairs(mut a)
     a.state = .Closed
 }
 
@@ -386,6 +409,7 @@ priv fn mi_form(mut a: IceAgent, li: u64, ri: u64) {
         state: .Frozen, nominated: false, rtt_ms: 0, last_sent_ns: 0, last_recv_ns: 0, tries: 0,
     })
     a.next_id += 1
+    a.prflx_wait_until = .None
     mi_sort(mut a)
 }
 
@@ -418,7 +442,13 @@ priv fn mi_remote(mut a: IceAgent, c: Candidate, now: u64) {
 }
 
 pub fn mi_add_remote_candidate(mut a: IceAgent, c: Candidate, now_ns: u64) {
-    if !a.end_of_candidates { mi_remote(mut a, c, now_ns) }
+    if a.state == IceState.Closed || a.end_of_candidates { return }
+    if mi_usable(c) && !a.signaled.contains(c.addr) && a.signaled.len() < 1024
+        && (a.remote_candidates.len() < 1024 || mi_lookup(a.remote_candidates, c.addr, c.component) is .Some(_))
+    {
+        a.signaled.push(c.addr)
+    }
+    mi_remote(mut a, c, now_ns)
 }
 
 pub fn mi_set_remote_end_of_candidates(mut a: IceAgent, now_ns: u64) {
@@ -427,18 +457,34 @@ pub fn mi_set_remote_end_of_candidates(mut a: IceAgent, now_ns: u64) {
     mi_start(mut a, now_ns)
 }
 
-priv fn mi_reset(mut a: IceAgent, now: u64) {
+priv fn mi_prune_signaled(mut a: IceAgent) {
+    let kept: Vec<mesh_core.SocketAddr> = []
+    for addr in a.signaled {
+        for c in a.remote_candidates {
+            if c.addr == addr {
+                kept.push(addr)
+                break
+            }
+        }
+    }
+    a.signaled = kept
+}
+
+priv fn mi_reset(mut a: IceAgent, clear_remote: bool, now: u64) {
     a.ice_gen = mesh_core.mc_sat_add(a.ice_gen, 1)
-    a.selected = .None
-    a.recovering = false
     a.end_of_candidates = false
-    a.pairs.clear()
-    a.pending.clear()
-    a.triggered.clear()
-    a.nominated_by_peer.clear()
+    mi_clear_pairs(mut a)
     a.events.clear()
     a.budgets.clear()
     a.revoked.clear()
+    a.local_candidates.retain(|c| { c.kind != CandKind.Prflx })
+    if clear_remote {
+        a.remote_candidates.clear()
+        a.signaled.clear()
+    } else {
+        a.remote_candidates.retain(|c| { c.kind != CandKind.Prflx })
+        mi_prune_signaled(mut a)
+    }
     a.pace = now
     for i in 0u64..a.local_candidates.len() {
         for j in 0u64..a.remote_candidates.len() { mi_form(mut a, i, j) }
@@ -447,20 +493,21 @@ priv fn mi_reset(mut a: IceAgent, now: u64) {
 }
 
 pub fn mi_set_remote_credentials(mut a: IceAgent, ufrag: str, pwd: str, now_ns: u64) {
-    if a.state == IceState.Closed || !mi_token(ufrag) || !mi_token(pwd) { return }
+    if a.state == IceState.Closed || !mi_ufrag(ufrag) || !mi_pwd(pwd) { return }
     if a.remote_ufrag == ufrag && mesh_core.mc_ct_eq(a.remote_pwd, pwd) { return }
     let restart = !a.remote_ufrag.is_empty()
+    let ufrag_changed = restart && a.remote_ufrag != ufrag
     mesh_core.mc_wipe_vec(mut a.remote_pwd)
     a.remote_pwd = std.bytes.of_str(pwd)
     a.remote_ufrag = ufrag.clone()
-    if restart { mi_reset(mut a, now_ns) } else { mi_start(mut a, now_ns) }
+    if restart { mi_reset(mut a, ufrag_changed, now_ns) } else { mi_start(mut a, now_ns) }
 }
 
 pub fn mi_restart(mut a: IceAgent, new_ufrag: str, new_pwd: str, new_tie_breaker: u64, now_ns: u64) {
-    if a.state == IceState.Closed || !mi_token(new_ufrag) || !mi_token(new_pwd) { return }
+    if a.state == IceState.Closed || !mi_ufrag(new_ufrag) || !mi_pwd(new_pwd) { return }
     mesh_core.mc_wipe_vec(mut a.local_pwd)
     a.local_pwd = std.bytes.of_str(new_pwd)
     a.local_ufrag = new_ufrag.clone()
     a.tie_breaker = new_tie_breaker
-    mi_reset(mut a, now_ns)
+    mi_reset(mut a, false, now_ns)
 }

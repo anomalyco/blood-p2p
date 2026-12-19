@@ -32,6 +32,8 @@ priv fn md_pair(suite: u16, group: u16, cookie: bool, auth: bool, ems: bool, mtu
     s.require_cookie = cookie
     s.require_client_cert = auth
     s.enable_ems = ems
+    s.require_ems = ems
+    c.require_ems = ems
     s.cipher_suite = suite
     s.group = group
     c.expected_fingerprint = .Some(s.cert.fingerprint)
@@ -412,4 +414,320 @@ test "md_limits sixteen slots and final flight expiry" {
     assert md_on_timer(mut p.server, at).len() == 0
     assert p.server.flight.len() == 0 && md_next_deadline_ns(p.server) is .None
     assert p.server.state == DtlsState.Established
+}
+
+priv fn md_raw_frag(seq: u64, kind: u8, number: u16, size: u64, offset: u64, part: [u8]) -> Vec<u8> fails { mesh_core.MeshErr } {
+    let msg = std.bytes.Bytes.with_capacity(12 + part.len())
+    md_fragment(mut msg, kind, number, size, offset, part)
+    md_encode(md_empty_keys(), 0, 0, seq, 22, msg)?
+}
+
+priv fn md_padded_ch(s: DtlsSession, cookie: [u8], target: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(MD_VERSION)
+    b.push_bytes(s.client_random)
+    b.push_byte(0)
+    b.push_byte(cookie.len().to_u8())
+    b.push_bytes(cookie)
+    md_offer(mut b, s.suite_pref, MD_AES, MD_CHACHA)
+    b.push_bytes([1u8, 0])
+    let ext = std.bytes.Bytes.new()
+    if s.allow_ems { md_ext(mut ext, 23, "") }
+    md_ext(mut ext, 0xff01, [0u8])
+    let groups = std.bytes.Bytes.new()
+    md_offer(mut groups, s.group_pref, MD_X25519, MD_P256)
+    md_ext(mut ext, 10, groups)
+    md_ext(mut ext, 11, [1u8, 0])
+    md_ext(mut ext, 13, [0u8, 2, 4, 3])
+    let used = b.len() + 2 + ext.len() + 4
+    assert target >= used
+    let pad = md_zeroes(target - used)
+    md_ext(mut ext, 21, pad)
+    md_vec16(mut b, ext)
+    assert b.len() == target
+    b.into_vec()
+}
+
+priv fn md_hvr_wire(seq: u64, ver: u16, cookie: [u8]) -> Vec<u8> fails { mesh_core.MeshErr } {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(ver)
+    body.push_byte(cookie.len().to_u8())
+    body.push_bytes(cookie)
+    md_raw_frag(seq, 3, 0, body.len(), 0, body)?
+}
+
+priv fn md_has_err(events: Vec<DtlsOut>, want: mesh_core.MeshErr) -> bool {
+    for e in events {
+        if e is .Error { err } {
+            if err == want { return true }
+        }
+    }
+    false
+}
+
+test "md_fragmented_client_hello completes handshake with stateless cookie" {
+    let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    let _ = md_start(mut p.server, 0)
+    let _ = md_start(mut p.client, 0)
+    let ch0 = md_padded_ch(p.client, "", 1463)
+    // Fragment 1 before cookie must be dropped with no HVR or buffered state.
+    let f0_tail = md_raw_frag(1, 1, 0, 1463, 1200, ch0.view_of()[1200..])?
+    assert md_on_datagram(mut p.server, "peer", f0_tail, 1).len() == 0
+    assert !p.server.cookie_verified && p.server.pending.len() == 0 && p.server.recv_number == 0
+    // Fragment 0 truncated before compression_methods is dropped silently.
+    let f0_short = md_raw_frag(2, 1, 0, 1463, 0, ch0.view_of()[..30])?
+    assert md_on_datagram(mut p.server, "peer", f0_short, 1).len() == 0
+    assert !p.server.cookie_verified && p.server.pending.len() == 0
+    // Fragment 0 (1200 bytes) yields stateless HVR.
+    let f0_head = md_raw_frag(0, 1, 0, 1463, 0, ch0.view_of()[..1200])?
+    let hvr = md_packets(md_on_datagram(mut p.server, "peer", f0_head, 1))
+    assert hvr.len() == 1 && hvr[0][13] == 3
+    assert !p.server.cookie_verified && p.server.pending.len() == 0 && p.server.seq[0] == 0
+    let cookie = hvr[0].view_of()[28..60]
+    let ch1 = md_padded_ch(p.client, cookie, 1495)
+    // Spoofed truncated f.size cannot reuse the cookie.
+    let spoof = md_raw_frag(3, 1, 1, 1200, 0, ch1.view_of()[..1200])?
+    let retry_hvr = md_packets(md_on_datagram(mut p.server, "peer", spoof, 2))
+    assert retry_hvr.len() == 1 && retry_hvr[0][13] == 3 && !p.server.cookie_verified
+    // CH(1) fragment 1 before fragment 0 is dropped without state/HVR.
+    let f1_tail = md_raw_frag(4, 1, 1, 1495, 1200, ch1.view_of()[1200..])?
+    assert md_on_datagram(mut p.server, "peer", f1_tail, 2).len() == 0
+    assert !p.server.cookie_verified && p.server.pending.len() == 0
+    // Deliver CH(1) fragment 0 (1200) then fragment 1 (295).
+    p.client.transcript.clear()
+    md_fragment(mut p.client.transcript, 1, 1, ch1.len(), 0, ch1)
+    p.client.recv_number = 1
+    p.client.send_number = 2
+    p.client.seq[0] = 5
+    let f1_head = md_raw_frag(3, 1, 1, 1495, 0, ch1.view_of()[..1200])?
+    assert md_on_datagram(mut p.server, "peer", f1_head, 2).len() == 0
+    assert p.server.cookie_verified && p.server.pending.len() == 1 && p.server.seq[0] == 1
+    let response = md_packets(md_on_datagram(mut p.server, "peer", f1_tail, 2))
+    assert response.len() > 0 && p.server.phase == DtlsPhase.ClientCert
+    let exchange = md_deliver(mut p.client, response, 3)
+    let done = md_deliver(mut p.server, exchange, 4)
+    let _ = md_deliver(mut p.client, done, 5)
+    assert md_state(p.client) == DtlsState.Established && md_state(p.server) == DtlsState.Established
+}
+
+test "md_epoch0_hardening discards spoofed seq, malformed headers, conflicts and alerts" {
+    let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    let _ = md_start(mut p.server, 0)
+    let ch0 = md_packets(md_start(mut p.client, 0))
+    let hvr = md_deliver(mut p.server, ch0, 1)
+    let ch1 = md_deliver(mut p.client, hvr, 2)
+    // Inject spoofed max-seq records, malformed headers, wrong-phase types, and fatal alert on client.
+    let empty_hi = md_encode(md_empty_keys(), 0, 0, MD_MAX_SEQ, 22, "")?
+    let alert_hi = md_encode(md_empty_keys(), 0, 0, MD_MAX_SEQ, 21, [2u8, 40])?
+    let bad_hdr = md_encode(md_empty_keys(), 0, 0, MD_MAX_SEQ, 22, [2u8, 0, 0])?
+    let wrong_c = md_raw_frag(MD_MAX_SEQ, 16, 1, 4, 0, [1u8, 2, 3, 4])?
+    let clear_fin = md_raw_frag(MD_MAX_SEQ, 20, 1, 12, 0, [0u8; 12])?
+    for junk in [empty_hi.clone(), alert_hi.clone(), bad_hdr.clone(), wrong_c, clear_fin.clone()] {
+        assert md_on_datagram(mut p.client, "peer", junk, 2).len() == 0
+    }
+    assert md_state(p.client) == DtlsState.Handshaking
+    let response = md_deliver(mut p.server, ch1, 2)
+    let exchange = md_deliver(mut p.client, response, 3)
+    // Inject junk + conflicting overlapping fragment on server before client flight.
+    let wrong_s = md_raw_frag(MD_MAX_SEQ, 2, 2, 4, 0, [1u8, 2, 3, 4])?
+    let oob_hdr = md_encode(md_empty_keys(), 0, 0, MD_MAX_SEQ, 22, [11u8, 0, 0, 10, 0, 2, 0, 0, 8, 0, 0, 5, 0, 0, 0, 0, 0])?
+    for junk in [empty_hi, alert_hi, bad_hdr, wrong_s, oob_hdr, clear_fin] {
+        assert md_on_datagram(mut p.server, "peer", junk, 3).len() == 0
+    }
+    // Seed a real tail slice of Certificate, then hit it with a conflicting overlapping fragment.
+    let cert_pkt = exchange[0].view_of()[13..]
+    let cert_body = cert_pkt[12..]
+    assert cert_pkt[0] == 11 && cert_body.len() > 80
+    let num: u16 = p.server.recv_number
+    let tail = md_raw_frag(MD_MAX_SEQ - 1, 11, num, cert_body.len(), 40, cert_body[40..80])?
+    assert md_on_datagram(mut p.server, "peer", tail, 3).len() == 0
+    let bad_part = md_zeroes(60)
+    for i in 0u64..40 { bad_part[i] = 0xff }
+    for i in 0u64..20 { bad_part[40 + i] = cert_body[40 + i] }
+    bad_part[50] = bad_part[50] ^ 1
+    let conflict = md_raw_frag(MD_MAX_SEQ, 11, num, cert_body.len(), 0, bad_part)?
+    assert md_on_datagram(mut p.server, "peer", conflict, 3).len() == 0
+    assert md_state(p.server) == DtlsState.Handshaking
+    let done = md_deliver(mut p.server, exchange, 4)
+    let _ = md_deliver(mut p.client, done, 5)
+    assert md_state(p.client) == DtlsState.Established && md_state(p.server) == DtlsState.Established
+    // Post-cookie malformed ClientHello extension is silently discarded, not fatal.
+    let q = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut q)
+    let _ = md_start(mut q.server, 0)
+    let q0 = md_packets(md_start(mut q.client, 0))
+    let qh = md_deliver(mut q.server, q0, 1)
+    let q1 = md_deliver(mut q.client, qh, 2)
+    let q1_body = q1[0].view_of()[25..].to_vec()
+    let cut = q1_body.len() - 4
+    let q_head = md_raw_frag(1, 1, 1, q1_body.len(), 0, q1_body.view_of()[..cut])?
+    assert md_on_datagram(mut q.server, "peer", q_head, 2).len() == 0
+    assert q.server.cookie_verified
+    let bad_tail = q1_body.view_of()[cut..].to_vec()
+    bad_tail[0] = bad_tail[0] ^ 0x55
+    let q_bad = md_raw_frag(2, 1, 1, q1_body.len(), cut, bad_tail)?
+    assert md_on_datagram(mut q.server, "peer", q_bad, 2).len() == 0
+    assert md_state(q.server) == DtlsState.Handshaking && q.server.recv_number == 1
+    let q_resp = md_deliver(mut q.server, q1, 3)
+    assert q_resp.len() > 0 && q.server.phase == DtlsPhase.ClientCert
+}
+
+test "md_cookie_expiry expires after 60s window" {
+    let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    let _ = md_start(mut p.server, 0)
+    let ch0 = md_packets(md_start(mut p.client, 0))
+    let hvr = md_deliver(mut p.server, ch0, 0)
+    let ch1 = md_deliver(mut p.client, hvr, 0)
+    // Bucket 0 cookie is rejected at bucket 2 (60s elapsed); fresh HVR issued.
+    let stale = md_packets(md_on_datagram(mut p.server, "peer", ch1[0], 60000000000))
+    assert stale.len() == 1 && stale[0][13] == 3
+    assert !p.server.cookie_verified && p.server.recv_number == 0
+    // Bucket 0 cookie is still accepted inside bucket 1 (59s elapsed).
+    let q = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut q)
+    let _ = md_start(mut q.server, 0)
+    let ok = md_packets(md_on_datagram(mut q.server, "peer", ch1[0], 59000000000))
+    assert ok.len() > 1 && q.server.cookie_verified
+}
+
+test "md_untrusted_seq on valid cookie does not poison server seq" {
+    let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    let _ = md_start(mut p.server, 0)
+    let ch0 = md_packets(md_start(mut p.client, 0))
+    let hvr = md_deliver(mut p.server, ch0, 1)
+    let ch1 = md_deliver(mut p.client, hvr, 2)
+    for i in 5u64..11 { ch1[0][i] = 0xff }
+    let response = md_deliver(mut p.server, ch1, 3)
+    assert p.server.cookie_verified && response.len() > 0
+    assert p.server.seq[0] == 1 + response.len()
+    let exchange = md_deliver(mut p.client, response, 4)
+    let done = md_deliver(mut p.server, exchange, 5)
+    let _ = md_deliver(mut p.client, done, 6)
+    assert md_state(p.client) == DtlsState.Established && md_state(p.server) == DtlsState.Established
+}
+
+test "md_server_initial_timeout fires after 60s without ClientHello" {
+    let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    assert md_start(mut p.server, 1000).len() == 0
+    let .Some(at) = md_next_deadline_ns(p.server) else { assert false; return }
+    assert at == 60000001000
+    assert md_on_timer(mut p.server, at - 1).len() == 0
+    assert md_state(p.server) == DtlsState.Handshaking
+    let ev = md_on_timer(mut p.server, at)
+    assert ev.len() == 1 && md_has_err(ev, .Expired)
+    assert md_state(p.server) == DtlsState.Failed
+}
+
+test "md_second_hvr accepted after spoofed HVR and capped at 4" {
+    let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    let _ = md_start(mut p.server, 0)
+    let ch0 = md_packets(md_start(mut p.client, 0))
+    let spoof_hvr = md_hvr_wire(0, 0xfeff, [0xaau8; 32])?
+    let first_retry = md_packets(md_on_datagram(mut p.client, "peer", spoof_hvr, 1))
+    assert first_retry.len() == 1 && first_retry[0][18] == 1 && p.client.hvr_count == 1
+    // Malformed empty-cookie HVR is ignored without burning a retry.
+    let bad_hvr = md_hvr_wire(1, 0xfeff, "")?
+    assert md_on_datagram(mut p.client, "peer", bad_hvr, 1).len() == 0 && p.client.hvr_count == 1
+    // Real server HVR is accepted as the 2nd HVR and handshake completes.
+    let real_hvr = md_deliver(mut p.server, ch0, 2)
+    let second_retry = md_packets(md_on_datagram(mut p.client, "peer", real_hvr[0], 3))
+    assert second_retry.len() == 1 && second_retry[0][18] == 1 && p.client.hvr_count == 2
+    let response = md_deliver(mut p.server, second_retry, 4)
+    let exchange = md_deliver(mut p.client, response, 5)
+    let done = md_deliver(mut p.server, exchange, 6)
+    let _ = md_deliver(mut p.client, done, 7)
+    assert md_state(p.client) == DtlsState.Established && md_state(p.server) == DtlsState.Established
+    // Verify retry cap stops at 4.
+    let q = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut q)
+    let _ = md_start(mut q.client, 0)
+    for i in 0u64..4 {
+        let h = md_hvr_wire(i, 0xfeff, [(i + 1).to_u8(); 32])?
+        assert md_packets(md_on_datagram(mut q.client, "peer", h, i + 1)).len() == 1
+    }
+    let fifth = md_hvr_wire(4, 0xfeff, [99u8; 32])?
+    assert md_on_datagram(mut q.client, "peer", fifth, 5).len() == 0
+    assert q.client.hvr_count == 4 && md_state(q.client) == DtlsState.Handshaking
+}
+
+test "md_require_ems rejects legacy peer and allows when disabled" {
+    let c_cfg = md_config(.Client, md_cert_generate([7u8; 32], [1u8; 16], 1797700000)?)
+    let s_cfg = md_config(.Server, md_cert_generate([9u8; 32], [2u8; 16], 1797700000)?)
+    defer mesh_core.mc_wipe_cert(mut c_cfg.cert)
+    defer mesh_core.mc_wipe_cert(mut s_cfg.cert)
+    assert c_cfg.require_ems && s_cfg.require_ems
+    // Client without EMS rejected by server with require_ems = true.
+    c_cfg.enable_ems = false
+    c_cfg.require_ems = false
+    s_cfg.require_cookie = false
+    s_cfg.require_client_cert = false
+    let c1 = md_new(c_cfg, [3u8; 32], 0)
+    let s1 = md_new(s_cfg, [5u8; 32], 0)
+    defer md_wipe(mut c1)
+    defer md_wipe(mut s1)
+    let _ = md_start(mut s1, 0)
+    let h1 = md_packets(md_start(mut c1, 0))
+    let ev1 = md_on_datagram(mut s1, "peer", h1[0], 1)
+    assert md_has_err(ev1, .Unsupported) && md_state(s1) == DtlsState.Failed
+    // Server without EMS rejected by client with require_ems = true.
+    c_cfg.enable_ems = true
+    c_cfg.require_ems = true
+    s_cfg.enable_ems = false
+    s_cfg.require_ems = false
+    let c2 = md_new(c_cfg, [3u8; 32], 0)
+    let s2 = md_new(s_cfg, [5u8; 32], 0)
+    defer md_wipe(mut c2)
+    defer md_wipe(mut s2)
+    let _ = md_start(mut s2, 0)
+    let h2 = md_packets(md_start(mut c2, 0))
+    let r2 = md_deliver(mut s2, h2, 1)
+    let rejected = false
+    for pkt in r2 {
+        if md_has_err(md_on_datagram(mut c2, "peer", pkt, 2), .Unsupported) { rejected = true }
+    }
+    assert rejected && md_state(c2) == DtlsState.Failed
+    // Both require_ems = false succeeds without EMS.
+    let ok_pair = md_pair(MD_AES, MD_X25519, false, false, false, 1200)?
+    defer md_pair_wipe(mut ok_pair)
+    md_connect(mut ok_pair, 0, false)?
+}
+
+test "md_p256_scalar_valid bounds and short finished rejection" {
+    let order: [u8; 32] = [
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84,
+        0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+    ]
+    assert !md_p256_scalar_valid([0u8; 32])
+    assert !md_p256_scalar_valid(order)
+    let order_m1 = order
+    order_m1[31] = 0x50
+    assert md_p256_scalar_valid(order_m1)
+    let bad_pub = try { let _ = mesh_core.mc_p256_public(order)?; false } catch { e => e == mesh_core.MeshErr.Crypto }
+    assert bad_pub
+    let _ = mesh_core.mc_p256_public(order_m1)?
+    // Short Finished verify_data (11 bytes) fails with .BadAuth.
+    let p = md_pair(MD_CHACHA, MD_X25519, false, false, true, 1200)?
+    defer md_pair_wipe(mut p)
+    let _ = md_start(mut p.server, 0)
+    let hello = md_packets(md_start(mut p.client, 0))
+    let response = md_deliver(mut p.server, hello, 1)
+    let reply = md_deliver(mut p.client, response, 2)
+    for wire in reply {
+        if wire[4] == 0 {
+            assert md_on_datagram(mut p.server, "peer", wire, 3).len() == 0
+        }
+    }
+    let f = std.bytes.Bytes.new()
+    md_fragment(mut f, 20, p.server.recv_number, 11, 0, [0u8; 11])
+    let short_fin = md_emit(p.client.tx, p.client.suite, mut p.client.seq, 1, 22, f)?
+    let ev = md_on_datagram(mut p.server, "peer", short_fin, 4)
+    assert ev.len() == 1 && md_has_err(ev, .BadAuth) && md_state(p.server) == DtlsState.Failed
 }

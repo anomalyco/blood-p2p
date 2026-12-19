@@ -1,0 +1,299 @@
+/// The host supplies an ordered relay, but only authenticated records enter
+/// the carrier. Sequence zero is reserved for identity in each direction.
+namespace mesh_conn
+
+priv const MN_RELAY_OVERHEAD: u64 = 25
+
+@derive(Copy)
+priv struct MnRelayKey {
+    key: [u8; 32]
+    iv: [u8; 12]
+}
+
+priv struct MnRelay {
+    ready: bool
+    secret: [u8; 32]
+    local: [u8; 64]
+    remote: [u8; 64]
+    transcript: [u8; 32]
+    tx: MnRelayKey
+    rx: MnRelayKey
+    tx_seq: u64
+    top: u64
+    mask: u64
+    auth: Vec<u8>
+    early_auth: Vec<u8>
+    retry: Option<u64>
+    retry_ms: u64
+    retry_seen: bool
+    reply_after: u64
+}
+
+priv fn mn_empty_relay() -> MnRelay {
+    MnRelay {
+        ready: false, secret: [0u8; 32], local: [0u8; 64], remote: [0u8; 64], transcript: [0u8; 32],
+        tx: MnRelayKey { key: [0u8; 32], iv: [0u8; 12] },
+        rx: MnRelayKey { key: [0u8; 32], iv: [0u8; 12] },
+        tx_seq: 0, top: 0, mask: 0, auth: [], early_auth: [],
+        retry: .None, retry_ms: 0, retry_seen: false, reply_after: 0,
+    }
+}
+
+priv fn mn_relay_reset(mut c: MeshConn) {
+    mesh_core.mc_wipe(mut c.relay.secret)
+    mesh_core.mc_wipe(mut c.relay.local)
+    mesh_core.mc_wipe(mut c.relay.remote)
+    mesh_core.mc_wipe(mut c.relay.transcript)
+    mesh_core.mc_wipe(mut c.relay.tx.key)
+    mesh_core.mc_wipe(mut c.relay.tx.iv)
+    mesh_core.mc_wipe(mut c.relay.rx.key)
+    mesh_core.mc_wipe(mut c.relay.rx.iv)
+    c.relay = mn_empty_relay()
+    c.relay_verified = false
+    c.relay_probe = .None
+    mn_path_set_relay(mut c.path, false, 0)
+}
+
+priv fn mn_relay_init(r: MnRelay, mut out: Vec<MeshAction>) {
+    let b = std.bytes.Bytes.with_capacity(65)
+    b.push_byte(1)
+    b.push_bytes(r.local)
+    out.push(.SendRelay { bytes: b.into_vec() })
+}
+
+priv fn mn_relay_begin(mut c: MeshConn, now: u64, mut out: Vec<MeshAction>) {
+    if c.phase == .Init { c.phase = .Connecting }
+    c.relay.ready = true
+    c.rng.fill(mut c.relay.secret)
+    let pk = mesh_core.mc_x25519_public(c.relay.secret)
+    let nonce = [0u8; 32]
+    defer mesh_core.mc_wipe(mut nonce)
+    c.rng.fill(mut nonce)
+    for i in 0u64..32 {
+        c.relay.local[i] = pk[i]
+        c.relay.local[i + 32] = nonce[i]
+    }
+    c.relay.retry_ms = MN_RTO_MS
+    c.relay.retry = .Some(mn_after_ms(now, MN_RTO_MS))
+    mn_relay_init(c.relay, mut out)
+}
+
+pub fn mn_set_relay_ready(mut c: MeshConn, ready: bool, now_ns: u64) -> Vec<MeshAction> {
+    let out: Vec<MeshAction> = []
+    if c.phase == .Closed || c.raw || c.relay.ready == ready { return out }
+    mn_relay_reset(mut c)
+    mn_choose(mut c, now_ns, mut out)
+    if ready { mn_relay_begin(mut c, now_ns, mut out) }
+    out
+}
+
+priv fn mn_relay_timer(mut r: MnRelay, now: u64, mut out: Vec<MeshAction>) {
+    if r.retry is .Some(at) && now >= at {
+        mn_relay_init(r, mut out)
+        if !r.auth.is_empty() { out.push(.SendRelay { bytes: r.auth.clone() }) }
+        r.retry_ms = std.num.min(8000u64, r.retry_ms * 2)
+        r.retry = .Some(mn_after_ms(now, r.retry_ms))
+    }
+}
+
+priv fn mn_relay_fail(mut c: MeshConn, mut out: Vec<MeshAction>) {
+    if c.direct_verified && c.path.via_channel && c.path.active != .None && c.path.active != .Relay {
+        mn_relay_reset(mut c)
+    } else {
+        mn_finish(mut c, .IdentityMismatch, mut out)
+    }
+}
+
+priv fn mn_relay_key(mut k: MnRelayKey, block: [u8], off: u64) {
+    let _ = std.slice.copy_bytes(mut k.key, block[off..off + 32])
+    let _ = std.slice.copy_bytes(mut k.iv, block[off + 32..off + 44])
+}
+
+priv fn mn_relay_keys(mut r: MnRelay, initiator: bool) -> bool {
+    defer mesh_core.mc_wipe(mut r.secret)
+    let pk = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut pk, r.remote[..32])
+    let shared = mesh_core.mc_x25519_shared(r.secret, pk) catch { e => { let _ = e; return false } }
+    defer mesh_core.mc_wipe(mut shared)
+    if mesh_core.mc_ct_eq(shared, [0u8; 32]) { return false }
+    let b = std.bytes.Bytes.with_capacity(160)
+    defer b.zeroize()
+    b.push_str("blood-mesh.v1.relay-hs")
+    if initiator {
+        b.push_bytes(r.local)
+        b.push_bytes(r.remote)
+    } else {
+        b.push_bytes(r.remote)
+        b.push_bytes(r.local)
+    }
+    b.push_bytes([1u8, 2])
+    r.transcript = mesh_core.mc_sha256(b)
+    let block = mesh_core.mc_tls12_prf_sha256(shared, "relay keys", r.transcript, 88)
+    defer mesh_core.mc_wipe_vec(mut block)
+    mn_relay_key(mut r.tx, block, if initiator { 0 } else { 44 })
+    mn_relay_key(mut r.rx, block, if initiator { 44 } else { 0 })
+    r.tx_seq = 1
+    true
+}
+
+priv fn mn_relay_identity(r: MnRelay, initiator: bool) -> std.bytes.Bytes {
+    let msg = std.bytes.Bytes.with_capacity(64)
+    msg.push_str("blood-mesh.v1.relay-id")
+    msg.push_bytes(r.transcript)
+    msg.push_byte(if initiator { 1 } else { 2 })
+    msg
+}
+
+priv fn mn_auth_aad(r: MnRelay, initiator: bool) -> [u8; 34] {
+    let aad = [0u8; 34]
+    for i in 0u64..32 { aad[i] = r.transcript[i] }
+    aad[32] = 2
+    aad[33] = if initiator { 1 } else { 2 }
+    aad
+}
+
+priv fn mn_make_auth(c: MeshConn) -> Vec<u8> fails { mesh_core.MeshErr } {
+    let msg = mn_relay_identity(c.relay, c.initiator)
+    let aad = mn_auth_aad(c.relay, c.initiator)
+    let id = std.bytes.Bytes.with_capacity(96)
+    defer id.zeroize()
+    id.push_bytes(mesh_core.mc_ed25519_public(c.ed_seed))
+    id.push_bytes(mesh_core.mc_ed25519_sign(c.ed_seed, msg))
+    let b = std.bytes.Bytes.with_capacity(113)
+    b.push_byte(2)
+    mesh_core.mc_chacha20_poly1305_seal(c.relay.tx.key, c.relay.tx.iv, aad, id, mut b)?
+    b.into_vec()
+}
+
+priv fn mn_open_auth(c: MeshConn, raw: [u8]) -> Option<[u8; 32]> {
+    let id = std.bytes.Bytes.with_capacity(96)
+    defer id.zeroize()
+    let aad = mn_auth_aad(c.relay, !c.initiator)
+    mesh_core.mc_chacha20_poly1305_open(c.relay.rx.key, c.relay.rx.iv, aad, raw[1..], mut id) catch {
+        e => { let _ = e; return .None }
+    }
+    let pk = [0u8; 32]
+    let sig = [0u8; 64]
+    let _ = std.slice.copy_bytes(mut pk, id.view_of()[..32])
+    let _ = std.slice.copy_bytes(mut sig, id.view_of()[32..])
+    let msg = mn_relay_identity(c.relay, !c.initiator)
+    if !mn_key_allowed(c, pk) || !mesh_core.mc_ed25519_verify(pk, msg, sig) { return .None }
+    .Some(pk)
+}
+
+priv fn mn_relay_auth(mut c: MeshConn, raw: [u8], now: u64, mut out: Vec<MeshAction>) {
+    let .Some(pk) = mn_open_auth(c, raw) else { mn_relay_fail(mut c, mut out); return }
+    // A peer retrying its authenticated flight may have missed our Auth.
+    // Bound replies, never grant duplicate liveness or replay queued data.
+    if c.relay_verified {
+        if c.relay.retry_seen && now >= c.relay.reply_after && c.relay.top == 0 {
+            out.push(.SendRelay { bytes: c.relay.auth.clone() })
+            c.relay.reply_after = mn_after_ms(now, MN_RTO_MS)
+        }
+        c.relay.retry_seen = false
+        return
+    }
+    c.peer_key = .Some(pk)
+    c.relay_verified = true
+    c.relay.reply_after = mn_after_ms(now, MN_RTO_MS)
+    c.relay.retry = .None
+    mn_path_set_relay(mut c.path, true, 0)
+    mn_received(mut c, false, false, now, mut out)
+    mn_choose(mut c, now, mut out)
+}
+
+priv fn mn_peer_init(mut c: MeshConn, hello: [u8], now: u64, mut out: Vec<MeshAction>) {
+    if c.relay.tx_seq != 0 {
+        if mesh_core.mc_ct_eq(c.relay.remote, hello) {
+            // Ignore the Init. Only an accompanying valid Auth can elicit a retry.
+            c.relay.retry_seen = c.relay_verified
+            return
+        }
+        mn_relay_reset(mut c)
+        mn_choose(mut c, now, mut out)
+        mn_relay_begin(mut c, now, mut out)
+    }
+    let _ = std.slice.copy_bytes(mut c.relay.remote, hello)
+    let initiator = c.initiator
+    if !mn_relay_keys(mut c.relay, initiator) { mn_relay_fail(mut c, mut out); return }
+    let auth = mn_make_auth(c) catch { e => { let _ = e; mn_relay_fail(mut c, mut out); return } }
+    c.relay.auth = auth
+    out.push(.SendRelay { bytes: c.relay.auth.clone() })
+    if !c.relay.early_auth.is_empty() {
+        let early = std.mem.take(mut c.relay.early_auth)
+        mn_relay_auth(mut c, early, now, mut out)
+    }
+}
+
+priv fn mn_relay_nonce(k: MnRelayKey, seq: u64) -> [u8; 12] {
+    let nonce = k.iv
+    std.bytes.store_u64_be_slice(mut nonce, 4, std.bytes.load_u64_be(k.iv, 4) ^ seq)
+    nonce
+}
+
+priv fn mn_relay_write(mut c: MeshConn, frame: [u8], mut out: Vec<MeshAction>) -> mesh_core.SendResult {
+    if !c.relay_verified { return .WouldBlock }
+    let seq = c.relay.tx_seq
+    if seq == 0 || seq >= std.u64.MAX - 1 || frame.len() > mn_message_limit(c) { return .Full }
+    let header = [0u8; 9]
+    header[0] = 3
+    std.bytes.store_u64_be_slice(mut header, 1, seq)
+    let nonce = mn_relay_nonce(c.relay.tx, seq)
+    defer mesh_core.mc_wipe(mut nonce)
+    let b = std.bytes.Bytes.with_capacity(frame.len() + MN_RELAY_OVERHEAD)
+    b.push_bytes(header)
+    mesh_core.mc_chacha20_poly1305_seal(c.relay.tx.key, nonce, header, frame, mut b) catch {
+        e => { let _ = e; return .Full }
+    }
+    c.relay.tx_seq += 1
+    out.push(.SendRelay { bytes: b.into_vec() })
+    .Sent
+}
+
+priv fn mn_relay_data(mut c: MeshConn, raw: [u8], now: u64, mut out: Vec<MeshAction>) {
+    if !c.relay_verified || raw.len() < MN_RELAY_OVERHEAD + MN_HEADER { return }
+    let seq = std.bytes.load_u64_be(raw, 1)
+    if seq == 0 || seq >= std.u64.MAX - 1 { return }
+    let top = c.relay.top
+    if seq <= top && (top - seq >= 64 || (c.relay.mask & (1u64 << (top - seq))) != 0) {
+        c.stats.dup_frames_dropped = c.stats.dup_frames_dropped.saturating_add(1)
+        return
+    }
+    let nonce = mn_relay_nonce(c.relay.rx, seq)
+    defer mesh_core.mc_wipe(mut nonce)
+    let frame = std.bytes.Bytes.with_capacity(raw.len() - MN_RELAY_OVERHEAD)
+    defer frame.zeroize()
+    mesh_core.mc_chacha20_poly1305_open(c.relay.rx.key, nonce, raw[..9], raw[9..], mut frame) catch {
+        e => { let _ = e; return }
+    }
+    if seq > top {
+        let gap = seq - top
+        c.relay.mask = if gap >= 64 { 1 } else { (c.relay.mask << gap) | 1 }
+        c.relay.top = seq
+    } else {
+        c.relay.mask = c.relay.mask | (1u64 << (top - seq))
+    }
+    mn_receive(mut c, false, frame, now, mut out)
+}
+
+pub fn mn_on_relay_data(mut c: MeshConn, raw: [u8], now_ns: u64) -> Vec<MeshAction> {
+    let out: Vec<MeshAction> = []
+    if !c.relay.ready || raw.is_empty() || raw.len() > mesh_relay.MR_SIG_MAX_RELAY_DATA { return out }
+    if raw[0] == 1 && raw.len() == 65 {
+        mn_peer_init(mut c, raw[1..], now_ns, mut out)
+    } else if raw[0] == 2 && raw.len() == 113 {
+        if c.relay.tx_seq == 0 {
+            // Allow a single reordered Auth before the peer's Init.
+            if c.relay.early_auth.is_empty() {
+                let b = std.bytes.Bytes.with_capacity(113)
+                b.push_bytes(raw)
+                c.relay.early_auth = b.into_vec()
+            }
+        } else {
+            mn_relay_auth(mut c, raw, now_ns, mut out)
+        }
+    } else if raw[0] == 3 {
+        mn_relay_data(mut c, raw, now_ns, mut out)
+    }
+    out
+}

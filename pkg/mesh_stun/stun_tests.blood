@@ -310,13 +310,25 @@ test "ChannelData round-trip UDP vs stream-framed and bounds" {
     assert dec_udp.channel == 0x4000 && mst_bytes_eq(dec_udp.data, payload)
     assert mst_cd_fails(udp, true)
 
-    let stream = ms_encode_channel_data_framed(0x7FFF, payload, true)
+    let stream = ms_encode_channel_data_framed(0x4FFF, payload, true)
     assert stream.len() == 12
     let dec_stream = ms_decode_channel_data(stream, true)?
-    assert dec_stream.channel == 0x7FFF && mst_bytes_eq(dec_stream.data, payload)
+    assert dec_stream.channel == 0x4FFF && mst_bytes_eq(dec_stream.data, payload)
 
-    assert mst_cd_fails(ms_encode_channel_data(0x3FFF, payload), false)
-    assert mst_cd_fails(ms_encode_channel_data(0x8000, payload), false)
+    assert ms_try_encode_channel_data(0x3FFF, payload) == .Err(mesh_core.MeshErr.InvalidFormat)
+    assert ms_try_encode_channel_data(0x5000, payload) == .Err(mesh_core.MeshErr.InvalidFormat)
+    assert ms_try_encode_channel_data_framed(0x7FFF, payload, true) == .Err(mesh_core.MeshErr.InvalidFormat)
+    assert ms_encode_channel_data(0x5000, payload).len() == 0
+    let e_low: mesh_core.MeshErr = try { let _ = ms_decode_channel_data([0x3F, 0xFF, 0x00, 0x01, 0x61], false)?; mesh_core.MeshErr.Closed } catch { e => e }
+    let e_hi: mesh_core.MeshErr = try { let _ = ms_decode_channel_data([0x50, 0x00, 0x00, 0x01, 0x61], false)?; mesh_core.MeshErr.Closed } catch { e => e }
+    let e_8k: mesh_core.MeshErr = try { let _ = ms_decode_channel_data([0x80, 0x00, 0x00, 0x01, 0x61], false)?; mesh_core.MeshErr.Closed } catch { e => e }
+    assert e_low == mesh_core.MeshErr.InvalidFormat && e_hi == mesh_core.MeshErr.InvalidFormat && e_8k == mesh_core.MeshErr.InvalidFormat
+    let max_cd = std.bytes.Bytes.zeroed(65535)
+    assert ms_try_encode_channel_data(0x4000, max_cd) is .Ok(_)
+    let big_cd = std.bytes.Bytes.zeroed(65536)
+    assert ms_try_encode_channel_data(0x4000, big_cd) == .Err(mesh_core.MeshErr.TooLarge)
+    assert ms_try_encode_channel_data_framed(0x4000, big_cd, true) == .Err(mesh_core.MeshErr.TooLarge)
+    assert ms_encode_channel_data(0x4000, big_cd).len() == 0
     assert mst_cd_fails(udp[0..8], false)
     assert mst_cd_fails(stream[0..10], false)
 }
@@ -436,16 +448,19 @@ test "TurnClient end-to-end FSM 401 perm send channel 438 refresh and close" {
     assert orr.len() == 1 && orr[0] == TurnOut.Refreshed { lifetime_s: 200 }
 
     let ocl = turn_close(mut c, dl + 20)
-    assert c.state == TurnState.Closing && !turn_has_secret(c)
+    assert c.state == TurnState.Closing && turn_has_secret(c)
     let cpkt = mst_expect_send(ocl)
     let creq = ms_decode(cpkt)?
     assert creq.method == StunMethod.Refresh && ms_find_lifetime(creq) == .Some(0)
-    let cok = ms_encode(StunMsg {
+    let cok_msg = StunMsg {
         class: StunClass.Success, method: StunMethod.Refresh, tx_id: creq.tx_id,
         attrs: [StunAttr.Lifetime { secs: 0 }],
-    })
+    }
+    assert turn_on_packet(mut c, ms_encode(cok_msg), dl + 25).len() == 0
+    assert c.state == TurnState.Closing
+    let cok = ms_encode_signed(cok_msg, .Some(key), false)
     let ocdone = turn_on_packet(mut c, cok, dl + 30)
-    assert c.state == TurnState.Closed && ocdone.len() == 1 && ocdone[0] == TurnOut.Closed
+    assert c.state == TurnState.Closed && !turn_has_secret(c) && ocdone.len() == 1 && ocdone[0] == TurnOut.Closed
     turn_wipe(mut c)
 }
 
@@ -471,7 +486,7 @@ test "TurnClient RTO exponential backoff and failure after 7 tries" {
     }
     assert sent == 7
     let .Some(final_dl) = turn_next_deadline_ns(c) else { assert false; return }
-    assert final_dl - now == 16_000_000_000
+    assert final_dl - now == 8_000_000_000
     let ofail = turn_on_timer(mut c, final_dl)
     assert c.state == TurnState.Failed
     assert ofail.len() == 1 && ofail[0] == TurnOut.Failed { err: mesh_core.MeshErr.Expired }
@@ -487,10 +502,28 @@ test "max 64 attrs enforced and trailing attr after MI ignored" {
     let dec64 = ms_decode(enc64)?
     assert dec64.attrs.len() == 64
 
+    let attrs64_s: Vec<StunAttr> = []
+    for _i in 0u64..64 { attrs64_s.push(StunAttr.DontFragment) }
+    assert ms_try_encode_signed(StunMsg { class: StunClass.Request, method: StunMethod.Binding, tx_id: [1u8; 12], attrs: attrs64_s }, .None, true) == .Err(mesh_core.MeshErr.TooLarge)
+
+    let attrs63_b: Vec<StunAttr> = []
+    for _i in 0u64..63 { attrs63_b.push(StunAttr.DontFragment) }
+    assert ms_try_encode_signed(StunMsg { class: StunClass.Request, method: StunMethod.Binding, tx_id: [1u8; 12], attrs: attrs63_b }, .Some("pw"), true) == .Err(mesh_core.MeshErr.TooLarge)
+
+    let attrs62_b: Vec<StunAttr> = []
+    for _i in 0u64..62 { attrs62_b.push(StunAttr.DontFragment) }
+    assert ms_try_encode_signed(StunMsg { class: StunClass.Request, method: StunMethod.Binding, tx_id: [1u8; 12], attrs: attrs62_b }, .Some("pw"), true) is .Ok(_)
+
     let attrs65: Vec<StunAttr> = []
     for _i in 0u64..65 { attrs65.push(StunAttr.DontFragment) }
-    let enc65 = ms_encode(StunMsg { class: StunClass.Request, method: StunMethod.Binding, tx_id: [1u8; 12], attrs: attrs65 })
-    assert mst_decode_fails(enc65)
+    let msg65 = StunMsg { class: StunClass.Request, method: StunMethod.Binding, tx_id: [1u8; 12], attrs: attrs65 }
+    assert ms_try_encode(msg65) == .Err(mesh_core.MeshErr.TooLarge)
+    assert ms_encode(msg65).len() == 0
+    let raw65 = std.bytes.Bytes.with_capacity(20 + 65 * 4)
+    raw65.push_u16_be(0x0001); raw65.push_u16_be(260); raw65.push_u32_be(STUN_MAGIC); raw65.push_bytes([1u8; 12])
+    for _i in 0u64..65 { raw65.push_u16_be(ATTR_DONT_FRAGMENT); raw65.push_u16_be(0) }
+    let dec65_err: mesh_core.MeshErr = try { let _ = ms_decode(raw65)?; mesh_core.MeshErr.Closed } catch { e => e }
+    assert dec65_err == mesh_core.MeshErr.TooLarge
 
     let signed = ms_encode_signed(StunMsg {
         class: StunClass.Request, method: StunMethod.Binding, tx_id: [2u8; 12],
@@ -513,18 +546,20 @@ test "TurnClient auth retry cap permission refresh and saturating deadlines" {
 
     let c_bad = turn_new(aid, server, "u", "wrong", [0x11; 32])
     let mut_out = turn_start(mut c_bad, 0)
-    for _i in 0u64..4 {
+    for i in 0u64..2 {
         let p = mst_expect_send(mut_out)
         let req = ms_decode(p)?
+        let nonce_s: str = if i == 0 { "n1" } else { "n2" }
         let e401 = ms_encode(StunMsg {
             class: StunClass.Error, method: StunMethod.Allocate, tx_id: req.tx_id,
             attrs: [
                 StunAttr.ErrorCode { code: 401, reason: "Unauthorized" },
                 StunAttr.Realm { value: "r" },
-                StunAttr.Nonce { value: "n" },
+                StunAttr.Nonce { value: nonce_s },
             ],
         })
         mut_out = turn_on_packet(mut c_bad, e401, 10)
+        if i == 0 { assert c_bad.state == TurnState.Allocating && mut_out.len() == 1 && (mut_out[0] is TurnOut.Send { .. }) }
     }
     assert c_bad.state == TurnState.Failed
     assert mut_out.len() == 1 && mut_out[0] == TurnOut.Failed { err: mesh_core.MeshErr.BadAuth }
@@ -549,6 +584,255 @@ test "TurnClient auth retry cap permission refresh and saturating deadlines" {
     let pr2 = ms_decode(prp)?
     assert pr2.method == StunMethod.CreatePermission
     let _ = turn_close(mut c, 100 + TURN_PERM_REFRESH_NS)
+    assert turn_has_secret(c)
+    turn_wipe(mut c)
     assert !turn_has_secret(c)
+}
+
+priv fn mst_alloc_client(seed_b: u8, lifetime_s: u32, now_ns: u64) -> (TurnClient, [u8; 16]) {
+    let server = mst_v4(203, 0, 113, 10, 3478)
+    let relayed = mst_v4(198, 51, 100, 42, 49152)
+    let c = turn_new(mesh_core.AllocId { slot: 9, gen: 1 }, server, "alice", "pw", [seed_b; 32])
+    let r1 = ms_decode(mst_expect_send(turn_start(mut c, now_ns))) catch { _ => { assert false; return (c, [0u8; 16]) } }
+    let e401 = ms_encode(StunMsg {
+        class: StunClass.Error, method: StunMethod.Allocate, tx_id: r1.tx_id,
+        attrs: [
+            StunAttr.ErrorCode { code: 401, reason: "Unauthorized" },
+            StunAttr.Realm { value: "turn.example" },
+            StunAttr.Nonce { value: "n0" },
+        ],
+    })
+    let r2 = ms_decode(mst_expect_send(turn_on_packet(mut c, e401, now_ns))) catch { _ => { assert false; return (c, [0u8; 16]) } }
+    let key = ms_long_term_key("alice", "turn.example", "pw")
+    let ok = ms_encode_signed(StunMsg {
+        class: StunClass.Success, method: StunMethod.Allocate, tx_id: r2.tx_id,
+        attrs: [StunAttr.XorRelayedAddr { addr: relayed }, StunAttr.Lifetime { secs: lifetime_s }],
+    }, .Some(key), false)
+    let _ = turn_on_packet(mut c, ok, now_ns)
+    assert c.state == TurnState.Allocated
+    (c, key)
+}
+
+test "ms_try_encode rejects oversized attrs atomically and turn_send_to_peer reports TooLarge" {
+    let peer = mst_v4(192, 0, 2, 50, 4000)
+    let big64k = std.bytes.Bytes.zeroed(65536).into_vec()
+    let m_big = StunMsg {
+        class: StunClass.Indication, method: StunMethod.Send, tx_id: [1u8; 12],
+        attrs: [StunAttr.XorPeerAddr { addr: peer }, StunAttr.Data { bytes: big64k }],
+    }
+    assert ms_try_encode(m_big) == .Err(mesh_core.MeshErr.TooLarge)
+    assert ms_encode(m_big).len() == 0
+
+    let big_tail = std.bytes.Bytes.zeroed(65512).into_vec()
+    let m_tail = StunMsg {
+        class: StunClass.Request, method: StunMethod.Binding, tx_id: [2u8; 12],
+        attrs: [StunAttr.Data { bytes: big_tail }],
+    }
+    assert ms_try_encode(m_tail) is .Ok(_)
+    assert ms_try_encode_signed(m_tail, .Some("k"), true) == .Err(mesh_core.MeshErr.TooLarge)
+    assert ms_encode_signed(m_tail, .Some("k"), true).len() == 0
+
+    let bad_ch = StunMsg {
+        class: StunClass.Request, method: StunMethod.ChannelBind, tx_id: [3u8; 12],
+        attrs: [StunAttr.ChannelNumber { number: 0x5000 }],
+    }
+    assert ms_try_encode(bad_ch) == .Err(mesh_core.MeshErr.InvalidFormat)
+    let ok_ch_attr = ms_encode(StunMsg {
+        class: StunClass.Request, method: StunMethod.ChannelBind, tx_id: [3u8; 12],
+        attrs: [StunAttr.ChannelNumber { number: 0x4FFF }],
+    })
+    assert ms_find_channel_number(ms_decode(ok_ch_attr)?) == .Some(0x4FFF)
+    let raw_bad_ch = std.bytes.Bytes.with_capacity(28)
+    raw_bad_ch.push_u16_be(0x0009); raw_bad_ch.push_u16_be(8); raw_bad_ch.push_u32_be(STUN_MAGIC); raw_bad_ch.push_bytes([3u8; 12])
+    raw_bad_ch.push_u16_be(ATTR_CHANNEL_NUMBER); raw_bad_ch.push_u16_be(4); raw_bad_ch.push_u16_be(0x5000); raw_bad_ch.push_u16_be(0)
+    let ch_err: mesh_core.MeshErr = try { let _ = ms_decode(raw_bad_ch)?; mesh_core.MeshErr.Closed } catch { e => e }
+    assert ch_err == mesh_core.MeshErr.InvalidFormat
+
+    let (c, key) = mst_alloc_client(0x31, 600, 0)
+    let huge = std.bytes.Bytes.zeroed(65536)
+    let os = turn_send_to_peer(mut c, peer, huge, 1)
+    assert os.len() == 1 && os[0] == TurnOut.Failed { err: mesh_core.MeshErr.TooLarge }
+    let mid = std.bytes.Bytes.zeroed(65520)
+    let om = turn_send_to_peer(mut c, peer, mid, 1)
+    assert om.len() == 1 && om[0] == TurnOut.Failed { err: mesh_core.MeshErr.TooLarge }
+    let breq = ms_decode(mst_expect_send(turn_bind_channel(mut c, peer, 2)))?
+    let bok = ms_encode_signed(StunMsg { class: StunClass.Success, method: StunMethod.ChannelBind, tx_id: breq.tx_id, attrs: [] }, .Some(key), false)
+    let _ = turn_on_packet(mut c, bok, 3)
+    let oc_ok = turn_send_to_peer(mut c, peer, mid, 4)
+    assert oc_ok.len() == 1 && (oc_ok[0] is TurnOut.Send { .. })
+    let oc = turn_send_to_peer(mut c, peer, huge, 4)
+    assert oc.len() == 1 && oc[0] == TurnOut.Failed { err: mesh_core.MeshErr.TooLarge }
+    turn_wipe(mut c)
+}
+
+test "TurnClient full pending queue leaves perm channel and state untouched" {
+    let (c, _key) = mst_alloc_client(0x41, 100, 0)
+    for i in 0u64..32 {
+        let p = mst_v4(192, 0, 2, (i + 1).to_u8(), 5000)
+        let o = turn_ensure_permission(mut c, p, 0)
+        assert o.len() == 1 && (o[0] is TurnOut.Send { .. })
+    }
+    assert c.pending.len() == 32 && c.perms.len() == 32 && c.channels.len() == 0
+    let saved_next: u16 = c.next_channel
+    let extra = mst_v4(198, 51, 100, 9, 5000)
+    let op = turn_ensure_permission(mut c, extra, 0)
+    assert op.len() == 1 && op[0] == TurnOut.Failed { err: mesh_core.MeshErr.Full }
+    assert c.perms.len() == 32 && c.pending.len() == 32
+
+    let ob = turn_bind_channel(mut c, extra, 0)
+    assert ob.len() == 1 && ob[0] == TurnOut.Failed { err: mesh_core.MeshErr.Full }
+    assert c.channels.len() == 0 && c.next_channel == saved_next
+
+    c.alloc_refresh_ns = 100
+    let ot = turn_on_timer(mut c, 100)
+    assert c.state == TurnState.Allocated
+    assert ot.len() == 1 && ot[0] == TurnOut.Failed { err: mesh_core.MeshErr.Full }
+    turn_wipe(mut c)
+}
+
+test "TurnClient 401 realm change and 438 close retries and exhaustion" {
+    let (c, key) = mst_alloc_client(0x51, 600, 0)
+    let ocl = turn_close(mut c, 10)
+    assert c.state == TurnState.Closing && turn_has_secret(c)
+    let creq1 = ms_decode(mst_expect_send(ocl))?
+    let e438 = ms_make_error_resp(StunMethod.Refresh, creq1.tx_id, 438, "Stale Nonce")
+    e438.attrs.push(StunAttr.Nonce { value: "n-fresh" })
+    let ocl2 = turn_on_packet(mut c, ms_encode(e438), 20)
+    assert c.state == TurnState.Closing && turn_has_secret(c)
+    let creq2 = ms_decode(mst_expect_send(ocl2))?
+    assert creq2.method == StunMethod.Refresh && ms_find_lifetime(creq2) == .Some(0)
+    assert ms_find_nonce(creq2) == .Some("n-fresh")
+    let cok = ms_encode_signed(StunMsg {
+        class: StunClass.Success, method: StunMethod.Refresh, tx_id: creq2.tx_id,
+        attrs: [StunAttr.Lifetime { secs: 0 }],
+    }, .Some(key), false)
+    let ocl3 = turn_on_packet(mut c, cok, 30)
+    assert c.state == TurnState.Closed && !turn_has_secret(c) && ocl3.len() == 1 && ocl3[0] == TurnOut.Closed
+
+    let (c2, _k2) = mst_alloc_client(0x52, 600, 0)
+    let out2 = turn_close(mut c2, 10)
+    for i in 0u64..4 {
+        let rq = ms_decode(mst_expect_send(out2))?
+        let e = ms_make_error_resp(StunMethod.Refresh, rq.tx_id, 438, "Stale Nonce")
+        e.attrs.push(StunAttr.Nonce { value: if i == 0 { "s1" } else if i == 1 { "s2" } else { "s3" } })
+        out2 = turn_on_packet(mut c2, ms_encode(e), 20 + i)
+        if i < 3 { assert c2.state == TurnState.Closing && turn_has_secret(c2) && (out2[0] is TurnOut.Send { .. }) }
+    }
+    assert c2.state == TurnState.Failed && !turn_has_secret(c2)
+    assert out2.len() == 1 && out2[0] == TurnOut.Failed { err: mesh_core.MeshErr.BadAuth }
+    assert turn_close(mut c2, 50).len() == 0 && c2.state == TurnState.Failed
+    turn_wipe(mut c2)
+
+    let server = mst_v4(203, 0, 113, 10, 3478)
+    let c3 = turn_new(mesh_core.AllocId { slot: 9, gen: 2 }, server, "u", "pw", [0x53; 32])
+    let r0 = ms_decode(mst_expect_send(turn_start(mut c3, 0)))?
+    let realms: [str; 4] = ["r1", "r2", "r3", "r4"]
+    let cur = r0.tx_id
+    let last_out: Vec<TurnOut> = []
+    for i in 0u64..4 {
+        let e = ms_encode(StunMsg {
+            class: StunClass.Error, method: StunMethod.Allocate, tx_id: cur,
+            attrs: [
+                StunAttr.ErrorCode { code: 401, reason: "Unauthorized" },
+                StunAttr.Realm { value: realms[i].clone() },
+                StunAttr.Nonce { value: "nn" },
+            ],
+        })
+        last_out = turn_on_packet(mut c3, e, i + 1)
+        if i < 3 {
+            let rn = ms_decode(mst_expect_send(last_out))?
+            cur = rn.tx_id
+        }
+    }
+    assert c3.state == TurnState.Failed && last_out.len() == 1 && last_out[0] == TurnOut.Failed { err: mesh_core.MeshErr.BadAuth }
+    turn_wipe(mut c3)
+}
+
+test "TurnClient 300s channel holdoff and 1s lifetime 750ms refresh" {
+    let (c, key) = mst_alloc_client(0x61, 3600, 1_000)
+    let pa = mst_v4(192, 0, 2, 10, 6000)
+    let pb = mst_v4(192, 0, 2, 11, 6000)
+    let breq = ms_decode(mst_expect_send(turn_bind_channel(mut c, pa, 1_000)))?
+    let bok = ms_encode_signed(StunMsg { class: StunClass.Success, method: StunMethod.ChannelBind, tx_id: breq.tx_id, attrs: [] }, .Some(key), false)
+    let _ = turn_on_packet(mut c, bok, 1_000)
+    assert turn_channel_for(c, pa) == .Some(0x4000)
+
+    let t_exp: u64 = 1_000 + TURN_CHAN_TTL_NS
+    let _ = turn_on_timer(mut c, t_exp)
+    assert c.channels.len() == 0 && c.holdoffs.len() == 1
+
+    let oa = turn_bind_channel(mut c, pa, t_exp + 100)
+    assert oa.len() == 1 && oa[0] == TurnOut.Failed { err: mesh_core.MeshErr.BadState }
+
+    c.next_channel = 0x4000
+    let ob = turn_bind_channel(mut c, pb, t_exp + 200)
+    let rpb = ms_decode(mst_expect_send(ob))?
+    assert ms_find_channel_number(rpb) == .Some(0x4001)
+
+    let t_after: u64 = t_exp + TURN_CHAN_HOLDOFF_NS
+    c.next_channel = 0x4000
+    let oa2 = turn_bind_channel(mut c, pa, t_after)
+    let rpa2 = ms_decode(mst_expect_send(oa2))?
+    assert ms_find_channel_number(rpa2) == .Some(0x4000) && c.holdoffs.len() == 0
+    for i in 0u64..140 {
+        let hp = mst_v4(192, 0, 2, (i % 200 + 20).to_u8(), (7000 + i).to_u16())
+        turn_record_holdoff(mut c, hp, (0x4100 + i).to_u16(), t_after + 1000 + i, t_after)
+    }
+    assert c.holdoffs.len() == TURN_MAX_HOLDOFFS
+    turn_wipe(mut c)
+
+    let (c1, _k1) = mst_alloc_client(0x62, 1, 5_000)
+    assert c1.alloc_refresh_ns == 5_000 + 750_000_000
+    assert c1.alloc_expires_ns == 5_000 + 1_000_000_000
+    assert turn_next_deadline_ns(c1) == .Some(750_005_000)
+    turn_wipe(mut c1)
+}
+
+test "TurnClient unknown comprehension-required attrs and method mismatch" {
+    let (c, key) = mst_alloc_client(0x71, 600, 0)
+    let peer = mst_v4(192, 0, 2, 77, 7000)
+
+    let bad_ind = ms_encode(StunMsg {
+        class: StunClass.Indication, method: StunMethod.Data, tx_id: [1u8; 12],
+        attrs: [
+            StunAttr.XorPeerAddr { addr: peer },
+            StunAttr.Data { bytes: [1u8, 2] },
+            StunAttr.Raw { kind: 0x0077, value: [9u8] },
+        ],
+    })
+    assert turn_on_packet(mut c, bad_ind, 10).len() == 0
+
+    let opt_ind = ms_encode(StunMsg {
+        class: StunClass.Indication, method: StunMethod.Data, tx_id: [2u8; 12],
+        attrs: [
+            StunAttr.XorPeerAddr { addr: peer },
+            StunAttr.Data { bytes: [3u8] },
+            StunAttr.Raw { kind: 0x8077, value: [9u8] },
+        ],
+    })
+    let oopt = turn_on_packet(mut c, opt_ind, 11)
+    assert oopt.len() == 1 && oopt[0] == TurnOut.PeerData { peer, data: [3u8] }
+
+    let preq = ms_decode(mst_expect_send(turn_ensure_permission(mut c, peer, 20)))?
+    let wrong_m = ms_encode_signed(StunMsg { class: StunClass.Success, method: StunMethod.Refresh, tx_id: preq.tx_id, attrs: [] }, .Some(key), false)
+    assert turn_on_packet(mut c, wrong_m, 21).len() == 0
+    assert c.pending.len() == 1
+
+    let bad_resp_msg = StunMsg {
+        class: StunClass.Success, method: StunMethod.CreatePermission, tx_id: preq.tx_id,
+        attrs: [StunAttr.Raw { kind: 0x0077, value: [] }],
+    }
+    assert turn_on_packet(mut c, ms_encode(bad_resp_msg), 22).len() == 0
+    assert c.pending.len() == 1
+    let obad = turn_on_packet(mut c, ms_encode_signed(bad_resp_msg, .Some(key), false), 23)
+    assert obad.len() == 1 && obad[0] == TurnOut.Failed { err: mesh_core.MeshErr.UnknownAttr }
+    assert c.perms.len() == 0 && c.pending.len() == 0
+
+    let preq2 = ms_decode(mst_expect_send(turn_ensure_permission(mut c, peer, 30)))?
+    let bad_err = ms_make_error_resp(StunMethod.CreatePermission, preq2.tx_id, 500, "Err")
+    bad_err.attrs.push(StunAttr.Raw { kind: 0x0078, value: [] })
+    let obade = turn_on_packet(mut c, ms_encode(bad_err), 31)
+    assert obade.len() == 1 && obade[0] == TurnOut.Failed { err: mesh_core.MeshErr.UnknownAttr }
+    assert c.perms.len() == 0 && c.pending.len() == 0
     turn_wipe(mut c)
 }

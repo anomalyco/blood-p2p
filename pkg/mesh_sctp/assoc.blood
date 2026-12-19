@@ -46,6 +46,7 @@ pub struct ScAssoc {
     reset: Option<ScReset>
     reset_seq: u32
     peer_seq: u32
+    has_reset_seq: bool
     reconfig: bool
 }
 
@@ -58,12 +59,13 @@ pub fn sc_new(client: bool, seed: [u8; 32]) -> ScAssoc {
     defer mesh_core.mc_wipe(mut secret)
     prng.fill(mut secret)
     let local = ScInit { init_tag: tag, a_rwnd: 262144, out_streams: 1024, in_streams: 1024, init_tsn: tsn }
+    let peer = ScInit { init_tag: 0, a_rwnd: 0, out_streams: 0, in_streams: 0, init_tsn: 0 }
     ScAssoc {
         state: .Closed, client, finished: false, local_port: SC_PORT, remote_port: SC_PORT,
-        local, peer: local, cookie_secret: secret, rx: sc_rx(0), tx: sc_tx(tsn, 1160, 0),
+        local, peer, cookie_secret: secret, rx: sc_rx(0), tx: sc_tx(tsn, 1160, 0),
         control: [], retry_at: .None, retry_count: 0, retry_rto: 0, heartbeat_at: .None,
         heartbeat_token: [], heartbeat_misses: 0, channels: [], reset: .None,
-        reset_seq: tsn, peer_seq: 0, reconfig: false,
+        reset_seq: tsn, peer_seq: 0, has_reset_seq: false, reconfig: false,
     }
 }
 
@@ -80,6 +82,7 @@ pub fn sc_wipe(mut a: ScAssoc) {
     a.rx = sc_rx(0)
     a.tx = sc_tx(0, 1160, 0)
     a.reset = .None
+    a.has_reset_seq = false
     a.retry_at = .None
     a.heartbeat_at = .None
     a.state = .Closed
@@ -172,18 +175,18 @@ priv fn sc_live(a: ScAssoc) -> bool {
     a.state == .Established || a.state == .ShutdownPending || a.state == .ShutdownReceived || a.state == .ShutdownSent
 }
 
-priv fn sc_establish(mut a: ScAssoc, peer: ScInit, reset: bool, now: u64, mut out: Vec<SctpOut>) {
+priv fn sc_establish(mut a: ScAssoc, peer: ScInit, reset: bool, now: u64) {
     a.peer = peer
     a.peer_seq = peer.init_tsn
+    a.has_reset_seq = false
     a.reconfig = reset
     a.rx.cum_tsn_ack = peer.init_tsn.wrapping_sub(1)
     a.tx.peer_rwnd = peer.a_rwnd.to_u64()
-    a.tx.cc.ssthresh = a.tx.peer_rwnd
+    a.tx.cc.ssthresh = std.num.max(a.tx.cc.cwnd, a.tx.peer_rwnd)
     a.state = .Established
     a.retry_at = .None
     mesh_core.mc_wipe_vec(mut a.control)
     a.heartbeat_at = .Some(mesh_core.mc_sat_add(now, 30000000000))
-    out.push(.Connected)
 }
 
 priv fn sc_on_init(mut a: ScAssoc, ack: bool, info: ScInit, params: [ScParam], now: u64, mut out: Vec<SctpOut>) {
@@ -203,6 +206,8 @@ priv fn sc_on_init(mut a: ScAssoc, ack: bool, info: ScInit, params: [ScParam], n
             let packet = sc_one(sc_header(a, info.init_tag), .CookieEcho(param.value.clone()))
             if packet.len() == 0 { return }
             a.peer = info
+            a.tx.peer_rwnd = info.a_rwnd.to_u64()
+            a.tx.cc.ssthresh = std.num.max(a.tx.cc.cwnd, a.tx.peer_rwnd)
             a.reconfig = sc_has_reset(params)
             a.state = .CookieEchoed
             sc_emit(mut out, sc_retry(mut a, move packet, now))
@@ -213,13 +218,16 @@ priv fn sc_on_init(mut a: ScAssoc, ack: bool, info: ScInit, params: [ScParam], n
 
 priv fn sc_echo(mut a: ScAssoc, cookie: [u8], now: u64, mut out: Vec<SctpOut>) -> bool {
     let .Some(peer) = sc_verify_cookie(a, cookie, now) else { return false }
+    let notify = false
     if a.state == .Established {
         if peer.init_tag != a.peer.init_tag || peer.init_tsn != a.peer.init_tsn { return false }
     } else {
         if a.state != .Closed && a.state != .CookieWait && a.state != .CookieEchoed { return false }
-        sc_establish(mut a, peer, cookie[36] == 1, now, mut out)
+        sc_establish(mut a, peer, cookie[36] == 1, now)
+        notify = true
     }
     sc_emit(mut out, sc_packet(a, .CookieAck))
+    if notify { out.push(.Connected) }
     true
 }
 
@@ -229,6 +237,7 @@ pub fn sc_send(mut a: ScAssoc, stream_id: u16, ppid: u32, data: [u8], unordered:
     if a.state != .Established || stream_id >= sc_out_streams(a) || sc_closing(a, stream_id) {
         return (.Closed, [])
     }
+    if sc_ack_pending(a, stream_id) { return (.Full, []) }
     let h = sc_header(a, a.peer.init_tag)
     let accepted = if data.len() == 0 || ppid == PPID_STRING_EMPTY || ppid == PPID_BINARY_EMPTY {
         let empty: u32 = if ppid == PPID_STRING || ppid == PPID_STRING_EMPTY { PPID_STRING_EMPTY } else { PPID_BINARY_EMPTY }
@@ -279,7 +288,10 @@ priv fn sc_tag_ok(a: ScAssoc, pkt: ScPacket) -> bool {
     for c in pkt.chunks {
         let tag: u32 = match c {
             .Init { ack: false, .. } => 0
-            .Abort { reflected: true, .. } | .ShutdownComplete { reflected: true } => a.peer.init_tag
+            .Abort { reflected: true, .. } | .ShutdownComplete { reflected: true } => {
+                if a.peer.init_tag == 0 { return false }
+                a.peer.init_tag
+            }
             _ => a.local.init_tag
         }
         if pkt.header.vtag != tag { return false }
@@ -298,8 +310,7 @@ priv fn sc_on_shutdown(mut a: ScAssoc, ack: u32, now: u64, mut out: Vec<SctpOut>
         return
     }
     if !sc_live(a) || !mesh_core.mc_seq32_le(ack, a.tx.highest_sent) { return }
-    let s = ScSack { cum_tsn_ack: ack, a_rwnd: a.tx.peer_rwnd.to_u32(), gap_blocks: [], dup_tsns: [] }
-    sc_ack(mut a.tx, s, now)
+    sc_ack_cum_only(mut a.tx, ack, now)
     a.reset = .None
     a.state = .ShutdownReceived
     a.retry_at = .None
@@ -333,7 +344,8 @@ pub fn sc_on_packet(mut a: ScAssoc, raw: [u8], now_ns: u64) -> Vec<SctpOut> {
                 if a.state == .CookieEchoed {
                     let peer = a.peer
                     let reset = a.reconfig
-                    sc_establish(mut a, peer, reset, now_ns, mut out)
+                    sc_establish(mut a, peer, reset, now_ns)
+                    out.push(.Connected)
                 }
             }
             .Abort { .. } => {
@@ -372,7 +384,7 @@ pub fn sc_on_packet(mut a: ScAssoc, raw: [u8], now_ns: u64) -> Vec<SctpOut> {
                 if !sc_live(a) { continue }
                 if !ack {
                     sc_emit(mut out, sc_packet(a, .Heartbeat { ack: true, info: info.clone() }))
-                } else if mesh_core.mc_ct_eq(info, a.heartbeat_token) {
+                } else if !a.heartbeat_token.is_empty() && mesh_core.mc_ct_eq(info, a.heartbeat_token) {
                     a.heartbeat_token.clear()
                     a.heartbeat_misses = 0
                 }
@@ -393,6 +405,7 @@ pub fn sc_on_packet(mut a: ScAssoc, raw: [u8], now_ns: u64) -> Vec<SctpOut> {
     }
     if sc_live(a) {
         a.heartbeat_at = .Some(mesh_core.mc_sat_add(now_ns, 30000000000))
+        let _ = sc_enqueue_acks(mut a)
         sc_emit_all(mut out, sc_flush(mut a.tx, now_ns))
         sc_emit_all(mut out, sc_shutdown_ready(mut a, now_ns))
     }
@@ -443,6 +456,9 @@ pub fn sc_on_timer(mut a: ScAssoc, now_ns: u64) -> Vec<SctpOut> {
             sc_expired(mut a, now_ns, mut out)
             return out
         }
+        sc_emit_all(mut out, sc_flush(mut a.tx, now_ns))
+    }
+    if a.state == .Established && sc_enqueue_acks(mut a) {
         sc_emit_all(mut out, sc_flush(mut a.tx, now_ns))
     }
     if !sc_reset_timer(mut a, now_ns, mut out) {

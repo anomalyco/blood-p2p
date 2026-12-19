@@ -428,3 +428,267 @@ test "consent expiry renominates a fresh alternate, revocation on that path disc
     assert lost.contains(IceOut.ConsentLost)
     assert mi_selected_pair(a) is .None && a.state == IceState.Disconnected
 }
+
+test "controlled USE-CANDIDATE on InProgress waits for verified Binding Response" {
+    let a = mi_peer(true, .Controlling)
+    let b = mi_peer(false, .Controlled)
+    defer mi_wipe(mut a)
+    defer mi_wipe(mut b)
+    a.aggressive = true
+    mi_link(mut a, mut b, mi_a(), mi_b(), .Host, 0)
+    let bx = mi_on_timer(mut b, 0)
+    assert b.pairs[0].state == PairState.InProgress && b.pairs[0].last_recv_ns == 0
+    let ax = mi_on_timer(mut a, 0)
+    assert mesh_stun.ms_has_use_candidate(mesh_stun.ms_decode(mi_packet(ax))?)
+    let br = mi_deliver(mut b, ax, 5000000)
+    assert !mi_selected(br, .DirectV4) && mi_selected_pair(b) is .None
+    assert b.pairs[0].state == PairState.InProgress && b.pairs[0].last_recv_ns == 0
+    assert b.nominated_by_peer.contains(b.pairs[0].id)
+    assert mi_state(b) == IceState.Checking
+    let ar = mi_deliver(mut a, bx, 6000000)
+    let done = mi_deliver(mut b, ar, 7000000)
+    assert mi_selected(done, .DirectV4) && mi_state(b) == IceState.Completed
+    assert b.pairs[0].state == PairState.Succeeded && b.pairs[0].last_recv_ns == 7000000
+}
+
+priv fn mi_sum_out(events: Vec<IceOut>, target: mesh_core.SocketAddr) -> u64 {
+    let total: u64 = 0
+    for e in events {
+        if e is .SendStun { to, bytes, .. } && to == target {
+            total += bytes.len()
+        }
+    }
+    total
+}
+
+test "prflx peer stays within 3x anti-amplification until Binding Response validates it" {
+    let a = mi_peer(true, .Controlling)
+    let b = mi_peer(false, .Controlled)
+    defer mi_wipe(mut a)
+    defer mi_wipe(mut b)
+    b.max_retransmits = 8
+    mi_add_local_candidate(mut a, mi_c(mi_a(), .Host), 0)
+    mi_add_remote_candidate(mut a, mi_c(mi_b(), .Host), 0)
+    mi_add_local_candidate(mut b, mi_c(mi_b(), .Host), 0)
+    let nat = mi_addr("198.51.100.9", 44444)
+    let ax_bytes = mi_packet(mi_on_timer(mut a, 0))
+    let bytes_in = ax_bytes.len()
+    let br = mi_on_stun(mut b, mi_b(), nat, ax_bytes, 1)
+    let bytes_out = mi_sum_out(br, nat)
+    assert !b.budgets[0].validated
+    let bx_events = mi_on_timer(mut b, 10)
+    let bx_bytes = mi_packet(bx_events)
+    assert !bx_bytes.is_empty()
+    bytes_out += mi_sum_out(bx_events, nat)
+    let now: u64 = 10
+    for _step in 0u64..6 {
+        let .Some(d) = mi_next_deadline_ns(b) else { break }
+        if d > 10000000000 { break }
+        now = d
+        let ev = mi_on_timer(mut b, now)
+        bytes_out += mi_sum_out(ev, nat)
+        assert bytes_out <= 3 * bytes_in
+        assert !b.budgets[0].validated
+    }
+    assert bytes_out <= 3 * bytes_in && bytes_out == b.budgets[0].bytes_out
+    // At least one later retransmit must have been suppressed before 8 retransmits.
+    assert bytes_out < 6 * bx_bytes.len()
+    let ar = mi_on_stun(mut a, mi_a(), mi_b(), bx_bytes, now + 1)
+    let ar_bytes = mi_packet(ar)
+    let _ = mi_on_stun(mut b, mi_b(), nat, ar_bytes, now + 2)
+    assert b.budgets[0].validated
+}
+
+test "end_of_candidates with zero pairs waits grace window for prflx or fails after" {
+    let a = mi_peer(true, .Controlling)
+    let b = mi_peer(false, .Controlled)
+    let c = mi_peer(false, .Controlled)
+    defer mi_wipe(mut a)
+    defer mi_wipe(mut b)
+    defer mi_wipe(mut c)
+    c.rto = 800000000
+    mi_add_local_candidate(mut a, mi_c(mi_a(), .Host), 0)
+    mi_add_remote_candidate(mut a, mi_c(mi_b(), .Host), 0)
+    mi_add_local_candidate(mut b, mi_c(mi_b(), .Host), 0)
+    mi_add_local_candidate(mut c, mi_c(mi_b(), .Host), 0)
+    mi_set_remote_end_of_candidates(mut b, 100)
+    mi_set_remote_end_of_candidates(mut c, 100)
+    assert mi_next_deadline_ns(b) == .Some(0)
+    assert mi_on_timer(mut b, 100).is_empty() && mi_state(b) != IceState.Failed
+    assert mi_next_deadline_ns(b) == .Some(5000000100)
+    assert mi_on_timer(mut b, 5000000099).is_empty() && mi_state(b) != IceState.Failed
+    assert mi_on_timer(mut c, 100).is_empty()
+    assert mi_next_deadline_ns(c) == .Some(8000000100)
+    let failed = mi_on_timer(mut c, 8000000100)
+    assert failed.contains(IceOut.StateChanged { state: .Failed })
+    assert mi_next_deadline_ns(c) is .None
+    // Mid-window inbound prflx request succeeds and completes.
+    let nat = mi_addr("198.51.100.2", 50000)
+    let ax = mi_on_timer(mut a, 2000000000)
+    let br = mi_on_stun(mut b, mi_b(), nat, mi_packet(ax), 2000000001)
+    assert b.pairs.len() == 1 && b.prflx_wait_until is .None
+    let nom = mi_on_stun(mut a, mi_a(), mi_b(), mi_packet(br), 2000000002)
+    let bx = mi_on_timer(mut b, 2000000003)
+    let ar = mi_on_stun(mut a, mi_a(), mi_b(), mi_packet(bx), 2000000004)
+    let _ = mi_on_stun(mut b, mi_b(), nat, mi_packet(ar), 2000000005)
+    let ack = mi_on_stun(mut b, mi_b(), nat, mi_packet(nom), 2000000006)
+    assert mi_selected(ack, .DirectV4) && mi_state(b) == IceState.Completed
+}
+
+test "controlled failover skips un-nominated backup and selects only nominated backup" {
+    let a = mi_peer(true, .Controlling)
+    let b = mi_peer(false, .Controlled)
+    defer mi_wipe(mut a)
+    defer mi_wipe(mut b)
+    mi_link(mut a, mut b, mi_a(), mi_b(), .Host, 0)
+    assert mi_round(mut a, mut b, 0, .DirectV4)
+    let l2 = mi_addr("2001:db8::1", 7001)
+    let r2 = mi_addr("2001:db8::2", 7002)
+    mi_link(mut a, mut b, l2, r2, .Relay, 10000000)
+    let bx2 = mi_on_timer(mut b, 10000000)
+    let ar2 = mi_deliver(mut a, bx2, 10000001)
+    let _ = mi_deliver(mut b, ar2, 10000002)
+    assert b.pairs[1].state == PairState.Succeeded
+    let drop = mi_on_timer(mut b, 30000000000)
+    assert !drop.contains(IceOut.ConsentLost)
+    assert mi_selected_pair(b) is .None && mi_state(b) == IceState.Connected
+    // Controlling now nominates backup; controlled accepts and completes.
+    let nom_msg = mesh_stun.ms_make_binding_req([9u8; 12])
+    nom_msg.attrs.push(.Username { value: "bbbb:aaaa" })
+    nom_msg.attrs.push(.Priority { value: 100 })
+    nom_msg.attrs.push(.IceControlling { tie_breaker: 99 })
+    nom_msg.attrs.push(.UseCandidate)
+    let nom_raw = mesh_stun.ms_encode_signed(nom_msg, .Some(b.local_pwd.view_of()), true)
+    let ok = mi_on_stun(mut b, r2, l2, nom_raw, 30000000001)
+    assert mi_selected(ok, .Relay) && mi_state(b) == IceState.Completed
+    // When a third lower-priority backup is already in nominated_by_peer, controlled selects it on failover.
+    let l3 = mi_addr("192.0.2.50", 7003)
+    let r3 = mi_addr("192.0.2.51", 7004)
+    let cl3 = Candidate { foundation: "f3a", component: 2, addr: l3, priority: 10, kind: .Relay, related: .None, generation: 0 }
+    let cr3 = Candidate { foundation: "f3b", component: 2, addr: r3, priority: 10, kind: .Relay, related: .None, generation: 0 }
+    mi_add_local_candidate(mut a, cl3.clone(), 30002000000)
+    mi_add_remote_candidate(mut a, cr3.clone(), 30002000000)
+    mi_add_local_candidate(mut b, cr3, 30002000000)
+    mi_add_remote_candidate(mut b, cl3, 30002000000)
+    let bx3 = mi_on_timer(mut b, 30002000000)
+    let ar3 = mi_deliver(mut a, bx3, 30002000001)
+    let _ = mi_deliver(mut b, ar3, 30002000002)
+    let nom3 = mesh_stun.ms_make_binding_req([10u8; 12])
+    nom3.attrs.push(.Username { value: "bbbb:aaaa" })
+    nom3.attrs.push(.Priority { value: 100 })
+    nom3.attrs.push(.IceControlling { tie_breaker: 99 })
+    nom3.attrs.push(.UseCandidate)
+    let nom3_raw = mesh_stun.ms_encode_signed(nom3, .Some(b.local_pwd.view_of()), true)
+    let _ = mi_on_stun(mut b, r3, l3, nom3_raw, 30002000003)
+    assert mi_selected_pair(b) is .Some(cur) && b.remote_candidates[cur.remote_idx.to_u64()].addr == l2
+    let fail2 = mi_on_timer(mut b, 30010000002)
+    assert mi_selected(fail2, .Relay) && mi_state(b) == IceState.Completed
+    assert mi_selected_pair(b) is .Some(sp) && b.remote_candidates[sp.remote_idx.to_u64()].addr == l3
+}
+
+test "budget eviction prefers oldest validated entry and protects selected peer" {
+    let a = mi_peer(true, .Controlling)
+    let b = mi_peer(false, .Controlled)
+    defer mi_wipe(mut a)
+    defer mi_wipe(mut b)
+    mi_link(mut a, mut b, mi_a(), mi_b(), .Host, 0)
+    assert mi_round(mut a, mut b, 0, .DirectV4)
+    let old_val = mi_addr("198.51.100.1", 1001)
+    let unval = mi_addr("198.51.100.2", 1002)
+    b.budgets.push(MiBudget { remote: unval, bytes_in: 50, bytes_out: 150, validated: false, last_ns: 0 })
+    b.budgets.push(MiBudget { remote: old_val, bytes_in: 50, bytes_out: 50, validated: true, last_ns: 5 })
+    let port: u16 = 2000
+    while b.budgets.len() < 1024 {
+        b.budgets.push(MiBudget { remote: mi_addr("198.51.100.3", port), bytes_in: 50, bytes_out: 0, validated: true, last_ns: 100 })
+        port += 1
+    }
+    let idx = mi_credit(mut b, mi_addr("198.51.100.4", 9999), 80, 200)
+    assert idx < 1024 && b.budgets.len() == 1024
+    let has_selected = false
+    let has_unval = false
+    let has_old_val = false
+    for entry in b.budgets {
+        if entry.remote == mi_a() { has_selected = true }
+        if entry.remote == unval { has_unval = true }
+        if entry.remote == old_val { has_old_val = true }
+    }
+    assert has_selected && has_unval && !has_old_val
+}
+
+priv fn mi_sdp_invalid(raw: str) -> bool {
+    let _ = mi_sdp_decode(raw) catch {
+        err => return err == mesh_core.MeshErr.InvalidFormat
+    }
+    false
+}
+
+test "SDP ice-char bounds, duplicate ice-options, setup_checked, clear helpers and reset" {
+    let fp = mesh_core.mc_fingerprint_format([0x11u8; 32])
+    let base = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=ice-options:trickle\r\n"
+    base.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n")
+    base.push("a=fingerprint:sha-256 $fp\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\n")
+    base.push("a=ice-options:renomination\r\n")
+    let good = base.clone()
+    good.push("a=ice-ufrag:ab+/1\r\na=ice-pwd:12345678901234567890+/\r\n")
+    let parsed = mi_sdp_decode(good)?
+    assert parsed.trickle
+    let bad_colon = base.clone()
+    bad_colon.push("a=ice-ufrag:ab:cd\r\na=ice-pwd:1234567890123456789012\r\n")
+    assert mi_sdp_invalid(bad_colon)
+    let bad_short_u = base.clone()
+    bad_short_u.push("a=ice-ufrag:abc\r\na=ice-pwd:1234567890123456789012\r\n")
+    assert mi_sdp_invalid(bad_short_u)
+    let bad_short_p = base.clone()
+    bad_short_p.push("a=ice-ufrag:abcd\r\na=ice-pwd:123456789012345678901\r\n")
+    assert mi_sdp_invalid(bad_short_p)
+    let enc_bad = parsed.clone()
+    enc_bad.ufrag = "ab:cd"
+    assert mi_sdp_encode(enc_bad, 1, 1).is_empty()
+    let long_f = "123456789012345678901234567890123"
+    assert mi_candidate_decode("candidate:$long_f 1 udp 100 192.0.2.1 5000 typ host") is .None
+    assert mi_candidate_decode("candidate:bad:f 1 udp 100 192.0.2.1 5000 typ host") is .None
+    assert mi_candidate_decode("candidate:ok+/1 1 udp 100 192.0.2.1 5000 typ host") is .Some(_)
+    assert mi_resolve_setup_checked(true, .Active, .Active) is .None
+    assert mi_resolve_setup_checked(false, .Passive, .Passive) is .None
+    assert mi_resolve_setup_checked(true, .Actpass, .Passive) == .Some(true)
+    assert mi_resolve_setup_checked(false, .Actpass, .Actpass) == .Some(true)
+
+    let a = mi_peer(true, .Controlling)
+    defer mi_wipe(mut a)
+    let gen0 = mi_gen(a)
+    mi_set_remote_credentials(mut a, "bad:u", "1234567890123456789012", 1)
+    mi_set_remote_credentials(mut a, "abc", "1234567890123456789012", 2)
+    mi_restart(mut a, "ab:c", "1234567890123456789012", 10, 3)
+    assert mi_gen(a) == gen0 && a.remote_ufrag == "bbbb"
+    mi_add_local_candidate(mut a, mi_c(mi_a(), .Host), 4)
+    mi_add_local_candidate(mut a, mi_c(mi_addr("198.51.100.7", 6000), .Prflx), 4)
+    mi_add_remote_candidate(mut a, mi_c(mi_b(), .Host), 4)
+    assert a.pairs.len() == 2
+    mi_clear_local_candidates(mut a)
+    assert a.local_candidates.is_empty() && a.pairs.is_empty() && mi_selected_pair(a) is .None
+    mi_add_local_candidate(mut a, mi_c(mi_a(), .Host), 5)
+    assert a.pairs.len() == 1
+    mi_clear_remote_candidates(mut a)
+    assert a.remote_candidates.is_empty() && a.pairs.is_empty() && a.signaled.is_empty()
+    mi_add_local_candidate(mut a, mi_c(mi_addr("198.51.100.8", 6001), .Prflx), 6)
+    mi_add_remote_candidate(mut a, mi_c(mi_b(), .Host), 6)
+    mi_set_remote_credentials(mut a, "cccc", "charlie12345678901234567", 7)
+    assert a.local_candidates.len() == 1 && a.local_candidates[0].kind == CandKind.Host
+    assert a.remote_candidates.is_empty() && a.signaled.is_empty()
+}
+
+test "487 on currently selected pair keeps it Succeeded" {
+    let a = mi_peer(true, .Controlling)
+    let b = mi_peer(false, .Controlled)
+    defer mi_wipe(mut a)
+    defer mi_wipe(mut b)
+    mi_link(mut a, mut b, mi_a(), mi_b(), .Host, 0)
+    assert mi_round(mut a, mut b, 0, .DirectV4)
+    mi_check(mut a, 0, true, false, 1000000)
+    let tx_id = a.pending[a.pending.len() - 1].tx_id
+    let err = mesh_stun.ms_make_error_resp(.Binding, tx_id, 487, "Role Conflict")
+    let raw = mesh_stun.ms_encode_signed(err, .Some(a.remote_pwd.view_of()), true)
+    let out = mi_on_stun(mut a, mi_a(), mi_b(), raw, 1000001)
+    assert out.contains(IceOut.RoleChanged { role: .Controlled })
+    assert mi_selected_pair(a) is .Some(sp) && sp.state == PairState.Succeeded
+}

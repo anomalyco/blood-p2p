@@ -218,6 +218,103 @@ priv fn mv_bad_sdp(text: str) -> bool {
     false
 }
 
+priv fn mv_fuzz_stun(mut t: std.Tape) -> Vec<u8> {
+    let body = (t.pick(60) * 4)
+    let raw = mv_bytes(mut t, 20 + body)
+    raw[0] = raw[0] & 0x3f
+    let mtypes = [0x0001u16, 0x0003, 0x0008, 0x0009, 0x0101, 0x0111, 0x0016, 0x0017]
+    if t.pick(2) == 0 {
+        let mt = mtypes[t.pick(8)]
+        raw[0] = (mt >> 8).to_u8()
+        raw[1] = (mt & 0xff).to_u8()
+    }
+    raw[2] = (body >> 8).to_u8()
+    raw[3] = (body & 0xff).to_u8()
+    std.bytes.store_u32_be_slice(mut raw, 4, mesh_stun.STUN_MAGIC)
+    // Stamp structured TLV lengths inside the body so attribute parsing runs deeply.
+    let off: u64 = 20
+    while off + 4 <= raw.len() {
+        let rem = raw.len() - off - 4
+        let alen = if t.pick(5) == 0 { rem + 8 } else { t.pick(rem + 1) }
+        raw[off + 2] = (alen >> 8).to_u8()
+        raw[off + 3] = (alen & 0xff).to_u8()
+        let step = 4 + ((alen + 3) / 4) * 4
+        off += step
+    }
+    raw
+}
+
+priv fn mv_fuzz_dtls(mut t: std.Tape) -> Vec<u8> {
+    let frag_len = t.pick(244)
+    let raw = mv_bytes(mut t, 13 + frag_len)
+    raw[0] = (20 + t.pick(4)).to_u8()
+    let ver: u16 = if t.pick(2) == 0 { 0xfefd } else { 0xfeff }
+    raw[1] = (ver >> 8).to_u8()
+    raw[2] = (ver & 0xff).to_u8()
+    if t.pick(3) != 0 { raw[3] = 0; raw[4] = 0 }
+    raw[11] = (frag_len >> 8).to_u8()
+    raw[12] = (frag_len & 0xff).to_u8()
+    if raw[0] == 22 && frag_len >= 12 {
+        let hkinds = [1u8, 2, 3, 11, 12, 13, 14, 15, 16, 20]
+        raw[13] = hkinds[t.pick(10)]
+        let body = frag_len - 12
+        let fl = if t.pick(4) == 0 { body + 16 } else { t.pick(body + 1) }
+        raw[22] = 0
+        raw[23] = (fl >> 8).to_u8()
+        raw[24] = (fl & 0xff).to_u8()
+    }
+    raw
+}
+
+priv fn mv_fuzz_sctp(mut t: std.Tape) -> Vec<u8> {
+    let n = 16 + t.pick(241)
+    let raw = mv_bytes(mut t, n)
+    raw[0] = 0x13; raw[1] = 0x88
+    raw[2] = 0x13; raw[3] = 0x88
+    raw[8] = 0; raw[9] = 0; raw[10] = 0; raw[11] = 0
+    let off: u64 = 12
+    while off + 4 <= raw.len() {
+        let rem = raw.len() - off
+        let clen = if t.pick(5) == 0 { t.pick(4) } else { 4 + t.pick(rem - 3) }
+        raw[off + 2] = (clen >> 8).to_u8()
+        raw[off + 3] = (clen & 0xff).to_u8()
+        let step = if clen < 4 { 4 } else { ((clen + 3) / 4) * 4 }
+        off += step
+    }
+    let crc = mesh_core.mc_crc32c(raw)
+    std.bytes.store_u32_le_slice(mut raw, 8, crc)
+    raw
+}
+
+priv fn mv_fuzz_sdp(mut t: std.Tape, hex: str) -> str {
+    let kinds = [
+        "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=ice-ufrag:${hex}\r\na=ice-pwd:${hex}${hex}${hex}\r\n",
+        "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=setup:actpass\r\na=mid:0\r\na=fingerprint:sha-256 ${hex}\r\n",
+        "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=candidate:1 1 udp 100 ${hex} 9 typ host\r\na=max-message-size:${t.pick(999999)}\r\n",
+        "v=0\r\nm=application ${t.pick(70000)} UDP/DTLS/SCTP webrtc-datachannel\r\na=sctp-port:${t.pick(70000)}\r\na=end-of-candidates\r\n",
+    ]
+    kinds[t.pick(4)].clone()
+}
+
+priv fn mv_fuzz_json(mut t: std.Tape, hex: str) -> str {
+    let kinds = ["auth", "offer", "answer", "candidate", "relay_data", "ping", "join", "unknown"]
+    let k = kinds[t.pick(8)]
+    let templates = [
+        "{\"type\":\"${k}\",\"peer_key_hex\":\"${hex}\",\"sig_hex\":\"${hex}\"}",
+        "{\"type\":\"${k}\",\"to\":\"${hex}\",\"payload_hex\":\"${hex}\"}",
+        "{\"type\":\"${k}\",\"sdp\":\"v=0\\\\r\\\\nm=application ${t.pick(65535)}\",\"candidate\":\"${hex}\"}",
+        "{\"type\":\"${k}\",\"nonce_hex\":${t.pick(999)},\"code\":\"${hex}\"}",
+    ]
+    templates[t.pick(4)].clone()
+}
+
+priv fn mv_sig_new() -> mesh_relay.SigServer {
+    mesh_relay.mr_sig_new(mesh_relay.SigConfig {
+        max_peers: 8, max_queue_per_peer: 16, rate_burst: 20, rate_per_sec: 10,
+        auth_timeout_ms: 5000, idle_timeout_ms: 30000,
+    }, [2u8; 32])
+}
+
 test "mv_negative_wire_fixtures" {
     let t = std.tape.fresh(20261219)
     let c = mv_conn(true)
@@ -229,14 +326,12 @@ test "mv_negative_wire_fixtures" {
     defer mesh_sctp.sc_wipe(mut assoc)
     let turn = mv_server()
     defer mesh_relay.mr_turn_wipe(mut turn)
-    let sig = mesh_relay.mr_sig_new(mesh_relay.SigConfig {
-        max_peers: 8, max_queue_per_peer: 16, rate_burst: 20, rate_per_sec: 10,
-        auth_timeout_ms: 5000, idle_timeout_ms: 30000,
-    }, [2u8; 32])
+    let sig = mv_sig_new()
     defer mesh_relay.mr_sig_wipe(mut sig)
     let local = mv_addr(0xc0000201, 1000)
     let remote = mv_addr(0xc0000202, 2000)
-    for i in 1u64..1001 {
+    // 200 short/random inputs rejected with empty output.
+    for i in 1u64..201 {
         let n = 4 + t.pick(8)
         let raw = mv_bytes(mut t, n)
         raw[0] = [0u8, 22, 64, 255][t.pick(4)]
@@ -254,5 +349,32 @@ test "mv_negative_wire_fixtures" {
         assert !result.is_empty() && mesh_relay.mr_sig_authed_count(sig) == 0
         let _ = mesh_relay.mr_sig_disconnect(mut sig, id)
     }
-    assert mesh_relay.mr_turn_alloc_count(turn) == 0 && assoc.state == .Closed && tls.server.state == .Handshaking
+    // 500 header-valid / above-header-length structured-random inputs across all parsers.
+    for i in 201u64..701 {
+        let stun = mv_fuzz_stun(mut t)
+        let _ = mv_bad_stun(stun)
+        let _ = mv_bad_channel(stun)
+        let _ = mesh_ice.mi_on_stun(mut c.ice, local, remote, stun, i)
+        let _ = mesh_conn.mn_on_udp(mut c, local, remote, stun, i)
+        let _ = mesh_relay.mr_turn_on_client_packet(mut turn, remote, stun, i)
+        let dtls = mv_fuzz_dtls(mut t)
+        let _ = mesh_dtls.md_on_datagram(mut tls.server, "peer", dtls, i)
+        let _ = mesh_conn.mn_on_udp(mut c, local, remote, dtls, i)
+        let sctp = mv_fuzz_sctp(mut t)
+        let _ = mv_crc_ok(sctp)
+        let _ = mesh_sctp.sc_on_packet(mut assoc, sctp, i)
+        let rlen = 1 + t.pick(200)
+        let relay_raw = mv_bytes(mut t, rlen)
+        relay_raw[0] = (t.pick(5)).to_u8()
+        let _ = mesh_conn.mn_on_relay_data(mut c, relay_raw, i)
+        let hex = mesh_core.mc_hex_encode(stun[..std.num.min(16u64, stun.len())])
+        let _ = mv_bad_sdp(mv_fuzz_sdp(mut t, hex))
+        let .Ok((id, _)) = mesh_relay.mr_sig_accept(mut sig, i) else { assert false; return }
+        let _ = mesh_relay.mr_sig_on_text(mut sig, id, mv_fuzz_json(mut t, hex), i)
+        assert mesh_relay.mr_sig_authed_count(sig) == 0
+        let _ = mesh_relay.mr_sig_disconnect(mut sig, id)
+    }
+    assert mesh_relay.mr_turn_alloc_count(turn) == 0 && assoc.state == .Closed
+    // Malformed epoch-0 DTLS records are silently discarded without aborting the session.
+    assert tls.server.state == .Handshaking
 }

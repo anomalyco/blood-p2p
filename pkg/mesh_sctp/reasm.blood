@@ -125,6 +125,10 @@ priv fn sc_deliver(mut rx: ScRx, mut ready: Vec<ScData>) {
     let i: u64 = 0
     while i < rx.parts.len() {
         if (rx.parts[i].flags & 2) == 0 {
+            if mesh_core.mc_seq32_le(rx.parts[i].tsn, rx.cum_tsn_ack) {
+                rx.invalid = true
+                return
+            }
             i += 1
             continue
         }
@@ -137,8 +141,16 @@ priv fn sc_deliver(mut rx: ScRx, mut ready: Vec<ScData>) {
         let ssn = rx.parts[i].ssn
         let ordered = (rx.parts[i].flags & 4) == 0
         let want = sc_expected(rx, sid)
-        if end == 0 || (ordered && !mesh_core.mc_seq16_le(ssn, want)) {
+        if end == 0 {
+            while i + 1 < rx.parts.len()
+                && rx.parts[i + 1].tsn == rx.parts[i].tsn.wrapping_add(1) {
+                i += 1
+            }
             i += 1
+            continue
+        }
+        if ordered && !mesh_core.mc_seq16_le(ssn, want) {
+            i = end
             continue
         }
         let d = sc_extract(mut rx, i, end)

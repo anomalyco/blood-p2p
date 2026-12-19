@@ -39,8 +39,8 @@ pub struct PathState {
     relay_rtt_ms: u64
     direct_misses: u32
     last_switch_ns: u64
-    last_tick_ns: u64
-    last_rx_ns: u64
+    last_tick_ns: Option<u64>
+    last_rx_ns: Option<u64>
     last_probe_ns: u64
     switch_count: u64
     // A TURN-selected DataChannel and the signaling relay can both report
@@ -61,7 +61,7 @@ pub fn mn_path_new(cfg: PathConfig, now_ns: u64) -> PathState {
     PathState {
         cfg, active: .None, relay_up: false, direct_up: false, direct_mode: .None,
         direct_rtt_ms: 0, relay_rtt_ms: 0, direct_misses: 0, last_switch_ns: now_ns,
-        last_tick_ns: now_ns, last_rx_ns: now_ns, last_probe_ns: now_ns,
+        last_tick_ns: .Some(now_ns), last_rx_ns: .Some(now_ns), last_probe_ns: now_ns,
         switch_count: 0, via_channel: false,
     }
 }
@@ -79,7 +79,7 @@ pub fn mn_path_set_direct(mut ps: PathState, up: bool, mode: mesh_core.PathMode,
 }
 
 pub fn mn_path_on_rx(mut ps: PathState, mode: mesh_core.PathMode, now_ns: u64) {
-    ps.last_rx_ns = now_ns
+    ps.last_rx_ns = .Some(now_ns)
     if mode != .None && mode == ps.direct_mode { ps.direct_misses = 0 }
 }
 
@@ -117,16 +117,16 @@ priv fn mn_path_select(mut ps: PathState, now: u64) -> PathDecision {
 
 pub fn mn_path_on_tick(mut ps: PathState, now_ns: u64) -> PathDecision {
     let prev = ps.last_tick_ns
-    ps.last_tick_ns = now_ns
-    if prev > 0 && now_ns > prev
-        && mesh_core.mc_sat_sub(now_ns, prev) >= ps.cfg.clock_jump_threshold_ms.saturating_mul(1000000) {
+    ps.last_tick_ns = .Some(now_ns)
+    if ps.cfg.clock_jump_threshold_ms > 0 && prev is .Some(last) && now_ns > last
+        && mesh_core.mc_sat_sub(now_ns, last) >= ps.cfg.clock_jump_threshold_ms.saturating_mul(1000000) {
         ps.direct_misses = 0
-        ps.last_rx_ns = now_ns
+        ps.last_rx_ns = .Some(now_ns)
         ps.last_probe_ns = now_ns
         return .ClockJumpRestart
     }
-    if ps.cfg.idle_timeout_ms > 0 && ps.last_rx_ns > 0
-        && mesh_core.mc_sat_sub(now_ns, ps.last_rx_ns) >= ps.cfg.idle_timeout_ms.saturating_mul(1000000) {
+    if ps.cfg.idle_timeout_ms > 0 && ps.last_rx_ns is .Some(rx)
+        && mesh_core.mc_sat_sub(now_ns, rx) >= ps.cfg.idle_timeout_ms.saturating_mul(1000000) {
         return .Dead
     }
     let decision = mn_path_select(mut ps, now_ns)
@@ -141,8 +141,8 @@ pub fn mn_path_on_tick(mut ps: PathState, now_ns: u64) -> PathDecision {
 
 priv fn mn_path_deadline(ps: PathState) -> Option<u64> {
     let next: Option<u64> = .None
-    if ps.cfg.idle_timeout_ms > 0 && ps.last_rx_ns > 0 {
-        next = .Some(mn_after_ms(ps.last_rx_ns, ps.cfg.idle_timeout_ms))
+    if ps.cfg.idle_timeout_ms > 0 && ps.last_rx_ns is .Some(rx) {
+        next = .Some(mn_after_ms(rx, ps.cfg.idle_timeout_ms))
     }
     if ps.active != .None && ps.cfg.probe_interval_ms > 0 {
         next = mn_earlier(next, .Some(mn_after_ms(ps.last_probe_ns, ps.cfg.probe_interval_ms)))
@@ -161,7 +161,17 @@ priv fn mn_switched(mut c: MeshConn, mode: mesh_core.PathMode, now: u64, mut out
     if c.phase != .Draining {
         c.phase = if c.path.via_channel { .Connected } else if mode == .Relay { .RelayOnly } else { .Connecting }
     }
+    if mode != .None {
+        let direct = mode != .Relay
+        if c.announced && direct != c.was_direct {
+            if direct { c.stats.direct_upgrades = c.stats.direct_upgrades.saturating_add(1) }
+            else { c.stats.relay_failovers = c.stats.relay_failovers.saturating_add(1) }
+        }
+        c.was_direct = direct
+        if direct && c.stats.first_direct_ns is .None { c.stats.first_direct_ns = .Some(now) }
+    }
     if !c.announced && mode != .None {
+        c.stats.first_connected_ns = .Some(now)
         c.announced = true
         mn_event(mut out, .Connected { mode, peer_key: c.peer_key })
     } else {
@@ -172,7 +182,6 @@ priv fn mn_switched(mut c: MeshConn, mode: mesh_core.PathMode, now: u64, mut out
         return
     }
     if c.raw { return }
-    if !c.path.via_channel { mn_prove(mut c, false, now, mut out) }
     let frames = mn_car_flush_unacked(mut c.carrier, now)
     mn_replay(mut c, move frames, now, mut out)
 }
@@ -189,7 +198,7 @@ priv fn mn_promote(mut c: MeshConn, now: u64, mut out: Vec<MeshAction>) {
 }
 
 priv fn mn_channel_ready(mut c: MeshConn, now: u64, mut out: Vec<MeshAction>) {
-    if !c.raw { mn_prove(mut c, true, now, mut out) }
+    if !c.raw { mn_prove(mut c, now, mut out) }
     if c.raw || c.direct_verified { mn_promote(mut c, now, mut out) }
 }
 
@@ -206,7 +215,7 @@ priv fn mn_detach(mut c: MeshConn, now: u64, mut out: Vec<MeshAction>) {
 
 priv fn mn_transport_failed(mut c: MeshConn, reason: CloseReason, now: u64, mut out: Vec<MeshAction>) {
     if c.phase == .Closed { return }
-    if !c.path.relay_up && (c.raw || c.phase != .Draining) {
+    if !c.relay.ready && (c.raw || c.phase != .Draining) {
         mn_finish(mut c, reason, mut out)
         return
     }
@@ -224,7 +233,7 @@ priv fn mn_received(mut c: MeshConn, channel: bool, pong: bool, now: u64, mut ou
         c.direct_probe = .None
         if !c.path.direct_up { mn_promote(mut c, now, mut out) }
     } else {
-        c.path.last_rx_ns = now
+        c.path.last_rx_ns = .Some(now)
         if pong && c.relay_probe is .Some(at) {
             c.path.relay_rtt_ms = mesh_core.mc_sat_sub(now, at) / 1000000
             c.relay_probe = .None
@@ -244,9 +253,7 @@ priv fn mn_probe(mut c: MeshConn, now: u64, mut out: Vec<MeshAction>) {
         let _ = mn_write(mut c, true, move ping, now, mut out)
         c.direct_probe = .Some(now)
     }
-    if c.path.relay_up && !c.relay_verified {
-        mn_prove(mut c, false, now, mut out)
-    } else if c.path.relay_up {
+    if c.path.relay_up {
         let ping = mn_car_control(c.carrier, 4)
         let _ = mn_write(mut c, false, move ping, now, mut out)
         c.relay_probe = .Some(now)
@@ -258,6 +265,7 @@ priv fn mn_path_step(mut c: MeshConn, now_ns: u64, mut out: Vec<MeshAction>) {
     let decision = mn_path_on_tick(mut c.path, now_ns)
     match decision {
         .ClockJumpRestart => {
+            c.stats.clock_jumps = c.stats.clock_jumps.saturating_add(1)
             c.ice_paused = true
             mn_detach(mut c, now_ns, mut out)
             mn_event(mut out, .NeedIceRestart)
@@ -269,3 +277,23 @@ priv fn mn_path_step(mut c: MeshConn, now_ns: u64, mut out: Vec<MeshAction>) {
     mn_ice_timer(mut c, now_ns, mut out)
     if decision == .Probe && c.phase != .Closed { mn_probe(mut c, now_ns, mut out) }
 }
+
+/// Payload bytes per transport: TX includes carrier retransmissions, RX
+/// counts newly admitted data once. Counters survive connection teardown.
+@derive(Default, Eq)
+pub struct ConnStats {
+    direct_upgrades: u32
+    relay_failovers: u32
+    ice_restarts: u32
+    clock_jumps: u32
+    bytes_tx_direct: u64
+    bytes_tx_relay: u64
+    bytes_rx_direct: u64
+    bytes_rx_relay: u64
+    first_connected_ns: Option<u64>
+    first_direct_ns: Option<u64>
+    dup_frames_dropped: u64
+    tx_full_count: u64
+}
+
+pub fn mn_stats(c: MeshConn) -> ConnStats { c.stats.clone() }

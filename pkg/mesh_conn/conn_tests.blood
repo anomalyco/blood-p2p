@@ -37,7 +37,7 @@ test "path: dwell on upgrade, immediate failover, clock jump and idle" {
     for _ in 0u64..3 { mn_path_on_direct_miss(mut p) }
     assert mn_path_on_tick(mut p, 2000000002) is .Switch { to: .Relay }
     assert mn_path_on_tick(mut p, 122000000002) == .ClockJumpRestart
-    assert p.last_rx_ns == 122000000002 && p.direct_misses == 0
+    assert p.last_rx_ns == .Some(122000000002) && p.direct_misses == 0
     p.cfg.clock_jump_threshold_ms = 60000
     assert mn_path_on_tick(mut p, 152000000002) == .Dead
 }
@@ -71,10 +71,10 @@ test "connection table: stale handles cannot send, close or remove a reused slot
     assert !mn_table_remove(mut t, id1) && mn_table_close(mut t, id1, 3).is_empty()
     assert mn_table_contains(t, id2) && mn_table_len(t) == 1
     let (result, sent) = mn_table_send(mut t, id2, 1, "fresh", 4)
-    assert result == .Sent && sent.len() == 1
+    assert result == .Sent && sent.is_empty()
     let .Some(info) = mn_table_describe(t, id2) else { assert false; return }
     assert info.unacked_bytes == 5
-    assert mn_table_next_deadline_ns(t) == .Some(500000004)
+    assert mn_table_next_deadline_ns(t) == .Some(500000001)
     let ticks = mn_table_on_timer(mut t, 500000004)
     assert ticks.len() == 1
     let (owner, action) = ticks[0]
@@ -96,6 +96,7 @@ priv struct MnTrace {
     retryable: bool
     stun: u64
     dtls: u64
+    max_udp: u64
     relay_data: u64
 }
 
@@ -147,6 +148,7 @@ priv fn mn_queue(mut q: Vec<(bool, MeshAction)>, from_a: bool, move actions: Vec
 }
 
 priv fn mn_tally(mut log: MnTrace, data: [u8]) {
+    log.max_udp = std.num.max(log.max_udp, data.len())
     match mesh_core.mc_demux(data) {
         .Stun => log.stun += 1
         .Dtls => log.dtls += 1
@@ -176,12 +178,12 @@ priv fn mn_route(mut p: MnPair, left: bool, move actions: Vec<MeshAction>) {
             }
             .SendRelay { bytes } => {
                 assert bytes.len() >= 14 && bytes.len() <= mesh_relay.MR_SIG_MAX_RELAY_DATA
-                if p.drop_relay_acks && bytes[2] == 2 { continue }
+                if p.drop_relay_acks && !a && bytes[0] == 3 { continue }
                 if a {
-                    if bytes[2] == 1 { p.left.relay_data += 1 }
+                    if bytes[0] == 3 && bytes.len() > MN_RELAY_OVERHEAD + MN_HEADER { p.left.relay_data += 1 }
                     mn_on_relay_data(mut p.b, bytes, p.now)
                 } else {
-                    if bytes[2] == 1 { p.right.relay_data += 1 }
+                    if bytes[0] == 3 && bytes.len() > MN_RELAY_OVERHEAD + MN_HEADER { p.right.relay_data += 1 }
                     mn_on_relay_data(mut p.a, bytes, p.now)
                 }
             }
@@ -381,9 +383,10 @@ test "clock freeze: a 120 second iOS wake schedules restart before stale ICE or 
     mn_upgrade(mut p)
     let wake = mn_after_ms(p.now, 120000)
     mn_tick(mut p, wake)
+    assert mn_stats(p.a).clock_jumps == 1
     assert p.left.restarts == 1 && p.right.restarts == 1
     assert p.left.closed is .None && p.right.closed is .None
-    assert mn_phase(p.a) == .RelayOnly && p.a.path.last_rx_ns == wake
+    assert mn_phase(p.a) == .RelayOnly && p.a.path.last_rx_ns == .Some(wake)
     assert mn_next_deadline_ns(p.a) is .Some(next) && next > wake
     mn_number(mut p, 0)
     mn_ordered(p.right, 1)
@@ -394,10 +397,11 @@ test "identity mismatch: wrong relay Ed25519 pin closes once and wipes pending T
     left.expected_peer_key = .Some([17u8; 32])
     let p = mn_pair(left, mn_test_config(false))
     defer mn_test_wipe(mut p)
-    let _ = mn_set_relay_ready(mut p.a, true, 1)
-    let (status, _) = mn_send(mut p.a, 0, "queued", 2)
-    assert status == .Sent
+    let first = mn_set_relay_ready(mut p.a, true, 1)
+    let (status, queued) = mn_send(mut p.a, 0, "queued", 2)
+    assert status == .Sent && queued.is_empty()
     let hello = mn_set_relay_ready(mut p.b, true, 3)
+    mn_route(mut p, true, move first)
     mn_route(mut p, false, move hello)
     assert p.left.closed == .Some(.IdentityMismatch) && !p.left.retryable
     assert mn_phase(p.a) == .Closed && mn_next_deadline_ns(p.a) is .None
@@ -411,15 +415,16 @@ test "identity swap: an unpinned connection remembers the first verified public 
     left.expected_peer_key = .None
     let p = mn_pair(left, mn_test_config(false))
     defer mn_test_wipe(mut p)
-    let _ = mn_set_relay_ready(mut p.a, true, 1)
+    let first = mn_set_relay_ready(mut p.a, true, 1)
     let hello = mn_set_relay_ready(mut p.b, true, 1)
+    mn_route(mut p, true, move first)
     mn_route(mut p, false, move hello)
     assert p.a.peer_key is .Some(_) && p.left.closed is .None
     let other = mn_test_config(false)
     other.ed25519_seed = [77u8; 32]
-    let impostor = mn_test_peer(other)
-    defer mn_wipe(mut impostor)
-    let second = mn_set_relay_ready(mut impostor, true, 2)
+    mn_wipe(mut p.b)
+    p.b = mn_new(other, [53u8; 32], 1797700000, 2)
+    let second = mn_set_relay_ready(mut p.b, true, 2)
     mn_route(mut p, false, move second)
     assert p.left.closed == .Some(.IdentityMismatch) && !p.left.retryable
 }
@@ -594,6 +599,20 @@ test "ICE consent expiration bypasses dwell even with carrier probes and idle di
     assert mesh_ice.mi_selected_pair(p.a.ice) is .None
     assert p.left.changes.contains(.Relay) && mn_phase(p.a) == .RelayOnly
     mn_ordered(p.right, 1)
+    let (offer, _) = mn_on_network_change(mut p.a, "cell", "freshPassword1234567890", 99, p.now)
+    assert !offer.contains("a=candidate:") && p.a.ice.local_candidates.is_empty()
+    assert p.a.ice.remote_ufrag.is_empty() && p.a.ice.remote_candidates.is_empty()
+    let stale = mn_cand(mn_test_addr(false, 55555), 0)
+    assert mn_on_remote_candidate(mut p.a, mesh_ice.mi_candidate_encode(stale), p.now).is_empty()
+    assert mn_on_remote_candidate(mut p.a, "a=end-of-candidates", p.now).is_empty()
+    assert p.a.ice.remote_candidates.is_empty() && !p.a.ice.end_of_candidates
+    let fresh = mn_cand(mn_test_addr(true, 45000), 1)
+    let _ = mn_replace_local_candidates(mut p.a, [fresh], p.now)
+    mesh_ice.mi_add_remote_candidate(mut p.a.ice, stale, p.now)
+    mn_exchange(mut p, offer)
+    assert p.a.ice.local_candidates.len() == 1 && p.a.ice.local_candidates[0].addr == mn_test_addr(true, 45000)
+    assert p.a.ice.remote_candidates.len() == 1 && p.a.ice.remote_candidates[0].addr != stale.addr
+    assert mn_stats(p.a).ice_restarts == 1 && mn_stats(p.b).ice_restarts == 1
 }
 
 test "direct channel requires the pinned Ed25519 proof even with a valid DTLS certificate" {
@@ -646,4 +665,269 @@ test "deadline conversion and addition both saturate near the end of monotonic t
     assert status == .Sent && mn_next_deadline_ns(a) == .Some(std.u64.MAX)
     let end = mn_on_timer(mut a, std.u64.MAX)
     assert end.len() == 1 && end[0] is .Event { ev: .Closed { reason: .DrainTimeout, .. } }
+}
+
+priv fn mn_wire(actions: Vec<MeshAction>, tag: u8) -> Vec<u8> {
+    for action in actions {
+        if action is .SendRelay { bytes } && bytes[0] == tag { return bytes.clone() }
+    }
+    assert false
+    []
+}
+
+test "relay: first data waits for authenticated keys, and a captured Auth cannot cross sessions" {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    let a = mn_set_relay_ready(mut p.a, true, 1)
+    let b = mn_set_relay_ready(mut p.b, true, 1)
+    let ai = mn_wire(a, 1)
+    let bi = mn_wire(b, 1)
+    assert a.len() == 1 && b.len() == 1 && ai.len() == 65 && bi.len() == 65
+    assert mn_describe(p.a).mode == .None && mn_stats(p.a).first_connected_ns is .None
+    let (status, empty) = mn_send(mut p.a, 1, "private", 2)
+    assert status == .Sent && empty.is_empty() && p.a.carrier.tx_bytes == 7
+    let ax = mn_on_relay_data(mut p.a, bi, 3)
+    let bx = mn_on_relay_data(mut p.b, ai, 3)
+    let auth = mn_wire(bx, 2)
+    assert auth.len() == 113 && ax.len() == 1 && bx.len() == 1
+    assert p.a.relay.secret == [0u8; 32] && p.b.relay.secret == [0u8; 32]
+    assert mn_on_relay_data(mut p.a, bi, 3).is_empty()
+    assert !p.a.relay_verified && !p.a.path.relay_up && mn_stats(p.a).bytes_tx_relay == 0
+    mn_route(mut p, true, move ax)
+    let flushed = mn_on_relay_data(mut p.a, auth, 4)
+    let data = mn_wire(flushed, 3)
+    assert data.len() == 46 && std.bytes.load_u64_be(data, 1) == 1
+    assert !mesh_core.mc_ct_eq(data[23..30], "private")
+    mn_route(mut p, true, move flushed)
+    assert p.right.frames.len() == 1 && mesh_core.mc_ct_eq(p.right.frames[0], "private")
+    assert p.a.carrier.tx_bytes == 0 && mn_stats(p.a).first_connected_ns == .Some(4)
+    let _ = mn_set_relay_ready(mut p.a, false, 5)
+    let _ = mn_set_relay_ready(mut p.b, false, 5)
+    assert p.a.relay.tx.key == [0u8; 32] && p.a.relay.rx.iv == [0u8; 12]
+    let anew = mn_wire(mn_set_relay_ready(mut p.a, true, 6), 1)
+    let bnew = mn_wire(mn_set_relay_ready(mut p.b, true, 6), 1)
+    assert !mesh_core.mc_ct_eq(ai, anew) && !mesh_core.mc_ct_eq(bi, bnew)
+    let _ = mn_on_relay_data(mut p.a, bnew, 7)
+    let failed = mn_on_relay_data(mut p.a, auth, 8)
+    assert failed.len() == 1 && failed[0] is .Event { ev: .Closed { reason: .IdentityMismatch, .. } }
+    assert !p.a.relay_verified && p.a.relay.rx.key == [0u8; 32]
+}
+
+test "relay data: authentication precedes replay commit, valid reorder and duplicates count once" {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    let (_, first) = mn_send(mut p.a, 10, [0u8], 1)
+    let (_, second) = mn_send(mut p.a, 11, [1u8], 2)
+    let bad = mn_wire(second, 3)
+    bad[9] = bad[9] ^ 1
+    assert mn_on_relay_data(mut p.b, bad, 3).is_empty()
+    assert p.b.relay.top == 0 && p.b.relay.mask == 0
+    std.bytes.store_u64_be_slice(mut bad, 1, 700)
+    assert mn_on_relay_data(mut p.b, bad, 4).is_empty() && p.b.relay.top == 0
+    let dup = mn_wire(second, 3)
+    mn_route(mut p, true, move second)
+    assert p.b.relay.top == 2 && p.b.relay.mask == 1
+    mn_route(mut p, true, move first)
+    assert p.b.relay.mask == 3 && mn_on_relay_data(mut p.b, dup, 5).is_empty()
+    mn_ordered(p.right, 2)
+    assert mn_stats(p.b).dup_frames_dropped == 1 && mn_stats(p.b).bytes_rx_relay == 2
+    assert mn_stats(p.a).bytes_tx_relay == 2 && p.a.carrier.tx_bytes == 0
+}
+
+test "relay auth failure disables only the relay when direct is verified" {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    mn_upgrade(mut p)
+    let bad = p.b.relay.auth.clone()
+    bad[45] = bad[45] ^ 1
+    assert mn_on_relay_data(mut p.a, bad, p.now).is_empty()
+    assert p.a.direct_verified && !p.a.relay_verified && !p.a.relay.ready
+    assert mn_phase(p.a) == .Connected && p.a.relay.tx.key == [0u8; 32]
+    mn_number(mut p, 0)
+    mn_ordered(p.right, 1)
+    let stats = mn_stats(p.a)
+    assert stats.direct_upgrades == 1 && stats.first_connected_ns == .Some(1)
+    assert stats.first_direct_ns is .Some(at) && at > 1
+    assert stats.bytes_tx_direct == 1 && mn_stats(p.b).bytes_rx_direct == 1
+}
+
+test "half close without pending data retries after loss and needs an explicit acknowledgement" {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    let close = mn_close(mut p.a, p.now)
+    assert close.len() == 1 && p.a.phase == .Draining && p.a.carrier.half_close_sent
+    let ordinary = mn_car_encode_ack(p.b.carrier)
+    let out: Vec<MeshAction> = []
+    let _ = mn_write(mut p.b, false, move ordinary, p.now, mut out)
+    mn_route(mut p, false, move out)
+    assert p.a.phase == .Draining && !p.a.carrier.half_close_acked
+    p.drop_relay_acks = true
+    mn_tick(mut p, 500000001)
+    assert p.right.half == 1 && p.a.phase == .Draining
+    p.drop_relay_acks = false
+    mn_tick(mut p, 1500000001)
+    assert p.right.half == 1 && p.left.closed == .Some(.LocalClose)
+}
+
+test "raw close drains through shutdown acknowledgement and retries a lost shutdown" {
+    let (left, right) = (mn_test_config(true), mn_test_config(false))
+    left.raw_datachannel_mode = true
+    right.raw_datachannel_mode = true
+    let p = mn_pair(left, right)
+    defer mn_test_wipe(mut p)
+    mn_upgrade(mut p)
+    for _ in 0u64..8 {
+        if p.a.sctp is .Some(s) && s.tx.queue.is_empty() { break }
+        mn_advance(mut p)
+    }
+    let close = mn_close(mut p.a, p.now)
+    assert p.a.phase == .Draining && close.len() == 1 && close[0] is .SendUdp { .. }
+    assert p.a.sctp is .Some(s) && mesh_sctp.sc_state(s) == .ShutdownSent
+    for _ in 0u64..16 {
+        if p.a.phase == .Closed { break }
+        mn_advance(mut p)
+    }
+    assert p.left.closed == .Some(.LocalClose) && p.right.closed == .Some(.RemoteClose)
+}
+
+test "abort discards pre-auth data and wipes handshake secrets immediately" {
+    let cfg = mn_test_config(true)
+    cfg.max_tx_bytes = 1
+    let a = mn_test_peer(cfg)
+    defer mn_wipe(mut a)
+    let _ = mn_set_relay_ready(mut a, true, 1)
+    let (sent, x) = mn_send(mut a, 1, "x", 1)
+    let (full, y) = mn_send(mut a, 1, "y", 1)
+    assert sent == .Sent && full == .Full && x.is_empty() && y.is_empty()
+    let actions = mn_abort(mut a, .Aborted)
+    assert actions.len() == 1 && actions[0] is .Event { ev: .Closed { reason: .Aborted, .. } }
+    assert a.phase == .Closed && a.carrier.unacked.is_empty() && mn_next_deadline_ns(a) is .None
+    assert a.relay.secret == [0u8; 32] && a.relay.local == [0u8; 64]
+    assert mn_stats(a).tx_full_count == 1 && mn_stats(a).bytes_tx_relay == 0
+    assert mn_abort(mut a, .Aborted).is_empty()
+}
+
+test "default MTU bounds every UDP datagram of a 16 KiB transfer" {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_upgrade(mut p)
+    assert p.a.sctp is .Some(s) && s.tx.cc.mtu == 1104
+    let payload = [37u8; 16384]
+    let (result, sent) = mn_send(mut p.a, 8, payload, p.now)
+    assert result == .Sent && !sent.is_empty()
+    mn_route(mut p, true, move sent)
+    for _ in 0u64..32 {
+        if !p.right.frames.is_empty() { break }
+        mn_advance(mut p)
+    }
+    assert p.right.frames.len() == 1 && mesh_core.mc_ct_eq(p.right.frames[0], payload)
+    assert p.left.max_udp <= 1200 && p.right.max_udp <= 1200
+}
+
+test "zero clock origin participates in idle and jump checks and zero jump threshold disables restart" {
+    let ps = mn_path_new(mn_path_config(), 0)
+    ps.cfg.clock_jump_threshold_ms = 0
+    assert mn_path_on_tick(mut ps, 16000000000) == .Keep
+    assert mn_path_on_tick(mut ps, 30000000000) == .Dead
+    let other = mn_path_new(mn_path_config(), 0)
+    assert mn_path_on_tick(mut other, 15000000000) == .ClockJumpRestart
+}
+
+test "SDP rejects undersized identity proof limits and accepts unlimited messages" {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    let offer = mn_offer(mut p)
+    assert offer.contains("a=max-message-size:65511")
+    let small = offer.replace("size:65511", "size:109")
+    assert mn_on_offer(mut p.b, small, 1) is .Err(.InvalidFormat)
+    let unlimited = offer.replace("size:65511", "size:0")
+    let .Ok((answer, _)) = mn_on_offer(mut p.b, unlimited, 1) else { assert false; return }
+    assert mn_on_answer(mut p.a, answer.replace("size:65511", "size:1"), 1) is .Err(.InvalidFormat)
+    assert mn_on_answer(mut p.a, answer.replace("size:65511", "size:110"), 1) is .Ok(_)
+}
+
+test "relay survives DTLS sealing failure and carries pending data" {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    mn_upgrade(mut p)
+    let .Some(d) = std.mem.take(mut p.a.dtls) else { assert false; return }
+    mesh_dtls.md_wipe(mut d)
+    p.a.dtls = .Some(move d)
+    mn_number(mut p, 0)
+    assert p.a.phase == .RelayOnly && p.a.dtls is .None && p.a.sctp is .None
+    assert mn_stats(p.a).relay_failovers == 1 && p.a.carrier.tx_bytes == 0
+    mn_ordered(p.right, 1)
+}
+
+test "relay retry recovers a lost Init and Auth without duplicate replies or identity events" {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    let _ = mn_set_relay_ready(mut p.a, true, 1)
+    let b = mn_set_relay_ready(mut p.b, true, 1)
+    let _ = mn_on_relay_data(mut p.a, mn_wire(b, 1), 1)
+    let (status, out) = mn_send(mut p.a, 10, [0u8], 2)
+    assert status == .Sent && out.is_empty()
+    p.now = 500000001
+    let retry = mn_on_timer(mut p.a, p.now)
+    let hello = mn_wire(retry, 1)
+    let auth = mn_wire(retry, 2)
+    let _ = mn_on_relay_data(mut p.b, hello, p.now)
+    let connected = mn_on_relay_data(mut p.b, auth, p.now)
+    mn_route(mut p, false, move connected)
+    assert p.b.relay_verified && !p.a.relay_verified
+    mn_tick(mut p, 1500000001)
+    assert p.a.relay_verified && p.left.connected.len() == 1 && p.right.connected.len() == 1
+    mn_ordered(p.right, 1)
+    assert mn_on_relay_data(mut p.b, auth, 3000000001).is_empty()
+}
+
+test "relay boundaries: reject a low-order Init, enforce the migratable cap and never wrap sequence numbers" {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    let data = std.bytes.Bytes.with_capacity(65498)
+    for _ in 0u64..65498 { data.push_byte(4) }
+    let (full, none) = mn_send(mut p.a, 0, data, 1)
+    assert full == .Full && none.is_empty()
+    p.a.relay.tx_seq = std.u64.MAX - 2
+    let (ok, frames) = mn_send(mut p.a, 0, data.view_of()[..65497], 1)
+    assert ok == .Sent && mn_wire(frames, 3).len() == mesh_relay.MR_SIG_MAX_RELAY_DATA
+    mn_route(mut p, true, move frames)
+    assert p.right.frames.len() == 1 && p.right.frames[0].len() == 65497
+    assert p.b.relay.top == std.u64.MAX - 2 && p.b.relay.mask == 1
+    let (exhausted, empty) = mn_send(mut p.a, 0, "x", 2)
+    assert exhausted == .Full && empty.is_empty() && !mn_car_has_unacked(p.a.carrier)
+    let low = [0u8; 65]
+    low[0] = 1
+    let end = mn_on_relay_data(mut p.a, low, 3)
+    mn_route(mut p, true, move end)
+    assert p.left.closed == .Some(.IdentityMismatch)
+}
+
+test "restart retires a selected reflexive socket by base and keeps a staged replacement" {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_upgrade(mut p)
+    let base = mn_test_addr(true, 44001)
+    let public_addr = mn_test_addr(true, 44111)
+    let sibling = mn_cand(mn_test_addr(true, 44222), 0)
+    sibling.kind = .Srflx
+    sibling.related = .Some(base)
+    mn_add_local_candidate(mut p.a, sibling, p.now)
+    let next = mn_test_addr(true, 45000)
+    mn_add_local_candidate(mut p.a, mn_cand(next, 1), p.now)
+    let .Some(pair) = mesh_ice.mi_selected_pair(p.a.ice) else { assert false; return }
+    let i = pair.local_idx.to_u64()
+    p.a.ice.local_candidates[i].addr = public_addr
+    p.a.ice.local_candidates[i].kind = .Prflx
+    p.a.ice.local_candidates[i].related = .Some(base)
+    p.a.local_addr = .None
+    mn_add_local_candidate(mut p.a, mn_cand(base, 0), p.now)
+    let (offer, _) = mn_on_network_change(mut p.a, "next", "anotherPassword123456789", 44, p.now)
+    assert offer.contains("host45000") && p.a.ice.local_candidates.len() == 1
+    assert p.a.ice.local_candidates[0].addr == next
 }

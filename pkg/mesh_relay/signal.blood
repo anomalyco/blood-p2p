@@ -102,13 +102,11 @@ pub fn mr_sig_msg(kind: str) -> SigMsg {
 }
 
 priv fn mr_ms_to_ns(ms: u64) -> u64 {
-    let max_ms: u64 = std.u64.MAX / MR_NS_PER_MS
-    if ms >= max_ms { std.u64.MAX } else { ms * MR_NS_PER_MS }
+    ms.saturating_mul(MR_NS_PER_MS)
 }
 
 priv fn mr_secs_to_ns(secs: u64) -> u64 {
-    let max_s: u64 = std.u64.MAX / MR_NS_PER_SEC
-    if secs >= max_s { std.u64.MAX } else { secs * MR_NS_PER_SEC }
+    secs.saturating_mul(MR_NS_PER_SEC)
 }
 
 priv fn mr_min_opt(cur: Option<u64>, v: u64) -> Option<u64> {

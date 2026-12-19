@@ -5,8 +5,6 @@ priv const MR_TURN_NONCE_DOMAIN: str = "blood-mesh.v1.turn-nonce"
 priv const MR_TURN_MAX_PERMS: u64 = 64
 priv const MR_TURN_MAX_CHANS: u64 = 64
 priv const MR_TURN_MAX_AMP: u64 = 256
-priv const MR_TURN_MAX_DATA_IND: u64 = 65_400
-priv const MR_TURN_MAX_CHAN_DATA: u64 = 65_535
 priv const MR_TURN_AMP_MIN_TTL_S: u64 = 60
 
 /// Configuration for `TurnServer`.
@@ -52,6 +50,8 @@ priv struct TurnAllocSlot {
     client: mesh_core.SocketAddr
     relay_port: u16
     username: str
+    alloc_tx_id: [u8; 12]
+    alloc_resp: Vec<u8>
     expires_ns: u64
     perms: Vec<TurnSrvPerm>
     chans: Vec<TurnSrvChan>
@@ -75,15 +75,6 @@ pub struct TurnServer {
     priv amp: Vec<TurnAmpEntry>
 }
 
-priv fn mr_turn_is_blocked_ip(ip: mesh_core.IpAddr) -> bool {
-    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast()
-}
-
-/// Returns true iff `(ip, port)` is blocked by SSRF/relay-loop policy (non-global IP or port 0).
-pub fn mr_turn_is_blocked_peer(ip: mesh_core.IpAddr, port: u16) -> bool {
-    port == 0 || mr_turn_is_blocked_ip(ip)
-}
-
 priv fn mr_turn_clone_cfg(c: TurnSrvConfig) -> TurnSrvConfig {
     TurnSrvConfig {
         realm: c.realm.clone(), auth_secret: c.auth_secret, nonce_secret: c.nonce_secret,
@@ -98,7 +89,8 @@ priv fn mr_empty_alloc_slot() -> TurnAllocSlot {
     let z = mesh_core.SocketAddr { ip: mesh_core.IpAddr.V4 { octets: [0u8; 4] }, port: 0 }
     TurnAllocSlot {
         occupied: false, id: mesh_core.AllocId { slot: 0, gen: 0 }, client: z,
-        relay_port: 0, username: "", expires_ns: 0, perms: [], chans: [],
+        relay_port: 0, username: "", alloc_tx_id: [0u8; 12], alloc_resp: [],
+        expires_ns: 0, perms: [], chans: [],
     }
 }
 
@@ -129,34 +121,6 @@ pub fn mr_turn_wipe(mut s: TurnServer) {
     s.free_list = []
     s.alloc_count = 0
     s.amp = []
-}
-
-priv fn mr_turn_push_hex_u64(mut out: str, v: u64) {
-    if v == 0 { out.push_byte('0'); return }
-    let digits: [u8; 16] = [0u8; 16]
-    let n: u64 = 0
-    let cur: u64 = v
-    while cur > 0 {
-        let nib: u8 = (cur & 0x0f).to_u8()
-        digits[n] = if nib < 10 { '0' + nib } else { 'a' + (nib - 10) }
-        n += 1
-        cur = cur >> 4
-    }
-    while n > 0 { n -= 1; out.push_byte(digits[n] & 127) }
-}
-
-priv fn mr_turn_parse_hex_u64(s: str) -> Option<u64> {
-    if s.len() == 0 || s.len() > 16 { return .None }
-    let acc: u64 = 0
-    for i in 0u64..s.len() {
-        let b: u8 = s.byte(i)
-        let nib: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
-            else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u64() }
-            else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u64() }
-            else { return .None }
-        acc = (acc << 4) | nib
-    }
-    .Some(acc)
 }
 
 priv fn mr_turn_nonce_mac(secret: [u8; 32], epoch_secs: u64, realm: str, ip: mesh_core.IpAddr) -> [u8; 16] {
@@ -216,16 +180,6 @@ priv fn mr_turn_find_user_key(s: TurnServer, username: str) -> Option<[u8; 16]> 
     .None
 }
 
-priv fn mr_turn_has_mi(msg: mesh_stun.StunMsg) -> bool {
-    for a in msg.attrs { if a is mesh_stun.StunAttr.MessageIntegrity { .. } { return true } }
-    false
-}
-
-priv fn mr_turn_has_fp(msg: mesh_stun.StunMsg) -> bool {
-    for a in msg.attrs { if a is mesh_stun.StunAttr.Fingerprint { .. } { return true } }
-    false
-}
-
 priv fn mr_turn_amp_record_rx(mut s: TurnServer, client: mesh_core.SocketAddr, rx_len: u64, now_ns: u64) {
     if !s.cfg.enforce_anti_amplification { return }
     let oldest_idx: u64 = 0
@@ -259,6 +213,8 @@ priv fn mr_turn_remove_alloc(mut s: TurnServer, idx: u64) {
     s.allocs[idx].occupied = false
     s.allocs[idx].relay_port = 0
     s.allocs[idx].username = ""
+    s.allocs[idx].alloc_tx_id = [0u8; 12]
+    s.allocs[idx].alloc_resp = []
     s.allocs[idx].expires_ns = 0
     s.allocs[idx].perms = []
     s.allocs[idx].chans = []
@@ -269,8 +225,7 @@ priv fn mr_turn_remove_alloc(mut s: TurnServer, idx: u64) {
 priv fn mr_turn_find_alloc_by_client(mut s: TurnServer, client: mesh_core.SocketAddr, now_ns: u64) -> Option<u64> {
     for i in 0u64..s.allocs.len() {
         if s.allocs[i].occupied && s.allocs[i].client == client {
-            if now_ns >= s.allocs[i].expires_ns { mr_turn_remove_alloc(mut s, i); return .None }
-            return .Some(i)
+            if now_ns >= s.allocs[i].expires_ns { mr_turn_remove_alloc(mut s, i) } else { return .Some(i) }
         }
     }
     .None
@@ -279,8 +234,7 @@ priv fn mr_turn_find_alloc_by_client(mut s: TurnServer, client: mesh_core.Socket
 priv fn mr_turn_find_alloc_by_port(mut s: TurnServer, port: u16, now_ns: u64) -> Option<u64> {
     for i in 0u64..s.allocs.len() {
         if s.allocs[i].occupied && s.allocs[i].relay_port == port {
-            if now_ns >= s.allocs[i].expires_ns { mr_turn_remove_alloc(mut s, i); return .None }
-            return .Some(i)
+            if now_ns >= s.allocs[i].expires_ns { mr_turn_remove_alloc(mut s, i) } else { return .Some(i) }
         }
     }
     .None
@@ -296,7 +250,11 @@ priv fn mr_turn_pick_port(mut s: TurnServer, now_ns: u64) -> Option<u16> {
         let cand: u16 = s.next_port
         s.next_port = if cand == hi { lo } else { cand + 1 }
         let used: bool = false
-        for a in s.allocs { if a.occupied && a.relay_port == cand && now_ns < a.expires_ns { used = true; break } }
+        for i in 0u64..s.allocs.len() {
+            if s.allocs[i].occupied && s.allocs[i].relay_port == cand {
+                if now_ns >= s.allocs[i].expires_ns { mr_turn_remove_alloc(mut s, i) } else { used = true; break }
+            }
+        }
         if !used { return .Some(cand) }
     }
     .None
@@ -369,16 +327,28 @@ priv fn mr_turn_upsert_perm(mut s: TurnServer, idx: u64, ip: mesh_core.IpAddr, n
     if s.allocs[idx].perms.len() < MR_TURN_MAX_PERMS { s.allocs[idx].perms.push(TurnSrvPerm { ip, expires_ns: exp }) }
 }
 
-priv fn mr_turn_clamp_lifetime(cfg: TurnSrvConfig, req: Option<u32>) -> u32 {
-    let def_lt: u32 = if cfg.default_lifetime_secs > cfg.max_lifetime_secs { cfg.max_lifetime_secs } else { cfg.default_lifetime_secs }
-    let want: u32 = match req { .Some(v) => if v == 0 { def_lt } else { v }, .None => def_lt }
-    if want > cfg.max_lifetime_secs { cfg.max_lifetime_secs } else { want }
-}
-
 priv fn mr_turn_handle_allocate(mut s: TurnServer, client: mesh_core.SocketAddr, msg: mesh_stun.StunMsg, auth: TurnAuthOk, now_ns: u64, mut out: Vec<TurnSrvOut>) {
-    let ok_udp: bool = mesh_stun.ms_find_requested_transport(msg) is .Some(mesh_stun.TURN_TRANSPORT_UDP)
-    if !ok_udp { mr_turn_err(mut s, client, msg, 442, "Unsupported Transport Protocol", .Some(auth.key), true, mut out); return }
-    if mr_turn_find_alloc_by_client(mut s, client, now_ns) is .Some(_) {
+    let .Some(proto) = mesh_stun.ms_find_requested_transport(msg) else {
+        mr_turn_err(mut s, client, msg, 400, "Bad Request", .Some(auth.key), true, mut out); return
+    }
+    if proto != mesh_stun.TURN_TRANSPORT_UDP {
+        mr_turn_err(mut s, client, msg, 442, "Unsupported Transport Protocol", .Some(auth.key), true, mut out); return
+    }
+    match mr_turn_check_reserve_attrs(msg) {
+        .BadRequest => { mr_turn_err(mut s, client, msg, 400, "Bad Request", .Some(auth.key), true, mut out); return }
+        .Unsupported => { mr_turn_err(mut s, client, msg, 508, "Insufficient Capacity", .Some(auth.key), true, mut out); return }
+        .Ok => {}
+    }
+    match mr_turn_check_req_family(msg, s.cfg.relay_ip) {
+        .BadFormat => { mr_turn_err(mut s, client, msg, 400, "Bad Request", .Some(auth.key), true, mut out); return }
+        .Unsupported => { mr_turn_err(mut s, client, msg, 440, "Address Family not Supported", .Some(auth.key), true, mut out); return }
+        .Ok => {}
+    }
+    if mr_turn_find_alloc_by_client(mut s, client, now_ns) is .Some(existing) {
+        if s.allocs[existing].alloc_tx_id == msg.tx_id && s.allocs[existing].username == auth.username {
+            mr_turn_emit(mut s, client, move s.allocs[existing].alloc_resp.clone(), true, mut out)
+            return
+        }
         mr_turn_err(mut s, client, msg, 437, "Allocation Mismatch", .Some(auth.key), true, mut out); return
     }
     if s.alloc_count >= s.cfg.max_allocs {
@@ -424,7 +394,10 @@ priv fn mr_turn_handle_allocate(mut s: TurnServer, client: mesh_core.SocketAddr,
             mesh_stun.StunAttr.Lifetime { secs: lt },
         ],
     }
-    mr_turn_emit(mut s, client, move mesh_stun.ms_encode_signed(resp, .Some(auth.key), true), true, mut out)
+    let resp_bytes: Vec<u8> = mesh_stun.ms_encode_signed(resp, .Some(auth.key), true)
+    s.allocs[idx].alloc_tx_id = msg.tx_id
+    s.allocs[idx].alloc_resp = resp_bytes.clone()
+    mr_turn_emit(mut s, client, move resp_bytes, true, mut out)
 }
 
 priv fn mr_turn_require_alloc(mut s: TurnServer, client: mesh_core.SocketAddr, msg: mesh_stun.StunMsg, auth: TurnAuthOk, now_ns: u64, mut out: Vec<TurnSrvOut>) -> Option<u64> {
@@ -464,7 +437,10 @@ priv fn mr_turn_handle_create_perm(mut s: TurnServer, client: mesh_core.SocketAd
             if s.cfg.block_private_peers && mr_turn_is_blocked_ip(addr.ip) {
                 mr_turn_err(mut s, client, msg, 403, "Forbidden", .Some(auth.key), true, mut out); return
             }
-            ips.push(addr.ip)
+            if !mr_turn_same_family(addr.ip, s.cfg.relay_ip) {
+                mr_turn_err(mut s, client, msg, 443, "Peer Address Family Mismatch", .Some(auth.key), true, mut out); return
+            }
+            if !mr_turn_ips_contains(ips.view_of(), addr.ip) { ips.push(addr.ip) }
         }
     }
     if ips.len() == 0 { mr_turn_err(mut s, client, msg, 400, "Bad Request", .Some(auth.key), true, mut out); return }
@@ -487,11 +463,14 @@ priv fn mr_turn_handle_channel_bind(mut s: TurnServer, client: mesh_core.SocketA
     let .Some(peer) = mesh_stun.ms_find_xor_peer(msg) else {
         mr_turn_err(mut s, client, msg, 400, "Bad Request", .Some(auth.key), true, mut out); return
     }
-    if ch_num < mesh_stun.STUN_CHANNEL_MIN || ch_num > mesh_stun.STUN_CHANNEL_MAX {
+    if !mr_turn_is_valid_channel(ch_num) {
         mr_turn_err(mut s, client, msg, 400, "Bad Request", .Some(auth.key), true, mut out); return
     }
     if s.cfg.block_private_peers && mr_turn_is_blocked_peer(peer.ip, peer.port) {
         mr_turn_err(mut s, client, msg, 403, "Forbidden", .Some(auth.key), true, mut out); return
+    }
+    if !mr_turn_same_family(peer.ip, s.cfg.relay_ip) {
+        mr_turn_err(mut s, client, msg, 443, "Peer Address Family Mismatch", .Some(auth.key), true, mut out); return
     }
     mr_turn_prune_slot(mut s, idx, now_ns)
     let matched: Option<u64> = .None
@@ -521,6 +500,7 @@ priv fn mr_turn_handle_send_ind(mut s: TurnServer, client: mesh_core.SocketAddr,
     let .Some(idx) = mr_turn_find_alloc_by_client(mut s, client, now_ns) else { return }
     let .Some(peer) = mesh_stun.ms_find_xor_peer(msg) else { return }
     let .Some(data) = mesh_stun.ms_find_data(msg) else { return }
+    if data.len() > MR_TURN_MAX_DATA_IND { return }
     if s.cfg.block_private_peers && mr_turn_is_blocked_peer(peer.ip, peer.port) { return }
     if !mr_turn_has_perm(s, idx, peer.ip, now_ns) { return }
     let from_relay = mesh_core.SocketAddr { ip: s.cfg.relay_ip, port: s.allocs[idx].relay_port }
@@ -529,6 +509,7 @@ priv fn mr_turn_handle_send_ind(mut s: TurnServer, client: mesh_core.SocketAddr,
 
 priv fn mr_turn_handle_channel_data(mut s: TurnServer, client: mesh_core.SocketAddr, raw: [u8], now_ns: u64, mut out: Vec<TurnSrvOut>) {
     let cd = mesh_stun.ms_decode_channel_data(raw, false) catch { err => { let _ = err; return } }
+    if !mr_turn_is_valid_channel(cd.channel) || cd.data.len() > MR_TURN_MAX_CHAN_DATA { return }
     let .Some(idx) = mr_turn_find_alloc_by_client(mut s, client, now_ns) else { return }
     let found: Option<mesh_core.SocketAddr> = .None
     for ch in s.allocs[idx].chans {
@@ -542,7 +523,7 @@ priv fn mr_turn_handle_channel_data(mut s: TurnServer, client: mesh_core.SocketA
 }
 
 priv fn mr_turn_check_unknown_attrs(mut s: TurnServer, client: mesh_core.SocketAddr, msg: mesh_stun.StunMsg, key: Option<[u8; 16]>, ok: bool, mut out: Vec<TurnSrvOut>) -> bool {
-    let unk: Vec<u16> = mesh_stun.ms_unknown_comprehension_required(msg)
+    let unk: Vec<u16> = mr_turn_unknown_req_attrs(msg)
     if unk.len() == 0 { return true }
     let resp = mesh_stun.ms_make_error_resp(msg.method, msg.tx_id, 420, "Unknown Attribute")
     resp.attrs.push(mesh_stun.StunAttr.UnknownAttrs { types: unk })
@@ -563,6 +544,7 @@ pub fn mr_turn_on_client_packet(mut s: TurnServer, client: mesh_core.SocketAddr,
     let msg = mesh_stun.ms_decode(raw) catch { err => { let _ = err; return out } }
     if mr_turn_has_fp(msg) && !mesh_stun.ms_verify_fingerprint(raw) { return out }
     if msg.class == mesh_stun.StunClass.Indication && msg.method == mesh_stun.StunMethod.Send {
+        if mesh_stun.ms_unknown_comprehension_required(msg).len() != 0 { return out }
         mr_turn_handle_send_ind(mut s, client, msg, now_ns, mut out)
         return out
     }
@@ -602,7 +584,7 @@ pub fn mr_turn_on_peer_packet(mut s: TurnServer, relay_addr: mesh_core.SocketAdd
     let client = s.allocs[idx].client
     for ch in s.allocs[idx].chans {
         if ch.peer == peer && now_ns < ch.expires_ns {
-            if raw.len() > MR_TURN_MAX_CHAN_DATA { return out }
+            if !mr_turn_is_valid_channel(ch.channel) || raw.len() > MR_TURN_MAX_CHAN_DATA { return out }
             out.push(TurnSrvOut.SendClient { to: client, bytes: mesh_stun.ms_encode_channel_data(ch.channel, raw) })
             return out
         }

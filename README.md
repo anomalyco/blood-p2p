@@ -11,9 +11,9 @@ Standalone, pure-Blood P2P transport replacing `iroh` for OpenCode (`Link.Carrie
   - `pkg/mesh_sctp` — RFC 9260 SCTP + RFC 8832 DCEP + 60 KiB Safari-safe chunker (LE CRC-32C, simultaneous open, TSN/SSN wrap, 3-dup fast retransmit, `T3-rtx`, delayed SACK, `RE-CONFIG`, `SHUTDOWN` drain).
   - `pkg/mesh_ice` — RFC 8445/8838 dual-stack ICE + trickle + 487 role conflict + `prflx` discovery + RFC 7675 consent freshness + ICE restart + RFC 4566/8841 WebRTC DataChannel SDP codec.
   - `pkg/mesh_relay` — Ed25519 challenge-auth signaling server (`@derive(std.Json)`) + RFC 8656 TURN server (stateless expiring nonces, private-IP/`::ffff:` SSRF blocking, 3x anti-amplification).
-  - `pkg/mesh_conn` — unified `Link.Carrier` layer (instant packet-1 over relay, zero-loss/dup/reorder upgrade to direct via sequence-numbered envelope, `raw_datachannel_mode` for plain `RTCDataChannel`, immediate failover back to relay, ICE restart, clock-jump detection, half-closed TX drain with mandatory fallback deadline, Ed25519 identity pinning, generation-stamped `ConnTable`).
+  - `pkg/mesh_conn` — unified `Link.Carrier` layer (ephemeral X25519+Ed25519 forward-secret relay handshake + AEAD-encrypted relay carrier frames, zero-loss/dup/reorder upgrade to direct via sequence-numbered envelope, `raw_datachannel_mode` for plain `RTCDataChannel`, immediate failover back to relay, ICE restart, clock-jump detection, acknowledged half-close/SHUTDOWN TX drain + hard `mn_abort`, Ed25519 identity pinning, path telemetry `mn_stats`, generation-stamped `ConnTable`).
 - **Verification & host adapters:**
-  - `pkg/mesh_verify` — exhaustive BFS model checking, Tarjan temporal liveness, real-code conformance, deterministic 16-cell NAT + 6 extended NAT + 9-rung degradation simulator, differential codec/tamper fuzzing, and 22-mutant `break_gate` suite (using Blood's `pkg/verify`).
+  - `pkg/mesh_verify` — exhaustive BFS model checking, Tarjan temporal liveness, real-code conformance, deterministic 16-cell NAT + 6 extended NAT + 9-rung degradation simulator, differential codec/tamper + structure-aware fuzzing, and 33-mutant `break_gate` suite (using Blood's `pkg/verify`).
   - `pkg/mesh_io` — thin single-poll OS UDP/Clock/Random adapter (`mesh_io.main` builds the `mesh-peer` live WebRTC interop CLI).
   - `pkg/mesh_ffi` — batched zero-hop C ABI (`--cdylib --emit-header`) and `wasm32-unknown-unknown` (`--cdylib`, 0 imports) wrapper around `mesh_conn`.
 
@@ -43,6 +43,7 @@ blood build mesh_ffi.main --target wasm32-unknown-unknown --cdylib --release -o 
 - `docs/SOUNDNESS.md` — safety invariants (I1–I16) and verification ledger.
 - `docs/PATCHBAY_SCENARIOS.md` — `iroh/tests/patchbay/` scenarios and extended NAT/WAN cells.
 - `docs/INTEROP.md` — live interop and Linux `netns` receipts and harnesses.
+- `docs/DEVICES_PLAN_GAP.md` — gap map against `opencode-devices-plan`.
 
 ## Status
 
