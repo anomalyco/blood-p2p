@@ -60,12 +60,21 @@ jobs:
           set -euo pipefail
           mkdir -p .build
           blood --no-color --frozen build mesh_io.main --release -o .build/mesh-peer
-          # Workaround: ubuntu-latest ships LLVM 22.1 wasm-ld-22 (no unversioned wasm-ld),
-          # whose ThinLTO ISel crashes on llvm.wasm.anytrue in std.text.eq_ignore_ascii_case.
-          if ! command -v wasm-ld-18 >/dev/null 2>&1; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq lld-18 >/dev/null
+          # LLVM 21/22 crash in wasm32 ThinLTO ISel on std.text.eq_ignore_ascii_case
+          # (llvm.wasm.anytrue), while LLVM 18 rejects getelementptr nuw emitted by
+          # Blood's wasm32 SHA-256 IR. Install matching clang-23 + lld-23 like blood2.
+          if ! command -v clang-23 >/dev/null 2>&1 || ! command -v wasm-ld-23 >/dev/null 2>&1; then
+            codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
+              sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+            echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-23 main" |
+              sudo tee /etc/apt/sources.list.d/apt-llvm-23.list >/dev/null
+            sudo apt-get update -qq
+            sudo apt-get install -yqq --no-install-recommends clang-23 lld-23 >/dev/null
           fi
-          export BLOOD_WASM_LD="$(command -v wasm-ld-18)"
+          export BLOOD_CC="$(command -v clang-23)"
+          export BLOOD_WASM_LD="$(command -v wasm-ld-23)"
+          "$BLOOD_CC" --version | head -n 1
           "$BLOOD_WASM_LD" --version
           blood --no-color --frozen build mesh_ffi.main --target wasm32-unknown-unknown --cdylib --release -o .build/blood_mesh.wasm
           ls -lh .build/mesh-peer .build/blood_mesh.wasm
