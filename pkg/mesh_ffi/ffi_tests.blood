@@ -1,0 +1,394 @@
+namespace mesh_ffi
+
+priv const T_SECS: u64 = 1797700000u64
+
+priv fn t_seed(tag: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { s[i] = tag.wrapping_add(i.to_u8()) }
+    s
+}
+
+priv fn t_push_u16_le(mut b: std.bytes.Bytes, v: u16) {
+    b.push_byte((v & 0xffu16).to_u8())
+    b.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn t_push_u32_le(mut b: std.bytes.Bytes, v: u32) {
+    b.push_byte((v & 0xffu32).to_u8())
+    b.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    b.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    b.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn t_push_frame(mut b: std.bytes.Bytes, stream_id: u16, payload: [u8]) {
+    t_push_u16_le(mut b, stream_id)
+    t_push_u32_le(mut b, payload.len().to_u32())
+    b.push_bytes(payload)
+}
+
+priv fn t_get_u16_le(src: [u8], at: u64) -> u16 {
+    src[at].to_u16() | (src[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn t_get_u16_be(src: [u8], at: u64) -> u16 {
+    (src[at].to_u16() << 8u16) | src[at + 1u64].to_u16()
+}
+
+priv fn t_get_u32_le(src: [u8], at: u64) -> u32 {
+    src[at].to_u32()
+        | (src[at + 1u64].to_u32() << 8u32)
+        | (src[at + 2u64].to_u32() << 16u32)
+        | (src[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn t_get_u64_le(src: [u8], at: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..8u64 { v |= src[at + i].to_u64() << (i * 8u64) }
+    v
+}
+
+priv fn t_vec(bytes: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_bytes(bytes)
+    v
+}
+
+priv fn t_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+test "ffi: version, engine bounds, and handle lifecycle" {
+    assert main() == 0i32
+    assert bm_version() == 0x00010000u32
+    assert bm_engine_new(0u32) == 0u64
+    assert bm_engine_new(65536u32) == 0u64
+    assert bm_engine_free(0u64) == BM_ERR_INVALID
+    assert bm_engine_free(0xdeadbeefu64) == BM_ERR_INVALID
+
+    let e1 = bm_engine_new(2u32)
+    let e2 = bm_engine_new(1u32)
+    assert e1 != 0u64 && e2 != 0u64 && e1 != e2
+    defer {
+        let _ = bm_engine_free(e1)
+        let _ = bm_engine_free(e2)
+    }
+
+    let bad_seed: [u8; 16] = [1u8; 16]
+    assert bm_conn_new(e1, 1u32, 0u32, bad_seed, T_SECS, 1u64) == 0u64
+    assert bm_conn_new(0u64, 1u32, 0u32, t_seed(1u8), T_SECS, 1u64) == 0u64
+
+    let c1 = bm_conn_new(e1, 1u32, 0u32, t_seed(1u8), T_SECS, 1u64)
+    let seed64: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 { seed64[i] = i.to_u8() }
+    let c2 = bm_conn_new(e1, 0u32, 1u32, seed64, T_SECS, 1u64)
+    assert c1 != 0u64 && c2 != 0u64 && c1 != c2
+    // Engine capacity enforced.
+    assert bm_conn_new(e1, 1u32, 0u32, t_seed(3u8), T_SECS, 1u64) == 0u64
+
+    // Cross-engine handle rejected.
+    assert bm_conn_phase(e2, c1) == BM_ERR_INVALID
+    assert bm_conn_free(e2, c1) == BM_ERR_INVALID
+    assert bm_conn_next_deadline_ns(e2, c1) == BM_NO_DEADLINE
+    assert bm_conn_phase(e1, c1) == 0i32
+    assert bm_conn_phase(e1, 0u64) == BM_ERR_INVALID
+
+    // Free and reuse slot: stale handle rejected across generation bump.
+    assert bm_conn_free(e1, c1) == BM_OK
+    assert bm_conn_free(e1, c1) == BM_ERR_INVALID
+    assert bm_conn_phase(e1, c1) == BM_ERR_INVALID
+
+    let c3 = bm_conn_new(e1, 1u32, 0u32, t_seed(4u8), T_SECS, 2u64)
+    assert c3 != 0u64 && c3 != c1
+    assert (c3 & 0xffffu64) == (c1 & 0xffffu64)
+    assert bm_conn_phase(e1, c1) == BM_ERR_INVALID
+    assert bm_conn_send(e1, c1, 1u16, "no", 3u64) == BM_ERR_INVALID
+    assert bm_conn_close(e1, c1, 3u64) == BM_ERR_INVALID
+    assert bm_conn_phase(e1, c3) == 0i32
+
+    assert bm_engine_free(e1) == BM_OK
+    assert bm_engine_free(e1) == BM_ERR_INVALID
+    assert bm_conn_phase(e1, c3) == BM_ERR_INVALID
+}
+
+test "ffi: batched codec round-trips all 9 action kinds" {
+    let q: std.VecDeque<mesh_conn.MeshAction> = std.VecDeque.new()
+    let pk: [u8; 32] = [0xabu8; 32]
+    let v4 = mesh_core.SocketAddr { ip: mesh_core.IpAddr.from_v4_u32(0x7f000001u32), port: 4321u16 }
+    let v6_oct: [u8; 16] = [0u8; 16]
+    v6_oct[15u64] = 1u8
+    let v6 = mesh_core.SocketAddr { ip: mesh_core.IpAddr.V6 { octets: v6_oct }, port: 8443u16 }
+
+    q.push_back(.SendUdp { from: .None, to: v4, bytes: t_vec("u4") })
+    q.push_back(.SendUdp { from: .None, to: v6, bytes: t_vec("u6") })
+    q.push_back(.SendRelay { bytes: t_vec("rel") })
+    q.push_back(.Event { ev: .Connected { mode: .DirectLan, peer_key: .Some(pk) } })
+    q.push_back(.Event { ev: .Connected { mode: .Relay, peer_key: .None } })
+    q.push_back(.Event { ev: .PathChanged { mode: .DirectV4, rtt_ms: 0x0102030405060708u64 } })
+    q.push_back(.Event { ev: .Frame { stream_id: 777u16, bytes: t_vec("hello") } })
+    q.push_back(.Event { ev: .HalfClosed })
+    q.push_back(.Event { ev: .Closed { reason: .IdentityMismatch, retryable: false } })
+    q.push_back(.Event { ev: .NeedIceRestart })
+    q.push_back(.SendSignal { kind: "offer", sdp_or_cand: "v=0" })
+
+    let out = std.bytes.Bytes.zeroed(1024u64)
+    let dst = out.slice_mut(0u64, 1024u64)
+    let n = bm_drain_queue(mut q, mut dst)
+    assert n > 0i32 && q.is_empty()
+
+    let raw = out.view_range(0u64, n.to_u64())
+    let pos: u64 = 0u64
+
+    // 1. SendUdp v4
+    assert raw[pos] == BM_ACT_SEND_UDP && t_get_u16_le(raw, pos + 1u64) == 0u16 && t_get_u32_le(raw, pos + 3u64) == 9u32
+    assert raw[pos + 7u64] == 4u8 && raw[pos + 8u64] == 127u8 && raw[pos + 11u64] == 1u8
+    assert t_get_u16_be(raw, pos + 12u64) == 4321u16
+    assert t_bytes_eq(raw[pos + 14u64..pos + 16u64], "u4")
+    pos += 16u64
+
+    // 2. SendUdp v6
+    assert raw[pos] == BM_ACT_SEND_UDP && t_get_u32_le(raw, pos + 3u64) == 21u32
+    assert raw[pos + 7u64] == 6u8 && raw[pos + 23u64] == 1u8
+    assert t_get_u16_be(raw, pos + 24u64) == 8443u16
+    assert t_bytes_eq(raw[pos + 26u64..pos + 28u64], "u6")
+    pos += 28u64
+
+    // 3. SendRelay
+    assert raw[pos] == BM_ACT_SEND_RELAY && t_get_u32_le(raw, pos + 3u64) == 3u32
+    assert t_bytes_eq(raw[pos + 7u64..pos + 10u64], "rel")
+    pos += 10u64
+
+    // 4. EventConnected with peer_key
+    assert raw[pos] == BM_ACT_EVENT_CONNECTED && t_get_u32_le(raw, pos + 3u64) == 34u32
+    assert raw[pos + 7u64] == 4u8 && raw[pos + 8u64] == 1u8 && raw[pos + 9u64] == 0xabu8 && raw[pos + 40u64] == 0xabu8
+    pos += 41u64
+
+    // 5. EventConnected without peer_key
+    assert raw[pos] == BM_ACT_EVENT_CONNECTED && t_get_u32_le(raw, pos + 3u64) == 2u32
+    assert raw[pos + 7u64] == 1u8 && raw[pos + 8u64] == 0u8
+    pos += 9u64
+
+    // 6. EventPathChanged
+    assert raw[pos] == BM_ACT_EVENT_PATH_CHANGED && t_get_u32_le(raw, pos + 3u64) == 9u32
+    assert raw[pos + 7u64] == 2u8 && t_get_u64_le(raw, pos + 8u64) == 0x0102030405060708u64
+    pos += 16u64
+
+    // 7. EventFrame
+    assert raw[pos] == BM_ACT_EVENT_FRAME && t_get_u16_le(raw, pos + 1u64) == 777u16 && t_get_u32_le(raw, pos + 3u64) == 5u32
+    assert t_bytes_eq(raw[pos + 7u64..pos + 12u64], "hello")
+    pos += 12u64
+
+    // 8. EventHalfClosed
+    assert raw[pos] == BM_ACT_EVENT_HALF_CLOSED && t_get_u32_le(raw, pos + 3u64) == 0u32
+    pos += 7u64
+
+    // 9. EventClosed
+    assert raw[pos] == BM_ACT_EVENT_CLOSED && t_get_u32_le(raw, pos + 3u64) == 2u32
+    assert raw[pos + 7u64] == 7u8 && raw[pos + 8u64] == 0u8
+    pos += 9u64
+
+    // 10. EventNeedIceRestart
+    assert raw[pos] == BM_ACT_EVENT_NEED_ICE_RESTART && t_get_u32_le(raw, pos + 3u64) == 0u32
+    pos += 7u64
+
+    // 11. SendSignal
+    assert raw[pos] == BM_ACT_SEND_SIGNAL && t_get_u32_le(raw, pos + 3u64) == 10u32
+    assert t_get_u16_le(raw, pos + 7u64) == 5u16
+    assert t_bytes_eq(raw[pos + 9u64..pos + 14u64], "offer")
+    assert t_bytes_eq(raw[pos + 14u64..pos + 17u64], "v=0")
+    pos += 17u64
+
+    assert pos == n.to_u64()
+}
+
+test "ffi: poll_batch overflow returns -2 and retains remaining actions in order" {
+    let q: std.VecDeque<mesh_conn.MeshAction> = std.VecDeque.new()
+    q.push_back(.SendRelay { bytes: t_vec("first") })  // 7 + 5 = 12 bytes
+    q.push_back(.SendRelay { bytes: t_vec("second") }) // 7 + 6 = 13 bytes
+    q.push_back(.Event { ev: .HalfClosed })            // 7 + 0 = 7 bytes
+
+    // Too small for even the first record -> -2, nothing lost.
+    let tiny: [u8; 11] = [0u8; 11]
+    assert bm_drain_queue(mut q, mut tiny) == BM_ERR_BUF_TOO_SMALL
+    assert q.len() == 3u64
+
+    // Fits first (12) + cannot fit second (12 + 13 = 25 > 20) -> writes 12, keeps 2.
+    let mid: [u8; 20] = [0u8; 20]
+    let w1 = bm_drain_queue(mut q, mut mid)
+    assert w1 == 12i32 && q.len() == 2u64
+    assert t_bytes_eq(mid[7u64..12u64], "first")
+
+    // Exact fit for remaining two (13 + 7 = 20).
+    let w2 = bm_drain_queue(mut q, mut mid)
+    assert w2 == 20i32 && q.is_empty()
+    assert t_bytes_eq(mid[7u64..13u64], "second")
+    assert mid[13u64] == BM_ACT_EVENT_HALF_CLOSED
+
+    // Empty queue -> 0.
+    assert bm_drain_queue(mut q, mut mid) == 0i32
+}
+
+test "ffi: send_batch validates framing and stops cleanly on Full" {
+    let eng = bm_engine_new(1u32)
+    defer { let _ = bm_engine_free(eng) }
+    let c = bm_conn_new(eng, 1u32, 0u32, t_seed(9u8), T_SECS, 1u64)
+
+    // Before relay is ready, single send and batch send report WouldBlock.
+    let b0 = std.bytes.Bytes.new()
+    t_push_frame(mut b0, 1u16, "hi")
+    assert bm_conn_send(eng, c, 1u16, "hi", 1u64) == BM_ERR_WOULD_BLOCK
+    assert bm_conn_send_batch(eng, c, b0.view_of(), 1u64) == BM_ERR_WOULD_BLOCK
+
+    assert bm_conn_set_relay_ready(eng, c, 1u32, 2u64) == BM_OK
+    assert bm_conn_phase(eng, c) == 2i32 // RelayOnly
+
+    // Empty batch -> 0.
+    let empty: [u8; 0] = []
+    assert bm_conn_send_batch(eng, c, empty, 2u64) == 0i32
+
+    // Truncated header / truncated payload rejected atomically.
+    let bad_hdr: [u8; 3] = [1u8, 0u8, 2u8]
+    assert bm_conn_send_batch(eng, c, bad_hdr, 2u64) == BM_ERR_INVALID_FORMAT
+    let bad_len = std.bytes.Bytes.new()
+    t_push_frame(mut bad_len, 1u16, "ok")
+    t_push_u16_le(mut bad_len, 2u16)
+    t_push_u32_le(mut bad_len, 100u32)
+    bad_len.push_bytes("short")
+    assert bm_conn_send_batch(eng, c, bad_len.view_of(), 2u64) == BM_ERR_INVALID_FORMAT
+
+    // Batch with 2 valid frames + 1 oversized frame (exceeds 65536 - 14) stops at 2.
+    let huge = std.bytes.Bytes.zeroed(65530u64)
+    let mixed = std.bytes.Bytes.new()
+    t_push_frame(mut mixed, 10u16, "alpha")
+    t_push_frame(mut mixed, 20u16, "beta")
+    t_push_frame(mut mixed, 30u16, huge.view_of())
+    t_push_frame(mut mixed, 40u16, "after")
+    assert bm_conn_send_batch(eng, c, mixed.view_of(), 3u64) == 2i32
+
+    // First frame alone hitting Full returns 0 (0 accepted).
+    let tail = std.bytes.Bytes.new()
+    t_push_frame(mut tail, 30u16, huge.view_of())
+    assert bm_conn_send_batch(eng, c, tail.view_of(), 3u64) == 0i32
+    assert bm_conn_send(eng, c, 30u16, huge.view_of(), 3u64) == BM_ERR_FULL
+
+    // Confirm only the 2 accepted data frames (plus Connected event + ID proof) were queued, not "ok" or "after".
+    let poll = std.bytes.Bytes.zeroed(4096u64)
+    let pdst = poll.slice_mut(0u64, 4096u64)
+    let pn = bm_conn_poll_batch(eng, c, mut pdst)
+    assert pn > 0i32
+    let raw = poll.view_range(0u64, pn.to_u64())
+    let pos: u64 = 0u64
+    let relay_count: u64 = 0u64
+    while pos < raw.len() {
+        let k = raw[pos]
+        let l = t_get_u32_le(raw, pos + 3u64).to_u64()
+        if k == BM_ACT_SEND_RELAY { relay_count += 1u64 }
+        pos += 7u64 + l
+    }
+    assert pos == raw.len()
+    // 1 identity proof + 2 accepted data frames.
+    assert relay_count == 3u64
+}
+
+test "ffi: end-to-end offer/answer, relay batch transfer, timer, and close" {
+    let eng = bm_engine_new(4u32)
+    defer { let _ = bm_engine_free(eng) }
+    let a = bm_conn_new(eng, 1u32, 0u32, t_seed(11u8), T_SECS, 100u64)
+    let b = bm_conn_new(eng, 0u32, 0u32, t_seed(22u8), T_SECS, 100u64)
+    assert a != 0u64 && b != 0u64
+
+    // Candidate validation and addition.
+    assert bm_conn_add_candidate(eng, a, 0x7f000001u32, 0u16, 0u8, 100u64) == BM_ERR_INVALID
+    assert bm_conn_add_candidate(eng, a, 0x7f000001u32, 5000u16, 9u8, 100u64) == BM_ERR_INVALID
+    assert bm_conn_add_candidate(eng, a, 0x7f000001u32, 5000u16, 0u8, 100u64) == BM_OK
+    assert bm_conn_add_candidate(eng, b, 0x7f000001u32, 5001u16, 0u8, 100u64) == BM_OK
+
+    // SDP offer/answer with short-buffer probe and invalid UTF-8 rejection.
+    let small: [u8; 8] = [0u8; 8]
+    assert bm_conn_create_offer(eng, a, 101u64, mut small) == BM_ERR_BUF_TOO_SMALL
+    let offer_buf = std.bytes.Bytes.zeroed(4096u64)
+    let odst = offer_buf.slice_mut(0u64, 4096u64)
+    let olen = bm_conn_create_offer(eng, a, 102u64, mut odst)
+    assert olen > 0i32
+    assert bm_conn_phase(eng, a) == 1i32 // Connecting
+
+    let bad_utf8: [u8; 2] = [0xffu8, 0xfeu8]
+    let ans_buf = std.bytes.Bytes.zeroed(4096u64)
+    let adst = ans_buf.slice_mut(0u64, 4096u64)
+    assert bm_conn_on_offer(eng, b, bad_utf8, 103u64, mut adst) == BM_ERR_INVALID_FORMAT
+    let alen = bm_conn_on_offer(eng, b, offer_buf.view_range(0u64, olen.to_u64()), 103u64, mut adst)
+    assert alen > 0i32
+    assert bm_conn_on_answer(eng, a, ans_buf.view_range(0u64, alen.to_u64()), 104u64) == BM_OK
+    // Duplicate answer rejected as BadState.
+    assert bm_conn_on_answer(eng, a, ans_buf.view_range(0u64, alen.to_u64()), 105u64) == BM_ERR_BAD_STATE
+
+    // Bring up relay on both peers and exchange actions until both authenticate and deliver frames.
+    assert bm_conn_set_relay_ready(eng, a, 1u32, 200u64) == BM_OK
+    assert bm_conn_set_relay_ready(eng, b, 1u32, 200u64) == BM_OK
+
+    let batch = std.bytes.Bytes.new()
+    t_push_frame(mut batch, 3u16, "one")
+    t_push_frame(mut batch, 7u16, "two")
+    assert bm_conn_send_batch(eng, a, batch.view_of(), 201u64) == 2i32
+
+    let got_frames: u64 = 0u64
+    let scratch = std.bytes.Bytes.zeroed(16384u64)
+    for round in 0u64..8u64 {
+        let now = 202u64 + round
+        let sdst = scratch.slice_mut(0u64, 16384u64)
+        let na = bm_conn_poll_batch(eng, a, mut sdst)
+        assert na >= 0i32
+        let pa: u64 = 0u64
+        while pa < na.to_u64() {
+            let k = scratch.view_of()[pa]
+            let l = t_get_u32_le(scratch.view_of(), pa + 3u64).to_u64()
+            if k == BM_ACT_SEND_RELAY {
+                assert bm_conn_on_relay(eng, b, scratch.view_range(pa + 7u64, pa + 7u64 + l), now) == BM_OK
+            }
+            pa += 7u64 + l
+        }
+        let sdst2 = scratch.slice_mut(0u64, 16384u64)
+        let nb = bm_conn_poll_batch(eng, b, mut sdst2)
+        assert nb >= 0i32
+        let pb: u64 = 0u64
+        while pb < nb.to_u64() {
+            let k = scratch.view_of()[pb]
+            let sid = t_get_u16_le(scratch.view_of(), pb + 1u64)
+            let l = t_get_u32_le(scratch.view_of(), pb + 3u64).to_u64()
+            if k == BM_ACT_SEND_RELAY {
+                assert bm_conn_on_relay(eng, a, scratch.view_range(pb + 7u64, pb + 7u64 + l), now) == BM_OK
+            } else if k == BM_ACT_EVENT_FRAME {
+                let payload = scratch.view_range(pb + 7u64, pb + 7u64 + l)
+                if got_frames == 0u64 { assert sid == 3u16 && t_bytes_eq(payload, "one") }
+                if got_frames == 1u64 { assert sid == 7u16 && t_bytes_eq(payload, "two") }
+                got_frames += 1u64
+            }
+            pb += 7u64 + l
+        }
+    }
+    assert got_frames == 2u64
+
+    // Deadline and timer smoke (ICE may request immediate tick 0 before first timer step).
+    let dl0 = bm_conn_next_deadline_ns(eng, a)
+    assert dl0 != BM_NO_DEADLINE
+    let tick_ns = std.num.max(dl0, 210u64)
+    assert bm_conn_on_timer(eng, a, tick_ns) == BM_OK
+    // Poll with a 1-byte buffer returns -2 without dropping the queued ICE STUN check.
+    let one: [u8; 1] = [0u8; 1]
+    let small_poll = bm_conn_poll_batch(eng, a, mut one)
+    assert small_poll == BM_ERR_BUF_TOO_SMALL || small_poll == 0i32
+    let drain_dst = scratch.slice_mut(0u64, 16384u64)
+    let drained = bm_conn_poll_batch(eng, a, mut drain_dst)
+    if small_poll == BM_ERR_BUF_TOO_SMALL { assert drained > 0i32 }
+    let dl1 = bm_conn_next_deadline_ns(eng, a)
+    assert dl1 != BM_NO_DEADLINE && dl1 > tick_ns
+    let junk: [u8; 4] = [0xffu8, 0u8, 0u8, 0u8]
+    assert bm_conn_on_udp_v4(eng, a, 0x7f000001u32, 5000u16, 0x7f000001u32, 5001u16, junk, tick_ns + 1u64) == BM_OK
+    assert bm_conn_close(eng, a, tick_ns + 2u64) == BM_OK
+    assert bm_conn_phase(eng, a) == 5i32 // Closed after all frames acked
+    assert bm_conn_next_deadline_ns(eng, a) == BM_NO_DEADLINE
+    assert bm_conn_send(eng, a, 1u16, "late", tick_ns + 3u64) == BM_ERR_CLOSED
+}

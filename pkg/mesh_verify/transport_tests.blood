@@ -1,0 +1,144 @@
+namespace mesh_verify
+
+priv const MV_MS: u64 = 1000000
+
+priv fn mv_addr(ip: u32, port: u16) -> mesh_core.SocketAddr {
+    mesh_core.SocketAddr { ip: mesh_core.IpAddr.from_v4_u32(ip), port }
+}
+
+priv fn mv_server() -> mesh_relay.TurnServer {
+    let cfg = mesh_relay.TurnSrvConfig {
+        realm: "turn.example", auth_secret: [17u8; 32], nonce_secret: [34u8; 32],
+        relay_ip: mesh_core.IpAddr.from_v4_u32(0xc6336401), port_min: 49152, port_max: 49155,
+        max_allocs: 4, max_lifetime_secs: 600, default_lifetime_secs: 300,
+        nonce_ttl_secs: 60, perm_ttl_secs: 300, chan_ttl_secs: 600,
+        block_private_peers: true, enforce_anti_amplification: true,
+    }
+    defer mesh_core.mc_wipe(mut cfg.auth_secret)
+    defer mesh_core.mc_wipe(mut cfg.nonce_secret)
+    let user = mesh_relay.TurnUser { username: "alice", key: mesh_stun.ms_long_term_key("alice", "turn.example", "testing") }
+    defer mesh_core.mc_wipe(mut user.key)
+    mesh_relay.mr_turn_new(cfg, [user.clone()])
+}
+
+priv struct MVTurn {
+    server: mesh_relay.TurnServer
+    client: mesh_stun.TurnClient
+    addr: mesh_core.SocketAddr
+    peer: mesh_core.SocketAddr
+    bytes_in: u64 = 0
+    bytes_out: u64 = 0
+    forwarded: u64 = 0
+}
+
+priv fn mv_request(out: Vec<mesh_stun.TurnOut>) -> Vec<u8> {
+    for e in out { if e is .Send { data, .. } { return data.clone() } }
+    assert false
+    []
+}
+
+priv fn mv_response(out: Vec<mesh_relay.TurnSrvOut>) -> Vec<u8> {
+    for e in out { if e is .SendClient { bytes, .. } { return bytes.clone() } }
+    assert false
+    []
+}
+
+priv fn mv_round(mut t: MVTurn, out: Vec<mesh_stun.TurnOut>, now: u64, validated: bool) -> Vec<mesh_stun.TurnOut> {
+    let req = mv_request(out)
+    let events = mesh_relay.mr_turn_on_client_packet(mut t.server, t.addr, req, now)
+    let answer = mv_response(events)
+    if !validated {
+        t.bytes_in += req.len()
+        for e in events {
+            if e is .SendClient { to, bytes } { assert to == t.addr; t.bytes_out += bytes.len() }
+        }
+        assert t.bytes_out <= 3 * t.bytes_in
+    }
+    mesh_stun.turn_on_packet(mut t.client, answer, now)
+}
+
+priv fn mv_turn(now: u64) -> MVTurn {
+    let t = MVTurn {
+        server: mv_server(),
+        client: mesh_stun.turn_new(mesh_core.AllocId { slot: 0, gen: 1 }, mv_addr(0xcb00710a, 3478),
+            "alice", "testing", [85u8; 32]),
+        addr: mv_addr(0xc000020a, 51000), peer: mv_addr(0xc0000263, 6000),
+    }
+    let start = mesh_stun.turn_start(mut t.client, now)
+    let auth = mv_round(mut t, start, now, false)
+    let _ = mv_round(mut t, auth, now, true)
+    assert t.client.state == .Allocated && mesh_relay.mr_turn_alloc_count(t.server) == 1
+    let request = mesh_stun.turn_ensure_permission(mut t.client, t.peer, now)
+    let ok = mv_round(mut t, request, now, true)
+    assert ok.len() == 1 && ok[0] is .PermissionReady { .. }
+    t
+}
+
+priv fn mv_turn_wipe(mut t: MVTurn) {
+    mesh_stun.turn_wipe(mut t.client)
+    mesh_relay.mr_turn_wipe(mut t.server)
+}
+
+// One client allocation: Send indication on the outbound leg, Data on return.
+priv fn mv_forward(mut t: MVTurn, left: bool, raw: [u8], now: u64) -> Vec<u8> {
+    let .Some(relayed) = t.client.relayed else { assert false; return [] }
+    if left {
+        let req = mv_request(mesh_stun.turn_send_to_peer(mut t.client, t.peer, raw, now))
+        let out = mesh_relay.mr_turn_on_client_packet(mut t.server, t.addr, req, now)
+        for e in out {
+            if e is .SendPeer { from_relay, to, bytes, .. } {
+                assert from_relay == relayed && to == t.peer
+                t.forwarded += 1
+                return bytes.clone()
+            }
+        }
+    } else {
+        let packet = mv_response(mesh_relay.mr_turn_on_peer_packet(mut t.server, relayed, t.peer, raw, now))
+        let out = mesh_stun.turn_on_packet(mut t.client, packet, now)
+        for e in out {
+            if e is .PeerData { peer, data } {
+                assert peer == t.peer
+                t.forwarded += 1
+                return data.clone()
+            }
+        }
+    }
+    assert false
+    []
+}
+
+priv fn mv_cand(addr: mesh_core.SocketAddr, base: mesh_core.SocketAddr, gen: u32) -> mesh_ice.Candidate {
+    let kind: mesh_ice.CandKind = if addr == base { .Host } else { .Srflx }
+    mesh_ice.Candidate {
+        foundation: "node${addr.port}", component: 1, priority: mesh_ice.mi_candidate_priority(kind, 1, addr.ip),
+        addr, kind, related: if addr == base { .None } else { .Some(base) }, generation: gen,
+    }
+}
+
+priv fn mv_ice_packet(events: Vec<mesh_ice.IceOut>) -> Vec<u8> {
+    for e in events { if e is .SendStun { bytes, .. } { return bytes.clone() } }
+    assert false
+    []
+}
+
+priv fn mv_conflict() -> bool {
+    let a = mv_conn(true)
+    let b = mv_conn(false)
+    defer mesh_conn.mn_wipe(mut a)
+    defer mesh_conn.mn_wipe(mut b)
+    b.ice.role = .Controlling
+    let l = mv_addr(0xc0000201, 1000)
+    let r = mv_addr(0xc0000202, 2000)
+    mesh_ice.mi_set_remote_credentials(mut a.ice, "right", "rightPasswordForTesting1", 1)
+    mesh_ice.mi_set_remote_credentials(mut b.ice, "left", "leftPasswordForTesting12", 1)
+    mesh_ice.mi_add_local_candidate(mut a.ice, mv_cand(l, l, 0), 1)
+    mesh_ice.mi_add_local_candidate(mut b.ice, mv_cand(r, r, 0), 1)
+    mesh_ice.mi_add_remote_candidate(mut a.ice, mv_cand(r, r, 0), 1)
+    mesh_ice.mi_add_remote_candidate(mut b.ice, mv_cand(l, l, 0), 1)
+    let check = mv_ice_packet(mesh_ice.mi_on_timer(mut b.ice, 1))
+    let answer = mv_ice_packet(mesh_ice.mi_on_stun(mut a.ice, l, r, check, 2))
+    let decoded = mesh_stun.ms_decode(answer) ?? return false
+    assert mesh_stun.ms_find_error(decoded) is .Some(e) && e.code == 487
+    let _ = mesh_ice.mi_on_stun(mut b.ice, r, l, answer, 3)
+    a.ice.role == .Controlling && b.ice.role == .Controlled
+}

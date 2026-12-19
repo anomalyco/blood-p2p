@@ -1,0 +1,637 @@
+/// Sans-IO connection. All times except the certificate wall clock are
+/// monotonic nanoseconds. The host owns sockets, signaling and scheduling.
+namespace mesh_conn
+
+@derive(Copy, Eq, Show)
+pub enum ConnPhase { Init, Connecting, RelayOnly, Connected, Draining, Closed }
+
+@derive(Copy, Eq, Show)
+pub enum CloseReason {
+    LocalClose
+    RemoteClose
+    DrainTimeout
+    IdleTimeout
+    IceFailed
+    DtlsFailed
+    SctpFailed
+    IdentityMismatch
+    Aborted
+}
+
+@derive(Eq)
+pub struct PathInfo {
+    mode: mesh_core.PathMode
+    phase: ConnPhase
+    rtt_ms: u64
+    ice_gen: u64
+    peer_key: Option<[u8; 32]>
+    local_addr: Option<mesh_core.SocketAddr>
+    remote_addr: Option<mesh_core.SocketAddr>
+    unacked_bytes: u64
+}
+
+pub enum ConnEvent {
+    Connected { mode: mesh_core.PathMode, peer_key: Option<[u8; 32]> }
+    PathChanged { mode: mesh_core.PathMode, rtt_ms: u64 }
+    Frame { stream_id: u16, bytes: Vec<u8> }
+    HalfClosed
+    Closed { reason: CloseReason, retryable: bool }
+    NeedIceRestart
+}
+
+/// SendRelay carries the decoded bytes of relay_data.payload_hex. Signaling
+/// authentication, peer routing and hex conversion belong to the host.
+pub enum MeshAction {
+    SendUdp { from: Option<mesh_core.SocketAddr>, to: mesh_core.SocketAddr, bytes: Vec<u8> }
+    SendRelay { bytes: Vec<u8> }
+    SendSignal { kind: str, sdp_or_cand: str }
+    Event { ev: ConnEvent }
+}
+
+pub struct MeshConfig {
+    id: mesh_core.ConnId
+    ed25519_seed: [u8; 32]
+    expected_peer_key: Option<[u8; 32]>
+    is_initiator: bool
+    ice_ufrag: str
+    ice_pwd: str
+    tie_breaker: u64
+    max_tx_bytes: u64
+    max_rx_bytes: u64
+    drain_timeout_ms: u64
+    idle_timeout_ms: u64
+    raw_datachannel_mode: bool
+    require_dtls_cookie: bool
+    dtls_mtu: u64
+    data_channel_label: str
+    path: PathConfig
+}
+
+pub fn mn_config(id: mesh_core.ConnId, ed25519_seed: [u8; 32], is_initiator: bool, ice_ufrag: str, ice_pwd: str, tie_breaker: u64) -> MeshConfig {
+    MeshConfig {
+        id, ed25519_seed, expected_peer_key: .None, is_initiator,
+        ice_ufrag: ice_ufrag.clone(), ice_pwd: ice_pwd.clone(), tie_breaker,
+        max_tx_bytes: 2097152, max_rx_bytes: 2097152, drain_timeout_ms: 10000,
+        idle_timeout_ms: 30000, raw_datachannel_mode: false, require_dtls_cookie: true,
+        dtls_mtu: 1200, data_channel_label: "mesh", path: mn_path_config(),
+    }
+}
+
+pub struct MeshConn {
+    id: mesh_core.ConnId
+    phase: ConnPhase
+    path: PathState
+    carrier: CarrierState
+    ice: mesh_ice.IceAgent
+    priv cert: mesh_core.McDtlsCert
+    priv rng: mesh_core.McPrng
+    priv ed_seed: [u8; 32]
+    priv expected_peer_key: Option<[u8; 32]>
+    priv peer_key: Option<[u8; 32]>
+    priv initiator: bool
+    priv raw: bool
+    priv label: str
+    priv drain_ms: u64
+    priv drain_deadline: Option<u64>
+    priv announced: bool
+    priv local_pwd: Vec<u8>
+    priv session_id: u64
+    priv version: u64
+    priv mid: str
+    priv awaiting_answer: bool
+    priv ice_paused: bool
+    priv remote_fp: Option<[u8; 32]>
+    priv client: bool
+    priv cookie: bool
+    priv mtu: u64
+    priv dtls: Option<mesh_dtls.DtlsSession>
+    priv sctp: Option<mesh_sctp.ScAssoc>
+    priv remote_port: u16
+    priv remote_limit: u64
+    priv local_addr: Option<mesh_core.SocketAddr>
+    priv remote_addr: Option<mesh_core.SocketAddr>
+    priv channel: Option<u16>
+    priv direct_verified: bool
+    priv relay_verified: bool
+    priv direct_probe: Option<u64>
+    priv relay_probe: Option<u64>
+}
+
+priv fn mn_certificate(mut rng: mesh_core.McPrng, secs: u64) -> mesh_core.McDtlsCert {
+    let key = [0u8; 32]
+    let serial = [0u8; 16]
+    defer mesh_core.mc_wipe(mut key)
+    defer mesh_core.mc_wipe(mut serial)
+    for _ in 0u64..4 {
+        rng.fill(mut key)
+        rng.fill(mut serial)
+        let cert = mesh_dtls.md_cert_generate(key, serial, secs) catch {
+            mesh_core.MeshErr.Crypto => continue
+            e => { let _ = e; break }
+        }
+        return cert
+    }
+    // No valid signing certificate: construction must fail closed.
+    mesh_core.McDtlsCert { key_p256: [0u8; 32], cert_der: [], fingerprint: [0u8; 32] }
+}
+
+/// Supply a fresh unpredictable seed per connection. The caller retains
+/// ownership of the input seed and config, including their secret material.
+pub fn mn_new(cfg: MeshConfig, seed: [u8; 32], now_secs: u64, now_ns: u64) -> MeshConn {
+    let rng = mesh_core.mc_prng(seed)
+    let cert = mn_certificate(mut rng, now_secs)
+    let ice_seed = [0u8; 32]
+    defer mesh_core.mc_wipe(mut ice_seed)
+    rng.fill(mut ice_seed)
+    let ic = mesh_ice.IceConfig {
+        role: if cfg.is_initiator { .Controlling } else { .Controlled },
+        local_ufrag: cfg.ice_ufrag.clone(), local_pwd: cfg.ice_pwd.clone(), tie_breaker: cfg.tie_breaker,
+        ta_ms: 50, rto_ms: 500, max_retransmits: 6, consent_interval_ms: 5000,
+        consent_timeout_ms: 30000, max_pairs: 100, aggressive_nomination: false,
+        enforce_anti_amplification: true,
+    }
+    let path = mn_path_new(cfg.path, now_ns)
+    path.cfg.idle_timeout_ms = cfg.idle_timeout_ms
+    let label = if cfg.data_channel_label.is_empty() { "mesh" } else { cfg.data_channel_label.clone() }
+    let session_id = rng.next_u64() >> 1
+    let c = MeshConn {
+        id: cfg.id, phase: .Init, path, carrier: mn_car_new(cfg.max_tx_bytes, cfg.max_rx_bytes),
+        ice: mesh_ice.mi_new(ic, ice_seed), cert, rng, ed_seed: cfg.ed25519_seed,
+        expected_peer_key: cfg.expected_peer_key, peer_key: .None, initiator: cfg.is_initiator,
+        raw: cfg.raw_datachannel_mode, label, drain_ms: cfg.drain_timeout_ms,
+        drain_deadline: .None, announced: false, local_pwd: std.bytes.of_str(cfg.ice_pwd),
+        session_id, version: 0, mid: "0", awaiting_answer: false, ice_paused: false,
+        remote_fp: .None, client: false, cookie: cfg.require_dtls_cookie, mtu: cfg.dtls_mtu,
+        dtls: .None, sctp: .None, remote_port: mesh_sctp.SC_PORT, remote_limit: 65536,
+        local_addr: .None, remote_addr: .None, channel: .None, direct_verified: false,
+        relay_verified: false, direct_probe: .None, relay_probe: .None,
+    }
+    if c.cert.cert_der.is_empty() { mn_wipe(mut c) }
+    c
+}
+
+pub fn mn_phase(c: MeshConn) -> ConnPhase { c.phase }
+
+pub fn mn_describe(c: MeshConn) -> PathInfo {
+    let via = c.path.via_channel
+    let bytes = if c.raw && c.sctp is .Some(s) { s.tx.buffered } else { c.carrier.tx_bytes }
+    PathInfo {
+        mode: c.path.active, phase: c.phase, rtt_ms: mn_rtt(c.path),
+        ice_gen: mesh_ice.mi_gen(c.ice), peer_key: c.peer_key,
+        local_addr: if via { c.local_addr } else { .None },
+        remote_addr: if via { c.remote_addr } else { .None }, unacked_bytes: bytes,
+    }
+}
+
+priv fn mn_forget_transport(mut c: MeshConn) {
+    if std.mem.take(mut c.sctp) is .Some(s) { mesh_sctp.sc_wipe(mut s) }
+    if std.mem.take(mut c.dtls) is .Some(d) { mesh_dtls.md_wipe(mut d) }
+    c.channel = .None
+    c.direct_verified = false
+}
+
+pub fn mn_wipe(mut c: MeshConn) {
+    mn_forget_transport(mut c)
+    mesh_ice.mi_wipe(mut c.ice)
+    c.ice.local_candidates = []
+    c.ice.remote_candidates = []
+    c.ice.local_ufrag = ""
+    c.ice.remote_ufrag = ""
+    c.rng.wipe()
+    mesh_core.mc_wipe_cert(mut c.cert)
+    c.cert.cert_der = []
+    mesh_core.mc_wipe(mut c.ed_seed)
+    mesh_core.mc_wipe_vec(mut c.local_pwd)
+    mn_car_wipe(mut c.carrier)
+    c.path = mn_path_new(c.path.cfg, 0)
+    c.local_addr = .None
+    c.remote_addr = .None
+    c.drain_deadline = .None
+    c.relay_verified = false
+    c.phase = .Closed
+}
+
+priv fn mn_event(mut out: Vec<MeshAction>, move ev: ConnEvent) { out.push(.Event { ev }) }
+
+priv fn mn_finish(mut c: MeshConn, reason: CloseReason, mut out: Vec<MeshAction>) {
+    if c.phase == .Closed { return }
+    let retryable = reason == .IdleTimeout || reason == .IceFailed || reason == .DtlsFailed || reason == .SctpFailed
+    mn_wipe(mut c)
+    mn_event(mut out, .Closed { reason, retryable })
+}
+
+pub fn mn_add_local_candidate(mut c: MeshConn, cand: mesh_ice.Candidate, now_ns: u64) {
+    if c.phase != .Closed { mesh_ice.mi_add_local_candidate(mut c.ice, cand, now_ns) }
+}
+
+priv fn mn_sdp(mut c: MeshConn, role: mesh_ice.SetupRole, kind: str, mut out: Vec<MeshAction>) -> str {
+    if c.phase == .Init { c.phase = .Connecting }
+    c.version = mesh_core.mc_sat_add(c.version, 1)
+    let desc = mesh_ice.SdpDesc {
+        ufrag: c.ice.local_ufrag.clone(), pwd: std.bytes.to_str(c.local_pwd) ?? "",
+        fingerprint: c.cert.fingerprint, setup: role, mid: c.mid.clone(), sctp_port: mesh_sctp.SC_PORT,
+        max_message_size: mn_message_limit(c), candidates: c.ice.local_candidates.clone(),
+        end_of_candidates: false, trickle: true,
+    }
+    let sdp = mesh_ice.mi_sdp_encode(desc, c.session_id, c.version)
+    out.push(.SendSignal { kind: kind.clone(), sdp_or_cand: sdp.clone() })
+    sdp
+}
+
+pub fn mn_create_offer(mut c: MeshConn, now_ns: u64) -> (str, Vec<MeshAction>) {
+    if c.phase == .Closed || c.phase == .Draining { return ("", []) }
+    c.awaiting_answer = true
+    let out: Vec<MeshAction> = []
+    let sdp = mn_sdp(mut c, .Actpass, "offer", mut out)
+    (sdp, out)
+}
+
+priv fn mn_remote(mut c: MeshConn, d: mesh_ice.SdpDesc, client: bool, now: u64, mut out: Vec<MeshAction>) {
+    let gen = mesh_ice.mi_gen(c.ice)
+    // The ICE engine retains candidate lists on restart. Only restore old
+    // addresses if it confirms both remote credentials are unchanged.
+    let known = !c.ice.remote_ufrag.is_empty()
+    let previous = if known { std.mem.take(mut c.ice.remote_candidates) } else { [] }
+    mesh_ice.mi_set_remote_credentials(mut c.ice, d.ufrag, d.pwd, now)
+    if gen != mesh_ice.mi_gen(c.ice) {
+        mn_detach(mut c, now, mut out)
+    } else if known {
+        c.ice.remote_candidates = previous
+    }
+    if c.remote_fp != .Some(d.fingerprint) || c.client != client || c.remote_port != d.sctp_port {
+        mn_forget_transport(mut c)
+        if c.remote_addr is .Some(_) {
+            c.path.direct_up = false
+            c.direct_probe = .None
+            mn_choose(mut c, now, mut out)
+        }
+    }
+    c.ice_paused = false
+    c.client = client
+    c.remote_fp = .Some(d.fingerprint)
+    c.remote_port = d.sctp_port
+    c.remote_limit = d.max_message_size
+    c.mid = d.mid.clone()
+    for cand in d.candidates { mesh_ice.mi_add_remote_candidate(mut c.ice, cand, now) }
+    if d.end_of_candidates { mesh_ice.mi_set_remote_end_of_candidates(mut c.ice, now) }
+    if c.remote_addr is .Some(_) { mn_start_dtls(mut c, now, mut out) }
+}
+
+pub fn mn_on_offer(mut c: MeshConn, sdp_raw: str, now_ns: u64) -> Result<(str, Vec<MeshAction>), mesh_core.MeshErr> {
+    if c.phase == .Closed || c.phase == .Draining { return .Err(.Closed) }
+    let d = mesh_ice.mi_sdp_decode(sdp_raw) catch { e => return .Err(e) }
+    let client = if d.setup == .Actpass && c.remote_fp is .Some(_) { c.client }
+        else { mesh_ice.mi_resolve_setup(false, .Actpass, d.setup) }
+    let out: Vec<MeshAction> = []
+    c.awaiting_answer = false
+    mn_remote(mut c, d, client, now_ns, mut out)
+    let sdp = mn_sdp(mut c, if client { .Active } else { .Passive }, "answer", mut out)
+    .Ok((sdp, out))
+}
+
+pub fn mn_on_answer(mut c: MeshConn, sdp_raw: str, now_ns: u64) -> Result<Vec<MeshAction>, mesh_core.MeshErr> {
+    if c.phase == .Closed || c.phase == .Draining { return .Err(.Closed) }
+    if !c.awaiting_answer { return .Err(.BadState) }
+    let d = mesh_ice.mi_sdp_decode(sdp_raw) catch { e => return .Err(e) }
+    if d.setup == .Actpass { return .Err(.InvalidFormat) }
+    c.awaiting_answer = false
+    let out: Vec<MeshAction> = []
+    mn_remote(mut c, d, mesh_ice.mi_resolve_setup(true, .Actpass, d.setup), now_ns, mut out)
+    .Ok(move out)
+}
+
+pub fn mn_on_remote_candidate(mut c: MeshConn, line: str, now_ns: u64) -> Vec<MeshAction> {
+    if c.phase == .Closed { return [] }
+    if line.is_empty() || line == "a=end-of-candidates" {
+        mesh_ice.mi_set_remote_end_of_candidates(mut c.ice, now_ns)
+    } else if mesh_ice.mi_candidate_decode(line) is .Some(candidate) {
+        mesh_ice.mi_add_remote_candidate(mut c.ice, candidate, now_ns)
+    }
+    let out: Vec<MeshAction> = []
+    mn_ice_timer(mut c, now_ns, mut out)
+    out
+}
+
+priv fn mn_ice_token(value: str) -> bool {
+    if value.is_empty() || value.len() > 256 { return false }
+    for i in 0u64..value.len() {
+        if value.byte(i) <= 32 || value.byte(i) > 126 { return false }
+    }
+    true
+}
+
+/// Stage replacement addresses before restart, or trickle them afterwards.
+/// Never carry a retired local socket into the next generation's checklist.
+pub fn mn_on_network_change(mut c: MeshConn, new_ufrag: str, new_pwd: str, new_tie: u64, now_ns: u64) -> (str, Vec<MeshAction>) {
+    if c.phase == .Closed || c.phase == .Draining { return ("", []) }
+    // mi_restart ignores invalid input. Validate before retiring any routes.
+    if !mn_ice_token(new_ufrag) || !mn_ice_token(new_pwd) { return ("", []) }
+    let out: Vec<MeshAction> = []
+    let old = c.local_addr
+    if old is .None && mesh_ice.mi_selected_pair(c.ice) is .Some(pair) {
+        old = .Some(c.ice.local_candidates[pair.local_idx.to_u64()].addr)
+    }
+    mn_detach(mut c, now_ns, mut out)
+    c.ice.local_candidates.retain(|cand| {
+        cand.kind != .Prflx && old != .Some(cand.addr) && (old is .None || cand.related != old)
+    })
+    c.ice.remote_candidates = []
+    c.ice.remote_ufrag = ""
+    mesh_ice.mi_restart(mut c.ice, new_ufrag, new_pwd, new_tie, now_ns)
+    mesh_core.mc_wipe_vec(mut c.local_pwd)
+    c.local_pwd = std.bytes.of_str(new_pwd)
+    c.awaiting_answer = true
+    c.ice_paused = true
+    let sdp = mn_sdp(mut c, .Actpass, "ice_restart", mut out)
+    (sdp, out)
+}
+
+priv fn mn_udp(c: MeshConn, move bytes: Vec<u8>, mut out: Vec<MeshAction>) {
+    if c.remote_addr is .Some(to) { out.push(.SendUdp { from: c.local_addr, to, bytes }) }
+}
+
+priv fn mn_seal(mut c: MeshConn, packet: [u8], mut out: Vec<MeshAction>) {
+    if std.mem.take(mut c.dtls) is .Some(d) {
+        let sealed = mesh_dtls.md_send_app(mut d, packet)
+        c.dtls = .Some(move d)
+        match move sealed {
+            .Ok(bytes) => mn_udp(c, move bytes, mut out)
+            .Err(_) => mn_finish(mut c, .DtlsFailed, mut out)
+        }
+    }
+}
+
+priv fn mn_packets(mut c: MeshConn, packets: [Vec<u8>], mut out: Vec<MeshAction>) {
+    for pkt in packets { mn_seal(mut c, pkt, mut out) }
+}
+
+priv fn mn_message_limit(c: MeshConn) -> u64 {
+    if c.raw { std.num.max(1u64, std.num.min(c.carrier.max_rx_bytes, 262144)) }
+    else { mesh_relay.MR_SIG_MAX_RELAY_DATA }
+}
+
+priv fn mn_start_sctp(mut c: MeshConn, now: u64, mut out: Vec<MeshAction>) {
+    let seed = [0u8; 32]
+    defer mesh_core.mc_wipe(mut seed)
+    c.rng.fill(mut seed)
+    let s = mesh_sctp.sc_new(c.client, seed)
+    s.remote_port = c.remote_port
+    s.tx.cc = mesh_sctp.sc_cong(std.num.min(1160u64, mesh_core.mc_sat_sub(c.mtu, 40)), 0)
+    s.rx.max_message_size = std.num.max(128u64, mn_message_limit(c))
+    if c.client { mn_packets(mut c, mesh_sctp.sc_connect(mut s, now), mut out) }
+    c.sctp = .Some(move s)
+}
+
+priv fn mn_sctp_out(mut c: MeshConn, move events: Vec<mesh_sctp.SctpOut>, now: u64, mut out: Vec<MeshAction>) {
+    for item in mut events {
+        if c.phase == .Closed { break }
+        let ev = std.mem.replace(mut item, mesh_sctp.SctpOut.Connected)
+        match move ev {
+            .SendPacket { bytes } => mn_seal(mut c, bytes, mut out)
+            .Connected => {
+                if c.initiator && std.mem.take(mut c.sctp) is .Some(s) {
+                    let opened = mesh_sctp.sc_open_channel(mut s, c.label, "", now)
+                    c.sctp = .Some(move s)
+                    let .Some((_, packets)) = move opened else {
+                        mn_transport_failed(mut c, .SctpFailed, now, mut out)
+                        return
+                    }
+                    mn_packets(mut c, packets, mut out)
+                }
+            }
+            .ChannelOpen { stream_id, label, .. } => {
+                let accepted = label == c.label || (c.raw && (label == "mesh" || label == "opencode" || label == "data"))
+                if accepted && c.channel is .None {
+                    c.channel = .Some(stream_id)
+                    mn_channel_ready(mut c, now, mut out)
+                }
+            }
+            .Message { stream_id, bytes, .. } => {
+                if c.channel != .Some(stream_id) { continue }
+                if c.raw {
+                    if bytes.len() <= c.carrier.max_rx_bytes { mn_event(mut out, .Frame { stream_id, bytes }) }
+                } else {
+                    mn_receive(mut c, true, bytes, now, mut out)
+                }
+            }
+            .ChannelClosed { stream_id } => {
+                if c.channel == .Some(stream_id) { mn_transport_failed(mut c, .RemoteClose, now, mut out) }
+            }
+            .Closed { reason } => {
+                let why: CloseReason = if reason == "shutdown" { .RemoteClose } else { .SctpFailed }
+                mn_transport_failed(mut c, why, now, mut out)
+            }
+        }
+    }
+    mn_check_drain(mut c, mut out)
+}
+
+priv fn mn_dtls_out(mut c: MeshConn, move events: Vec<mesh_dtls.DtlsOut>, now: u64, mut out: Vec<MeshAction>) {
+    for item in mut events {
+        if c.phase == .Closed { break }
+        let ev = std.mem.replace(mut item, mesh_dtls.DtlsOut.Closed { reason: 0 })
+        match move ev {
+            .SendDatagram { bytes } => mn_udp(c, move bytes, mut out)
+            .Connected { peer_fingerprint, .. } => {
+                if c.remote_fp != .Some(peer_fingerprint) {
+                    mn_transport_failed(mut c, .DtlsFailed, now, mut out)
+                    return
+                }
+                mn_start_sctp(mut c, now, mut out)
+            }
+            .AppData { bytes } => {
+                if std.mem.take(mut c.sctp) is .Some(s) {
+                    let mode = c.path.direct_mode
+                    if c.raw { mn_path_on_rx(mut c.path, mode, now) }
+                    let actions = mesh_sctp.sc_on_packet(mut s, bytes, now)
+                    c.sctp = .Some(move s)
+                    mn_sctp_out(mut c, move actions, now, mut out)
+                }
+            }
+            .Error { .. } => mn_transport_failed(mut c, .DtlsFailed, now, mut out)
+            .Closed { .. } => mn_transport_failed(mut c, .RemoteClose, now, mut out)
+        }
+    }
+}
+
+priv fn mn_start_dtls(mut c: MeshConn, now: u64, mut out: Vec<MeshAction>) {
+    if c.dtls is .Some(_) || c.remote_fp is .None { return }
+    let cert = mesh_core.McDtlsCert {
+        key_p256: c.cert.key_p256, cert_der: c.cert.cert_der.clone(), fingerprint: c.cert.fingerprint,
+    }
+    let cfg = mesh_dtls.md_config(if c.client { .Client } else { .Server }, move cert)
+    defer mesh_core.mc_wipe_cert(mut cfg.cert)
+    cfg.expected_fingerprint = c.remote_fp
+    cfg.require_cookie = c.cookie
+    cfg.mtu = c.mtu
+    let seed = [0u8; 32]
+    defer mesh_core.mc_wipe(mut seed)
+    c.rng.fill(mut seed)
+    let dtls = mesh_dtls.md_new(cfg, seed, now)
+    let actions = mesh_dtls.md_start(mut dtls, now)
+    c.dtls = .Some(move dtls)
+    mn_dtls_out(mut c, move actions, now, mut out)
+}
+
+priv fn mn_ice_out(mut c: MeshConn, move events: Vec<mesh_ice.IceOut>, now: u64, mut out: Vec<MeshAction>) {
+    for item in mut events {
+        if c.phase == .Closed { break }
+        let ev = std.mem.replace(mut item, mesh_ice.IceOut.ConsentLost)
+        match move ev {
+            .SendStun { from, to, bytes } => out.push(.SendUdp { from: .Some(from), to, bytes })
+            .SelectedPair { local, remote, mode, rtt_ms } => {
+                c.local_addr = .Some(local)
+                c.remote_addr = .Some(remote)
+                mn_path_set_direct(mut c.path, false, mode, rtt_ms)
+                if c.channel is .Some(_) { mn_channel_ready(mut c, now, mut out) }
+                else { mn_start_dtls(mut c, now, mut out) }
+            }
+            .ConsentLost => mn_detach(mut c, now, mut out)
+            .StateChanged { state } => {
+                if state == .Failed { mn_transport_failed(mut c, .IceFailed, now, mut out) }
+            }
+            .NewCandidate { .. } | .RoleChanged { .. } => ()
+        }
+    }
+}
+
+priv fn mn_ice_timer(mut c: MeshConn, now: u64, mut out: Vec<MeshAction>) {
+    if c.ice_paused || c.phase == .Closed { return }
+    let events = mesh_ice.mi_on_timer(mut c.ice, now)
+    mn_ice_out(mut c, move events, now, mut out)
+}
+
+pub fn mn_set_relay_ready(mut c: MeshConn, ready: bool, now_ns: u64) -> Vec<MeshAction> {
+    let out: Vec<MeshAction> = []
+    if c.phase == .Closed || c.raw || c.path.relay_up == ready { return out }
+    c.relay_probe = .None
+    c.relay_verified = false
+    mn_path_set_relay(mut c.path, ready, 0)
+    mn_choose(mut c, now_ns, mut out)
+    if ready && c.path.via_channel { mn_prove(mut c, false, now_ns, mut out) }
+    out
+}
+
+pub fn mn_on_relay_data(mut c: MeshConn, raw: [u8], now_ns: u64) -> Vec<MeshAction> {
+    let out: Vec<MeshAction> = []
+    if c.phase != .Closed && !c.raw && c.path.relay_up && raw.len() <= mesh_relay.MR_SIG_MAX_RELAY_DATA {
+        mn_receive(mut c, false, raw, now_ns, mut out)
+    }
+    out
+}
+
+pub fn mn_on_udp(mut c: MeshConn, local: mesh_core.SocketAddr, remote: mesh_core.SocketAddr, raw: [u8], now_ns: u64) -> Vec<MeshAction> {
+    let out: Vec<MeshAction> = []
+    if c.phase == .Closed || c.ice_paused { return out }
+    match mesh_core.mc_demux(raw) {
+        .Stun => {
+            let events = mesh_ice.mi_on_stun(mut c.ice, local, remote, raw, now_ns)
+            mn_ice_out(mut c, move events, now_ns, mut out)
+            if c.raw && c.path.direct_up && mesh_ice.mi_selected_pair(c.ice) is .Some(p) && p.last_recv_ns == now_ns {
+                let mode = c.path.direct_mode
+                mn_path_on_rx(mut c.path, mode, now_ns)
+            }
+        }
+        .Dtls => {
+            if c.local_addr == .Some(local) && c.remote_addr == .Some(remote) && std.mem.take(mut c.dtls) is .Some(d) {
+                let events = mesh_dtls.md_on_datagram(mut d, "$remote", raw, now_ns)
+                c.dtls = .Some(move d)
+                mn_dtls_out(mut c, move events, now_ns, mut out)
+            }
+        }
+        .ChannelData | .Unknown => ()
+    }
+    out
+}
+
+/// The largest migratable message is 65536 bytes minus the carrier header.
+/// Browser mode uses the negotiated SCTP message limit instead.
+pub fn mn_send(mut c: MeshConn, stream_id: u16, bytes: [u8], now_ns: u64) -> (mesh_core.SendResult, Vec<MeshAction>) {
+    if c.phase == .Closed || c.phase == .Draining { return (.Closed, []) }
+    if c.path.active == .None { return (.WouldBlock, []) }
+    let out: Vec<MeshAction> = []
+    if c.raw {
+        if c.sctp is .Some(s) && std.num.max(1u64, bytes.len()) > mesh_core.mc_sat_sub(c.carrier.max_tx_bytes, s.tx.buffered) {
+            return (.Full, [])
+        }
+        let status = mn_write_channel(mut c, bytes, now_ns, mut out)
+        return (status, out)
+    }
+    // Every accepted envelope has to fit on the fallback path too.
+    if bytes.len() > mesh_relay.MR_SIG_MAX_RELAY_DATA - MN_HEADER { return (.Full, []) }
+    let via = c.path.via_channel
+    match mn_car_enqueue(mut c.carrier, stream_id, bytes, now_ns) {
+        .Err(status) => (status, [])
+        .Ok(frame) => {
+            let status = mn_write(mut c, via, move frame, now_ns, mut out)
+            if status != .Sent { mn_car_rollback(mut c.carrier) }
+            (status, out)
+        }
+    }
+}
+
+pub fn mn_close(mut c: MeshConn, now_ns: u64) -> Vec<MeshAction> {
+    let out: Vec<MeshAction> = []
+    if c.phase == .Closed || c.phase == .Draining { return out }
+    c.phase = .Draining
+    c.path.cfg.idle_timeout_ms = 0
+    c.drain_deadline = .Some(mn_after_ms(now_ns, c.drain_ms))
+    if c.raw {
+        if std.mem.take(mut c.sctp) is .Some(s) {
+            let packets = mesh_sctp.sc_close(mut s, now_ns)
+            c.sctp = .Some(move s)
+            mn_packets(mut c, packets, mut out)
+        }
+    } else {
+        let via = c.path.via_channel
+        let end = mn_car_encode_half_close(mut c.carrier)
+        let _ = mn_write(mut c, via, move end, now_ns, mut out)
+    }
+    mn_check_drain(mut c, mut out)
+    out
+}
+
+pub fn mn_on_timer(mut c: MeshConn, now_ns: u64) -> Vec<MeshAction> {
+    let out: Vec<MeshAction> = []
+    if c.phase == .Closed { return out }
+    if c.drain_deadline is .Some(end) {
+        if now_ns >= end {
+            mn_finish(mut c, .DrainTimeout, mut out)
+            return out
+        }
+    }
+    mn_path_step(mut c, now_ns, mut out)
+    if c.phase == .Closed { return out }
+    if c.remote_addr is .Some(_) && std.mem.take(mut c.dtls) is .Some(d) {
+        let events = mesh_dtls.md_on_timer(mut d, now_ns)
+        c.dtls = .Some(move d)
+        mn_dtls_out(mut c, move events, now_ns, mut out)
+    }
+    if c.remote_addr is .Some(_) && std.mem.take(mut c.sctp) is .Some(s) {
+        let events = mesh_sctp.sc_on_timer(mut s, now_ns)
+        c.sctp = .Some(move s)
+        mn_sctp_out(mut c, move events, now_ns, mut out)
+    }
+    if c.path.active != .None && !c.raw {
+        let retry = mn_car_collect_retransmits(mut c.carrier, now_ns)
+        mn_replay(mut c, move retry, now_ns, mut out)
+    }
+    out
+}
+
+pub fn mn_next_deadline_ns(c: MeshConn) -> Option<u64> {
+    if c.phase == .Closed { return .None }
+    let next = mn_earlier(c.drain_deadline, mn_path_deadline(c.path))
+    if !c.ice_paused { next = mn_earlier(next, mesh_ice.mi_next_deadline_ns(c.ice)) }
+    if c.remote_addr is .Some(_) {
+        if c.dtls is .Some(d) { next = mn_earlier(next, mesh_dtls.md_next_deadline_ns(d)) }
+        if c.sctp is .Some(s) { next = mn_earlier(next, mesh_sctp.sc_next_deadline_ns(s)) }
+    }
+    next = mn_earlier(next, c.carrier.next_rtx_ns)
+    // A normally scheduled idle timer must not look like a suspended process.
+    let jump = c.path.cfg.clock_jump_threshold_ms.saturating_mul(1000000)
+    if jump > 0 && next is .Some(at) && mesh_core.mc_sat_sub(at, c.path.last_tick_ns) >= jump {
+        return .Some(mesh_core.mc_sat_add(c.path.last_tick_ns, jump / 2))
+    }
+    next
+}

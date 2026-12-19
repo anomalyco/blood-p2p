@@ -1,0 +1,19 @@
+Package {
+    name: "mesh_verify"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "verify", caps: [], allow_ffi: true }
+        Dep { name: "mesh_core", caps: [] }
+        Dep { name: "mesh_stun", caps: [] }
+        Dep { name: "mesh_dtls", caps: [] }
+        Dep { name: "mesh_sctp", caps: [] }
+        Dep { name: "mesh_ice", caps: [] }
+        Dep { name: "mesh_relay", caps: [] }
+        Dep { name: "mesh_conn", caps: [] }
+    ]
+    batches: [
+        Batch { name: "mesh_verify", include: ["pkg/mesh_verify/*.blood"], exclude: ["pkg/mesh_verify/*_tests.blood"] }
+        Batch { name: "mesh_verify-tests", marks: [.Leaf], include: ["pkg/mesh_verify/*_tests.blood"] }
+    ]
+}

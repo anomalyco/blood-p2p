@@ -1,0 +1,224 @@
+namespace mesh_verify
+
+// PathState owns selection and dwell. The adapter supplies the environment clock,
+// close and pin inputs; a real pair of carriers supplies the cumulative ACK.
+priv struct MVPathSut {
+    path: mesh_conn.PathState
+    now: u64 = 1
+    tx: mesh_conn.CarrierState
+    rx: mesh_conn.CarrierState
+    wire: Vec<Vec<u8>> = []
+    pending: bool = false
+    closing: bool = false
+    closed: bool = false
+    expired: bool = false
+    id_ok: bool = true
+    flap: bool = false
+}
+
+priv fn mv_path_start() -> MVPathSut {
+    let cfg = mesh_conn.mn_path_config()
+    cfg.idle_timeout_ms = 0
+    MVPathSut {
+        path: mesh_conn.mn_path_new(cfg, 1),
+        tx: mesh_conn.mn_car_new(2, 2), rx: mesh_conn.mn_car_new(2, 2),
+    }
+}
+
+impl verify.Sut<MVPath, MVPathAct, bool> for MVPathSut {
+    fn reset(mut t: Self) { t = mv_path_start() }
+    fn observe(t: Self) -> MVPath {
+        let phase: MVPhase = if t.closed { .Closed } else if t.closing { .Draining }
+            else if t.path.active == .Relay { .RelayOnly }
+            else if t.path.active == .DirectV4 { .Connected } else { .Init }
+        MVPath {
+            phase, relay_up: t.path.relay_up,
+            direct_up: t.path.direct_up && t.path.direct_misses < 3,
+            misses: t.path.direct_misses, has_unacked: mesh_conn.mn_car_has_unacked(t.tx),
+            dwell_ok: t.now - t.path.last_switch_ns >= 2000000000,
+            drain_expired: t.expired, id_ok: t.id_ok, pending: t.pending,
+            sent: t.tx.next_tx_seq, delivered: t.rx.expected_rx_seq, buffered: t.rx.rx_bytes != 0, flap: t.flap,
+        }
+    }
+    fn apply(mut t: Self, a: MVPathAct) -> bool fails { verify.Refused } {
+        match a {
+            .RelayToggle => {
+                let up = !t.path.relay_up
+                mesh_conn.mn_path_set_relay(mut t.path, up, 100)
+                t.pending = true
+            }
+            .DirectToggle => {
+                let up = !t.path.direct_up
+                mesh_conn.mn_path_set_direct(mut t.path, up, .DirectV4, 10)
+                t.pending = true
+            }
+            .DirectMiss => { mesh_conn.mn_path_on_direct_miss(mut t.path); t.pending = true }
+            .TickDwell => { t.now = mesh_core.mc_sat_add(t.now, 2000000000); t.pending = true }
+            .ClockJump => {
+                t.now = mesh_core.mc_sat_add(t.now, 120000000000)
+                if mesh_conn.mn_path_on_tick(mut t.path, t.now) != .ClockJumpRestart { fail verify.Refused {} }
+                t.pending = true
+            }
+            .Select => {
+                let guarded = t.path.active == .Relay && t.path.relay_up && t.now - t.path.last_switch_ns < 2000000000
+                let _ = mesh_conn.mn_path_on_tick(mut t.path, t.now)
+                t.flap = guarded && t.path.active != .Relay
+                t.pending = false
+            }
+            .Send => {
+                let payload = [t.tx.next_tx_seq.to_u8()]
+                let .Ok(data) = mesh_conn.mn_car_enqueue(mut t.tx, 1, payload, t.now) else { fail verify.Refused {} }
+                t.wire.push(move data)
+            }
+            .ReceiveLater => {
+                let later = mesh_conn.mn_car_on_frame(mut t.rx, t.wire[1], t.now)
+                if !later.delivered.is_empty() { fail verify.Refused {} }
+            }
+            .Ack => {
+                let i = t.rx.expected_rx_seq.to_u64()
+                let got = mesh_conn.mn_car_on_frame(mut t.rx, t.wire[i], t.now)
+                for j in 0u64..got.delivered.len() {
+                    let (stream, bytes) = got.delivered[j]
+                    if stream != 1 || bytes.len() != 1 || bytes[0].to_u64() != i + j { fail verify.Refused {} }
+                }
+                let dup = mesh_conn.mn_car_on_frame(mut t.rx, t.wire[i], t.now)
+                if !dup.delivered.is_empty() { fail verify.Refused {} }
+                let .Some(ack) = dup.ack_bytes else { fail verify.Refused {} }
+                let _ = mesh_conn.mn_car_on_frame(mut t.tx, ack, t.now)
+                t.closed = t.closing && !mesh_conn.mn_car_has_unacked(t.tx)
+            }
+            .Close => {
+                let _ = mesh_conn.mn_car_encode_half_close(mut t.tx)
+                t.closing = true
+                t.closed = !mesh_conn.mn_car_has_unacked(t.tx)
+            }
+            .DrainTick => { t.expired = true; t.closed = true }
+            .IdMismatch => { t.id_ok = false; t.closed = true }
+            .Wait => ()
+        }
+        true
+    }
+}
+
+priv fn mv_cfg(left: bool) -> mesh_conn.MeshConfig {
+    let seed = if left { [21u8; 32] } else { [42u8; 32] }
+    let other = if left { [42u8; 32] } else { [21u8; 32] }
+    let cfg = mesh_conn.mn_config(mesh_core.ConnId { slot: 0, gen: 1 }, seed, left,
+        if left { "left" } else { "right" }, if left { "leftPasswordForTesting12" } else { "rightPasswordForTesting1" },
+        if left { 9 } else { 5 })
+    cfg.expected_peer_key = .Some(mesh_core.mc_ed25519_public(other))
+    cfg
+}
+
+priv fn mv_conn(left: bool) -> mesh_conn.MeshConn {
+    let cfg = mv_cfg(left)
+    defer mesh_core.mc_wipe(mut cfg.ed25519_seed)
+    mesh_conn.mn_new(cfg, if left { [7u8; 32] } else { [13u8; 32] }, 1797700000, 1)
+}
+
+priv struct MVSlotSut {
+    table: mesh_conn.ConnTable
+    template: mesh_conn.MeshConn
+    stale_ok: bool = false
+}
+
+priv fn mv_live(t: mesh_conn.ConnTable, slot: u32) -> u64 {
+    for gen in 1u64..4 {
+        if mesh_conn.mn_table_contains(t, mesh_core.ConnId { slot, gen }) { return gen }
+    }
+    0
+}
+
+impl verify.Sut<MVSlots, MVSlotAct, bool> for MVSlotSut {
+    fn reset(mut t: Self) {
+        mesh_conn.mn_table_wipe(mut t.table)
+        t.table = mesh_conn.mn_table_new(2)
+        t.stale_ok = false
+    }
+    fn observe(t: Self) -> MVSlots {
+        MVSlots { a: mv_live(t.table, 0), b: mv_live(t.table, 1), issued: t.table.next_gen - 1, stale_ok: t.stale_ok }
+    }
+    fn apply(mut t: Self, a: MVSlotAct) -> bool fails { verify.Refused } {
+        match a {
+            .Insert => {
+                let c = t.template.clone()
+                let _ = mesh_conn.mn_table_insert(mut t.table, move c)
+            }
+            .Remove { slot, gen } => {
+                let current = mv_live(t.table, slot)
+                let ok = mesh_conn.mn_table_remove(mut t.table, mesh_core.ConnId { slot, gen })
+                t.stale_ok = ok != (gen != 0 && current == gen)
+            }
+            .Send { slot, gen } => {
+                let current = mv_live(t.table, slot)
+                let (status, out) = mesh_conn.mn_table_send(mut t.table, mesh_core.ConnId { slot, gen }, 1, "X", 2)
+                if current != gen || gen == 0 { t.stale_ok = status != .Closed || !out.is_empty() }
+                else if status != .Sent || out.len() != 1 { fail verify.Refused {} }
+            }
+        }
+        true
+    }
+}
+
+@derive(Copy)
+priv struct MVReplaySut {
+    window: mesh_dtls.DtlsReplay
+    epoch: u8 = 0
+    invalid: bool = false
+}
+
+impl verify.Sut<MVReplay, MVRecord, bool> for MVReplaySut {
+    fn reset(mut t: Self) { t = MVReplaySut { window: mesh_dtls.md_replay_new() } }
+    fn observe(t: Self) -> MVReplay {
+        MVReplay { epoch: t.epoch, top: t.window.top, mask: t.window.bits, invalid: t.invalid }
+    }
+    fn apply(mut t: Self, a: MVRecord) -> bool fails { verify.Refused } {
+        let .Packet { epoch, seq, forged } = a else {
+            t.epoch = 1
+            t.window = mesh_dtls.md_replay_new()
+            return true
+        }
+        let s = MVReplay { epoch: t.epoch, top: t.window.top, mask: t.window.bits }
+        let ok = mesh_dtls.md_replay_check(t.window, seq)
+        t.invalid = ok != mv_eligible(s, seq)
+        // Authentication is an input here. The record tests verify that boundary.
+        if !forged && epoch == t.epoch {
+            let accepted = mesh_dtls.md_replay_accept(mut t.window, seq)
+            if accepted != ok { fail verify.Refused {} }
+        }
+        true
+    }
+}
+
+test "mv_conform_path_and_carrier" {
+    let spec = PathConnModel {}
+    let g = verify.explore<PathConnModel, MVPath, MVPathAct>("path", spec, verify.ExploreCfg.all())
+    let t = mv_path_start()
+    let proof = verify.conform_edges<PathConnModel, MVPathSut, MVPath, MVPathAct, bool>(
+        "path", spec, g.space, mut t, .FirstFailure)
+    assert proof is .Proved { .. }
+    mv_counts(proof, g.space.states.len(), g.space.generated)
+}
+
+test "mv_conform_conn_table" {
+    let spec = SlotAbaModel {}
+    let g = verify.explore<SlotAbaModel, MVSlots, MVSlotAct>("slots", spec, verify.ExploreCfg.all())
+    let t = MVSlotSut { table: mesh_conn.mn_table_new(2), template: mv_conn(true) }
+    defer mesh_conn.mn_table_wipe(mut t.table)
+    defer mesh_conn.mn_wipe(mut t.template)
+    let _ = mesh_conn.mn_set_relay_ready(mut t.template, true, 1)
+    let proof = verify.conform_edges<SlotAbaModel, MVSlotSut, MVSlots, MVSlotAct, bool>(
+        "slots", spec, g.space, mut t, .FirstFailure)
+    assert proof is .Proved { .. }
+    mv_counts(proof, g.space.states.len(), g.space.generated)
+}
+
+test "mv_conform_replay_window" {
+    let spec = DtlsReplayModel {}
+    let g = verify.explore<DtlsReplayModel, MVReplay, MVRecord>("replay", spec, verify.ExploreCfg.all())
+    let t = MVReplaySut { window: mesh_dtls.md_replay_new() }
+    let proof = verify.conform_edges<DtlsReplayModel, MVReplaySut, MVReplay, MVRecord, bool>(
+        "replay", spec, g.space, mut t, .FirstFailure)
+    assert proof is .Proved { .. }
+    mv_counts(proof, g.space.states.len(), g.space.generated)
+}

@@ -1,0 +1,17 @@
+Package {
+    name: "mesh_conn"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "mesh_core", caps: [] }
+        Dep { name: "mesh_stun", caps: [] }
+        Dep { name: "mesh_dtls", caps: [] }
+        Dep { name: "mesh_sctp", caps: [] }
+        Dep { name: "mesh_ice", caps: [] }
+        Dep { name: "mesh_relay", caps: [] }
+    ]
+    batches: [
+        Batch { name: "mesh_conn", include: ["pkg/mesh_conn/*.blood"], exclude: ["pkg/mesh_conn/*_tests.blood"] }
+        Batch { name: "mesh_conn-tests", marks: [.Leaf], include: ["pkg/mesh_conn/*_tests.blood"] }
+    ]
+}

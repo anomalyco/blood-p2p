@@ -1,0 +1,13 @@
+Package {
+    name: "mesh_relay"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "mesh_core", caps: [] }
+        Dep { name: "mesh_stun", caps: [] }
+    ]
+    batches: [
+        Batch { name: "mesh_relay", include: ["pkg/mesh_relay/*.blood"], exclude: ["pkg/mesh_relay/*_tests.blood"] }
+        Batch { name: "mesh_relay-tests", marks: [.Leaf], include: ["pkg/mesh_relay/*_tests.blood"] }
+    ]
+}

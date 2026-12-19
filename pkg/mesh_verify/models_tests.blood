@@ -1,0 +1,372 @@
+namespace mesh_verify
+
+// Reachable states/edges: path 836/2617, slots 17/280, replay 34/527, SCTP 17/47.
+// Exhaustion is mandatory. A depth or memory cap cannot certify any of these graphs.
+priv fn mv_counts<A>(proof: verify.Proof<A>, ns: u64, ne: u64) {
+    let .Proved { states, edges, .. } = proof else { assert false; return }
+    assert states == ns && edges == ne
+}
+
+priv fn mv_bad(mut errors: Vec<verify.FailureId>, op: str, kind: str) {
+    errors.push(verify.FailureId { suite: "mesh", op: op.clone(), kind: kind.clone() })
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum MVPhase { Init, RelayOnly, Connected, Draining, Closed }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum MVPathAct {
+    RelayToggle, DirectToggle, DirectMiss, TickDwell, Send, Ack, ReceiveLater, Close, DrainTick,
+    ClockJump, IdMismatch, Select, Wait
+}
+
+@derive(Copy, Eq, Hash)
+priv struct MVPath {
+    phase: MVPhase
+    relay_up: bool = false
+    direct_up: bool = false
+    misses: u32 = 0
+    has_unacked: bool = false
+    dwell_ok: bool = false
+    drain_expired: bool = false
+    id_ok: bool = true
+    pending: bool = false
+    sent: u32 = 0
+    delivered: u32 = 0
+    buffered: bool = false
+    flap: bool = false
+}
+
+@derive(Copy)
+priv struct PathConnModel {}
+
+priv fn mv_choose(s: MVPath) -> MVPhase {
+    if s.direct_up && (s.phase != .RelayOnly || !s.relay_up || s.dwell_ok) { return .Connected }
+    if s.relay_up { .RelayOnly } else { .Init }
+}
+
+// A link sample and selection are serialized by the event loop. Wait models scheduler
+// stutter. No new external input can cancel a sampled transition before Select runs.
+impl verify.Model<MVPath, MVPathAct> for PathConnModel {
+    fn init(_m: Self, mut out: Vec<MVPath>) { out.push(MVPath { phase: .Init }) }
+    fn actions(_m: Self, s: MVPath, mut out: Vec<MVPathAct>) {
+        out.push(.Wait)
+        if s.phase == .Closed { return }
+        if s.pending { out.push(.Select); return }
+        if s.has_unacked { out.push(.Ack) }
+        if s.sent == 2 && s.delivered == 0 { out.push(.ReceiveLater) }
+        if s.phase == .Draining { out.push(.DrainTick); return }
+        out.push(.RelayToggle)
+        out.push(.DirectToggle)
+        if s.direct_up { out.push(.DirectMiss) }
+        out.push(.TickDwell)
+        out.push(.ClockJump)
+        out.push(.IdMismatch)
+        if s.phase != .Init && s.sent < 2 { out.push(.Send) }
+        out.push(.Close)
+    }
+    fn step(_m: Self, s: MVPath, a: MVPathAct) -> Option<MVPath> {
+        let n = s
+        match a {
+            .Wait => ()
+            .Select => {
+                n.phase = mv_choose(s)
+                n.flap = n.phase == .Connected && s.phase == .RelayOnly && s.relay_up && !s.dwell_ok
+                n.pending = false
+                if n.phase != s.phase { n.dwell_ok = false }
+            }
+            .RelayToggle => { n.relay_up = !s.relay_up; n.pending = true }
+            .DirectToggle => { n.direct_up = !s.direct_up; n.misses = 0; n.pending = true }
+            .DirectMiss => {
+                n.misses += 1
+                if n.misses == 3 { n.direct_up = false }
+                n.pending = true
+            }
+            .TickDwell => { n.dwell_ok = true; n.pending = true }
+            .ClockJump => { n.misses = 0; n.dwell_ok = true; n.pending = true }
+            .IdMismatch => { n.phase = .Closed; n.id_ok = false }
+            .Send => { n.sent += 1; n.has_unacked = true }
+            .ReceiveLater => { n.buffered = true }
+            .Ack => {
+                n.delivered += if s.buffered { 2u32 } else { 1u32 }
+                n.buffered = false
+                n.has_unacked = n.delivered < n.sent
+                if s.phase == .Draining && !n.has_unacked { n.phase = .Closed }
+            }
+            .Close => { n.phase = if s.has_unacked { .Draining } else { .Closed } }
+            .DrainTick => { n.drain_expired = true; n.phase = .Closed }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: MVPath, mut errors: Vec<verify.FailureId>) {
+        // The receiver may buffer #1 but only a contiguous prefix can be delivered.
+        if s.delivered > s.sent || s.sent > 2 || s.has_unacked != (s.sent > s.delivered)
+            || (s.buffered && (s.delivered != 0 || s.sent != 2)) {
+            mv_bad(mut errors, "carrier", "I2")
+        }
+        if !s.id_ok && s.phase != .Closed { mv_bad(mut errors, "pin", "I3") }
+        if (s.drain_expired && s.phase != .Closed)
+            || (s.phase == .Closed && s.id_ok && !s.drain_expired && s.has_unacked) {
+            mv_bad(mut errors, "close", "I12")
+        }
+        if s.flap || s.misses > 3 || (!s.pending && s.phase == .Connected && !s.direct_up) {
+            mv_bad(mut errors, "switch", "I15")
+        }
+    }
+}
+
+impl verify.Named<MVPathAct> for PathConnModel {
+    fn action_name(_m: Self, a: MVPathAct) -> str { "${a}" }
+}
+
+@derive(Copy)
+priv enum MVPred { Draining, Closed, DirectDownAndRelayUp, RelayOnly, DirectUpAndConnectedReady, Connected }
+
+impl verify.Temporal<MVPath, MVPathAct, MVPred, u8> for PathConnModel {
+    fn holds(_m: Self, p: MVPred, s: MVPath) -> bool {
+        let live = s.phase != .Closed && s.phase != .Draining
+        match p {
+            .Draining => s.phase == .Draining
+            .Closed => s.phase == .Closed
+            .DirectDownAndRelayUp => live && !s.direct_up && s.relay_up
+            .RelayOnly => s.phase == .RelayOnly
+            .DirectUpAndConnectedReady => live && s.direct_up && (s.dwell_ok || !s.relay_up)
+            .Connected => s.phase == .Connected
+        }
+    }
+    fn law(_m: Self, a: MVPathAct) -> Option<u8> {
+        match a { .Select => .Some(0), .DrainTick => .Some(1), _ => .None }
+    }
+    fn law_bit(_m: Self, k: u8) -> u8 { k }
+    fn properties(_m: Self, mut props: Vec<verify.Property<MVPred>>, mut fair: Vec<verify.Fairness<u8>>) {
+        props.push(.LeadsTo { trigger: .Draining, response: .Closed })
+        props.push(.LeadsTo { trigger: .DirectDownAndRelayUp, response: .RelayOnly })
+        props.push(.LeadsTo { trigger: .DirectUpAndConnectedReady, response: .Connected })
+        fair.push(.Weak { law: 0 })
+        fair.push(.Weak { law: 1 })
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct MVSlots {
+    a: u64 = 0
+    b: u64 = 0
+    issued: u64 = 0
+    stale_ok: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum MVSlotAct { Insert, Remove { slot: u32, gen: u64 }, Send { slot: u32, gen: u64 } }
+
+@derive(Copy)
+priv struct SlotAbaModel {}
+
+impl verify.Model<MVSlots, MVSlotAct> for SlotAbaModel {
+    fn init(_m: Self, mut out: Vec<MVSlots>) { out.push(MVSlots {}) }
+    fn actions(_m: Self, s: MVSlots, mut out: Vec<MVSlotAct>) {
+        if s.issued < 3 { out.push(.Insert) }
+        for i in 0u32..2 {
+            for g in 0u64..4 {
+                out.push(.Remove { slot: i, gen: g })
+                out.push(.Send { slot: i, gen: g })
+            }
+        }
+    }
+    fn step(_m: Self, s: MVSlots, a: MVSlotAct) -> Option<MVSlots> {
+        let n = s
+        match a {
+            .Insert => {
+                if s.a == 0 || s.b == 0 {
+                    n.issued += 1
+                    if s.a == 0 { n.a = n.issued } else { n.b = n.issued }
+                }
+            }
+            .Remove { slot, gen } | .Send { slot, gen } => {
+                let current = if slot == 0 { s.a } else { s.b }
+                let accepted = gen > 0 && current == gen
+                if accepted && a is .Remove { .. } {
+                    if slot == 0 { n.a = 0 } else { n.b = 0 }
+                }
+                n.stale_ok = (gen == 0 || gen != current) && (accepted || n.a != s.a || n.b != s.b)
+            }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: MVSlots, mut errors: Vec<verify.FailureId>) {
+        if s.stale_ok || s.a > s.issued || s.b > s.issued || (s.a != 0 && s.a == s.b) {
+            mv_bad(mut errors, "slot", "I10")
+        }
+    }
+}
+
+impl verify.Named<MVSlotAct> for SlotAbaModel {
+    fn action_name(_m: Self, a: MVSlotAct) -> str { "${a}" }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct MVReplay {
+    epoch: u8 = 0
+    top: u64 = 0
+    mask: u64 = 0
+    invalid: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum MVRecord { Rotate, Packet { epoch: u8, seq: u64, forged: bool } }
+
+@derive(Copy)
+priv struct DtlsReplayModel {}
+
+// Reconstruct the set by absolute sequence number, independently of word shifts.
+priv fn mv_seen(s: MVReplay, seq: u64) -> bool {
+    seq <= s.top && s.top - seq < 64 && (s.mask & (1u64 << (s.top - seq))) != 0
+}
+
+priv fn mv_eligible(s: MVReplay, seq: u64) -> bool {
+    seq < 0x1000000000000 && seq + 64 > s.top && !mv_seen(s, seq)
+}
+
+impl verify.Model<MVReplay, MVRecord> for DtlsReplayModel {
+    fn init(_m: Self, mut out: Vec<MVReplay>) { out.push(MVReplay {}) }
+    fn actions(_m: Self, s: MVReplay, mut out: Vec<MVRecord>) {
+        if s.epoch == 0 { out.push(.Rotate) }
+        for seq in [0u64, 1, 63, 64, 65, 0xffffffffffff, 0x1000000000000] {
+            out.push(.Packet { epoch: s.epoch, seq, forged: false })
+            out.push(.Packet { epoch: s.epoch, seq, forged: true })
+        }
+        out.push(.Packet { epoch: 1 - s.epoch, seq: 2, forged: false })
+    }
+    fn step(_m: Self, s: MVReplay, a: MVRecord) -> Option<MVReplay> {
+        let .Packet { epoch, seq, forged } = a else { return .Some(MVReplay { epoch: 1 }) }
+        let n = s
+        let accepted = !forged && epoch == s.epoch && mv_eligible(s, seq)
+        if accepted {
+            n.top = std.num.max(seq, s.top)
+            n.mask = 0
+            for i in 0u64..64 {
+                if i <= n.top && (n.top - i == seq || mv_seen(s, n.top - i)) {
+                    n.mask = n.mask | (1u64 << i)
+                }
+            }
+        }
+        n.invalid = (forged && (n.top != s.top || n.mask != s.mask)) || (accepted && mv_seen(s, seq))
+        .Some(n)
+    }
+    fn check(_m: Self, s: MVReplay, mut errors: Vec<verify.FailureId>) {
+        if s.invalid || s.top >= 0x1000000000000 || (s.top > 0 && s.mask & 1 == 0) {
+            mv_bad(mut errors, "replay", "I4")
+        }
+    }
+}
+
+impl verify.Named<MVRecord> for DtlsReplayModel {
+    fn action_name(_m: Self, a: MVRecord) -> str { "${a}" }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum MVAssoc {
+    Closed, CookieWait, CookieEchoed, Established, ShutdownPending, ShutdownSent, ShutdownReceived, ShutdownAckSent
+}
+
+@derive(Copy, Eq, Hash)
+priv struct MVLife {
+    phase: MVAssoc
+    tx: bool = false
+    simultaneous: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum MVLifeAct { Open, Init, InitAck, CookieEcho, CookieAck, Send, Close, Shutdown, Drain, Finish, Wait }
+
+@derive(Copy)
+priv struct SctpLifecycleModel {}
+
+impl verify.Model<MVLife, MVLifeAct> for SctpLifecycleModel {
+    fn init(_m: Self, mut out: Vec<MVLife>) { out.push(MVLife { phase: .Closed }) }
+    fn actions(_m: Self, s: MVLife, mut out: Vec<MVLifeAct>) {
+        out.push(.Wait)
+        match s.phase {
+            .Closed => out.push(.Open)
+            .CookieWait => {
+                out.push(.Init)
+                out.push(.InitAck)
+                if s.simultaneous { out.push(.CookieEcho) }
+            }
+            .CookieEchoed => out.push(.CookieAck)
+            .Established => { out.push(.Send); out.push(.Close); out.push(.Shutdown) }
+            .ShutdownPending => { out.push(.Drain); out.push(.Shutdown) }
+            .ShutdownReceived => out.push(.Drain)
+            .ShutdownSent | .ShutdownAckSent => out.push(.Finish)
+        }
+    }
+    fn step(_m: Self, s: MVLife, a: MVLifeAct) -> Option<MVLife> {
+        let n = s
+        match a {
+            .Wait => ()
+            .Open => { n.phase = .CookieWait }
+            .Init => { n.simultaneous = true }
+            .InitAck => { n.phase = .CookieEchoed }
+            .CookieEcho | .CookieAck => { n.phase = .Established }
+            .Send => { n.tx = true }
+            .Close => { n.phase = if n.tx { .ShutdownPending } else { .ShutdownSent } }
+            .Shutdown => { n.phase = if n.tx { .ShutdownReceived } else { .ShutdownAckSent } }
+            .Drain => {
+                n.tx = false
+                n.phase = if s.phase == .ShutdownPending { .ShutdownSent } else { .ShutdownAckSent }
+            }
+            .Finish => { n = MVLife { phase: .Closed } }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: MVLife, mut errors: Vec<verify.FailureId>) {
+        if s.phase != .Established && s.tx != (s.phase == .ShutdownPending || s.phase == .ShutdownReceived) {
+            mv_bad(mut errors, "sctp", "shutdown")
+        }
+    }
+}
+
+impl verify.Temporal<MVLife, MVLifeAct, MVAssoc, u8> for SctpLifecycleModel {
+    fn holds(_m: Self, p: MVAssoc, s: MVLife) -> bool { s.phase == p }
+    fn law(_m: Self, a: MVLifeAct) -> Option<u8> {
+        match a { .Drain => .Some(0), .Finish => .Some(1), _ => .None }
+    }
+    fn law_bit(_m: Self, k: u8) -> u8 { k }
+    fn properties(_m: Self, mut props: Vec<verify.Property<MVAssoc>>, mut fair: Vec<verify.Fairness<u8>>) {
+        props.push(.LeadsTo { trigger: .ShutdownPending, response: .Closed })
+        fair.push(.Weak { law: 0 })
+        fair.push(.Weak { law: 1 })
+    }
+}
+
+test "mv_path_exhaustive_and_weak_fairness" {
+    let spec = PathConnModel {}
+    let g = verify.explore<PathConnModel, MVPath, MVPathAct>("path", spec, verify.ExploreCfg.all())
+    assert g.verdict is .Proved { .. }
+    mv_counts(g.verdict, 836, 2617)
+    let props: Vec<verify.Property<MVPred>> = []
+    let fair: Vec<verify.Fairness<u8>> = []
+    verify.Temporal.properties(spec, mut props, mut fair)
+    let live = verify.check_liveness<PathConnModel, MVPath, MVPathAct, MVPred, u8>("path", spec, g.space, mut props, mut fair)
+    assert live is .Proved { .. }
+}
+
+test "mv_slot_exhaustive" {
+    let g = verify.explore<SlotAbaModel, MVSlots, MVSlotAct>("slots", SlotAbaModel {}, verify.ExploreCfg.all())
+    assert g.verdict is .Proved { .. }
+    mv_counts(g.verdict, 17, 280)
+}
+
+test "mv_replay_exhaustive" {
+    let g = verify.explore<DtlsReplayModel, MVReplay, MVRecord>("replay", DtlsReplayModel {}, verify.ExploreCfg.all())
+    assert g.verdict is .Proved { .. }
+    mv_counts(g.verdict, 34, 527)
+}
+
+test "mv_sctp_exhaustive_and_weak_fairness" {
+    let spec = SctpLifecycleModel {}
+    let g = verify.explore<SctpLifecycleModel, MVLife, MVLifeAct>("sctp", spec, verify.ExploreCfg.all())
+    assert g.verdict is .Proved { .. }
+    mv_counts(g.verdict, 17, 47)
+    let live = verify.verify_temporal<SctpLifecycleModel, MVLife, MVLifeAct, MVAssoc, u8>("sctp", spec, g.space)
+    assert live is .Proved { .. }
+}

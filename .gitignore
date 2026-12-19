@@ -1,0 +1,11 @@
+/.blood/
+/.build/
+/.blood-db-*
+/pkg/tls/
+/pkg/diff/
+/pkg/verify/
+/pkg/http/
+/pkg/tlsio/
+/interop/str0m-peer/target/
+/out/
+.DS_Store

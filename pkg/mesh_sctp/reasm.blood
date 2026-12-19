@@ -1,0 +1,196 @@
+/// RFC 9260 §6.2. A TSN can have been delivered but still be in a gap
+/// report; conversely cumulatively acknowledged bytes can still await E.
+namespace mesh_sctp
+
+pub struct ScRx {
+    cum_tsn_ack: u32
+    max_rx_bytes: u64
+    max_rx_chunks: u64
+    max_message_size: u64
+    buffered: u64
+    seen: Vec<u32>
+    dup_tsns: Vec<u32>
+    parts: Vec<ScData>
+    expected: Map<u16, u16>
+    delayed_sack: Option<u64>
+    immediate: bool
+    invalid: bool
+}
+
+pub fn sc_rx(initial_tsn: u32) -> ScRx {
+    ScRx {
+        cum_tsn_ack: initial_tsn.wrapping_sub(1), max_rx_bytes: 262144, max_rx_chunks: 512,
+        max_message_size: 262144, buffered: 0, seen: [], dup_tsns: [], parts: [],
+        expected: Map.new(), delayed_sack: .None, immediate: false, invalid: false,
+    }
+}
+
+priv fn sc_rwnd(rx: ScRx) -> u32 {
+    if rx.parts.len() >= rx.max_rx_chunks || rx.seen.len() >= rx.max_rx_chunks { return 0 }
+    std.num.min(rx.max_rx_bytes.saturating_sub(rx.buffered), 4294967295).to_u32()
+}
+
+/// If a gap has filled the receiver, make room for an earlier TSN by
+/// withdrawing only gap reports whose payload we still hold (§6.2.1).
+/// Never revoke cumulatively acknowledged or already delivered data.
+priv fn sc_room(mut rx: ScRx, tsn: u32, n: u64) -> bool {
+    if n > rx.max_rx_bytes { return false }
+    while n > sc_rwnd(rx).to_u64() {
+        if rx.parts.len() == 0 { return false }
+        let tail = rx.parts.len() - 1
+        let high = rx.parts[tail].tsn
+        if !mesh_core.mc_seq32_lt(tsn, high) || !mesh_core.mc_seq32_lt(rx.cum_tsn_ack, high) { return false }
+        let i: u64 = 0
+        while i < rx.seen.len() && rx.seen[i] != high { i += 1 }
+        if i == rx.seen.len() { return false }
+        let _ = rx.seen.remove(i) catch { std.NotFound {} => return false }
+        rx.buffered -= rx.parts[tail].payload.len()
+        let _ = rx.parts.pop() catch { std.NotFound {} => return false }
+        rx.immediate = true
+    }
+    true
+}
+
+priv fn sc_note_tsn(mut rx: ScRx, tsn: u32, n: u64) -> bool {
+    let pos: u64 = 0
+    while pos < rx.seen.len() && mesh_core.mc_seq32_lt(rx.seen[pos], tsn) { pos += 1 }
+    if mesh_core.mc_seq32_le(tsn, rx.cum_tsn_ack) || (pos < rx.seen.len() && tsn == rx.seen[pos]) {
+        if rx.dup_tsns.len() < 32 { rx.dup_tsns.push(tsn) }
+        rx.immediate = true
+        return false
+    }
+    if tsn.wrapping_sub(rx.cum_tsn_ack) > 65535 {
+        rx.immediate = true
+        return false
+    }
+    if !sc_room(mut rx, tsn, n) {
+        rx.immediate = true
+        return false
+    }
+    if rx.seen.len() != 0 { rx.immediate = true }
+    if tsn != rx.cum_tsn_ack.wrapping_add(1) {
+        rx.immediate = true
+        // Leave a slot for the TSN that closes the hole.
+        if rx.seen.len() + 1 >= rx.max_rx_chunks || rx.parts.len() + 1 >= rx.max_rx_chunks {
+            return false
+        }
+        rx.seen.insert(pos, tsn) catch { std.NotFound {} => return false }
+    } else {
+        rx.cum_tsn_ack = tsn
+        while rx.seen.len() > 0 && rx.seen[0] == rx.cum_tsn_ack.wrapping_add(1) {
+            rx.cum_tsn_ack = rx.seen.remove(0) ?? rx.cum_tsn_ack
+        }
+    }
+    true
+}
+
+priv fn sc_expected(rx: ScRx, sid: u16) -> u16 { rx.expected.get(sid) ?? 0 }
+
+/// Scan one consecutive TSN run. A gap cannot be bridged by matching SSNs:
+/// unordered messages can all have the same SSN.
+priv fn sc_extent(rx: ScRx, start: u64) -> (u64, bool) {
+    let first = rx.parts[start]
+    let total: u64 = 0
+    let next = first.tsn
+    let unordered = (first.flags & 4) != 0
+    for i in start..rx.parts.len() {
+        let part = rx.parts[i]
+        if part.tsn != next { break }
+        if part.stream_id != first.stream_id || (part.flags & 4) != (first.flags & 4)
+            || (!unordered && part.ssn != first.ssn) || (i > start && (part.flags & 2) != 0) {
+            return (0, true)
+        }
+        total += part.payload.len()
+        if total > rx.max_message_size { return (0, true) }
+        if (part.flags & 1) != 0 { return (i + 1, false) }
+        next = next.wrapping_add(1)
+    }
+    (0, total >= rx.max_message_size)
+}
+
+priv fn sc_extract(mut rx: ScRx, start: u64, end: u64) -> ScData {
+    let b = std.bytes.Bytes.new()
+    let sid = rx.parts[start].stream_id
+    let ssn = rx.parts[start].ssn
+    let flags = rx.parts[start].flags | 1
+    let tsn = rx.parts[start].tsn
+    let ppid = rx.parts[start].ppid
+    for i in start..end { b.push_bytes(rx.parts[i].payload) }
+    for _ in start..end { let _ = rx.parts.remove(start) catch { std.NotFound {} => break } }
+    rx.buffered -= b.len()
+    ScData { flags, tsn, stream_id: sid, ssn, ppid, payload: b.into_vec() }
+}
+
+priv fn sc_deliver(mut rx: ScRx, mut ready: Vec<ScData>) {
+    let i: u64 = 0
+    while i < rx.parts.len() {
+        if (rx.parts[i].flags & 2) == 0 {
+            i += 1
+            continue
+        }
+        let (end, invalid) = sc_extent(rx, i)
+        if invalid {
+            rx.invalid = true
+            return
+        }
+        let sid = rx.parts[i].stream_id
+        let ssn = rx.parts[i].ssn
+        let ordered = (rx.parts[i].flags & 4) == 0
+        let want = sc_expected(rx, sid)
+        if end == 0 || (ordered && !mesh_core.mc_seq16_le(ssn, want)) {
+            i += 1
+            continue
+        }
+        let d = sc_extract(mut rx, i, end)
+        if !ordered || !mesh_core.mc_seq16_lt(ssn, want) {
+            if ordered { rx.expected.insert(sid, want.wrapping_add(1)) }
+            ready.push(move d)
+        }
+        i = 0
+    }
+}
+
+pub fn sc_receive(mut rx: ScRx, d: ScData, mut ready: Vec<ScData>) {
+    let n = d.payload.len()
+    if n == 0 || n > rx.max_message_size || rx.invalid {
+        rx.immediate = true
+        return
+    }
+    if !sc_note_tsn(mut rx, d.tsn, n) { return }
+    if (d.flags & 8) != 0 { rx.immediate = true }
+    let pos: u64 = 0
+    while pos < rx.parts.len() && mesh_core.mc_seq32_lt(rx.parts[pos].tsn, d.tsn) { pos += 1 }
+    let copy = ScData {
+        flags: d.flags, tsn: d.tsn, stream_id: d.stream_id, ssn: d.ssn,
+        ppid: d.ppid, payload: d.payload.clone(),
+    }
+    rx.parts.insert(pos, move copy) catch { std.NotFound {} => return }
+    rx.buffered += n
+    sc_deliver(mut rx, mut ready)
+}
+
+/// Called once per packet, including when multiple DATA chunks were bundled.
+pub fn sc_ack_due(mut rx: ScRx, now_ns: u64) -> bool {
+    if rx.immediate || rx.delayed_sack is .Some(_) { return true }
+    rx.delayed_sack = .Some(mesh_core.mc_sat_add(now_ns, 200000000))
+    false
+}
+
+pub fn sc_sack(mut rx: ScRx, mtu: u64) -> ScSack {
+    let gaps: Vec<(u16, u16)> = []
+    let budget = mtu.saturating_sub(28) / 4
+    let i: u64 = 0
+    while i < rx.seen.len() && gaps.len() < budget {
+        let lo = rx.seen[i].wrapping_sub(rx.cum_tsn_ack).to_u16()
+        while i + 1 < rx.seen.len() && rx.seen[i + 1] == rx.seen[i].wrapping_add(1) { i += 1 }
+        gaps.push((lo, rx.seen[i].wrapping_sub(rx.cum_tsn_ack).to_u16()))
+        i += 1
+    }
+    rx.dup_tsns.truncate(std.num.min(rx.dup_tsns.len(), budget - gaps.len()))
+    rx.delayed_sack = .None
+    rx.immediate = false
+    ScSack {
+        cum_tsn_ack: rx.cum_tsn_ack, a_rwnd: sc_rwnd(rx),
+        gap_blocks: gaps, dup_tsns: std.mem.take(mut rx.dup_tsns),
+    }
+}

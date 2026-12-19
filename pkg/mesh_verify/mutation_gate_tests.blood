@@ -1,0 +1,190 @@
+namespace mesh_verify
+
+// A deterministic fixture is one experiment. Explore its one transition twice,
+// changing only the implementation under test; keep the oracle and failure id fixed.
+@derive(Copy)
+priv struct MVProbe {
+    observed: u64
+    want: u64
+}
+
+impl verify.Model<Option<u64>, u64> for MVProbe {
+    fn init(_m: Self, mut out: Vec<Option<u64>>) { out.push(.None) }
+    fn actions(m: Self, state: Option<u64>, mut out: Vec<u64>) {
+        if state is .None { out.push(m.observed) }
+    }
+    fn step(_m: Self, _s: Option<u64>, value: u64) -> Option<Option<u64>> { .Some(.Some(value)) }
+    fn check(m: Self, state: Option<u64>, mut errors: Vec<verify.FailureId>) {
+        if state is .Some(value) && value != m.want { mv_bad(mut errors, "fixture", "postcondition") }
+    }
+}
+
+priv fn mv_gate(mut checks: Vec<verify.BreakVerdict>, name: str, real: u64, broken: u64, want: u64) {
+    let clean = verify.explore<MVProbe, Option<u64>, u64>(name, MVProbe { observed: real, want }, verify.ExploreCfg.all())
+    mv_counts(clean.verdict, 2, 1)
+    let mutant = verify.explore<MVProbe, Option<u64>, u64>(name, MVProbe { observed: broken, want }, verify.ExploreCfg.all())
+    assert mutant.verdict is .Violated { id, .. } && id.op == "fixture" && id.kind == "postcondition"
+    checks.push(verify.verify_breaks(name, mutant.verdict))
+}
+
+priv fn mv_num(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+priv fn mv_flag(mut checks: Vec<verify.BreakVerdict>, name: str, real: bool, broken: bool, want: bool) {
+    mv_gate(mut checks, name, mv_num(real), mv_num(broken), mv_num(want))
+}
+
+priv fn mv_replay_mutants(mut checks: Vec<verify.BreakVerdict>) {
+    let w = mesh_dtls.md_replay_new()
+    assert mesh_dtls.md_replay_accept(mut w, 99)
+    let duplicate = w.top
+    mv_flag(mut checks, "dtls_replay_disabled", mesh_dtls.md_replay_accept(mut w, duplicate),
+        duplicate < 0x1000000000000, false)
+    let old = w.top - 64
+    mv_flag(mut checks, "dtls_replay_no_window_floor", mesh_dtls.md_replay_check(w, old),
+        !mv_seen(MVReplay { top: w.top, mask: w.bits }, old), false)
+}
+
+priv fn mv_tls_mutants(mut checks: Vec<verify.BreakVerdict>) fails { mesh_core.MeshErr } {
+    let p = mv_tls(0xc02b, false)?
+    defer mv_tls_wipe(mut p)
+    assert mv_handshake(mut p)
+    let .Ok(raw) = mesh_dtls.md_send_app(mut p.client, "sample") else { assert false; return }
+    let old = p.server.window
+    let premature = old
+    let n = std.bytes.load_u64_be(raw, 3) & 0xffffffffffff
+    mv_flip(mut raw, raw.len() * 8 - 1)
+    let _ = mesh_dtls.md_replay_accept(mut premature, n)
+    let _ = mesh_dtls.md_on_datagram(mut p.server, "peer", raw, 2)
+    mv_flag(mut checks, "dtls_replay_advance_on_forged", p.server.window == old, premature == old, true)
+    let bad = mv_tls(0xc02b, true)?
+    defer mv_tls_wipe(mut bad)
+    let pinned = mv_handshake(mut bad)
+    assert bad.client.state == .Failed
+    // The mutant treats the successful handshake alone as sufficient evidence.
+    mv_flag(mut checks, "dtls_fingerprint_ignored", pinned, p.client.state == .Established, false)
+}
+
+priv fn mv_codec_mutants(mut checks: Vec<verify.BreakVerdict>) {
+    let raw = mv_signed()
+    mv_flip(mut raw, 24 * 8)
+    mv_flag(mut checks, "stun_mi_ignored", mesh_stun.ms_verify_integrity(raw, "integrity"),
+        mesh_stun.ms_is_stun_packet(raw), false)
+    mv_flip(mut raw, 24 * 8)
+    mv_flip(mut raw, raw.len() * 8 - 1)
+    mv_flag(mut checks, "stun_fp_ignored", mesh_stun.ms_verify_fingerprint(raw),
+        mesh_stun.ms_verify_integrity(raw, "integrity"), false)
+    let tsn = std.u32.MAX
+    let ssn = std.u16.MAX
+    let next: u16 = 0
+    mv_flag(mut checks, "sctp_tsn_no_wrap", mesh_core.mc_seq32_lt(tsn, next.to_u32()), tsn < next.to_u32(), true)
+    mv_flag(mut checks, "sctp_ssn_no_wrap", mesh_core.mc_seq16_lt(ssn, next), ssn < next, true)
+    let h = mesh_sctp.ScHeader { src_port: 5000, dst_port: 5000, vtag: 99 }
+    let packet = mesh_sctp.sc_encode(h, [.CookieEcho([1, 2, 3, 4])]) ?? []
+    assert mv_crc_ok(packet)
+    mv_flip(mut packet, 16 * 8)
+    let length_ok = std.bytes.load_u16_be(packet, 14).to_u64() + 12 == packet.len()
+    mv_flag(mut checks, "sctp_crc32c_ignored", mv_crc_ok(packet), length_ok, false)
+}
+
+priv fn mv_amp_mutant(mut checks: Vec<verify.BreakVerdict>) {
+    let s = mv_server()
+    defer mesh_relay.mr_turn_wipe(mut s)
+    let peer = mv_addr(0xc000020a, 5000)
+    let msg = mesh_stun.ms_make_binding_req([1u8; 12])
+    msg.method = .Allocate
+    msg.attrs.push(.Software { value: "test" })
+    let raw = mesh_stun.ms_encode(msg)
+    let first = mesh_relay.mr_turn_on_client_packet(mut s, peer, raw, 1)
+    // A second request provides enough aggregate credit to measure the actual challenge.
+    let second = mesh_relay.mr_turn_on_client_packet(mut s, peer, raw, 2)
+    let len = mv_response(second).len()
+    assert len > raw.len() * 3 && len <= raw.len() * 4
+    mv_flag(mut checks, "anti_amp_4x_leak", !first.is_empty(), len <= raw.len() * 4, false)
+}
+
+priv fn mv_path_observe(no_dwell: bool, no_failover: bool, no_jump: bool) -> (bool, bool, bool) {
+    let cfg = mesh_conn.mn_path_config()
+    if no_dwell { cfg.min_switch_dwell_ms = 0 }
+    if no_failover { cfg.failover_misses = std.u32.MAX }
+    if no_jump { cfg.clock_jump_threshold_ms = std.u64.MAX }
+    let p = mesh_conn.mn_path_new(cfg, 1)
+    mesh_conn.mn_path_set_relay(mut p, true, 90)
+    let _ = mesh_conn.mn_path_on_tick(mut p, 1)
+    mesh_conn.mn_path_set_direct(mut p, true, .DirectV4, 10)
+    let _ = mesh_conn.mn_path_on_tick(mut p, 2)
+    let held = p.active == .Relay
+    let _ = mesh_conn.mn_path_on_tick(mut p, 2000000001)
+    assert p.active == .DirectV4
+    for _ in 0u64..3 { mesh_conn.mn_path_on_direct_miss(mut p) }
+    let _ = mesh_conn.mn_path_on_tick(mut p, 2000000002)
+    let failed_over = p.active == .Relay
+    let jump = mesh_conn.mn_path_on_tick(mut p, 122000000002)
+    (held, failed_over, jump == .ClockJumpRestart)
+}
+
+priv fn mv_path_mutants(mut checks: Vec<verify.BreakVerdict>) {
+    let (dwell, switched, jump) = mv_path_observe(false, false, false)
+    let (flap, _, _) = mv_path_observe(true, false, false)
+    let (_, stuck, _) = mv_path_observe(false, true, false)
+    let (_, _, idle) = mv_path_observe(false, false, true)
+    mv_flag(mut checks, "path_no_dwell_flap", dwell, flap, true)
+    mv_flag(mut checks, "path_no_failover", switched, stuck, true)
+    mv_flag(mut checks, "clock_jump_false_idle_kill", jump, idle, true)
+    let now = std.u64.MAX - 1
+    mv_gate(mut checks, "deadline_wraps_u64", mesh_core.mc_sat_add(now, 3), now.wrapping_add(3), std.u64.MAX)
+}
+
+priv fn mv_deliveries(reset_on_migration: bool) -> u64 {
+    let tx = mesh_conn.mn_car_new(8, 8)
+    let rx = mesh_conn.mn_car_new(8, 8)
+    let .Ok(wire) = mesh_conn.mn_car_enqueue(mut tx, 1, "X", 1) else { assert false; return 0 }
+    let first = mesh_conn.mn_car_on_frame(mut rx, wire, 2)
+    if reset_on_migration { rx = mesh_conn.mn_car_new(8, 8) }
+    let second = mesh_conn.mn_car_on_frame(mut rx, wire, 3)
+    first.delivered.len() + second.delivered.len()
+}
+
+priv fn mv_carrier_mutants(mut checks: Vec<verify.BreakVerdict>) {
+    let old = mesh_core.ConnId { slot: 0, gen: 1 }
+    let new_id = mesh_core.ConnId { slot: 0, gen: 2 }
+    mv_flag(mut checks, "conn_table_no_gen_aba", mv_stale(), old.slot != new_id.slot, true)
+    let (kept, terminated) = mv_drain()
+    let dropped = mesh_conn.mn_car_new(8, 8)
+    assert mesh_conn.mn_car_enqueue(mut dropped, 1, "pending", 1) is .Ok(_)
+    dropped = mesh_conn.mn_car_new(8, 8)
+    mv_flag(mut checks, "conn_drain_drops_tx", kept, mesh_conn.mn_car_has_unacked(dropped), true)
+    let idle_ms: u64 = 0
+    let deadline: Option<u64> = if idle_ms > 0 { .Some(idle_ms) } else { .None }
+    mv_flag(mut checks, "conn_drain_no_fallback_deadline", terminated, deadline is .Some(d) && d <= 10000, true)
+    mv_gate(mut checks, "carrier_no_dedup", mv_deliveries(false), mv_deliveries(true), 1)
+    let tx = mesh_conn.mn_car_new(1, 1)
+    let _ = mesh_conn.mn_car_enqueue(mut tx, 0, "X", 1)
+    let status: mesh_core.SendResult = match mesh_conn.mn_car_enqueue(mut tx, 1, "Y", 1) {
+        .Err(.Full) | .Ok(_) => .Sent
+        .Err(e) => e
+    }
+    mv_flag(mut checks, "queue_silent_drop_on_full", mv_full(), status == .Full, true)
+}
+
+priv fn mv_route_mutants(mut checks: Vec<verify.BreakVerdict>) {
+    let roles = [mesh_ice.IceRole.Controlling, mesh_ice.IceRole.Controlling]
+    mv_flag(mut checks, "ice_487_no_tiebreak", mv_conflict(), roles[0] != roles[1], true)
+    let .Some(ip) = mesh_ice.mi_parse_ip("127.0.0.1") else { assert false; return }
+    let .Some(mapped) = mesh_ice.mi_parse_ip("::ffff:127.0.0.1") else { assert false; return }
+    mv_flag(mut checks, "turn_ssrf_allows_loopback", mv_blocked(false),
+        ip.is_unspecified() || ip.is_multicast() || ip.is_link_local(), true)
+    mv_flag(mut checks, "turn_ssrf_allows_v4mapped_loopback", mv_blocked(true),
+        mapped.is_v4() && mapped.is_loopback(), true)
+}
+
+test "mv_mutation_gate" {
+    let checks: Vec<verify.BreakVerdict> = []
+    mv_replay_mutants(mut checks)
+    mv_tls_mutants(mut checks)?
+    mv_codec_mutants(mut checks)
+    mv_amp_mutant(mut checks)
+    mv_path_mutants(mut checks)
+    mv_carrier_mutants(mut checks)
+    mv_route_mutants(mut checks)
+    assert verify.verify_all_break(checks) is .Ok(22)
+}

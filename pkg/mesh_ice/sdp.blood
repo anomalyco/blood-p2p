@@ -1,0 +1,200 @@
+/// Single bundled WebRTC data channel transport (RFC 8841).
+namespace mesh_ice
+
+@derive(Eq)
+pub struct SdpDesc {
+    ufrag: str
+    pwd: str
+    fingerprint: [u8; 32]
+    setup: SetupRole
+    mid: str
+    sctp_port: u16
+    max_message_size: u64
+    candidates: Vec<Candidate>
+    end_of_candidates: bool
+    trickle: bool
+}
+
+pub fn mi_resolve_setup(is_offerer: bool, local: SetupRole, remote: SetupRole) -> bool {
+    if remote == SetupRole.Active { return false }
+    if remote == SetupRole.Passive { return true }
+    if local == SetupRole.Actpass { !is_offerer } else { local == SetupRole.Active }
+}
+
+priv fn mi_token(s: str) -> bool {
+    if s.is_empty() || s.len() > 256 { return false }
+    for i in 0u64..s.len() {
+        if s.byte(i) <= 32 || s.byte(i) > 126 { return false }
+    }
+    true
+}
+
+/// RTCIceCandidate.candidate string, without the SDP "a=" prefix.
+pub fn mi_candidate_encode(c: Candidate) -> str {
+    if !mi_token(c.foundation) { return "" }
+    let kind: str = match c.kind {
+        .Host => "host"
+        .Prflx => "prflx"
+        .Srflx => "srflx"
+        .Relay => "relay"
+    }
+    let s = "candidate:${c.foundation} ${c.component} udp ${c.priority} ${mi_format_ip(c.addr.ip)} ${c.addr.port} typ $kind"
+    if c.related is .Some(base) { s.push(" raddr ${mi_format_ip(base.ip)} rport ${base.port}") }
+    s.push(" generation ${c.generation}")
+    s
+}
+
+pub fn mi_candidate_decode(line: str) -> Option<Candidate> {
+    if line.len() > 4096 { return .None }
+    let t = line.trim_view()
+    let start: u64 = if t.starts_with("a=candidate:") { 12 } else if t.starts_with("candidate:") { 10 } else { 0 }
+    let f = t[start..].split_whitespace()
+    if f.len() < 8 || !mi_token(f[0]) || !f[2].eq_ignore_ascii_case("udp") || f[6] != "typ" { return .None }
+    let .Some(component) = mi_decimal(f[1], 256) else { return .None }
+    let .Some(priority) = mi_decimal(f[3], 2147483647) else { return .None }
+    let .Some(ip) = mi_parse_ip(f[4]) else { return .None }
+    let .Some(port) = mi_decimal(f[5], 65535) else { return .None }
+    if component == 0 || port == 0 || priority == 0 { return .None }
+    let kind: CandKind = match f[7] {
+        "host" => .Host
+        "srflx" => .Srflx
+        "prflx" => .Prflx
+        "relay" => .Relay
+        _ => return .None
+    }
+    let base_ip: Option<mesh_core.IpAddr> = .None
+    let base_port: Option<u64> = .None
+    let generation: u32 = 0
+    let i: u64 = 8
+    while i + 1 < f.len() {
+        match f[i] {
+            "raddr" => base_ip = mi_parse_ip(f[i + 1])
+            "rport" => base_port = mi_decimal(f[i + 1], 65535)
+            "generation" => {
+                let .Some(n) = mi_decimal(f[i + 1], std.u32.MAX_U64) else { return .None }
+                generation = n.to_u32()
+            }
+            _ => ()
+        }
+        i += 2
+    }
+    let related: Option<mesh_core.SocketAddr> = .None
+    if base_ip is .Some(host) && base_port is .Some(p) {
+        related = .Some(mesh_core.SocketAddr { ip: host, port: p.to_u16() })
+    }
+    .Some(Candidate {
+        foundation: f[0].clone(), component: component.to_u16(), priority: priority.to_u32(),
+        addr: mesh_core.SocketAddr { ip, port: port.to_u16() }, kind, related, generation,
+    })
+}
+
+pub fn mi_sdp_encode(desc: SdpDesc, sess_id: u64, sess_ver: u64) -> str {
+    if !mi_token(desc.mid) || !mi_token(desc.ufrag) || !mi_token(desc.pwd) { return "" }
+    let s = "v=0\r\no=- $sess_id $sess_ver IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE ${desc.mid}\r\n"
+    if desc.trickle { s.push("a=ice-options:trickle\r\n") }
+    s.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n")
+    s.push("a=ice-ufrag:${desc.ufrag}\r\na=ice-pwd:${desc.pwd}\r\n")
+    s.push("a=fingerprint:sha-256 ${mesh_core.mc_fingerprint_format(desc.fingerprint)}\r\n")
+    let setup: str = match desc.setup {
+        .Active => "active"
+        .Passive => "passive"
+        .Actpass => "actpass"
+    }
+    s.push("a=setup:$setup\r\na=mid:${desc.mid}\r\na=sctp-port:${desc.sctp_port}\r\n")
+    s.push("a=max-message-size:${desc.max_message_size}\r\n")
+    for c in desc.candidates {
+        let encoded = mi_candidate_encode(c)
+        if !encoded.is_empty() { s.push("a=$encoded\r\n") }
+    }
+    if desc.end_of_candidates { s.push("a=end-of-candidates\r\n") }
+    s
+}
+
+priv fn mi_sctp_port(v: str) -> u16 fails { mesh_core.MeshErr } {
+    let .Some(port) = mi_decimal(v, 65535) else { fail .InvalidFormat }
+    if port == 0 { fail .InvalidFormat }
+    port.to_u16()
+}
+
+priv fn mi_media(line: str, mut d: SdpDesc) -> bool fails { mesh_core.MeshErr } {
+    let f = line.split_whitespace()
+    if f.len() < 4 || f[0] != "m=application" { return false }
+    let .Some(port) = mi_decimal(f[1], 65535) else { fail .InvalidFormat }
+    if port == 0 { return false }
+    if f[2].eq_ignore_ascii_case("DTLS/SCTP") {
+        d.sctp_port = mi_sctp_port(f[3])?
+        return true
+    }
+    f[2].eq_ignore_ascii_case("UDP/DTLS/SCTP") && f[3] == "webrtc-datachannel"
+}
+
+/// Session defaults are inherited only by the first live SCTP media section.
+/// Attributes from other bundled media never override that section.
+pub fn mi_sdp_decode(raw: str) -> SdpDesc fails { mesh_core.MeshErr } {
+    if raw.len() > 1048576 { fail .TooLarge }
+    let d = SdpDesc {
+        ufrag: "", pwd: "", fingerprint: [0u8; 32], setup: .Actpass, mid: "0",
+        sctp_port: 0, max_message_size: 65536, candidates: [], end_of_candidates: false, trickle: false,
+    }
+    let session = true
+    let selected = false
+    let fingerprint = false
+    let version = false
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_view()
+        if line.starts_with("m=") {
+            if selected { break }
+            session = false
+            selected = mi_media(line, mut d)?
+        } else if session || selected {
+            if line == "v=0" { version = true }
+            if line == "a=end-of-candidates" { d.end_of_candidates = true }
+            if !line.starts_with("a=") { continue }
+            let sep = line.find(":") ?? line.len()
+            if sep == line.len() { continue }
+            let v = line[sep + 1..].trim()
+            match line[2..sep] {
+                "ice-ufrag" => d.ufrag = v.clone()
+                "ice-pwd" => d.pwd = v.clone()
+                "ice-options" => d.trickle = v.split_whitespace().contains("trickle")
+                "fingerprint" => {
+                    let f = v.split_whitespace()
+                    if f.len() > 0 && f[0].eq_ignore_ascii_case("sha-256") {
+                        if f.len() != 2 { fail .InvalidFormat }
+                        d.fingerprint = mesh_core.mc_fingerprint_parse(f[1])?
+                        fingerprint = true
+                    }
+                }
+                "setup" => {
+                    d.setup = match v {
+                        "active" => .Active
+                        "passive" => .Passive
+                        "actpass" => .Actpass
+                        _ => fail .InvalidFormat
+                    }
+                }
+                "mid" => if selected { d.mid = v.clone() }
+                "sctp-port" => if selected { d.sctp_port = mi_sctp_port(v)? }
+                "sctpmap" => if selected {
+                    let f = v.split_whitespace()
+                    if f.is_empty() { fail .InvalidFormat }
+                    let p = mi_sctp_port(f[0])?
+                    if d.sctp_port != 0 && p != d.sctp_port { fail .InvalidFormat }
+                    d.sctp_port = p
+                }
+                "max-message-size" => if selected {
+                    let .Some(n) = mi_decimal(v, std.u64.MAX) else { fail .InvalidFormat }
+                    d.max_message_size = n
+                }
+                "candidate" => if selected && mi_candidate_decode(line) is .Some(c) {
+                    if d.candidates.len() >= 1024 { fail .TooLarge }
+                    d.candidates.push(c.clone())
+                }
+                _ => ()
+            }
+        }
+    }
+    if !version || !selected || !fingerprint || d.sctp_port == 0
+        || !mi_token(d.mid) || !mi_token(d.ufrag) || !mi_token(d.pwd) { fail .InvalidFormat }
+    d
+}

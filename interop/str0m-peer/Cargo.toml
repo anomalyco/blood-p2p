@@ -1,0 +1,7 @@
+[package]
+name = "str0m-peer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+str0m = "0.26.0"

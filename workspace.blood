@@ -1,0 +1,29 @@
+Workspace {
+    members: [
+        "pkg/tls",
+        "pkg/diff",
+        "pkg/verify",
+        "pkg/mesh_core",
+        "pkg/mesh_stun",
+        "pkg/mesh_dtls",
+        "pkg/mesh_sctp",
+        "pkg/mesh_ice",
+        "pkg/mesh_relay",
+        "pkg/mesh_conn",
+        "pkg/mesh_verify",
+        "pkg/mesh_io",
+        "pkg/mesh_ffi",
+    ]
+    default: [
+        "pkg/mesh_core",
+        "pkg/mesh_stun",
+        "pkg/mesh_dtls",
+        "pkg/mesh_sctp",
+        "pkg/mesh_ice",
+        "pkg/mesh_relay",
+        "pkg/mesh_conn",
+        "pkg/mesh_verify",
+        "pkg/mesh_io",
+        "pkg/mesh_ffi",
+    ]
+}

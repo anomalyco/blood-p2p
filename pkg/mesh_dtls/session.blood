@@ -1,0 +1,331 @@
+/// RFC 6347 full handshakes. The caller supplies fresh secret entropy for each
+/// session, a stable peer address tag for cookie checks, and monotonic time.
+namespace mesh_dtls
+
+@derive(Copy, Eq, Show)
+pub enum DtlsRole { Client, Server }
+
+@derive(Copy, Eq, Show)
+pub enum DtlsState { New, Handshaking, Established, Closed, Failed }
+
+@derive(Copy, Eq)
+enum DtlsPhase {
+    ClientHello
+    ServerHello
+    ServerCert
+    ServerKey
+    RequestOrDone
+    Done
+    ClientCert
+    ClientKey
+    Verify
+    Change
+    Finished
+    Complete
+}
+
+pub enum DtlsOut {
+    SendDatagram { bytes: Vec<u8> }
+    Connected { peer_fingerprint: [u8; 32], cipher_suite: u16, extended_master_secret: bool }
+    AppData { bytes: Vec<u8> }
+    Closed { reason: u8 }
+    Error { err: mesh_core.MeshErr }
+}
+
+/// A zero suite or group offers both choices. Pin the authenticated signaling
+/// fingerprint for WebRTC. Without a pin the caller must authenticate the peer.
+pub struct DtlsConfig {
+    role: DtlsRole
+    cert: mesh_core.McDtlsCert
+    expected_fingerprint: Option<[u8; 32]>
+    require_cookie: bool
+    require_client_cert: bool
+    enable_ems: bool
+    cipher_suite: u16
+    group: u16
+    mtu: u64
+}
+
+pub fn md_config(role: DtlsRole, move cert: mesh_core.McDtlsCert) -> DtlsConfig {
+    DtlsConfig {
+        role, cert, expected_fingerprint: .None, require_cookie: true,
+        require_client_cert: true, enable_ems: true, cipher_suite: 0, group: 0, mtu: 1200,
+    }
+}
+
+pub struct DtlsSession {
+    state: DtlsState
+    phase: DtlsPhase
+    server: bool
+    expected: Option<[u8; 32]>
+    cookie_required: bool
+    client_cert: bool
+    allow_ems: bool
+    suite_pref: u16
+    group_pref: u16
+    mtu: u64
+    cert: Vec<u8>
+    signing: [u8; 32]
+    cookie_secret: [u8; 32]
+    ephemeral: [u8; 32]
+    client_random: [u8; 32]
+    server_random: [u8; 32]
+    peer_key: [u8; 65]
+    peer_share: Vec<u8>
+    fingerprint: [u8; 32]
+    suite: u16
+    group: u16
+    ems: bool
+    secure_reneg: bool
+    formats: bool
+    master: Vec<u8>
+    tx: DtlsTraffic
+    rx: DtlsTraffic
+    seq: [u64; 2]
+    epoch: u16
+    clear_window: DtlsReplay
+    window: DtlsReplay
+    transcript: std.bytes.Bytes
+    send_number: u16
+    recv_number: u16
+    pending: Vec<DtlsPartial>
+    flight: Vec<DtlsFlightRecord>
+    deadline: Option<u64>
+    expiry: u64
+    delay: u64
+    last_finished: [u8; 12]
+}
+
+/// Borrows the config. The caller retains responsibility for wiping its key
+/// and its fresh, unpredictable 32-byte seed after creating the session.
+pub fn md_new(cfg: DtlsConfig, seed: [u8; 32], now_ns: u64) -> DtlsSession {
+    let server = cfg.role == DtlsRole.Server
+    let random = mesh_core.mc_hmac_sha256(seed, if server { "server random" } else { "client random" })
+    DtlsSession {
+        state: .New, phase: if server { .ClientHello } else { .ServerHello }, server,
+        expected: cfg.expected_fingerprint, cookie_required: cfg.require_cookie,
+        client_cert: server && cfg.require_client_cert, allow_ems: cfg.enable_ems,
+        suite_pref: cfg.cipher_suite, group_pref: cfg.group,
+        mtu: std.num.min(std.num.max(cfg.mtu, 256), 16397),
+        cert: cfg.cert.cert_der.clone(), signing: cfg.cert.key_p256,
+        cookie_secret: mesh_core.mc_hmac_sha256(seed, "dtls cookie"),
+        ephemeral: mesh_core.mc_hmac_sha256(seed, if server { "server ecdhe" } else { "client ecdhe" }),
+        client_random: if server { [0u8; 32] } else { random },
+        server_random: if server { random } else { [0u8; 32] },
+        peer_key: [0u8; 65], peer_share: [], fingerprint: [0u8; 32],
+        suite: 0, group: 0, ems: false, secure_reneg: false, formats: false,
+        master: [], tx: md_empty_keys(), rx: md_empty_keys(), seq: [0u64; 2],
+        epoch: 0, clear_window: md_replay_new(), window: md_replay_new(),
+        transcript: std.bytes.Bytes.new(), send_number: 0, recv_number: 0,
+        pending: [], flight: [], deadline: .None, expiry: now_ns, delay: 0,
+        last_finished: [0u8; 12],
+    }
+}
+
+pub fn md_state(s: DtlsSession) -> DtlsState { s.state }
+
+pub fn md_next_deadline_ns(s: DtlsSession) -> Option<u64> { s.deadline }
+
+priv fn md_end_handshake(mut s: DtlsSession) {
+    mesh_core.mc_wipe(mut s.signing)
+    mesh_core.mc_wipe(mut s.ephemeral)
+    mesh_core.mc_wipe(mut s.cookie_secret)
+    mesh_core.mc_wipe_vec(mut s.master)
+    mesh_core.mc_wipe(mut s.client_random)
+    mesh_core.mc_wipe(mut s.server_random)
+    s.transcript.zeroize()
+    s.pending.clear()
+}
+
+priv fn md_forget_flight(mut s: DtlsSession) {
+    s.deadline = .None
+    mesh_core.mc_wipe(mut s.last_finished)
+    for item in mut s.flight { mesh_core.mc_wipe_vec(mut item.data) }
+    s.flight.clear()
+}
+
+pub fn md_wipe(mut s: DtlsSession) {
+    md_end_handshake(mut s)
+    md_forget_flight(mut s)
+    md_clear_keys(mut s.tx)
+    md_clear_keys(mut s.rx)
+    s.state = .Closed
+}
+
+priv fn md_abort(mut s: DtlsSession, err: mesh_core.MeshErr, mut out: Vec<DtlsOut>) {
+    md_wipe(mut s)
+    s.state = .Failed
+    out.push(.Error { err })
+}
+
+priv fn md_send_flight(mut s: DtlsSession, now: u64, mut out: Vec<DtlsOut>) fails { mesh_core.MeshErr } {
+    md_flush(mut s, mut out)?
+    s.delay = 500000000
+    s.expiry = mesh_core.mc_sat_add(now, 60000000000)
+    s.deadline = .Some(mesh_core.mc_sat_add(now, s.delay))
+}
+
+pub fn md_start(mut s: DtlsSession, now_ns: u64) -> Vec<DtlsOut> {
+    let out: Vec<DtlsOut> = []
+    if s.state != DtlsState.New { return out }
+    s.state = .Handshaking
+    if (s.suite_pref != 0 && s.suite_pref != MD_AES && s.suite_pref != MD_CHACHA)
+        || (s.group_pref != 0 && s.group_pref != MD_X25519 && s.group_pref != MD_P256)
+        || (s.server && !s.client_cert && s.expected is .Some(_)) {
+        md_abort(mut s, .Unsupported, mut out)
+    } else if !s.server {
+        try {
+            md_client_hello(mut s, "")?
+            md_send_flight(mut s, now_ns, mut out)?
+        } catch { e => md_abort(mut s, e, mut out) }
+    }
+    out
+}
+
+pub fn md_on_timer(mut s: DtlsSession, now_ns: u64) -> Vec<DtlsOut> {
+    let out: Vec<DtlsOut> = []
+    let .Some(at) = s.deadline else { return out }
+    if now_ns < at { return out }
+    if s.state == DtlsState.Established {
+        md_forget_flight(mut s)
+    } else if now_ns >= s.expiry {
+        md_abort(mut s, .Expired, mut out)
+    } else {
+        s.delay = std.num.min(s.delay * 2, 32000000000)
+        s.deadline = .Some(std.num.min(s.expiry, mesh_core.mc_sat_add(now_ns, s.delay)))
+        md_flush(mut s, mut out) catch { e => md_abort(mut s, e, mut out) }
+    }
+    out
+}
+
+pub fn md_send_app(mut s: DtlsSession, plain: [u8]) -> Result<Vec<u8>, mesh_core.MeshErr> {
+    if s.state != DtlsState.Established { return .Err(.BadState) }
+    let wire = md_emit(s.tx, s.suite, mut s.seq, 1, 23, plain) catch { e => return .Err(e) }
+    .Ok(wire)
+}
+
+priv fn md_shutdown(mut s: DtlsSession, reason: u8, mut out: Vec<DtlsOut>) {
+    if s.state == DtlsState.Established && reason == 0 {
+        try {
+            let bytes = md_emit(s.tx, s.suite, mut s.seq, 1, 21, [1u8, 0])?
+            out.push(.SendDatagram { bytes })
+        } catch { e => out.push(.Error { err: e }) }
+    }
+    md_wipe(mut s)
+    out.push(.Closed { reason })
+}
+
+pub fn md_close(mut s: DtlsSession) -> Vec<DtlsOut> {
+    let out: Vec<DtlsOut> = []
+    if s.state != DtlsState.Closed && s.state != DtlsState.Failed {
+        md_shutdown(mut s, 0, mut out)
+    }
+    out
+}
+
+priv fn md_receive_handshake(mut s: DtlsSession, tag: [u8], seq: u64, data: [u8], now: u64, mut out: Vec<DtlsOut>) fails { mesh_core.MeshErr } {
+    let r = mesh_core.mc_reader(data)
+    while mesh_core.mc_rem(r) > 0 {
+        let f = md_header(mut r, data)?
+        let body = mesh_core.mc_span(data, mesh_core.mc_take(mut r, f.len)?)
+        if (f.kind == 20) != (s.epoch == 1) { fail .BadState }
+        if s.state == DtlsState.Established {
+            if s.server && f.number == s.recv_number - 1 && f.len == 12
+                && f.size == 12 && mesh_core.mc_ct_eq(body, s.last_finished) {
+                if s.deadline is .Some(until) {
+                    if now < until { md_flush(mut s, mut out)? }
+                }
+            }
+            return
+        }
+        if s.phase == DtlsPhase.ClientHello && s.cookie_required {
+            if !md_cookie_check(mut s, tag, seq, f, body, mut out)? { return }
+        }
+        if f.number < s.recv_number || f.number - s.recv_number >= 16 { continue }
+        md_insert(mut s.pending, f, body)?
+        while md_ready(mut s.pending, s.recv_number) is .Some(p) {
+            s.recv_number += 1
+            md_step(mut s, p, now, mut out)?
+            if s.state == DtlsState.Established { return }
+        }
+    }
+}
+
+priv fn md_clear_record(mut s: DtlsSession, tag: [u8], seq: u64, kind: u8, data: [u8], now: u64, mut out: Vec<DtlsOut>) fails { mesh_core.MeshErr } {
+    if data.len() > 16384 || !md_replay_check(s.clear_window, seq) { return }
+    if s.phase == DtlsPhase.ClientHello && s.cookie_required {
+        if kind != 22 { return }
+        // Until the peer proves reachability no input advances replay state.
+        md_receive_handshake(mut s, tag, seq, data, now, mut out) catch {
+            e => {
+                if s.recv_number == 0 { return }
+                fail e
+            }
+        }
+        if s.recv_number == 0 { return }
+    } else if kind == 22 {
+        md_receive_handshake(mut s, tag, seq, data, now, mut out)?
+    } else if kind == 20 {
+        if s.phase != DtlsPhase.Change || data.len() != 1 || data[0] != 1 { return }
+        s.epoch = 1
+        s.phase = .Finished
+        s.pending.clear()
+    } else if kind == 21 && data.len() == 2 && data[0] == 2 {
+        fail .BadAuth
+    } else {
+        return
+    }
+    let _ = md_replay_accept(mut s.clear_window, seq)
+}
+
+priv fn md_sealed_record(mut s: DtlsSession, seq: u64, kind: u8, data: [u8], now: u64, mut out: Vec<DtlsOut>) fails { mesh_core.MeshErr } {
+    if !md_replay_check(s.window, seq) { return }
+    // RFC 6347 §4.1.2.7: silently discard invalid records without committing
+    // their sequence numbers or terminating a working association.
+    let plain = md_decrypt(s.rx, s.suite, seq, kind, data) catch {
+        mesh_core.MeshErr.BadAuth | mesh_core.MeshErr.InvalidFormat => return
+        e => fail e
+    }
+    let _ = md_replay_accept(mut s.window, seq)
+    if kind == 23 && s.state == DtlsState.Established {
+        out.push(.AppData { bytes: plain })
+        return
+    }
+    defer mesh_core.mc_wipe_vec(mut plain)
+    if kind == 22 {
+        md_receive_handshake(mut s, "", seq, plain, now, mut out)?
+    } else if kind == 21 && plain.len() == 2 {
+        if plain[1] == 0 || plain[0] == 2 { md_shutdown(mut s, plain[1], mut out) }
+    }
+}
+
+priv fn md_records(mut s: DtlsSession, tag: [u8], raw: [u8], now: u64, mut out: Vec<DtlsOut>) fails { mesh_core.MeshErr } {
+    let r = mesh_core.mc_reader(raw)
+    while mesh_core.mc_rem(r) >= 13 {
+        let kind = mesh_core.mc_u8(mut r, raw)?
+        let version = mesh_core.mc_u16_be(mut r, raw)?
+        let epoch = mesh_core.mc_u16_be(mut r, raw)?
+        let seq = mesh_core.mc_u48_be(mut r, raw)?
+        let n = mesh_core.mc_u16_be(mut r, raw)?.to_u64()
+        if n > mesh_core.mc_rem(r) { return }
+        let data = mesh_core.mc_span(raw, mesh_core.mc_take(mut r, n)?)
+        if epoch != s.epoch { continue }
+        // Legacy record-layer version on initial ClientHello / HVR.
+        if version != MD_VERSION && !(version == 0xfeff && epoch == 0 && kind == 22
+            && data.len() > 0 && (data[0] == 1 || data[0] == 3)) { continue }
+        if epoch == 0 {
+            md_clear_record(mut s, tag, seq, kind, data, now, mut out)?
+        } else {
+            md_sealed_record(mut s, seq, kind, data, now, mut out)?
+        }
+        if s.state == DtlsState.Closed { return }
+    }
+}
+
+pub fn md_on_datagram(mut s: DtlsSession, peer_tag: [u8], raw: [u8], now_ns: u64) -> Vec<DtlsOut> {
+    let out: Vec<DtlsOut> = []
+    if s.state == DtlsState.Handshaking || s.state == DtlsState.Established {
+        md_records(mut s, peer_tag, raw, now_ns, mut out) catch { e => md_abort(mut s, e, mut out) }
+    }
+    out
+}

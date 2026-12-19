@@ -1,0 +1,525 @@
+/// Pure sans-IO Ed25519-authenticated signaling server (RFC 8259 JSON over `@derive(std.Json)`).
+namespace mesh_relay
+
+/// Maximum accepted inbound signaling JSON message length in bytes (192 KiB).
+pub const MR_SIG_MAX_JSON_BYTES: u64 = 196_608
+/// Maximum decoded byte length of a `relay_data` `payload_hex` carrier (64 KiB).
+pub const MR_SIG_MAX_RELAY_DATA: u64 = 65_536
+
+priv const MR_SIG_AUTH_DOMAIN: str = "blood-mesh.v1.sig-auth"
+priv const MR_NS_PER_MS: u64 = 1_000_000
+priv const MR_NS_PER_SEC: u64 = 1_000_000_000
+
+/// Flat signaling wire message envelope serialized via `@derive(std.Json)`.
+@derive(Eq, std.Json)
+pub struct SigMsg {
+    @std.Json(rename: "type")
+    kind: str
+    @std.Json(omit_empty: true)
+    nonce_hex: Option<str>
+    @std.Json(omit_empty: true)
+    peer_key_hex: Option<str>
+    @std.Json(omit_empty: true)
+    sig_hex: Option<str>
+    @std.Json(rename: "from", omit_empty: true)
+    from_peer: Option<str>
+    @std.Json(omit_empty: true)
+    to: Option<str>
+    @std.Json(omit_empty: true)
+    sdp: Option<str>
+    @std.Json(omit_empty: true)
+    candidate: Option<str>
+    @std.Json(omit_empty: true)
+    sdp_mid: Option<str>
+    @std.Json(omit_empty: true)
+    payload_hex: Option<str>
+    @std.Json(omit_empty: true)
+    code: Option<str>
+    @std.Json(omit_empty: true)
+    message: Option<str>
+}
+
+/// Configuration for `SigServer`.
+@derive(Copy, Eq, Show)
+pub struct SigConfig {
+    max_peers: u64
+    max_queue_per_peer: u64
+    rate_burst: u32
+    rate_per_sec: u32
+    auth_timeout_ms: u64
+    idle_timeout_ms: u64
+}
+
+/// Outbound actions emitted by `SigServer` transitions.
+@derive(Eq)
+pub enum SigOut {
+    SendJson { peer: mesh_core.PeerId, json: str }
+    Disconnect { peer: mesh_core.PeerId, reason: str }
+}
+
+priv struct SigSlot {
+    occupied: bool
+    gen: u64
+    authed: bool
+    nonce: [u8; 32]
+    peer_key: [u8; 32]
+    peer_key_hex: str
+    accepted_ns: u64
+    last_active_ns: u64
+    tokens: u32
+    rem_num: u64
+    last_refill_ns: u64
+}
+
+/// Pure sans-IO Ed25519-authenticated signaling server with generation-stamped peer slots.
+pub struct SigServer {
+    cfg: SigConfig
+    priv rng: mesh_core.McPrng
+    priv slots: Vec<SigSlot>
+    priv free_list: Vec<u32>
+    priv active_count: u64
+    priv authed_count: u64
+    priv next_gen: u64
+    priv by_key: Map<str, u32>
+}
+
+/// Builds an empty `SigMsg` with only `kind` (`"type"`) populated.
+pub fn mr_sig_msg(kind: str) -> SigMsg {
+    SigMsg {
+        kind: kind.clone(),
+        nonce_hex: .None,
+        peer_key_hex: .None,
+        sig_hex: .None,
+        from_peer: .None,
+        to: .None,
+        sdp: .None,
+        candidate: .None,
+        sdp_mid: .None,
+        payload_hex: .None,
+        code: .None,
+        message: .None,
+    }
+}
+
+priv fn mr_ms_to_ns(ms: u64) -> u64 {
+    let max_ms: u64 = std.u64.MAX / MR_NS_PER_MS
+    if ms >= max_ms { std.u64.MAX } else { ms * MR_NS_PER_MS }
+}
+
+priv fn mr_secs_to_ns(secs: u64) -> u64 {
+    let max_s: u64 = std.u64.MAX / MR_NS_PER_SEC
+    if secs >= max_s { std.u64.MAX } else { secs * MR_NS_PER_SEC }
+}
+
+priv fn mr_min_opt(cur: Option<u64>, v: u64) -> Option<u64> {
+    if cur is .Some(prev) && prev < v { .Some(prev) } else { .Some(v) }
+}
+
+priv fn mr_empty_sig_slot() -> SigSlot {
+    SigSlot {
+        occupied: false,
+        gen: 0,
+        authed: false,
+        nonce: [0u8; 32],
+        peer_key: [0u8; 32],
+        peer_key_hex: "",
+        accepted_ns: 0,
+        last_active_ns: 0,
+        tokens: 0,
+        rem_num: 0,
+        last_refill_ns: 0,
+    }
+}
+
+priv fn mr_sig_auth_msg(nonce: [u8; 32]) -> [u8; 54] {
+    let msg: [u8; 54] = [0u8; 54]
+    for i in 0u64..22 { msg[i] = MR_SIG_AUTH_DOMAIN.byte(i) }
+    for i in 0u64..32 { msg[22 + i] = nonce[i] }
+    msg
+}
+
+/// Signs `"blood-mesh.v1.sig-auth" || nonce[32]` with an Ed25519 32-byte seed.
+pub fn mr_sig_sign_challenge(seed: [u8; 32], nonce: [u8; 32]) -> [u8; 64] {
+    let msg: [u8; 54] = mr_sig_auth_msg(nonce)
+    defer mesh_core.mc_wipe(mut msg)
+    mesh_core.mc_ed25519_sign(seed, msg)
+}
+
+/// Creates a new sans-IO signaling server seeded for deterministic challenge nonces.
+pub fn mr_sig_new(cfg: SigConfig, seed: [u8; 32]) -> SigServer {
+    SigServer {
+        cfg,
+        rng: mesh_core.mc_prng(seed),
+        slots: [],
+        free_list: [],
+        active_count: 0,
+        authed_count: 0,
+        next_gen: 1,
+        by_key: Map.new(),
+    }
+}
+
+/// Volatile-zeroes PRNG state and every pending challenge nonce, and drops all sessions.
+pub fn mr_sig_wipe(mut s: SigServer) {
+    s.rng.wipe()
+    for slot in mut s.slots {
+        mesh_core.mc_wipe(mut slot.nonce)
+        slot.occupied = false
+        slot.authed = false
+        slot.peer_key = [0u8; 32]
+        slot.peer_key_hex = ""
+    }
+    s.slots = []
+    s.free_list = []
+    s.by_key = Map.new()
+    s.active_count = 0
+    s.authed_count = 0
+}
+
+/// Returns the number of currently authenticated peers.
+pub fn mr_sig_authed_count(s: SigServer) -> u64 { s.authed_count }
+
+priv fn mr_sig_send(mut out: Vec<SigOut>, peer: mesh_core.PeerId, msg: SigMsg) {
+    out.push(SigOut.SendJson { peer, json: std.json.encode(msg) })
+}
+
+priv fn mr_sig_send_err(mut out: Vec<SigOut>, peer: mesh_core.PeerId, code: str, message: str) {
+    let m = mr_sig_msg("error")
+    m.code = .Some(code.clone())
+    m.message = .Some(message.clone())
+    mr_sig_send(mut out, peer, m)
+}
+
+priv fn mr_sig_lookup(s: SigServer, peer: mesh_core.PeerId) -> Option<u64> {
+    if !peer.is_valid() { return .None }
+    let idx: u64 = peer.slot.to_u64()
+    if idx >= s.slots.len() { return .None }
+    if !s.slots[idx].occupied || s.slots[idx].gen != peer.gen { return .None }
+    .Some(idx)
+}
+
+priv fn mr_sig_remove_slot(mut s: SigServer, idx: u64) {
+    if idx >= s.slots.len() || !s.slots[idx].occupied { return }
+    if s.slots[idx].authed {
+        if s.by_key.get_cloned(s.slots[idx].peer_key_hex) is .Some(mapped) {
+            if mapped.to_u64() == idx {
+                let _ = s.by_key.remove(s.slots[idx].peer_key_hex)
+            }
+        }
+        if s.authed_count > 0 { s.authed_count -= 1 }
+    }
+    mesh_core.mc_wipe(mut s.slots[idx].nonce)
+    s.slots[idx].occupied = false
+    s.slots[idx].authed = false
+    s.slots[idx].peer_key = [0u8; 32]
+    s.slots[idx].peer_key_hex = ""
+    if s.active_count > 0 { s.active_count -= 1 }
+    s.free_list.push(idx.to_u32())
+}
+
+priv fn mr_sig_drop_peer(mut s: SigServer, idx: u64, peer: mesh_core.PeerId, code: str, message: str, mut out: Vec<SigOut>) {
+    mr_sig_send_err(mut out, peer, code, message)
+    out.push(SigOut.Disconnect { peer, reason: code.clone() })
+    mr_sig_remove_slot(mut s, idx)
+}
+
+priv fn mr_sig_take_token(mut s: SigServer, idx: u64, now_ns: u64) -> bool {
+    let burst: u64 = s.cfg.rate_burst.to_u64()
+    let rate: u64 = s.cfg.rate_per_sec.to_u64()
+    if now_ns > s.slots[idx].last_refill_ns && rate > 0 {
+        let dt_ns: u64 = mesh_core.mc_sat_sub(now_ns, s.slots[idx].last_refill_ns)
+        let dt_secs: u64 = dt_ns / MR_NS_PER_SEC
+        let dt_rem: u64 = dt_ns % MR_NS_PER_SEC
+        let add_secs: u64 = dt_secs.saturating_mul(rate)
+        let num: u64 = s.slots[idx].rem_num.saturating_add(dt_rem.saturating_mul(rate))
+        let add_sub: u64 = num / MR_NS_PER_SEC
+        let rem2: u64 = num % MR_NS_PER_SEC
+        let total: u64 = s.slots[idx].tokens.to_u64().saturating_add(add_secs).saturating_add(add_sub)
+        if total >= burst {
+            s.slots[idx].tokens = s.cfg.rate_burst
+            s.slots[idx].rem_num = 0
+        } else {
+            s.slots[idx].tokens = total.to_u32()
+            s.slots[idx].rem_num = rem2
+        }
+        s.slots[idx].last_refill_ns = now_ns
+    }
+    if s.slots[idx].tokens == 0 { return false }
+    s.slots[idx].tokens -= 1
+    true
+}
+
+/// Accepts a new peer connection, allocates a generation-stamped `PeerId`, and emits a challenge.
+pub fn mr_sig_accept(mut s: SigServer, now_ns: u64) -> Result<(mesh_core.PeerId, Vec<SigOut>), mesh_core.MeshErr> {
+    if s.active_count >= s.cfg.max_peers { return .Err(mesh_core.MeshErr.Full) }
+    let slot_u32: u32 = if s.free_list.len() > 0 {
+        s.free_list.pop() catch { std.NotFound { .. } => return .Err(mesh_core.MeshErr.Full) }
+    } else {
+        if s.slots.len() >= std.u32.MAX_U64 { return .Err(mesh_core.MeshErr.Full) }
+        let idx: u32 = s.slots.len().to_u32()
+        s.slots.push(mr_empty_sig_slot())
+        idx
+    }
+    let gen: u64 = s.next_gen
+    s.next_gen = if s.next_gen == std.u64.MAX { 1 } else { s.next_gen + 1 }
+    let nonce: [u8; 32] = [0u8; 32]
+    s.rng.fill(mut nonce)
+    let idx: u64 = slot_u32.to_u64()
+    s.slots[idx].occupied = true
+    s.slots[idx].gen = gen
+    s.slots[idx].authed = false
+    s.slots[idx].nonce = nonce
+    s.slots[idx].peer_key = [0u8; 32]
+    s.slots[idx].peer_key_hex = ""
+    s.slots[idx].accepted_ns = now_ns
+    s.slots[idx].last_active_ns = now_ns
+    s.slots[idx].tokens = s.cfg.rate_burst
+    s.slots[idx].rem_num = 0
+    s.slots[idx].last_refill_ns = now_ns
+    s.active_count += 1
+    let peer = mesh_core.PeerId { slot: slot_u32, gen }
+    let out: Vec<SigOut> = []
+    let ch = mr_sig_msg("challenge")
+    ch.nonce_hex = .Some(mesh_core.mc_hex_encode(nonce))
+    mr_sig_send(mut out, peer, ch)
+    .Ok((peer, out))
+}
+
+priv fn mr_sig_decode_hex_32(hex: str) -> Option<[u8; 32]> {
+    if hex.len() != 64 { return .None }
+    let raw = mesh_core.mc_hex_decode(hex) catch { err => { let _ = err; return .None } }
+    if raw.len() != 32 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, raw)
+    .Some(out)
+}
+
+priv fn mr_sig_decode_hex_64(hex: str) -> Option<[u8; 64]> {
+    if hex.len() != 128 { return .None }
+    let raw = mesh_core.mc_hex_decode(hex) catch { err => { let _ = err; return .None } }
+    if raw.len() != 64 { return .None }
+    let out: [u8; 64] = [0u8; 64]
+    let _ = std.slice.copy_bytes(mut out, raw)
+    .Some(out)
+}
+
+priv fn mr_sig_handle_auth(mut s: SigServer, idx: u64, peer: mesh_core.PeerId, msg: SigMsg, now_ns: u64, mut out: Vec<SigOut>) {
+    let .Some(pk_hex) = msg.peer_key_hex else {
+        mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "missing peer_key_hex", mut out)
+        return
+    }
+    let .Some(sig_hex) = msg.sig_hex else {
+        mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "missing sig_hex", mut out)
+        return
+    }
+    let .Some(pk) = mr_sig_decode_hex_32(pk_hex) else {
+        mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "invalid peer_key_hex", mut out)
+        return
+    }
+    let .Some(sig) = mr_sig_decode_hex_64(sig_hex) else {
+        mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "invalid sig_hex", mut out)
+        return
+    }
+    let auth_msg: [u8; 54] = mr_sig_auth_msg(s.slots[idx].nonce)
+    defer mesh_core.mc_wipe(mut auth_msg)
+    if !mesh_core.mc_ed25519_verify(pk, auth_msg, sig) {
+        mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "invalid signature", mut out)
+        return
+    }
+    let canon: str = mesh_core.mc_hex_encode(pk)
+    if s.by_key.get_cloned(canon) is .Some(old_u32) {
+        let old_idx: u64 = old_u32.to_u64()
+        if old_idx != idx && old_idx < s.slots.len() && s.slots[old_idx].occupied {
+            let old_peer = mesh_core.PeerId { slot: old_u32, gen: s.slots[old_idx].gen }
+            out.push(SigOut.Disconnect { peer: old_peer, reason: "duplicate_login" })
+            mr_sig_remove_slot(mut s, old_idx)
+        }
+    }
+    mesh_core.mc_wipe(mut s.slots[idx].nonce)
+    s.slots[idx].authed = true
+    s.slots[idx].peer_key = pk
+    s.slots[idx].peer_key_hex = canon.clone()
+    if now_ns > s.slots[idx].last_active_ns { s.slots[idx].last_active_ns = now_ns }
+    let _ = s.by_key.insert(canon.clone(), peer.slot)
+    s.authed_count += 1
+    let ok = mr_sig_msg("authed")
+    ok.peer_key_hex = .Some(canon)
+    mr_sig_send(mut out, peer, ok)
+}
+
+priv fn mr_sig_resolve_target(s: SigServer, to_raw: str) -> Option<(mesh_core.PeerId, str)> {
+    let key: str = if mr_sig_decode_hex_32(to_raw) is .Some(pk) {
+        mesh_core.mc_hex_encode(pk)
+    } else {
+        to_raw.clone()
+    }
+    let .Some(slot_u32) = s.by_key.get_cloned(key) else { return .None }
+    let tidx: u64 = slot_u32.to_u64()
+    if tidx >= s.slots.len() || !s.slots[tidx].occupied || !s.slots[tidx].authed { return .None }
+    .Some((mesh_core.PeerId { slot: slot_u32, gen: s.slots[tidx].gen }, key))
+}
+
+priv fn mr_sig_forward(s: SigServer, sender_peer: mesh_core.PeerId, sender_hex: str, to_raw: str, mut fwd: SigMsg, mut out: Vec<SigOut>) {
+    let .Some(found) = mr_sig_resolve_target(s, to_raw) else {
+        mr_sig_send_err(mut out, sender_peer, "peer_not_found", "target peer not connected")
+        return
+    }
+    let (target_peer, target_hex) = found
+    if s.cfg.max_queue_per_peer > 0 {
+        let queued: u64 = 0
+        for item in out {
+            if item is SigOut.SendJson { peer: p, .. } && p == target_peer { queued += 1 }
+        }
+        if queued >= s.cfg.max_queue_per_peer {
+            mr_sig_send_err(mut out, sender_peer, "queue_full", "target peer queue full")
+            return
+        }
+    }
+    fwd.from_peer = .Some(sender_hex.clone())
+    fwd.to = .Some(target_hex)
+    mr_sig_send(mut out, target_peer, fwd)
+}
+
+priv fn mr_sig_handle_authed(mut s: SigServer, idx: u64, peer: mesh_core.PeerId, msg: SigMsg, now_ns: u64, mut out: Vec<SigOut>) {
+    if now_ns > s.slots[idx].last_active_ns { s.slots[idx].last_active_ns = now_ns }
+    let sender_hex: str = s.slots[idx].peer_key_hex.clone()
+    if msg.kind == "ping" {
+        mr_sig_send(mut out, peer, mr_sig_msg("pong"))
+    } else if msg.kind == "auth" {
+        mr_sig_send_err(mut out, peer, "bad_state", "already authenticated")
+    } else if msg.kind == "offer" || msg.kind == "answer" || msg.kind == "ice_restart" {
+        let .Some(to_raw) = msg.to else {
+            mr_sig_send_err(mut out, peer, "invalid_message", "missing to")
+            return
+        }
+        let .Some(sdp) = msg.sdp else {
+            mr_sig_send_err(mut out, peer, "invalid_message", "missing sdp")
+            return
+        }
+        let fwd = mr_sig_msg(msg.kind)
+        fwd.sdp = .Some(sdp.clone())
+        mr_sig_forward(s, peer, sender_hex, to_raw, mut fwd, mut out)
+    } else if msg.kind == "candidate" {
+        let .Some(to_raw) = msg.to else {
+            mr_sig_send_err(mut out, peer, "invalid_message", "missing to")
+            return
+        }
+        let .Some(cand) = msg.candidate else {
+            mr_sig_send_err(mut out, peer, "invalid_message", "missing candidate")
+            return
+        }
+        let fwd = mr_sig_msg("candidate")
+        fwd.candidate = .Some(cand.clone())
+        fwd.sdp_mid = match msg.sdp_mid { .Some(m) => .Some(m.clone()), .None => .None }
+        mr_sig_forward(s, peer, sender_hex, to_raw, mut fwd, mut out)
+    } else if msg.kind == "relay_data" {
+        let .Some(to_raw) = msg.to else {
+            mr_sig_send_err(mut out, peer, "invalid_message", "missing to")
+            return
+        }
+        let .Some(payload_hex) = msg.payload_hex else {
+            mr_sig_send_err(mut out, peer, "invalid_message", "missing payload_hex")
+            return
+        }
+        if payload_hex.len() > MR_SIG_MAX_RELAY_DATA * 2 {
+            mr_sig_send_err(mut out, peer, "too_large", "relay_data exceeds 65536 bytes")
+            return
+        }
+        let decoded = mesh_core.mc_hex_decode(payload_hex) catch {
+            err => {
+                let _ = err
+                mr_sig_send_err(mut out, peer, "invalid_message", "invalid payload_hex")
+                return
+            }
+        }
+        if decoded.len() > MR_SIG_MAX_RELAY_DATA {
+            mr_sig_send_err(mut out, peer, "too_large", "relay_data exceeds 65536 bytes")
+            return
+        }
+        let fwd = mr_sig_msg("relay_data")
+        fwd.payload_hex = .Some(mesh_core.mc_hex_encode(decoded))
+        mr_sig_forward(s, peer, sender_hex, to_raw, mut fwd, mut out)
+    } else {
+        mr_sig_send_err(mut out, peer, "unknown_type", "unsupported message type")
+    }
+}
+
+/// Processes one inbound JSON text frame from `peer`. Stale or unknown `PeerId`s are ignored.
+pub fn mr_sig_on_text(mut s: SigServer, peer: mesh_core.PeerId, json: str, now_ns: u64) -> Vec<SigOut> {
+    let out: Vec<SigOut> = []
+    let .Some(idx) = mr_sig_lookup(s, peer) else { return out }
+    if json.len() > MR_SIG_MAX_JSON_BYTES {
+        mr_sig_drop_peer(mut s, idx, peer, "too_large", "message exceeds 192 KiB", mut out)
+        return out
+    }
+    if !mr_sig_take_token(mut s, idx, now_ns) {
+        mr_sig_send_err(mut out, peer, "rate_limited", "rate limit exceeded")
+        return out
+    }
+    let msg: SigMsg = std.json.decode<SigMsg>(json) catch {
+        std.json.Bad { .. } => {
+            if s.slots[idx].authed {
+                mr_sig_send_err(mut out, peer, "invalid_json", "malformed json")
+            } else {
+                mr_sig_drop_peer(mut s, idx, peer, "invalid_json", "malformed json", mut out)
+            }
+            return out
+        }
+    }
+    if !s.slots[idx].authed {
+        if msg.kind == "ping" {
+            if now_ns > s.slots[idx].last_active_ns { s.slots[idx].last_active_ns = now_ns }
+            mr_sig_send(mut out, peer, mr_sig_msg("pong"))
+        } else if msg.kind == "auth" {
+            mr_sig_handle_auth(mut s, idx, peer, msg, now_ns, mut out)
+        } else {
+            mr_sig_drop_peer(mut s, idx, peer, "unauthenticated", "authentication required", mut out)
+        }
+    } else {
+        mr_sig_handle_authed(mut s, idx, peer, msg, now_ns, mut out)
+    }
+    out
+}
+
+/// Removes `peer` from the server if its slot and generation still match.
+pub fn mr_sig_disconnect(mut s: SigServer, peer: mesh_core.PeerId) {
+    if mr_sig_lookup(s, peer) is .Some(idx) {
+        mr_sig_remove_slot(mut s, idx)
+    }
+}
+
+priv fn mr_sig_slot_deadline(s: SigServer, idx: u64) -> u64 {
+    if s.slots[idx].authed {
+        mesh_core.mc_sat_add(s.slots[idx].last_active_ns, mr_ms_to_ns(s.cfg.idle_timeout_ms))
+    } else {
+        mesh_core.mc_sat_add(s.slots[idx].accepted_ns, mr_ms_to_ns(s.cfg.auth_timeout_ms))
+    }
+}
+
+/// Disconnects peers past `auth_timeout_ms` (unauthed) or `idle_timeout_ms` (authed).
+pub fn mr_sig_on_timer(mut s: SigServer, now_ns: u64) -> Vec<SigOut> {
+    let out: Vec<SigOut> = []
+    let n: u64 = s.slots.len()
+    for idx in 0u64..n {
+        if s.slots[idx].occupied {
+            let dl: u64 = mr_sig_slot_deadline(s, idx)
+            if now_ns >= dl {
+                let peer = mesh_core.PeerId { slot: idx.to_u32(), gen: s.slots[idx].gen }
+                let reason: str = if s.slots[idx].authed { "idle_timeout" } else { "auth_timeout" }
+                mr_sig_drop_peer(mut s, idx, peer, reason, reason, mut out)
+            }
+        }
+    }
+    out
+}
+
+/// Returns the earliest monotonic deadline in nanoseconds for `mr_sig_on_timer`.
+pub fn mr_sig_next_deadline_ns(s: SigServer) -> Option<u64> {
+    let best: Option<u64> = .None
+    for idx in 0u64..s.slots.len() {
+        if s.slots[idx].occupied {
+            best = mr_min_opt(best, mr_sig_slot_deadline(s, idx))
+        }
+    }
+    best
+}

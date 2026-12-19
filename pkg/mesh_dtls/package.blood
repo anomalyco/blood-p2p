@@ -1,0 +1,10 @@
+Package {
+    name: "mesh_dtls"
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "mesh_core", caps: [] }]
+    batches: [
+        Batch { name: "mesh_dtls", include: ["pkg/mesh_dtls/*.blood"], exclude: ["pkg/mesh_dtls/*_tests.blood"] }
+        Batch { name: "mesh_dtls-tests", marks: [.Leaf], include: ["pkg/mesh_dtls/*_tests.blood"] }
+    ]
+}

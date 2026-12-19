@@ -1,0 +1,342 @@
+/// One reliable sequence space is shared by every logical stream and path.
+/// ack_seq is the next sequence wanted, including when it wraps back to zero.
+namespace mesh_conn
+
+priv const MN_HEADER: u64 = 14
+priv const MN_RTO_MS: u64 = 500
+// Request a single unflagged reply when only one relay endpoint reconnects.
+priv const MN_REQUEST_PROOF: u8 = 1
+
+pub struct CarrierTx {
+    seq: u32
+    bytes: Vec<u8>
+}
+
+pub struct CarrierPending {
+    seq: u32
+    stream_id: u16
+    payload: Vec<u8>
+}
+
+pub struct CarrierState {
+    next_tx_seq: u32
+    expected_rx_seq: u32
+    unacked: std.VecDeque<CarrierTx>
+    rx_ooo: Vec<CarrierPending>
+    max_tx_bytes: u64
+    max_rx_bytes: u64
+    max_tx_msgs: u64
+    max_rx_msgs: u64
+    tx_bytes: u64
+    rx_bytes: u64
+    rto_ms: u64
+    next_rtx_ns: Option<u64>
+    remote_half_closed: bool
+    local_half_closed: bool
+    priv remote_end: Option<u32>
+}
+
+pub struct CarrierRx {
+    delivered: Vec<(u16, Vec<u8>)>
+    ack_bytes: Option<Vec<u8>>
+    half_closed: bool
+    id_proof: Option<([u8; 32], [u8; 64])>
+    need_pong: bool
+    got_pong: bool
+}
+
+/// Byte limits count application payload. Message limits also bound the
+/// header and allocation costs of empty and very small messages.
+pub fn mn_car_new(max_tx_bytes: u64, max_rx_bytes: u64) -> CarrierState {
+    CarrierState {
+        next_tx_seq: 0, expected_rx_seq: 0, unacked: std.VecDeque.new(), rx_ooo: [],
+        max_tx_bytes, max_rx_bytes, max_tx_msgs: 4096, max_rx_msgs: 4096,
+        tx_bytes: 0, rx_bytes: 0, rto_ms: MN_RTO_MS, next_rtx_ns: .None,
+        remote_half_closed: false, local_half_closed: false, remote_end: .None,
+    }
+}
+
+priv fn mn_car_header(kind: u8, stream_id: u16, seq: u32, ack: u32, n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(MN_HEADER + n)
+    b.push_u16_be(0x4d43)
+    b.push_byte(kind)
+    b.push_byte(0)
+    b.push_u16_be(stream_id)
+    b.push_u32_be(seq)
+    b.push_u32_be(ack)
+    b
+}
+
+priv fn mn_car_control(cs: CarrierState, kind: u8) -> Vec<u8> {
+    mn_car_header(kind, 0, cs.next_tx_seq, cs.expected_rx_seq, 0).into_vec()
+}
+
+pub fn mn_car_encode_ack(cs: CarrierState) -> Vec<u8> { mn_car_control(cs, 2) }
+
+/// A half-close fences all earlier DATA. It consumes no TX credit and cannot
+/// be observed before its predecessors, even if the path switches mid-drain.
+pub fn mn_car_encode_half_close(mut cs: CarrierState) -> Vec<u8> {
+    cs.local_half_closed = true
+    mn_car_control(cs, 3)
+}
+
+pub fn mn_car_encode_id_proof(pk: [u8; 32], sig: [u8; 64]) -> Vec<u8> {
+    let b = mn_car_header(6, 0, 0, 0, 96)
+    b.push_bytes(pk)
+    b.push_bytes(sig)
+    b.into_vec()
+}
+
+pub fn mn_car_has_unacked(cs: CarrierState) -> bool { !cs.unacked.is_empty() }
+
+priv fn mn_car_arm(mut cs: CarrierState, now: u64, delay_ms: u64) {
+    cs.rto_ms = delay_ms
+    cs.next_rtx_ns = if mn_car_has_unacked(cs) { .Some(mn_after_ms(now, delay_ms)) } else { .None }
+}
+
+pub fn mn_car_enqueue(mut cs: CarrierState, stream_id: u16, payload: [u8], now_ns: u64) -> Result<Vec<u8>, mesh_core.SendResult> {
+    if cs.local_half_closed { return .Err(.Closed) }
+    if cs.unacked.len() >= std.num.min(cs.max_tx_msgs, 0x7fffffff)
+        || payload.len() > mesh_core.mc_sat_sub(cs.max_tx_bytes, cs.tx_bytes) { return .Err(.Full) }
+    let seq = cs.next_tx_seq
+    let b = mn_car_header(1, stream_id, seq, cs.expected_rx_seq, payload.len())
+    b.push_bytes(payload)
+    let bytes = b.into_vec()
+    cs.unacked.push_back(CarrierTx { seq, bytes: bytes.clone() })
+    cs.tx_bytes += payload.len()
+    cs.next_tx_seq = seq.wrapping_add(1)
+    if cs.unacked.len() == 1 { mn_car_arm(mut cs, now_ns, MN_RTO_MS) }
+    .Ok(move bytes)
+}
+
+/// SCTP can refuse admission before assigning a TSN. Undo our reservation
+/// as well so a retry never leaves a hole in the carrier sequence space.
+priv fn mn_car_rollback(mut cs: CarrierState) {
+    let .Some(tx) = cs.unacked.pop_back() else { return }
+    cs.next_tx_seq = tx.seq
+    cs.tx_bytes -= tx.bytes.len() - MN_HEADER
+    mesh_core.mc_wipe_vec(mut tx.bytes)
+    if !mn_car_has_unacked(cs) { cs.next_rtx_ns = .None }
+}
+
+priv fn mn_car_ack(mut cs: CarrierState, ack: u32, now: u64) {
+    let .Some(first) = cs.unacked.front() else { return }
+    if !mesh_core.mc_seq32_le(ack, cs.next_tx_seq) || !mesh_core.mc_seq32_lt(first.seq, ack) { return }
+    let n = ack.wrapping_sub(first.seq).to_u64()
+    if n > cs.unacked.len() { return }
+    for _ in 0u64..n {
+        let .Some(tx) = cs.unacked.pop_front() else { break }
+        cs.tx_bytes -= tx.bytes.len() - MN_HEADER
+        mesh_core.mc_wipe_vec(mut tx.bytes)
+    }
+    mn_car_arm(mut cs, now, MN_RTO_MS)
+}
+
+priv fn mn_car_payload(raw: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(raw.len() - MN_HEADER)
+    b.push_bytes(raw[MN_HEADER..])
+    b.into_vec()
+}
+
+/// Keep the nearest sequence at the tail, so filling a hole drains the
+/// contiguous suffix without repeatedly shifting buffered payloads.
+priv fn mn_car_data(mut cs: CarrierState, raw: [u8], seq: u32, mut rx: CarrierRx) {
+    let size = raw.len() - MN_HEADER
+    if cs.remote_half_closed || size > cs.max_rx_bytes
+        || !mesh_core.mc_seq32_le(cs.expected_rx_seq, seq) { return }
+    if cs.remote_end is .Some(end) && !mesh_core.mc_seq32_lt(seq, end) { return }
+    let stream_id = std.bytes.load_u16_be(raw, 4)
+    if seq != cs.expected_rx_seq {
+        if cs.rx_ooo.len() >= cs.max_rx_msgs || size > mesh_core.mc_sat_sub(cs.max_rx_bytes, cs.rx_bytes) { return }
+        let i: u64 = 0
+        while i < cs.rx_ooo.len() && mesh_core.mc_seq32_lt(seq, cs.rx_ooo[i].seq) { i += 1 }
+        if i < cs.rx_ooo.len() && cs.rx_ooo[i].seq == seq { return }
+        let part = CarrierPending { seq, stream_id, payload: mn_car_payload(raw) }
+        cs.rx_ooo.insert(i, move part) catch { std.NotFound => return }
+        cs.rx_bytes += size
+        return
+    }
+    rx.delivered.push((stream_id, mn_car_payload(raw)))
+    cs.expected_rx_seq = seq.wrapping_add(1)
+    while !cs.rx_ooo.is_empty() && cs.remote_end != .Some(cs.expected_rx_seq) {
+        if cs.rx_ooo[cs.rx_ooo.len() - 1].seq != cs.expected_rx_seq { break }
+        let part = cs.rx_ooo.pop() catch { std.NotFound => break }
+        cs.rx_bytes -= part.payload.len()
+        rx.delivered.push((part.stream_id, part.payload))
+        cs.expected_rx_seq = cs.expected_rx_seq.wrapping_add(1)
+    }
+}
+
+priv fn mn_car_valid(raw: [u8]) -> bool {
+    if raw.len() < MN_HEADER || std.bytes.load_u16_be(raw, 0) != 0x4d43 { return false }
+    if raw[3] != 0 && !(raw[2] == 6 && raw[3] == MN_REQUEST_PROOF) { return false }
+    match raw[2] {
+        1 => true
+        2 | 3 | 4 | 5 => raw.len() == MN_HEADER
+        6 => raw.len() == MN_HEADER + 96
+        _ => false
+    }
+}
+
+pub fn mn_car_on_frame(mut cs: CarrierState, raw: [u8], now_ns: u64) -> CarrierRx {
+    let rx = CarrierRx {
+        delivered: [], ack_bytes: .None, half_closed: false,
+        id_proof: .None, need_pong: false, got_pong: false,
+    }
+    if !mn_car_valid(raw) { return rx }
+    let kind = raw[2]
+    if kind == 6 {
+        let key = [0u8; 32]
+        let sig = [0u8; 64]
+        let _ = std.slice.copy_bytes(mut key, raw[14..46])
+        let _ = std.slice.copy_bytes(mut sig, raw[46..110])
+        rx.id_proof = .Some((key, sig))
+        return rx
+    }
+    mn_car_ack(mut cs, std.bytes.load_u32_be(raw, 10), now_ns)
+    if kind == 1 || kind == 3 {
+        let seq = std.bytes.load_u32_be(raw, 6)
+        if kind == 1 {
+            mn_car_data(mut cs, raw, seq, mut rx)
+        } else if cs.remote_end is .None && mesh_core.mc_seq32_le(cs.expected_rx_seq, seq) {
+            cs.remote_end = .Some(seq)
+        }
+        if !cs.remote_half_closed && cs.remote_end == .Some(cs.expected_rx_seq) {
+            cs.remote_half_closed = true
+            rx.half_closed = true
+        }
+        // A lost ACK must be recoverable even on a duplicate or a full window.
+        rx.ack_bytes = .Some(mn_car_encode_ack(cs))
+    }
+    rx.need_pong = kind == 4
+    rx.got_pong = kind == 5
+    rx
+}
+
+priv fn mn_car_pending(cs: CarrierState) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for i in 0u64..cs.unacked.len() {
+        if cs.unacked.get(i) is .Some(tx) { out.push(tx.bytes.clone()) }
+    }
+    if cs.local_half_closed { out.push(mn_car_control(cs, 3)) }
+    out
+}
+
+pub fn mn_car_flush_unacked(mut cs: CarrierState, now_ns: u64) -> Vec<Vec<u8>> {
+    mn_car_arm(mut cs, now_ns, MN_RTO_MS)
+    mn_car_pending(cs)
+}
+
+pub fn mn_car_collect_retransmits(mut cs: CarrierState, now_ns: u64) -> Vec<Vec<u8>> {
+    let .Some(at) = cs.next_rtx_ns else { return [] }
+    if now_ns < at { return [] }
+    let delay = std.num.min(8000u64, mesh_core.mc_sat_add(cs.rto_ms, cs.rto_ms))
+    mn_car_arm(mut cs, now_ns, delay)
+    mn_car_pending(cs)
+}
+
+priv fn mn_car_wipe(mut cs: CarrierState) {
+    while cs.unacked.pop_front() is .Some(tx) { mesh_core.mc_wipe_vec(mut tx.bytes) }
+    for part in mut cs.rx_ooo { mesh_core.mc_wipe_vec(mut part.payload) }
+    cs.unacked = std.VecDeque.new()
+    cs.rx_ooo = []
+    cs.tx_bytes = 0
+    cs.rx_bytes = 0
+    cs.local_half_closed = true
+    cs.remote_half_closed = true
+    cs.next_rtx_ns = .None
+}
+
+// The physical stream number belongs to DCEP. Logical stream IDs only
+// travel inside carrier DATA; browser mode has one unframed channel.
+priv fn mn_write_channel(mut c: MeshConn, data: [u8], now: u64, mut out: Vec<MeshAction>) -> mesh_core.SendResult {
+    let .Some(sid) = c.channel else { return .WouldBlock }
+    if c.remote_addr is .None { return .WouldBlock }
+    if c.remote_limit > 0 && data.len() > c.remote_limit { return .Full }
+    let .Some(s) = std.mem.take(mut c.sctp) else { return .WouldBlock }
+    let (result, packets) = mesh_sctp.sc_send(mut s, sid, mesh_sctp.PPID_BINARY, data, false, now)
+    c.sctp = .Some(move s)
+    mn_packets(mut c, packets, mut out)
+    result
+}
+
+priv fn mn_write(mut c: MeshConn, channel: bool, move bytes: Vec<u8>, now: u64, mut out: Vec<MeshAction>) -> mesh_core.SendResult {
+    if channel { return mn_write_channel(mut c, bytes, now, mut out) }
+    if !c.path.relay_up { return .WouldBlock }
+    if bytes.len() > mesh_relay.MR_SIG_MAX_RELAY_DATA { return .Full }
+    out.push(.SendRelay { bytes })
+    .Sent
+}
+
+priv fn mn_replay(mut c: MeshConn, move frames: Vec<Vec<u8>>, now: u64, mut out: Vec<MeshAction>) {
+    for frame in mut frames {
+        let via = c.path.via_channel
+        if mn_write(mut c, via, std.mem.take(mut frame), now, mut out) != .Sent { break }
+    }
+}
+
+// Before SDP, the host supplies an authenticated, peer-routed relay. Use
+// separate role bytes for that introduction so it can never authenticate a
+// DataChannel. On DTLS the signature binds both fingerprints in sender order.
+priv fn mn_role(initiator: bool, channel: bool) -> u8 {
+    let role: u8 = if initiator { 0 } else { 1 }
+    if channel { role } else { role + 2 }
+}
+
+priv fn mn_prove(mut c: MeshConn, channel: bool, now: u64, mut out: Vec<MeshAction>) {
+    let local = if channel { c.cert.fingerprint } else { [0u8; 32] }
+    let remote = if channel { c.remote_fp ?? [0u8; 32] } else { [0u8; 32] }
+    let proof = mesh_core.mc_sign_identity(c.ed_seed, mn_role(c.initiator, channel), local, remote)
+    let frame = mn_car_encode_id_proof(mesh_core.mc_ed25519_public(c.ed_seed), proof.sig)
+    if !channel && !c.relay_verified { frame[3] = MN_REQUEST_PROOF }
+    let _ = mn_write(mut c, channel, move frame, now, mut out)
+}
+
+priv fn mn_verify(c: MeshConn, channel: bool, key: [u8; 32], sig: [u8; 64]) -> bool {
+    if c.expected_peer_key is .Some(pin) && !mesh_core.mc_ct_eq(key, pin) { return false }
+    if c.peer_key is .Some(prev) && !mesh_core.mc_ct_eq(key, prev) { return false }
+    let local = if channel { c.cert.fingerprint } else { [0u8; 32] }
+    let remote = if channel { c.remote_fp ?? [0u8; 32] } else { [0u8; 32] }
+    mesh_core.mc_verify_identity(key, mn_role(!c.initiator, channel), remote, local, mesh_core.McIdentityProof { sig })
+}
+
+priv fn mn_receive(mut c: MeshConn, channel: bool, raw: [u8], now: u64, mut out: Vec<MeshAction>) {
+    if !mn_car_valid(raw) { return }
+    let verified = if channel { c.direct_verified } else { c.relay_verified }
+    // No delivery, ACK processing or liveness credit before verification.
+    if !verified && raw[2] != 6 { return }
+    let rx = mn_car_on_frame(mut c.carrier, raw, now)
+    if rx.id_proof is .Some((key, sig)) {
+        if !mn_verify(c, channel, key, sig) {
+            mn_finish(mut c, .IdentityMismatch, mut out)
+            return
+        }
+        c.peer_key = .Some(key)
+        if channel {
+            c.direct_verified = true
+        } else {
+            c.relay_verified = true
+            if raw[3] == MN_REQUEST_PROOF { mn_prove(mut c, false, now, mut out) }
+        }
+    }
+    mn_received(mut c, channel, rx.got_pong, now, mut out)
+    for pair in mut rx.delivered {
+        let (stream_id, bytes) = std.mem.replace(mut pair, (0u16, Vec.new<u8>()))
+        mn_event(mut out, .Frame { stream_id, bytes })
+    }
+    if rx.half_closed { mn_event(mut out, .HalfClosed) }
+    if std.mem.take(mut rx.ack_bytes) is .Some(ack) {
+        let _ = mn_write(mut c, channel, move ack, now, mut out)
+    }
+    if rx.need_pong {
+        let pong = mn_car_control(c.carrier, 5)
+        let _ = mn_write(mut c, channel, move pong, now, mut out)
+    }
+    mn_check_drain(mut c, mut out)
+}
+
+priv fn mn_check_drain(mut c: MeshConn, mut out: Vec<MeshAction>) {
+    if c.phase != .Draining { return }
+    if c.raw && c.sctp is .Some(s) && s.tx.buffered > 0 { return }
+    if !mn_car_has_unacked(c.carrier) { mn_finish(mut c, .LocalClose, mut out) }
+}

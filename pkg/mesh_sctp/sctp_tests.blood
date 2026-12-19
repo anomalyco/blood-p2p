@@ -1,0 +1,557 @@
+namespace mesh_sctp
+
+test "CRC-32C little endian and single bit errors" {
+    let h = ScHeader { src_port: 5000, dst_port: 5000, vtag: 0x12345678 }
+    let packet = sc_one(h, .CookieEcho(sc_bytes("abc")))
+    assert packet.len() == 20
+    assert mesh_core.mc_hex_encode(packet) == "1388138812345678b1afd4060a00000761626300"
+    let copy = packet.clone()
+    for i in 8u64..12 { copy[i] = 0 }
+    assert std.bytes.load_u32_le(packet, 8) == mesh_core.mc_crc32c_oracle(copy)
+    for i in 0u64..packet.len() {
+        packet[i] = packet[i] ^ 1
+        assert !sc_valid(packet)
+        packet[i] = packet[i] ^ 1
+    }
+    assert sc_valid(packet)
+}
+
+priv fn sc_valid(raw: [u8]) -> bool {
+    let _ = sc_decode(raw) ?? return false
+    true
+}
+
+priv fn sc_test_packet(events: [SctpOut]) -> Vec<u8> {
+    for e in events {
+        if e is .SendPacket { bytes } { return bytes.clone() }
+    }
+    assert false
+    []
+}
+
+priv fn sc_test_packets(events: [SctpOut]) -> Vec<Vec<u8>> {
+    let result: Vec<Vec<u8>> = []
+    for e in events {
+        if e is .SendPacket { bytes } { result.push(bytes.clone()) }
+    }
+    result
+}
+
+priv fn sc_test_message(events: [SctpOut], ppid: u32, expected: [u8]) -> bool {
+    for e in events {
+        if e is .Message { ppid: p, bytes, .. } {
+            if p == ppid && mesh_core.mc_ct_eq(bytes, expected) { return true }
+        }
+    }
+    false
+}
+
+priv fn sc_test_handshake(mut a: ScAssoc, mut b: ScAssoc) {
+    let init = sc_connect(mut a, 1)
+    let reply = sc_test_packet(sc_on_packet(mut b, init[0], 2))
+    let echo = sc_test_packet(sc_on_packet(mut a, reply, 3))
+    let ack = sc_test_packet(sc_on_packet(mut b, echo, 4))
+    let connected = sc_on_packet(mut a, ack, 5)
+    assert connected.len() == 1 && connected[0] is .Connected
+    assert sc_state(a) == .Established && sc_state(b) == .Established
+}
+
+priv fn sc_test_pair() -> (ScAssoc, ScAssoc) {
+    let a = sc_new(true, [21u8; 32])
+    let b = sc_new(false, [45u8; 32])
+    sc_test_handshake(mut a, mut b)
+    (a, b)
+}
+
+priv fn sc_test_reseal(mut raw: Vec<u8>) {
+    for i in 8u64..12 { raw[i] = 0 }
+    let crc = mesh_core.mc_crc32c(raw)
+    for i in 0u64..4 { raw[i + 8] = ((crc >> i.to_u32() * 8) & 255).to_u8() }
+}
+
+test "stateless INIT ACK, tag validation, HMAC, lifetime and duplicate COOKIE ECHO" {
+    let a = sc_new(true, [1u8; 32])
+    let b = sc_new(false, [2u8; 32])
+    a.local_port = 5001
+    b.remote_port = 5001
+    let init = sc_connect(mut a, 0)
+    assert a.state == .CookieWait && init[0][12] == 1
+    let reply = sc_test_packet(sc_on_packet(mut b, init[0], 2))
+    assert b.state == .Closed && reply[12] == 2
+    let echo = sc_test_packet(sc_on_packet(mut a, reply, 3))
+    assert a.state == .CookieEchoed && echo[12] == 10
+    let bad = echo.clone()
+    for offset in [4u64, 19, 48, 84] {
+        bad[offset] = bad[offset] ^ 1
+        sc_test_reseal(mut bad)
+        assert sc_valid(bad)
+        assert sc_on_packet(mut b, bad, 4).len() == 0
+        assert b.state == .Closed
+        bad[offset] = bad[offset] ^ 1
+    }
+    let stale = sc_new(false, [2u8; 32])
+    stale.remote_port = 5001
+    assert sc_on_packet(mut stale, echo, 60000000003).len() == 0
+    let accepted = sc_on_packet(mut b, echo, 5)
+    let ack = sc_test_packet(accepted)
+    assert b.state == .Established && ack[12] == 11
+    assert sc_on_packet(mut b, echo, 6).len() == 1
+    let _ = sc_on_packet(mut a, ack, 7)
+    assert a.state == .Established
+    let (_, p) = sc_send(mut a, 0, 53, "ok", false, 8)
+    let wrong = p[0].clone()
+    wrong[7] = wrong[7] ^ 1
+    sc_test_reseal(mut wrong)
+    assert sc_on_packet(mut b, wrong, 9).len() == 0
+    assert sc_test_message(sc_on_packet(mut b, p[0], 10), 53, "ok")
+}
+
+test "simultaneous INIT, crossed echoes and bidirectional DATA" {
+    let a = sc_new(true, [3u8; 32])
+    let b = sc_new(false, [4u8; 32])
+    let ia = sc_connect(mut a, 1)
+    let ib = sc_connect(mut b, 1)
+    let aa = sc_test_packet(sc_on_packet(mut a, ib[0], 2))
+    let ab = sc_test_packet(sc_on_packet(mut b, ia[0], 2))
+    assert a.state == .CookieWait && b.state == .CookieWait
+    let ea = sc_test_packet(sc_on_packet(mut a, ab, 3))
+    let eb = sc_test_packet(sc_on_packet(mut b, aa, 3))
+    assert sc_test_packet(sc_on_packet(mut a, ib[0], 4))[12] == 2
+    let ca = sc_test_packet(sc_on_packet(mut a, eb, 5))
+    let cb = sc_test_packet(sc_on_packet(mut b, ea, 5))
+    assert sc_on_packet(mut a, cb, 6).len() == 0
+    assert sc_on_packet(mut b, ca, 6).len() == 0
+    assert a.state == .Established && b.state == .Established
+    let (_, x) = sc_send(mut a, 0, 51, "left", false, 7)
+    let (_, y) = sc_send(mut b, 1, 53, "right", true, 7)
+    assert sc_test_message(sc_on_packet(mut b, x[0], 8), 51, "left")
+    assert sc_test_message(sc_on_packet(mut a, y[0], 8), 53, "right")
+}
+
+priv fn sc_test_channel(mut a: ScAssoc, mut b: ScAssoc, want: u16) {
+    let .Some((sid, packets)) = sc_open_channel(mut a, "mesh", "raw", 10) else { assert false; return }
+    assert sid == want
+    let opened = sc_on_packet(mut b, packets[0], 11)
+    let ack = sc_test_packet(opened)
+    assert ack[28] == 2 && std.bytes.load_u32_be(ack, 24) == 50
+    let confirmed = sc_on_packet(mut a, ack, 12)
+    let found = false
+    for e in confirmed {
+        if e is .ChannelOpen { stream_id, label, protocol } {
+            found = stream_id == want && label == "mesh" && protocol == "raw"
+        }
+    }
+    assert found
+}
+
+test "DCEP OPEN and ACK, DTLS roles, binary and string empty PPIDs" {
+    let (a, b) = sc_test_pair()
+    sc_test_channel(mut a, mut b, 0)
+    sc_test_channel(mut b, mut a, 1)
+    let .Some((sid, _)) = sc_open_channel(mut a, "again", "", 13) else { assert false; return }
+    assert sid == 2
+    let (_, binary) = sc_send(mut a, 0, PPID_BINARY, "", false, 14)
+    assert std.bytes.load_u32_be(binary[0], 24) == 57 && binary[0][28] == 0
+    assert std.bytes.load_u16_be(binary[0], 14) == 17
+    assert sc_test_message(sc_on_packet(mut b, binary[0], 15), 57, "")
+    let (_, text) = sc_send(mut b, 1, PPID_STRING, "", false, 16)
+    assert sc_test_message(sc_on_packet(mut a, text[0], 17), 56, "")
+}
+
+test "wraparound TSN and SSN gaps, duplicates and ordered delivery" {
+    let (a, b) = sc_test_pair()
+    a.tx = sc_tx(0xfffffffe, 1160, 262144)
+    b.rx = sc_rx(0xfffffffe)
+    a.tx.next_ssn.insert(0, 65534)
+    b.rx.expected.insert(0, 65534)
+    let pkts: Vec<Vec<u8>> = []
+    for n in 0u64..5 {
+        let (_, sent) = sc_send(mut a, 0, 53, [n.to_u8()], false, n + 10)
+        pkts.push(sent[0].clone())
+    }
+    assert std.bytes.load_u32_be(pkts[4], 16) == 2
+    assert std.bytes.load_u16_be(pkts[3], 22) == 1
+    for i in [4u64, 1, 3, 2] {
+        let ev = sc_on_packet(mut b, pkts[i], 20)
+        assert ev.len() == 1 && sc_test_packet(ev)[12] == 3
+    }
+    let dup = sc_test_packet(sc_on_packet(mut b, pkts[2], 21))
+    assert std.bytes.load_u16_be(dup, 24) == 1 && std.bytes.load_u16_be(dup, 26) == 1
+    assert std.bytes.load_u16_be(dup, 28) == 2 && std.bytes.load_u16_be(dup, 30) == 5
+    assert std.bytes.load_u32_be(dup, 32) == 0
+    let events = sc_on_packet(mut b, pkts[0], 22)
+    assert events.len() == 6
+    for n in 0u64..5 { assert sc_test_message(events.view_of()[n..n + 1], 53, [n.to_u8()]) }
+    assert b.rx.cum_tsn_ack == 2 && sc_expected(b.rx, 0) == 3
+    assert b.rx.buffered == 0 && b.rx.seen.len() == 0
+}
+
+priv fn sc_test_data(n: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..n { b.push_byte((i % 251).to_u8()) }
+    b.into_vec()
+}
+
+test "20 KiB B E fragments in reverse order with duplicate and separate unordered stream" {
+    let (a, b) = sc_test_pair()
+    a.tx.cc.cwnd = 65536
+    let data = sc_test_data(20480)
+    let (_, packets) = sc_send(mut a, 0, 53, data, false, 10)
+    assert packets.len() == 19 && packets[0].len() == 1160
+    let (_, bypass) = sc_send(mut a, 1, 53, "early", true, 11)
+    assert sc_test_message(sc_on_packet(mut b, bypass[0], 12), 53, "early")
+    for n in 1u64..packets.len() {
+        let i = packets.len() - n
+        let ev = sc_on_packet(mut b, packets[i], 13)
+        assert ev.len() == 1 && sc_test_packet(ev)[12] == 3
+    }
+    let before = b.rx.buffered
+    assert sc_on_packet(mut b, packets[3], 14).len() == 1
+    assert b.rx.buffered == before && sc_rwnd(b.rx).to_u64() == 262144 - before
+    let complete = sc_on_packet(mut b, packets[0], 15)
+    assert sc_test_message(complete, 53, data) && b.rx.buffered == 0
+    assert sc_on_packet(mut b, packets[0], 16).len() == 1
+}
+
+
+test "three distinct gap reports fast retransmit the missing TSN before T3" {
+    let (a, b) = sc_test_pair()
+    a.tx.cc.cwnd = 12000
+    let packets: Vec<Vec<u8>> = []
+    for i in 0u64..6 {
+        let (_, p) = sc_send(mut a, 0, 53, [i.to_u8()], false, 10)
+        packets.push(p[0].clone())
+    }
+    let _ = sc_on_packet(mut b, packets[0], 11)
+    for i in 2u64..5 {
+        let sack = sc_test_packet(sc_on_packet(mut b, packets[i], i + 20))
+        let ev = sc_on_packet(mut a, sack, i + 30)
+        if i < 4 {
+            assert ev.len() == 0
+            assert sc_on_packet(mut a, sack, i + 30).len() == 0
+        } else {
+            assert mesh_core.mc_ct_eq(sc_test_packet(ev), packets[1])
+            assert a.tx.cc.recovery is .Some(_) && a.tx.cc.ssthresh == 6000 && a.tx.cc.cwnd == 6000
+            let fixed = sc_on_packet(mut b, sc_test_packet(ev), 60)
+            assert fixed.len() == 5
+            let _ = sc_on_packet(mut a, sc_test_packet(fixed), 61)
+        }
+    }
+    assert sc_test_message(sc_on_packet(mut b, packets[5], 70), 53, [5u8])
+    let ack = sc_test_packet(sc_on_timer(mut b, 200000070))
+    let _ = sc_on_packet(mut a, ack, 200000080)
+    assert a.tx.queue.len() == 0 && a.tx.cc.recovery is .None && a.tx.t3 is .None
+}
+
+test "T3 backs off, Karn excludes retransmissions, recovery and retransmission limit" {
+    let (a, b) = sc_test_pair()
+    let (_, p) = sc_send(mut a, 0, 51, "lost", false, 10)
+    assert sc_next_deadline_ns(a) is .Some(1000000010)
+    assert sc_on_timer(mut a, 1000000009).len() == 0
+    let first = sc_test_packet(sc_on_timer(mut a, 1000000010))
+    assert mesh_core.mc_ct_eq(first, p[0])
+    assert a.tx.cc.rto == 2000000000 && a.tx.cc.cwnd == 1160 && a.tx.cc.ssthresh == 4640
+    let retry = sc_test_packet(sc_on_timer(mut a, 3000000010))
+    assert a.tx.cc.rto == 4000000000
+    assert sc_test_message(sc_on_packet(mut b, retry, 3000000020), 51, "lost")
+    let ack = sc_test_packet(sc_on_timer(mut b, 3200000020))
+    let _ = sc_on_packet(mut a, ack, 3200000030)
+    assert a.tx.cc.srtt == 0 && a.tx.buffered == 0 && a.tx.timeouts == 0
+    a.tx.cc.max_rtx = 1
+    let _ = sc_send(mut a, 0, 51, "lost again", false, 4000000000)
+    let _ = sc_on_timer(mut a, 8000000000)
+    let ev = sc_on_timer(mut a, 16000000000)
+    assert ev.len() == 2 && ev[1] is .Closed { .. } && sc_test_packet(ev)[12] == 6
+    assert sc_state(a) == .Closed && sc_next_deadline_ns(a) is .None
+    assert mesh_core.mc_ct_eq(a.cookie_secret, [0u8; 32])
+}
+
+test "shutdown pending drains the entire send queue including unsent fragments" {
+    let (a, b) = sc_test_pair()
+    let data = sc_test_data(8200)
+    let (_, first) = sc_send(mut a, 0, 53, data, false, 10)
+    assert first.len() == 4 && a.tx.queue.len() == 8
+    assert sc_close(mut a, 11).len() == 0 && a.state == .ShutdownPending
+    let (closed, _) = sc_send(mut a, 0, 53, "late", false, 12)
+    assert closed == .Closed
+    let queue = first
+    let shutdown: Vec<u8> = []
+    let delivered = false
+    let i: u64 = 0
+    while i < queue.len() && i < 12 {
+        let ev = sc_on_packet(mut b, queue[i], 20 + i * 2)
+        if sc_test_message(ev, 53, data) { delivered = true }
+        for sack in sc_test_packets(ev) {
+            let response = sc_on_packet(mut a, sack, 21 + i * 2)
+            for p in sc_test_packets(response) {
+                if p[12] == 7 {
+                    assert delivered && a.tx.buffered == 0
+                    shutdown = p.clone()
+                } else {
+                    queue.push(p.clone())
+                }
+            }
+        }
+        i += 1
+    }
+    assert i == 8 && a.state == .ShutdownSent && delivered
+    let ack = sc_test_packet(sc_on_packet(mut b, shutdown, 60))
+    assert ack[12] == 8 && b.state == .ShutdownAckSent
+    let complete = sc_test_packet(sc_on_packet(mut a, ack, 61))
+    assert complete[12] == 14 && a.state == .Closed
+    let done = sc_on_packet(mut b, complete, 62)
+    assert done[0] is .Closed { .. } && b.state == .Closed
+}
+
+test "bounded TX and zero window probe preserve TSNs, SSNs and queued bytes" {
+    let (a, b) = sc_test_pair()
+    a.tx.max_tx_bytes = 8
+    a.tx.peer_rwnd = 0
+    let (ok, first) = sc_send(mut a, 0, 51, "test", false, 10)
+    assert ok == .Sent && first.len() == 1
+    let (pending, second) = sc_send(mut a, 0, 51, "wait", false, 11)
+    assert pending == .Sent && second.len() == 0
+    let tsn = a.tx.next_tsn
+    for i in 0u64..20 {
+        let (full, packets) = sc_send(mut a, 0, 51, "x", false, i + 12)
+        assert full == .Full && packets.len() == 0
+    }
+    assert a.tx.buffered == 8 && a.tx.next_tsn == tsn && a.tx.queue.len() == 2
+    let _ = sc_on_packet(mut b, first[0], 50)
+    assert sc_on_timer(mut b, 200000049).len() == 0
+    let ack = sc_test_packet(sc_on_timer(mut b, 200000050))
+    let unblocked = sc_test_packet(sc_on_packet(mut a, ack, 200000060))
+    assert sc_test_message(sc_on_packet(mut b, unblocked, 200000070), 51, "wait")
+    let (_, again) = sc_send(mut a, 0, 51, "next", false, 200000080)
+    assert std.bytes.load_u16_be(again[0], 22) == 2
+    assert sc_test_message(sc_on_packet(mut b, again[0], 200000090), 51, "next")
+}
+
+test "heartbeat echo and matching opaque token" {
+    let (a, b) = sc_test_pair()
+    let hb = sc_test_packet(sc_on_timer(mut a, 30000000012))
+    assert hb[12] == 4
+    let hb_ack = sc_test_packet(sc_on_packet(mut b, hb, 30000000013))
+    assert hb_ack[12] == 5 && mesh_core.mc_ct_eq(hb.view_of()[16..], hb_ack.view_of()[16..])
+    let _ = sc_on_packet(mut a, hb_ack, 30000000014)
+    assert a.heartbeat_misses == 0 && a.heartbeat_token.len() == 0
+}
+
+test "RFC 6525 bidirectional reset, duplicate request and stream reuse" {
+    let (a, b) = sc_test_pair()
+    sc_test_channel(mut a, mut b, 0)
+    let req = sc_close_channel(mut a, 0, 40)
+    assert req[0][12] == 130 && std.bytes.load_u16_be(req[0], 16) == 13
+    let responses = sc_test_packets(sc_on_packet(mut b, req[0], 41))
+    assert responses.len() == 2 && std.bytes.load_u16_be(responses[0], 16) == 16
+    assert sc_on_packet(mut b, req[0], 42).len() == 1
+    let _ = sc_on_packet(mut a, responses[0], 43)
+    let ev = sc_on_packet(mut a, responses[1], 44)
+    assert ev.len() == 2 && ev[1] is .ChannelClosed { stream_id: 0 }
+    let closed = sc_on_packet(mut b, sc_test_packet(ev), 45)
+    assert closed.len() == 1 && closed[0] is .ChannelClosed { stream_id: 0 }
+    assert a.channels.len() == 0 && b.channels.len() == 0
+    let .Some((sid, packets)) = sc_open_channel(mut a, "new", "", 46) else { assert false; return }
+    assert sid == 0 && std.bytes.load_u16_be(packets[0], 22) == 0
+    let opened = sc_on_packet(mut b, packets[0], 47)
+    assert opened.len() > 1
+}
+
+priv fn sc_test_bad_chunk(mut r: ScChunkReasm, raw: [u8]) -> bool {
+    let _ = sc_chunk_push(mut r, raw, 4) ?? return true
+    false
+}
+
+test "Safari 60 KiB application framing: 200 KiB reorder, replay, bounds and expiry" {
+    let data = sc_test_data(204800)
+    let chunks = sc_chunk_message(data, 0)
+    assert chunks.len() == 4 && chunks[0].len() == 61440
+    let rx = sc_chunk_reasm(0)
+    for i in [3u64, 0, 0, 2] {
+        let got = sc_chunk_push(mut rx, chunks[i], 1) ?? { assert false; return }
+        assert got is .None
+    }
+    let bad = chunks[0].clone()
+    for n in [0u8, 3, 5] {
+        bad[7] = n
+        assert sc_test_bad_chunk(mut rx, bad)
+    }
+    bad[7] = 4
+    bad[5] = 4
+    assert sc_test_bad_chunk(mut rx, bad)
+    bad[5] = 0
+    bad[9] = bad[9] ^ 1
+    assert sc_test_bad_chunk(mut rx, bad)
+    let got = sc_chunk_push(mut rx, chunks[1], 5) ?? .None
+    let .Some(msg) = got else { assert false; return }
+    assert mesh_core.mc_ct_eq(msg, data) && rx.buffered == 0 && rx.slots == 0
+    let _ = sc_chunk_push(mut rx, chunks[2], 6) ?? .None
+    sc_chunk_expire(mut rx, SC_FRAME_TTL_NS + 6)
+    assert rx.partials.len() == 0 && rx.buffered == 0
+}
+
+test "malformed lengths, short fixed chunks and packet chunk cap" {
+    let a = sc_new(true, [7u8; 32])
+    for n in [0u64, 1, 2, 3, 7, 8, 11, 12, 15, 16, 19, 20, 31, 32] {
+        let p = sc_test_data(n)
+        if n >= 12 { sc_test_reseal(mut p) }
+        assert !sc_valid(p)
+        assert sc_on_packet(mut a, p, 1).len() == 0
+    }
+    let h = ScHeader { src_port: 5000, dst_port: 5000, vtag: 0 }
+    for kind in [0u8, 1, 2, 3, 4, 5, 7, 9, 10, 130] {
+        let p = sc_one(h, .Unknown { kind, flags: 0, body: [] })
+        assert !sc_valid(p)
+    }
+    let buf = sc_start(h)
+    for _ in 0u64..65 { buf.push_u32_be(0x08000004) }
+    assert !sc_valid(sc_finish(move buf))
+    let p = sc_one(h, .CookieEcho([1]))
+    for n in [0u8, 1, 2, 3, 9, 255] {
+        p[15] = n
+        sc_test_reseal(mut p)
+        assert !sc_valid(p)
+    }
+}
+
+
+test "control chunk codec, parameter padding, mixed SACK, final omitted padding" {
+    let h = ScHeader { src_port: 5000, dst_port: 5000, vtag: 10 }
+    let chunks: Vec<ScChunk> = []
+    chunks.push(.Heartbeat { ack: false, info: [1, 2, 3] })
+    chunks.push(.Sack(ScSack {
+        cum_tsn_ack: 0xfffffffe, a_rwnd: 65536, gap_blocks: [(2, 3), (5, 7)], dup_tsns: [1, 2],
+    }))
+    chunks.push(.Error([0, 4, 0, 4]))
+    chunks.push(.Abort { reflected: true, causes: [0, 12, 0, 5, 65] })
+    let encoded = sc_encode(h, chunks) ?? []
+    let decoded = sc_decode(encoded) ?? { assert false; return }
+    assert decoded.header == h && decoded.chunks.len() == 4
+    let rebuilt = sc_encode(decoded.header, decoded.chunks) ?? []
+    assert mesh_core.mc_ct_eq(encoded, rebuilt)
+    assert encoded[23] == 0 && encoded[24] == 3
+    encoded.truncate(encoded.len() - 3)
+    sc_test_reseal(mut encoded)
+    assert sc_valid(encoded)
+    let info = ScInit { init_tag: 42, a_rwnd: 1500, out_streams: 8, in_streams: 9, init_tsn: 11 }
+    let params = sc_extensions()
+    params.push(ScParam { kind: 0xc000, value: [] })
+    params.push(ScParam { kind: 7, value: [2, 3, 4] })
+    let init = sc_one(h, .Init { ack: true, info, params })
+    assert sc_valid(init)
+    for offset in [19u64, 22, 25, 27, 35, 43, 47] {
+        let old = init[offset]
+        init[offset] = 0
+        sc_test_reseal(mut init)
+        assert !sc_valid(init)
+        init[offset] = old
+    }
+}
+
+test "full receive window can withdraw a late gap and admit the missing TSN" {
+    let (a, b) = sc_test_pair()
+    b.rx.max_rx_bytes = 4
+    let (_, x) = sc_send(mut a, 0, 53, "abcd", false, 10)
+    let (_, y) = sc_send(mut a, 0, 53, "efgh", false, 11)
+    let gap = sc_test_packet(sc_on_packet(mut b, y[0], 12))
+    assert std.bytes.load_u32_be(gap, 20) == 0 && b.rx.buffered == 4
+    let _ = sc_on_packet(mut a, gap, 13)
+    let fill = sc_on_packet(mut b, x[0], 14)
+    assert sc_test_message(fill, 53, "abcd") && b.rx.buffered == 0
+    let resend = sc_test_packet(sc_on_packet(mut a, sc_test_packet(fill), 15))
+    assert mesh_core.mc_ct_eq(resend, y[0])
+    assert sc_test_message(sc_on_packet(mut b, resend, 16), 53, "efgh")
+}
+
+test "first and second RTT samples, congestion avoidance, saturating handshake timer" {
+    let cc = sc_cong(1160, 262144)
+    assert cc.cwnd == 4380 && cc.ssthresh == 262144
+    sc_increase(mut cc, 2320, 4640)
+    assert cc.cwnd == 5540
+    cc.ssthresh = 4640
+    sc_increase(mut cc, 2320, 5800)
+    assert cc.cwnd == 5540 && cc.partial_bytes_acked == 2320
+    sc_increase(mut cc, 3480, 5800)
+    assert cc.cwnd == 6700 && cc.partial_bytes_acked == 260
+    sc_sample(mut cc, 100000000)
+    assert cc.srtt == 100000000 && cc.rttvar == 50000000 && cc.rto == 300000000
+    sc_sample(mut cc, 140000000)
+    assert cc.srtt == 105000000 && cc.rttvar == 47500000 && cc.rto == 295000000
+    let a = sc_new(true, [99u8; 32])
+    let init = sc_connect(mut a, std.u64.MAX - 1)
+    let .Some(deadline) = sc_next_deadline_ns(a) else { assert false; return }
+    assert deadline == std.u64.MAX
+    assert mesh_core.mc_ct_eq(sc_test_packet(sc_on_timer(mut a, deadline)), init[0])
+}
+
+test "lost SHUTDOWN COMPLETE uses reflected verification tag and ABORT validates T" {
+    let (a, b) = sc_test_pair()
+    let shutdown = sc_close(mut a, 10)
+    let ack = sc_test_packet(sc_on_packet(mut b, shutdown[0], 11))
+    let _ = sc_on_packet(mut a, ack, 12)
+    let retry = sc_test_packet(sc_on_timer(mut b, 1000000011))
+    let reflected = sc_test_packet(sc_on_packet(mut a, retry, 1000000012))
+    assert reflected[13] == 1 && std.bytes.load_u32_be(reflected, 4) == a.local.init_tag
+    let _ = sc_on_packet(mut b, reflected, 1000000013)
+    assert a.state == .Closed && b.state == .Closed
+    let (x, y) = sc_test_pair()
+    let wrong = sc_packet(x, .Abort { reflected: true, causes: [] })
+    assert sc_on_packet(mut y, wrong, 10).len() == 0 && y.state == .Established
+    let normal = sc_abort(mut x, 11)
+    let result = sc_on_packet(mut y, normal, 12)
+    assert result[0] is .Closed { .. } && y.state == .Closed
+}
+
+test "oversize incomplete B E sequence stays bounded and aborts" {
+    let (a, b) = sc_test_pair()
+    b.rx.max_message_size = 1500
+    let data = sc_test_data(4000)
+    let (_, packets) = sc_send(mut a, 0, 53, data, false, 10)
+    let _ = sc_on_packet(mut b, packets[0], 11)
+    assert b.rx.buffered == 1132
+    let ev = sc_on_packet(mut b, packets[1], 12)
+    assert b.state == .Closed && b.rx.buffered == 0 && sc_test_packet(ev)[12] == 6
+}
+
+
+test "default cwnd drains four Safari frames through DATA fragmentation using SACKs" {
+    let (a, b) = sc_test_pair()
+    let data = sc_test_data(204800)
+    let frames = sc_chunk_message(data, SC_MAX_CHUNK)
+    let rx = sc_chunk_reasm(0)
+    let queue: Vec<Vec<u8>> = []
+    for frame in frames {
+        let (result, burst) = sc_send(mut a, 0, PPID_BINARY, frame, false, 10)
+        assert result == .Sent
+        for p in burst { queue.push(p.clone()) }
+    }
+    assert queue.len() == 4
+    let complete = false
+    let i: u64 = 0
+    while i < queue.len() && i < 256 {
+        let now = 1000000 * (i + 1)
+        let events = sc_on_packet(mut b, queue[i], now)
+        for e in events {
+            if e is .Message { bytes, .. } {
+                let result = sc_chunk_push(mut rx, bytes, now) ?? { assert false; return }
+                if result is .Some(msg) {
+                    assert !complete && mesh_core.mc_ct_eq(msg, data)
+                    complete = true
+                }
+            }
+            if e is .SendPacket { bytes } {
+                let sent = sc_on_packet(mut a, bytes, now + 100)
+                for p in sc_test_packets(sent) {
+                    assert p.len() <= 1160
+                    queue.push(p.clone())
+                }
+            }
+        }
+        i += 1
+    }
+    if b.rx.delayed_sack is .Some(at) {
+        let sack = sc_test_packet(sc_on_timer(mut b, at))
+        let _ = sc_on_packet(mut a, sack, at + 100)
+    }
+    assert complete && i < 256 && a.tx.buffered == 0 && b.rx.buffered == 0
+}

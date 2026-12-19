@@ -1,0 +1,12 @@
+/// `mesh_core`: pure sans-I/O types, wire cursors, codecs, hashes, crypto, and DTLS certificate
+/// helpers shared across `blood-mesh`. Zero ambient capabilities, zero FFI, zero unsafe.
+Package {
+    name: "mesh_core"
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "tls", caps: [] }]
+    batches: [
+        Batch { name: "mesh_core", include: ["pkg/mesh_core/*.blood"], exclude: ["pkg/mesh_core/*_tests.blood"] }
+        Batch { name: "rest", marks: [.Leaf], include: ["pkg/mesh_core/*_tests.blood"] }
+    ]
+}

@@ -1,0 +1,415 @@
+namespace mesh_dtls
+
+test "md_replay 64 record window" {
+    let w = md_replay_new()
+    assert md_replay_accept(mut w, 0)
+    assert !md_replay_accept(mut w, 0)
+    assert md_replay_accept(mut w, 100)
+    assert md_replay_accept(mut w, 37)
+    assert !md_replay_check(w, 36)
+    assert !md_replay_check(w, 37)
+    assert !md_replay_check(w, 1u64 << 48)
+}
+
+struct DtlsPair {
+    client: DtlsSession
+    server: DtlsSession
+    client_fp: [u8; 32]
+    server_fp: [u8; 32]
+    suite: u16
+    ems: bool
+    auth: bool
+    cookie: bool
+}
+
+priv fn md_pair(suite: u16, group: u16, cookie: bool, auth: bool, ems: bool, mtu: u64) -> DtlsPair fails { mesh_core.MeshErr } {
+    let c = md_config(.Client, md_cert_generate([7u8; 32], [1u8; 16], 1797700000)?)
+    let s = md_config(.Server, md_cert_generate([9u8; 32], [2u8; 16], 1797700000)?)
+    defer mesh_core.mc_wipe_cert(mut c.cert)
+    defer mesh_core.mc_wipe_cert(mut s.cert)
+    c.mtu = mtu
+    s.mtu = mtu
+    s.require_cookie = cookie
+    s.require_client_cert = auth
+    s.enable_ems = ems
+    s.cipher_suite = suite
+    s.group = group
+    c.expected_fingerprint = .Some(s.cert.fingerprint)
+    if auth { s.expected_fingerprint = .Some(c.cert.fingerprint) }
+    DtlsPair {
+        client: md_new(c, [3u8; 32], 0), server: md_new(s, [5u8; 32], 0),
+        client_fp: c.cert.fingerprint, server_fp: s.cert.fingerprint, suite, ems, auth, cookie,
+    }
+}
+
+priv fn md_pair_wipe(mut pair: DtlsPair) {
+    md_wipe(mut pair.client)
+    md_wipe(mut pair.server)
+}
+
+priv fn md_collect(mut packets: Vec<Vec<u8>>, events: Vec<DtlsOut>) {
+    for event in events {
+        if event is .SendDatagram { bytes } { packets.push(bytes.clone()) }
+        assert !(event is .Error { .. })
+    }
+}
+
+priv fn md_packets(events: Vec<DtlsOut>) -> Vec<Vec<u8>> {
+    let packets: Vec<Vec<u8>> = []
+    md_collect(mut packets, events)
+    packets
+}
+
+priv fn md_deliver(mut target: DtlsSession, packets: Vec<Vec<u8>>, now: u64) -> Vec<Vec<u8>> {
+    let next: Vec<Vec<u8>> = []
+    for pkt in packets {
+        md_collect(mut next, md_on_datagram(mut target, "peer", pkt, now))
+    }
+    next
+}
+
+priv fn md_connected_event(events: Vec<DtlsOut>, fp: [u8; 32], suite: u16, ems: bool) {
+    let count: u64 = 0
+    for e in events {
+        if e is .Connected { peer_fingerprint, cipher_suite, extended_master_secret } {
+            assert mesh_core.mc_ct_eq(peer_fingerprint, fp)
+            assert cipher_suite == suite
+            assert extended_master_secret == ems
+            count += 1
+        }
+    }
+    assert count == 1
+}
+
+priv fn md_transfer(mut peer: DtlsSession, packets: Vec<Vec<u8>>, now: u64, fp: [u8; 32], suite: u16, ems: bool) -> Vec<Vec<u8>> {
+    assert packets.len() > 0
+    let next: Vec<Vec<u8>> = []
+    for i in 0..packets.len() {
+        let events = md_on_datagram(mut peer, "peer", packets[i], now)
+        md_collect(mut next, events)
+        if i + 1 == packets.len() { md_connected_event(events, fp, suite, ems) }
+    }
+    next
+}
+
+priv fn md_retransmit(mut s: DtlsSession, prev: Vec<Vec<u8>>, mut now: u64) -> Vec<Vec<u8>> {
+    let .Some(at) = md_next_deadline_ns(s) else { assert false; return [] }
+    assert at == now + 500000000
+    assert md_on_timer(mut s, at - 1).len() == 0
+    now = at
+    let retry = md_packets(md_on_timer(mut s, now))
+    assert retry.len() == prev.len()
+    for i in 0..retry.len() {
+        assert !mesh_core.mc_ct_eq(retry[i].view_of()[5..11], prev[i].view_of()[5..11])
+    }
+    let .Some(next) = md_next_deadline_ns(s) else { assert false; return [] }
+    assert next == at + 1000000000
+    retry
+}
+
+// A P-256 ServerKeyExchange is smaller than even the minimum path MTU.
+// Simulate a peer splitting it further, with overlapping bytes and fresh
+// record numbers. Deliver the end first, alongside the reversed cert.
+priv fn md_cut_key(mut server: DtlsSession, wire: [u8], mut reversed: Vec<Vec<u8>>) fails { mesh_core.MeshErr } {
+    let source = wire[13..]
+    let r = mesh_core.mc_reader(source)
+    let f = md_header(mut r, source)?
+    let body = source[12..]
+    assert f.kind == 12 && body.len() == f.size && body.len() > 64
+    let b = std.bytes.Bytes.new()
+    md_fragment(mut b, 12, f.number, f.size, 32, body[32..])
+    reversed.push(md_emit(server.tx, server.suite, mut server.seq, 0, 22, b)?)
+    b.clear()
+    md_fragment(mut b, 12, f.number, f.size, 0, body[..64])
+    reversed.push(md_emit(server.tx, server.suite, mut server.seq, 0, 22, b)?)
+}
+
+priv fn md_connect(mut p: DtlsPair, lost: u8, reorder: bool) fails { mesh_core.MeshErr } {
+    let now: u64 = 0
+    assert md_start(mut p.server, now).len() == 0
+    let hello = md_packets(md_start(mut p.client, now))
+    if lost == 1 { hello = md_retransmit(mut p.client, hello, mut now) }
+    if p.cookie {
+        let challenge = md_deliver(mut p.server, hello, now)
+        assert challenge.len() == 1 && challenge[0][13] == 3
+        assert p.server.pending.len() == 0 && p.server.transcript.len() == 0
+        if lost == 2 {
+            hello = md_retransmit(mut p.client, hello, mut now)
+            challenge = md_deliver(mut p.server, hello, now)
+        }
+        hello = md_deliver(mut p.client, challenge, now)
+        assert hello.len() == 1 && hello[0][18] == 1
+        if lost == 6 { hello = md_retransmit(mut p.client, hello, mut now) }
+    }
+    let response = md_deliver(mut p.server, hello, now)
+    if lost == 3 { response = md_retransmit(mut p.server, response, mut now) }
+    if reorder {
+        assert response.len() > 5
+        let reversed: Vec<Vec<u8>> = []
+        for i in 0..response.len() {
+            let j = response.len() - 1 - i
+            assert response[j].len() <= p.server.mtu
+            if response[j][13] == 12 {
+                md_cut_key(mut p.server, response[j], mut reversed)?
+                continue
+            }
+            reversed.push(response[j].clone())
+            reversed.push(response[j].clone())
+        }
+        response = reversed
+    }
+    let exchange = md_deliver(mut p.client, response, now)
+    if lost == 4 { exchange = md_retransmit(mut p.client, exchange, mut now) }
+    let fp = if p.auth { p.client_fp } else { [0u8; 32] }
+    let final_packets = md_transfer(mut p.server, exchange, now, fp, p.suite, p.ems)
+    assert final_packets.len() == 2
+    if lost == 5 {
+        exchange = md_retransmit(mut p.client, exchange, mut now)
+        let retry = md_deliver(mut p.server, exchange, now)
+        assert retry.len() == 2
+        assert !mesh_core.mc_ct_eq(final_packets[1], retry[1])
+        final_packets = retry
+    }
+    assert md_transfer(mut p.client, final_packets, now, p.server_fp, p.suite, p.ems).len() == 0
+    assert md_state(p.client) == DtlsState.Established
+    assert md_state(p.server) == DtlsState.Established
+}
+
+test "md_mutual cookie, EMS, X25519 and AES-GCM" {
+    let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    md_connect(mut p, 0, false)?
+    assert p.client.group == MD_X25519 && p.server.group == MD_X25519
+}
+
+test "md_chacha P-256 mutual authentication" {
+    let p = md_pair(MD_CHACHA, MD_P256, true, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    md_connect(mut p, 0, false)?
+    assert p.client.group == MD_P256 && p.server.group == MD_P256
+}
+
+test "md_legacy no cookie, no EMS, only server authentication" {
+    let p = md_pair(MD_AES, MD_X25519, false, false, false, 1200)?
+    defer md_pair_wipe(mut p)
+    md_connect(mut p, 0, false)?
+}
+
+test "md_reorder small MTU duplicate and reversed fragments" {
+    let p = md_pair(MD_AES, MD_P256, true, true, true, 320)?
+    defer md_pair_wipe(mut p)
+    md_connect(mut p, 0, true)?
+}
+
+test "md_loss each flight including stateless challenge and final tail" {
+    for i in 1u64..7 {
+        let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+        defer md_pair_wipe(mut p)
+        md_connect(mut p, i.to_u8(), false)?
+    }
+}
+
+priv fn md_app(mut s: DtlsSession, data: [u8]) -> Vec<u8> {
+    let .Ok(wire) = md_send_app(mut s, data) else { assert false; return [] }
+    wire
+}
+
+priv fn md_assert_app(e: DtlsOut, want: [u8]) {
+    let .AppData { bytes } = e else { assert false; return }
+    assert mesh_core.mc_ct_eq(bytes, want)
+}
+
+test "md_replay bad high sequence and forged AAD, nonce, ciphertext or tag" {
+    let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    md_connect(mut p, 0, false)?
+    let wire = md_app(mut p.client, "data")
+    let before = p.server.window
+    let offsets: [u64; 6] = [0, 5, 10, 13, 21, wire.len() - 1]
+    for i in offsets {
+        wire[i] = wire[i] ^ 1
+        assert md_on_datagram(mut p.server, "peer", wire, 1).len() == 0
+        assert p.server.window == before
+        wire[i] = wire[i] ^ 1
+    }
+    let events = md_on_datagram(mut p.server, "peer", wire, 1)
+    assert events.len() == 1
+    md_assert_app(events[0], "data")
+    assert md_on_datagram(mut p.server, "peer", wire, 1).len() == 0
+    p.server.seq[1] = MD_MAX_SEQ
+    assert md_app(mut p.server, "last").len() > 0
+    assert md_send_app(mut p.server, "overflow") is .Err(.Replay)
+}
+
+test "md_data coalesced records, bidirectional app data, close and wipe" {
+    let p = md_pair(MD_CHACHA, MD_P256, true, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    md_connect(mut p, 0, false)?
+    let a = md_app(mut p.client, "a")
+    let b = md_app(mut p.client, "b")
+    let both = std.bytes.Bytes.new()
+    both.push_bytes(b)
+    both.push_bytes(a)
+    let events = md_on_datagram(mut p.server, "peer", both, 1)
+    assert events.len() == 2
+    md_assert_app(events[0], "b")
+    md_assert_app(events[1], "a")
+    let max_data = md_zeroes(16384)
+    let wire = md_app(mut p.server, max_data)
+    assert wire.len() == 13 + 16384 + 16
+    let reply = md_on_datagram(mut p.client, "peer", wire, 2)
+    assert reply.len() == 1
+    md_assert_app(reply[0], max_data)
+    max_data.push(0)
+    assert md_send_app(mut p.server, max_data) is .Err(.TooLarge)
+    let bye = md_packets(md_close(mut p.client))
+    assert bye.len() == 1 && bye[0][0] == 21 && bye[0][4] == 1
+    let end = md_on_datagram(mut p.server, "peer", bye[0], 3)
+    assert end.len() == 2 && end[1] is .Closed { reason: 0 }
+    assert p.client.state == DtlsState.Closed && p.server.state == DtlsState.Closed
+    assert mesh_core.mc_ct_eq(p.server.tx.chacha, [0u8; 32]) && mesh_core.mc_ct_eq(p.client.rx.iv, [0u8; 12])
+    assert mesh_core.mc_ct_eq(p.client.signing, [0u8; 32]) && mesh_core.mc_ct_eq(p.server.ephemeral, [0u8; 32])
+    assert mesh_core.mc_ct_eq(p.server.cookie_secret, [0u8; 32])
+    assert md_send_app(mut p.server, "") is .Err(.BadState)
+}
+
+test "md_pin wrong peer fingerprint aborts before Connected" {
+    let p = md_pair(MD_AES, MD_X25519, false, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    p.client.expected = .Some([0u8; 32])
+    let _ = md_start(mut p.server, 0)
+    let hello = md_packets(md_start(mut p.client, 0))
+    let packets = md_deliver(mut p.server, hello, 1)
+    let failed = false
+    for packet in packets {
+        let events = md_on_datagram(mut p.client, "peer", packet, 2)
+        for event in events {
+            assert !(event is .Connected { .. })
+            if event is .Error { err: .BadAuth } { failed = true }
+        }
+    }
+    assert failed && p.client.state == DtlsState.Failed
+    assert p.server.state != DtlsState.Established
+}
+
+test "md_truncated and invalid datagrams leave stateless server untouched" {
+    let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    let _ = md_start(mut p.server, 0)
+    let ch = md_packets(md_start(mut p.client, 0))
+    let lengths: [u64; 12] = [0, 1, 2, 3, 7, 8, 12, 13, 14, 15, 24, 25]
+    for n in lengths {
+        assert md_on_datagram(mut p.server, "peer", ch[0].view_of()[..n], 1).len() == 0
+    }
+    let bad = ch[0].clone()
+    bad[1] = 3
+    assert md_on_datagram(mut p.server, "peer", bad, 1).len() == 0
+    bad[1] = 0xfe
+    bad[3] = 255
+    bad[4] = 255
+    assert md_on_datagram(mut p.server, "peer", bad, 1).len() == 0
+    bad[3] = 0
+    bad[4] = 0
+    bad[11] = 255
+    bad[12] = 255
+    assert md_on_datagram(mut p.server, "peer", bad, 1).len() == 0
+    let challenge = md_deliver(mut p.server, ch, 1)
+    let retry = md_deliver(mut p.client, challenge, 2)
+    let refused = md_packets(md_on_datagram(mut p.server, "other", retry[0], 3))
+    assert refused.len() == 1 && refused[0][13] == 3
+    assert p.server.recv_number == 0 && p.server.pending.len() == 0
+}
+
+test "md_overlaps incomplete coverage, duplicate bytes, conflicting data and bounds" {
+    let slots: Vec<DtlsPartial> = []
+    let f = DtlsFragment { kind: 12, number: 3, size: 6, offset: 2, len: 4 }
+    md_insert(mut slots, f, "cdef")?
+    md_insert(mut slots, f, "cdef")?
+    assert md_ready(mut slots, 3) is .None
+    f.offset = 0
+    md_insert(mut slots, f, "abcd")?
+    let .Some(done) = md_ready(mut slots, 3) else { assert false; return }
+    assert mesh_core.mc_ct_eq(done.data, "abcdef")
+    md_insert(mut slots, f, "abcd")?
+    let conflict = try { md_insert(mut slots, f, "abce")?; false } catch { e => e == mesh_core.MeshErr.InvalidFormat }
+    assert conflict
+    let huge: [u8; 12] = [11, 0, 128, 1, 0, 2, 0, 0, 0, 0, 0, 1]
+    let r = mesh_core.mc_reader(huge)
+    let rejected = try { let _ = md_header(mut r, huge)?; false } catch { e => e == mesh_core.MeshErr.TooLarge }
+    assert rejected
+}
+
+test "md_deadline expires with saturated clock and wipes signing key" {
+    let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    let _ = md_start(mut p.client, std.u64.MAX - 10)
+    let .Some(at) = md_next_deadline_ns(p.client) else { assert false; return }
+    assert at == std.u64.MAX
+    let ev = md_on_timer(mut p.client, at)
+    assert ev.len() == 1 && ev[0] is .Error { err: .Expired }
+    assert mesh_core.mc_ct_eq(p.client.signing, [0u8; 32])
+    assert mesh_core.mc_ct_eq(p.client.ephemeral, [0u8; 32])
+}
+
+test "md_verify rejects invalid client CertificateVerify before CCS" {
+    let p = md_pair(MD_AES, MD_X25519, false, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    let _ = md_start(mut p.server, 0)
+    let hello = md_packets(md_start(mut p.client, 0))
+    let packets = md_deliver(mut p.server, hello, 1)
+    let reply = md_deliver(mut p.client, packets, 2)
+    let failed = false
+    for message in mut reply {
+        if message[0] == 22 && message[4] == 0 && message[13] == 15 {
+            let last = message.len() - 1
+            message[last] = message[last] ^ 1
+        }
+        let events = md_on_datagram(mut p.server, "peer", message, 3)
+        for ev in events {
+            assert !(ev is .Connected { .. })
+            if ev is .Error { err: .BadAuth } { failed = true }
+        }
+    }
+    assert failed && p.server.state == DtlsState.Failed
+    assert mesh_core.mc_ct_eq(p.server.rx.aes, [0u8; 16])
+    assert mesh_core.mc_ct_eq(p.server.tx.iv, [0u8; 12])
+    for x in p.server.master { assert x == 0 }
+}
+
+test "md_finished rejects authenticated but incorrect verify_data" {
+    let p = md_pair(MD_CHACHA, MD_X25519, false, false, true, 1200)?
+    defer md_pair_wipe(mut p)
+    let _ = md_start(mut p.server, 0)
+    let hello = md_packets(md_start(mut p.client, 0))
+    let response = md_deliver(mut p.server, hello, 1)
+    let reply = md_deliver(mut p.client, response, 2)
+    for wire in reply {
+        if wire[4] == 0 {
+            assert md_on_datagram(mut p.server, "peer", wire, 3).len() == 0
+        }
+    }
+    let f = std.bytes.Bytes.new()
+    md_fragment(mut f, 20, p.server.recv_number, 12, 0, [0u8; 12])
+    let bad = md_emit(p.client.tx, p.client.suite, mut p.client.seq, 1, 22, f)?
+    let events = md_on_datagram(mut p.server, "peer", bad, 4)
+    assert events.len() == 1 && events[0] is .Error { err: .BadAuth }
+    assert p.server.state == DtlsState.Failed
+}
+
+test "md_limits sixteen slots and final flight expiry" {
+    let slots: Vec<DtlsPartial> = []
+    for i in 0u64..16 {
+        let f = DtlsFragment { kind: 11, number: i.to_u16(), size: 5, offset: 0, len: 2 }
+        md_insert(mut slots, f, "ab")?
+    }
+    let next = DtlsFragment { kind: 11, number: 16, size: 5, offset: 0, len: 2 }
+    let full = try { md_insert(mut slots, next, "ab")?; false } catch { e => e == mesh_core.MeshErr.Full }
+    assert full && slots.len() == 16
+    let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    md_connect(mut p, 0, false)?
+    let .Some(at) = md_next_deadline_ns(p.server) else { assert false; return }
+    assert md_on_timer(mut p.server, at).len() == 0
+    assert p.server.flight.len() == 0 && md_next_deadline_ns(p.server) is .None
+    assert p.server.state == DtlsState.Established
+}

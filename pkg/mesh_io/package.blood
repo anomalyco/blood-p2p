@@ -1,0 +1,19 @@
+Package {
+    name: "mesh_io"
+    entry: "mesh_io.main"
+    caps: [.Stdio, .Env, .Fs, .Random, .Clock, .Net, .Sleep]
+    test_caps: [.Stdio, .Env, .Fs, .Random, .Clock, .Net, .Sleep]
+    deps: [
+        Dep { name: "mesh_core", caps: [] }
+        Dep { name: "mesh_stun", caps: [] }
+        Dep { name: "mesh_dtls", caps: [] }
+        Dep { name: "mesh_sctp", caps: [] }
+        Dep { name: "mesh_ice", caps: [] }
+        Dep { name: "mesh_relay", caps: [] }
+        Dep { name: "mesh_conn", caps: [] }
+    ]
+    batches: [
+        Batch { name: "mesh_io", include: ["pkg/mesh_io/*.blood"], exclude: ["pkg/mesh_io/*_tests.blood"] }
+        Batch { name: "mesh_io-tests", marks: [.Leaf], include: ["pkg/mesh_io/*_tests.blood"] }
+    ]
+}

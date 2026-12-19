@@ -1,0 +1,144 @@
+/// Zero-copy bounds-checked byte cursor and big-endian `std.bytes.Bytes` append helpers.
+/// Follows `pkg/tls`'s index-only reader pattern so multiple borrowed `mc_take` slices can live
+/// simultaneously without holding a mutable loan on the cursor.
+namespace mesh_core
+
+/// Index cursor over a caller-supplied `[u8]` slice. Every read checks bounds without overflow.
+@derive(Copy, Eq, Show)
+pub struct McReader {
+    pos: u64
+    end: u64
+}
+
+/// Creates a cursor spanning `0..src.len()`.
+@inline
+pub fn mc_reader(src: [u8]) -> McReader { McReader { pos: 0, end: src.len() } }
+
+/// Returns the number of unread bytes remaining in `r`.
+@inline
+pub fn mc_rem(r: McReader) -> u64 {
+    if r.pos <= r.end { r.end - r.pos } else { 0 }
+}
+
+@inline
+priv fn mc_need(mut r: McReader, src_len: u64, n: u64) -> u64 fails { MeshErr } {
+    let limit: u64 = if r.end <= src_len { r.end } else { src_len }
+    if r.pos > limit || limit - r.pos < n { fail .Truncated }
+    let start: u64 = r.pos
+    r.pos = start + n
+    start
+}
+
+/// Reads one unsigned byte from `src`.
+@inline
+pub fn mc_u8(mut r: McReader, src: [u8]) -> u8 fails { MeshErr } {
+    src[mc_need(mut r, src.len(), 1)?]
+}
+
+/// Reads a big-endian `u16` from `src`.
+@inline
+pub fn mc_u16_be(mut r: McReader, src: [u8]) -> u16 fails { MeshErr } {
+    std.bytes.load_u16_be(src, mc_need(mut r, src.len(), 2)?)
+}
+
+/// Reads an unsigned big-endian 24-bit integer into the low 24 bits of `u32`.
+@inline
+pub fn mc_u24_be(mut r: McReader, src: [u8]) -> u32 fails { MeshErr } {
+    std.bytes.load_u24_be(src, mc_need(mut r, src.len(), 3)?)
+}
+
+/// Reads a big-endian `u32` from `src`.
+@inline
+pub fn mc_u32_be(mut r: McReader, src: [u8]) -> u32 fails { MeshErr } {
+    std.bytes.load_u32_be(src, mc_need(mut r, src.len(), 4)?)
+}
+
+/// Reads an unsigned big-endian 48-bit integer (e.g. DTLS 1.2 sequence number) into `u64`.
+@inline
+pub fn mc_u48_be(mut r: McReader, src: [u8]) -> u64 fails { MeshErr } {
+    let at: u64 = mc_need(mut r, src.len(), 6)?
+    let hi: u64 = std.bytes.load_u16_be(src, at).to_u64()
+    let lo: u64 = std.bytes.load_u32_be(src, at + 2).to_u64()
+    (hi << 32) | lo
+}
+
+/// Reads a big-endian `u64` from `src`.
+@inline
+pub fn mc_u64_be(mut r: McReader, src: [u8]) -> u64 fails { MeshErr } {
+    std.bytes.load_u64_be(src, mc_need(mut r, src.len(), 8)?)
+}
+
+/// Reads a little-endian `u16` from `src`.
+@inline
+pub fn mc_u16_le(mut r: McReader, src: [u8]) -> u16 fails { MeshErr } {
+    std.bytes.load_u16_le(src, mc_need(mut r, src.len(), 2)?)
+}
+
+/// Reads a little-endian `u32` from `src`.
+@inline
+pub fn mc_u32_le(mut r: McReader, src: [u8]) -> u32 fails { MeshErr } {
+    std.bytes.load_u32_le(src, mc_need(mut r, src.len(), 4)?)
+}
+
+/// Reads a little-endian `u64` from `src`.
+@inline
+pub fn mc_u64_le(mut r: McReader, src: [u8]) -> u64 fails { MeshErr } {
+    std.bytes.load_u64_le(src, mc_need(mut r, src.len(), 8)?)
+}
+
+/// Advances the cursor by `n` bytes and returns their zero-copy `std.bytes.Span`.
+/// Returns `.Truncated` if fewer than `n` bytes remain, or `.TooLarge` past 4 GiB.
+/// (Returns a `Span` rather than `[u8]` because Blood `v0.0.11` rejects `-> [u8] fails { .. }` on `?`.)
+@inline
+pub fn mc_take(mut r: McReader, n: u64) -> std.bytes.Span fails { MeshErr } {
+    if mc_rem(r) < n { fail .Truncated }
+    if r.pos > std.u32.MAX_U64 || n > std.u32.MAX_U64 { fail .TooLarge }
+    let start: u64 = r.pos
+    r.pos = start + n
+    std.bytes.Span { off: start.to_u32(), len: n.to_u32() }
+}
+
+/// Resolves a `std.bytes.Span` against `src` without copying (clamped if `src` is shorter).
+@inline
+pub fn mc_span(src: [u8], s: std.bytes.Span) -> [u8] from { src } {
+    let off: u64 = s.off.to_u64()
+    let len: u64 = s.len.to_u64()
+    if off >= src.len() { return src[0..0] }
+    let rem: u64 = src.len() - off
+    let take: u64 = if len <= rem { len } else { rem }
+    src[off..off + take]
+}
+
+/// Advances the cursor by `n` bytes without returning them.
+@inline
+pub fn mc_skip(mut r: McReader, n: u64) fails { MeshErr } {
+    if mc_rem(r) < n { fail .Truncated }
+    r.pos += n
+}
+
+/// Appends `v` as a big-endian 16-bit integer.
+@inline
+pub fn mc_put_u16_be(mut out: std.bytes.Bytes, v: u16) { out.push_u16_be(v) }
+
+/// Appends the low 24 bits of `v` as big-endian 3 bytes.
+@inline
+pub fn mc_put_u24_be(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 16) & 0xff).to_u8())
+    out.push_byte(((v >> 8) & 0xff).to_u8())
+    out.push_byte((v & 0xff).to_u8())
+}
+
+/// Appends `v` as a big-endian 32-bit integer.
+@inline
+pub fn mc_put_u32_be(mut out: std.bytes.Bytes, v: u32) { out.push_u32_be(v) }
+
+/// Appends the low 48 bits of `v` as big-endian 6 bytes.
+@inline
+pub fn mc_put_u48_be(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u16_be(((v >> 32) & 0xffff).to_u16())
+    out.push_u32_be((v & 0xffffffff).to_u32())
+}
+
+/// Appends `v` as a big-endian 64-bit integer.
+@inline
+pub fn mc_put_u64_be(mut out: std.bytes.Bytes, v: u64) { out.push_u64_be(v) }

@@ -1,0 +1,19 @@
+Package {
+    name: "mesh_ffi"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bm_*"] }
+    deps: [
+        Dep { name: "mesh_core", caps: [] }
+        Dep { name: "mesh_stun", caps: [] }
+        Dep { name: "mesh_dtls", caps: [] }
+        Dep { name: "mesh_sctp", caps: [] }
+        Dep { name: "mesh_ice", caps: [] }
+        Dep { name: "mesh_relay", caps: [] }
+        Dep { name: "mesh_conn", caps: [] }
+    ]
+    batches: [
+        Batch { name: "mesh_ffi", include: ["pkg/mesh_ffi/*.blood"], exclude: ["pkg/mesh_ffi/*_tests.blood"] }
+        Batch { name: "mesh_ffi-tests", marks: [.Leaf], include: ["pkg/mesh_ffi/*_tests.blood"] }
+    ]
+}

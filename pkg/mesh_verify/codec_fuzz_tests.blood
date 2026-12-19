@@ -1,0 +1,258 @@
+namespace mesh_verify
+
+priv fn mv_bytes(mut tape: std.Tape, n: u64) -> Vec<u8> {
+    let bytes = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n { bytes.push(tape.pick(256).to_u8()) }
+    bytes
+}
+
+test "mv_crc32c_differential" {
+    verify.compare.assert_same<Vec<u8>, u32>("crc32c", verify.pbt.Opts { trials: 256 },
+        |mut t| {
+            let n = t.pick(1501)
+            mv_bytes(mut t, n)
+        },
+        |raw| mesh_core.mc_crc32c(raw),
+        |raw| mesh_core.mc_crc32c_oracle(raw))
+}
+
+test "mv_reverse_chunk_splits" {
+    let tape = std.tape.fresh(931)
+    let data = mv_bytes(mut tape, 131072)
+    for size in [1u64, 7, 64, 4096] {
+        for n in [0u64, 1, 6, 7, 8, 63, 64, 65, 4095, 4096, 4097, 61440, 65535, 65536, 131072] {
+            let chunks = mesh_sctp.sc_chunk_message(data[..n], size + 9)
+            let count = std.num.max(1u64, (n + size - 1) / size)
+            // The wire count is a u16. One-byte pieces cannot represent a 128 KiB frame.
+            if count > 65535 { assert chunks.is_empty(); continue }
+            assert chunks.len() == count
+            let rx = mesh_sctp.sc_chunk_reasm(size + 9)
+            for j in 0u64..count {
+                let i = count - j - 1
+                let hi = std.num.min(n, (i + 1) * size)
+                assert mesh_core.mc_ct_eq(chunks[i][9..], data[i * size..hi])
+                let result = mesh_sctp.sc_chunk_push(mut rx, chunks[i], j)?
+                if i == 0 {
+                    let .Some(frame) = result else { assert false; return }
+                    assert mesh_core.mc_ct_eq(frame, data[..n])
+                } else {
+                    assert result is .None
+                    if j == 0 { assert mesh_sctp.sc_chunk_push(mut rx, chunks[i], j)? is .None }
+                }
+            }
+            assert rx.buffered == 0 && rx.slots == 0
+        }
+    }
+}
+
+priv fn mv_signed() -> Vec<u8> {
+    mesh_stun.ms_encode_signed(mesh_stun.ms_make_binding_req([7u8; 12]), .Some("integrity"), true)
+}
+
+priv fn mv_flip(mut data: Vec<u8>, bit: u64) {
+    let i = bit / 8
+    data[i] = data[i] ^ (1u8 << (bit % 8).to_u8())
+}
+
+test "mv_stun_single_bit_integrity_and_fingerprint" {
+    let data = mv_signed()
+    assert mesh_stun.ms_verify_integrity(data, "integrity") && mesh_stun.ms_verify_fingerprint(data)
+    for bit in 0u64..data.len() * 8 {
+        mv_flip(mut data, bit)
+        let valid = mesh_stun.ms_verify_integrity(data, "integrity")
+        let fp = mesh_stun.ms_verify_fingerprint(data)
+        assert !fp
+        if bit < (data.len() - 8) * 8 { assert !valid }
+        mv_flip(mut data, bit)
+    }
+}
+
+priv struct MVPair { client: mesh_dtls.DtlsSession, server: mesh_dtls.DtlsSession }
+
+priv fn mv_tls(suite: u16, mismatch: bool) -> MVPair fails { mesh_core.MeshErr } {
+    let c = mesh_dtls.md_config(.Client, mesh_dtls.md_cert_generate([7u8; 32], [1u8; 16], 1797700000)?)
+    defer mesh_core.mc_wipe_cert(mut c.cert)
+    let s = mesh_dtls.md_config(.Server, mesh_dtls.md_cert_generate([9u8; 32], [2u8; 16], 1797700000)?)
+    defer mesh_core.mc_wipe_cert(mut s.cert)
+    s.cipher_suite = suite
+    s.expected_fingerprint = .Some(c.cert.fingerprint)
+    c.expected_fingerprint = .Some(if mismatch { c.cert.fingerprint } else { s.cert.fingerprint })
+    MVPair { client: mesh_dtls.md_new(c, [3u8; 32], 0), server: mesh_dtls.md_new(s, [5u8; 32], 0) }
+}
+
+priv fn mv_tls_wipe(mut p: MVPair) {
+    mesh_dtls.md_wipe(mut p.server)
+    mesh_dtls.md_wipe(mut p.client)
+}
+
+priv fn mv_flight(mut target: mesh_dtls.DtlsSession, flight: Vec<mesh_dtls.DtlsOut>) -> Vec<mesh_dtls.DtlsOut> {
+    let reply: Vec<mesh_dtls.DtlsOut> = []
+    for e in flight {
+        if e is .SendDatagram { bytes } {
+            let events = mesh_dtls.md_on_datagram(mut target, "peer", bytes, 1)
+            reply.append(events)
+        }
+    }
+    reply
+}
+
+priv fn mv_handshake(mut p: MVPair) -> bool {
+    let _ = mesh_dtls.md_start(mut p.server, 0)
+    let flight = mesh_dtls.md_start(mut p.client, 0)
+    for _ in 0u64..8 {
+        if flight.is_empty() { break }
+        let response = mv_flight(mut p.server, flight)
+        flight = mv_flight(mut p.client, response)
+    }
+    p.client.state == .Established && p.server.state == .Established
+}
+
+test "mv_dtls_single_bit_record_integrity" {
+    for suite in [0xc02bu16, 0xcca9] {
+        let p = mv_tls(suite, false)?
+        defer mv_tls_wipe(mut p)
+        assert mv_handshake(mut p) && p.client.suite == suite && p.server.suite == suite
+        let .Ok(record) = mesh_dtls.md_send_app(mut p.client, "record") else { assert false; return }
+        let before = p.server.window
+        for bit in 0u64..record.len() * 8 {
+            mv_flip(mut record, bit)
+            let out = mesh_dtls.md_on_datagram(mut p.server, "peer", record, 2)
+            assert out.is_empty() && p.server.window == before
+            mv_flip(mut record, bit)
+        }
+        let delivered = mesh_dtls.md_on_datagram(mut p.server, "peer", record, 3)
+        assert delivered.len() == 1 && delivered[0] is .AppData { bytes } && mesh_core.mc_ct_eq(bytes, "record")
+        assert mesh_dtls.md_on_datagram(mut p.server, "peer", record, 4).is_empty()
+    }
+}
+
+priv fn mv_packet(out: Vec<mesh_sctp.SctpOut>) -> Vec<u8> {
+    for e in out { if e is .SendPacket { bytes } { return bytes.clone() } }
+    assert false
+    []
+}
+
+priv fn mv_crc_ok(raw: [u8]) -> bool {
+    let _ = mesh_sctp.sc_decode(raw) ?? return false
+    true
+}
+
+test "mv_sctp_single_bit_packet_and_cookie_integrity" {
+    let a = mesh_sctp.sc_new(true, [1u8; 32])
+    let b = mesh_sctp.sc_new(false, [2u8; 32])
+    defer mesh_sctp.sc_wipe(mut a)
+    defer mesh_sctp.sc_wipe(mut b)
+    let init = mesh_sctp.sc_connect(mut a, 1)
+    let reply = mv_packet(mesh_sctp.sc_on_packet(mut b, init[0], 2))
+    let echo = mv_packet(mesh_sctp.sc_on_packet(mut a, reply, 3))
+    assert mv_crc_ok(echo)
+    for bit in 0u64..echo.len() * 8 {
+        mv_flip(mut echo, bit)
+        assert !mv_crc_ok(echo)
+        mv_flip(mut echo, bit)
+    }
+    // Exercise cookie verification independently of the packet checksum.
+    let parsed = mesh_sctp.sc_decode(echo)?
+    let .CookieEcho(cookie) = parsed.chunks[0] else { assert false; return }
+    let changed = cookie.clone()
+    for bit in 0u64..cookie.len() * 8 {
+        mv_flip(mut changed, bit)
+        let wire = mesh_sctp.sc_encode(parsed.header, [.CookieEcho(changed.clone())])?
+        let _ = mesh_sctp.sc_on_packet(mut b, wire, 4)
+        assert b.state == .Closed
+        mv_flip(mut changed, bit)
+    }
+    let _ = mesh_sctp.sc_on_packet(mut b, echo, 5)
+    assert b.state == .Established
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mv_hot_demux(b: [u8]) -> mesh_core.DemuxKind { mesh_core.mc_demux(b) }
+
+@budget(max_heap_allocs: 0)
+priv fn mv_hot_crc(b: [u8]) -> u32 { mesh_core.mc_crc32c(b) }
+
+@budget(max_heap_allocs: 0)
+priv fn mv_hot_order(a: u32, b: u32) -> bool { mesh_core.mc_seq32_lt(a, b) }
+
+@budget(max_heap_allocs: 0)
+priv fn mv_hot_add(a: u64, b: u64) -> u64 { mesh_core.mc_sat_add(a, b) }
+
+@budget(max_heap_allocs: 0)
+priv fn mv_hot_eq(a: [u8], b: [u8]) -> bool { mesh_core.mc_ct_eq(a, b) }
+
+@budget(max_heap_allocs: 0)
+priv fn mv_hot_stun(b: [u8]) -> bool { mesh_stun.ms_is_stun_packet(b) }
+
+@budget(max_heap_allocs: 0)
+priv fn mv_hot_check(w: mesh_dtls.DtlsReplay, n: u64) -> bool { mesh_dtls.md_replay_check(w, n) }
+
+@budget(max_heap_allocs: 0)
+priv fn mv_hot_accept(mut w: mesh_dtls.DtlsReplay, n: u64) -> bool { mesh_dtls.md_replay_accept(mut w, n) }
+
+test "mv_hot_paths_allocate_nothing" {
+    let b = mv_signed()
+    assert mv_hot_demux(b) == .Stun && mv_hot_stun(b)
+    assert mv_hot_crc(b) == mesh_core.mc_crc32c_oracle(b)
+    assert mv_hot_order(std.u32.MAX, 0) && mv_hot_add(std.u64.MAX, 1) == std.u64.MAX
+    assert mv_hot_eq(b, b) && !mv_hot_eq(b, "other")
+    let w = mesh_dtls.md_replay_new()
+    assert mv_hot_check(w, 1) && mv_hot_accept(mut w, 1) && !mv_hot_check(w, 1)
+}
+
+// Negative fixtures have a known result: an incomplete STUN header, a channel
+// payload shorter than its declared length, an incomplete DTLS header, an empty
+// SCTP common header, or a non-protocol prefix. Keep these deterministic.
+priv fn mv_bad_stun(raw: [u8]) -> bool {
+    let _ = mesh_stun.ms_decode(raw) ?? return true
+    false
+}
+
+priv fn mv_bad_channel(raw: [u8]) -> bool {
+    let _ = mesh_stun.ms_decode_channel_data(raw, false) ?? return true
+    false
+}
+
+priv fn mv_bad_sdp(text: str) -> bool {
+    let _ = mesh_ice.mi_sdp_decode(text) ?? return true
+    false
+}
+
+test "mv_negative_wire_fixtures" {
+    let t = std.tape.fresh(20261219)
+    let c = mv_conn(true)
+    defer mesh_conn.mn_wipe(mut c)
+    let tls = mv_tls(0xc02b, false)?
+    defer mv_tls_wipe(mut tls)
+    let _ = mesh_dtls.md_start(mut tls.server, 1)
+    let assoc = mesh_sctp.sc_new(false, [1u8; 32])
+    defer mesh_sctp.sc_wipe(mut assoc)
+    let turn = mv_server()
+    defer mesh_relay.mr_turn_wipe(mut turn)
+    let sig = mesh_relay.mr_sig_new(mesh_relay.SigConfig {
+        max_peers: 8, max_queue_per_peer: 16, rate_burst: 20, rate_per_sec: 10,
+        auth_timeout_ms: 5000, idle_timeout_ms: 30000,
+    }, [2u8; 32])
+    defer mesh_relay.mr_sig_wipe(mut sig)
+    let local = mv_addr(0xc0000201, 1000)
+    let remote = mv_addr(0xc0000202, 2000)
+    for i in 1u64..1001 {
+        let n = 4 + t.pick(8)
+        let raw = mv_bytes(mut t, n)
+        raw[0] = [0u8, 22, 64, 255][t.pick(4)]
+        raw[2] = 0x7f
+        assert mv_bad_stun(raw) && mv_bad_channel(raw)
+        assert mesh_dtls.md_on_datagram(mut tls.server, "peer", raw, i).is_empty()
+        assert mesh_sctp.sc_on_packet(mut assoc, raw, i).is_empty()
+        assert mesh_ice.mi_on_stun(mut c.ice, local, remote, raw, i).is_empty()
+        assert mesh_conn.mn_on_udp(mut c, local, remote, raw, i).is_empty()
+        assert mesh_relay.mr_turn_on_client_packet(mut turn, remote, raw, i).is_empty()
+        let text = "!${mesh_core.mc_hex_encode(raw)}"
+        assert mv_bad_sdp(text)
+        let .Ok((id, _)) = mesh_relay.mr_sig_accept(mut sig, i) else { assert false; return }
+        let result = mesh_relay.mr_sig_on_text(mut sig, id, text, i)
+        assert !result.is_empty() && mesh_relay.mr_sig_authed_count(sig) == 0
+        let _ = mesh_relay.mr_sig_disconnect(mut sig, id)
+    }
+    assert mesh_relay.mr_turn_alloc_count(turn) == 0 && assoc.state == .Closed && tls.server.state == .Handshaking
+}

@@ -1,0 +1,468 @@
+/// Pure unit and differential tests for `mesh_core`.
+namespace mesh_core
+
+priv fn mct_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn mct_hex32(s: str) -> [u8; 32] fails { MeshErr } {
+    let v: Vec<u8> = mc_hex_decode(s)?
+    if v.len() != 32 { fail .InvalidFormat }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, v.view_of())
+    out
+}
+
+test "RFC 1321 MD5 official test vectors" {
+    assert mc_hex_encode(mc_md5("")) == "d41d8cd98f00b204e9800998ecf8427e"
+    assert mc_hex_encode(mc_md5("a")) == "0cc175b9c0f1b6a831c399e269772661"
+    assert mc_hex_encode(mc_md5("abc")) == "900150983cd24fb0d6963f7d28e17f72"
+    assert mc_hex_encode(mc_md5("message digest")) == "f96b697d7cb7938d525a2f31aaf161d0"
+    assert mc_hex_encode(mc_md5("abcdefghijklmnopqrstuvwxyz")) == "c3fcd3d76192e4007dfb496cca67e13b"
+    assert mc_hex_encode(mc_md5("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")) == "d174ab98d277d9f5a5611c2c9f419d9f"
+    let rep = "12345678901234567890123456789012345678901234567890123456789012345678901234567890"
+    assert mc_hex_encode(mc_md5(rep)) == "57edf4a22be3c955ac49da2e2107b67a"
+}
+
+test "RFC 2202 HMAC-SHA1 all 7 official vectors" {
+    let k1: [u8; 20] = [0x0b; 20]
+    assert mc_hex_encode(mc_hmac_sha1(k1, "Hi There")) == "b617318655057264e28bc0b6fb378c8ef146be00"
+
+    assert mc_hex_encode(mc_hmac_sha1("Jefe", "what do ya want for nothing?")) == "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+
+    let k3: [u8; 20] = [0xaa; 20]
+    let d3: [u8; 50] = [0xdd; 50]
+    assert mc_hex_encode(mc_hmac_sha1(k3, d3)) == "125d7342b9ac11cd91a39af48aa17b4f63f175d3"
+
+    let k4: [u8; 25] = [0u8; 25]
+    for i in 0u64..25 { k4[i] = (i + 1).to_u8() }
+    let d4: [u8; 50] = [0xcd; 50]
+    assert mc_hex_encode(mc_hmac_sha1(k4, d4)) == "4c9007f4026250c6bc8414f9bf50c86c2d7235da"
+
+    let k5: [u8; 20] = [0x0c; 20]
+    assert mc_hex_encode(mc_hmac_sha1(k5, "Test With Truncation")) == "4c1a03424b55e07fe7f27be1d58bb9324a9a5a04"
+
+    let k6: [u8; 80] = [0xaa; 80]
+    let d6 = "Test Using Larger Than Block-Size Key - Hash Key First"
+    assert mc_hex_encode(mc_hmac_sha1(k6, d6)) == "aa4ae5e15272d00e95705637ce8a3b55ed402112"
+
+    let d7 = "Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data"
+    assert mc_hex_encode(mc_hmac_sha1(k6, d7)) == "e8e99d0f45237d786d6bbaa7965c7808bbff1a91"
+}
+
+test "RFC 3720 CRC-32C vectors and differential check vs oracle" {
+    assert mc_crc32c("123456789") == 0xe3069283
+    assert mc_crc32c_oracle("123456789") == 0xe3069283
+
+    let z32: [u8; 32] = [0u8; 32]
+    assert mc_crc32c(z32) == 0x8a9136aa
+    assert mc_crc32c_oracle(z32) == 0x8a9136aa
+
+    let f32: [u8; 32] = [0xff; 32]
+    assert mc_crc32c(f32) == 0x62a8ab43
+    assert mc_crc32c_oracle(f32) == 0x62a8ab43
+
+    let asc: [u8; 32] = [0u8; 32]
+    let desc: [u8; 32] = [0u8; 32]
+    for i in 0u64..32 {
+        asc[i] = i.to_u8()
+        desc[i] = (31 - i).to_u8()
+    }
+    assert mc_crc32c(asc) == 0x46dd794e
+    assert mc_crc32c_oracle(asc) == 0x46dd794e
+    assert mc_crc32c(desc) == 0x113fdb5c
+    assert mc_crc32c_oracle(desc) == 0x113fdb5c
+
+    let seed: [u8; 32] = [0x42; 32]
+    let rng = mc_prng(seed)
+    defer rng.wipe()
+    let buf: [u8; 512] = [0u8; 512]
+    let special: [u64; 16] = [0, 1, 2, 3, 7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129]
+    for idx in 0u64..200 {
+        let len: u64 = if idx < 16 { special[idx] } else { rng.next_u64() % 513 }
+        rng.fill(mut buf)
+        assert mc_crc32c(buf[0..len]) == mc_crc32c_oracle(buf[0..len])
+    }
+}
+
+test "STUN IEEE CRC-32 standard check value" {
+    assert mc_crc32_ieee("123456789") == 0xcbf43926
+    assert mc_crc32_ieee("") == 0
+}
+
+test "RFC 5246 TLS 1.2 PRF-SHA256 official vector" {
+    let secret = mc_hex_decode("9bbe436ba940f017b17652849a71db35")?
+    defer mc_wipe_vec(mut secret)
+    let seed = mc_hex_decode("a0ba9f936cda311827a6f796ffd5198c")?
+    let out = mc_tls12_prf_sha256(secret.view_of(), "test label", seed.view_of(), 100)
+    defer mc_wipe_vec(mut out)
+    let want = "e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a"
+    want.push("6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab")
+    want.push("4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff701")
+    want.push("87347b66")
+    assert mc_hex_encode(out.view_of()) == want
+
+    let empty = mc_tls12_prf_sha256(secret.view_of(), "test label", seed.view_of(), 0)
+    assert empty.len() == 0
+
+    let mac = mc_hmac_sha256("key", "The quick brown fox jumps over the lazy dog")
+    assert mc_hex_encode(mac) == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+}
+
+test "McDtlsCert generate fingerprint round-trip pubkey extract and ECDSA" {
+    let seed_key: [u8; 32] = mct_hex32("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")?
+    let serial_msb: [u8; 16] = [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let cert = mc_dtls_cert_generate(seed_key, serial_msb, 1800000000)?
+    defer mc_wipe_cert(mut cert)
+    assert cert.cert_der.len() > 100
+    assert mct_bytes_eq(cert.fingerprint, mc_cert_fingerprint(cert.cert_der.view_of()))
+    assert mct_bytes_eq(cert.fingerprint, mc_sha256(cert.cert_der.view_of()))
+
+    let fp_str: str = mc_fingerprint_format(cert.fingerprint)
+    assert fp_str.len() == 95
+    assert fp_str.byte(2) == ':'
+    let parsed: [u8; 32] = mc_fingerprint_parse(fp_str)?
+    assert mct_bytes_eq(parsed, cert.fingerprint)
+    let cert_z = mc_dtls_cert_generate(seed_key, [0u8; 16], 1800000000)?
+    defer mc_wipe_cert(mut cert_z)
+    assert mct_bytes_eq(cert_z.cert_der.view_of(), cert.cert_der.view_of())
+
+    let extracted: [u8; 65] = mc_cert_extract_p256_pubkey(cert.cert_der.view_of())?
+    let expected: [u8; 65] = mc_p256_public(seed_key)?
+    assert extracted[0] == 0x04
+    assert mct_bytes_eq(extracted, expected)
+
+    let digest: [u8; 32] = mc_sha256("dtls-1.2-server-key-exchange")
+    let sig: Vec<u8> = mc_p256_sign(cert.key_p256, digest)?
+    assert mc_p256_verify(extracted, digest, sig.view_of())
+
+    let bad_digest: [u8; 32] = digest
+    bad_digest[0] = bad_digest[0] ^ 0x01
+    assert !mc_p256_verify(extracted, bad_digest, sig.view_of())
+
+    let bad_sig: Vec<u8> = sig.clone()
+    let last: u64 = bad_sig.len() - 1
+    bad_sig[last] = bad_sig[last] ^ 0x01
+    assert !mc_p256_verify(extracted, digest, bad_sig.view_of())
+
+    let zero_key: [u8; 32] = [0u8; 32]
+    let bad_cert_err: MeshErr = try {
+        let _ = mc_dtls_cert_generate(zero_key, [0u8; 16], 1800000000)?
+        MeshErr.Closed
+    } catch { e => e }
+    assert bad_cert_err == MeshErr.Crypto
+
+    let bad_der_err: MeshErr = try {
+        let _ = mc_cert_extract_p256_pubkey([0x30, 0x03, 0x01, 0x01, 0x00])?
+        MeshErr.Closed
+    } catch { e => e }
+    assert bad_der_err == MeshErr.InvalidFormat
+
+    mc_wipe_cert(mut cert)
+    assert mct_bytes_eq(cert.key_p256, zero_key)
+}
+
+test "AEAD AES-128-GCM and ChaCha20-Poly1305 round-trip and tamper rejection" {
+    let key16: [u8; 16] = [0x11; 16]
+    let key32: [u8; 32] = [0x22; 32]
+    let nonce: [u8; 12] = [0x33; 12]
+    let aad = "record-header-aad"
+    let plain = "hello blood-mesh"
+
+    let sealed_aes = std.bytes.Bytes.new()
+    mc_aes128_gcm_seal(key16, nonce, aad, plain, mut sealed_aes)?
+    assert sealed_aes.len() == plain.len() + 16
+    let opened_aes = std.bytes.Bytes.new()
+    mc_aes128_gcm_open(key16, nonce, aad, sealed_aes.view_of(), mut opened_aes)?
+    assert mct_bytes_eq(opened_aes.view_of(), plain)
+
+    let tamper_tag_aes = sealed_aes.clone()
+    let ti: u64 = tamper_tag_aes.len() - 1
+    tamper_tag_aes.set(ti, tamper_tag_aes.byte(ti) ^ 0x80)
+    let err_aes_tag: MeshErr = try {
+        let tmp = std.bytes.Bytes.new()
+        mc_aes128_gcm_open(key16, nonce, aad, tamper_tag_aes.view_of(), mut tmp)?
+        MeshErr.Closed
+    } catch { e => e }
+    assert err_aes_tag == MeshErr.BadAuth
+
+    let err_aes_aad: MeshErr = try {
+        let tmp = std.bytes.Bytes.new()
+        mc_aes128_gcm_open(key16, nonce, "record-header-aaD", sealed_aes.view_of(), mut tmp)?
+        MeshErr.Closed
+    } catch { e => e }
+    assert err_aes_aad == MeshErr.BadAuth
+
+    let sealed_cc = std.bytes.Bytes.new()
+    mc_chacha20_poly1305_seal(key32, nonce, aad, plain, mut sealed_cc)?
+    assert sealed_cc.len() == plain.len() + 16
+    let opened_cc = std.bytes.Bytes.new()
+    mc_chacha20_poly1305_open(key32, nonce, aad, sealed_cc.view_of(), mut opened_cc)?
+    assert mct_bytes_eq(opened_cc.view_of(), plain)
+
+    let tamper_tag_cc = sealed_cc.clone()
+    let ci: u64 = tamper_tag_cc.len() - 1
+    tamper_tag_cc.set(ci, tamper_tag_cc.byte(ci) ^ 0x01)
+    let err_cc_tag: MeshErr = try {
+        let tmp = std.bytes.Bytes.new()
+        mc_chacha20_poly1305_open(key32, nonce, aad, tamper_tag_cc.view_of(), mut tmp)?
+        MeshErr.Closed
+    } catch { e => e }
+    assert err_cc_tag == MeshErr.BadAuth
+
+    let err_cc_aad: MeshErr = try {
+        let tmp = std.bytes.Bytes.new()
+        mc_chacha20_poly1305_open(key32, nonce, "wrong-aad", sealed_cc.view_of(), mut tmp)?
+        MeshErr.Closed
+    } catch { e => e }
+    assert err_cc_aad == MeshErr.BadAuth
+}
+
+test "X25519 and P-256 ECDH agreement and low-order or invalid point rejection" {
+    let xa: [u8; 32] = mct_hex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?
+    let xb: [u8; 32] = mct_hex32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")?
+    let xpa: [u8; 32] = mc_x25519_public(xa)
+    let xpb: [u8; 32] = mc_x25519_public(xb)
+    let xsa: [u8; 32] = mc_x25519_shared(xa, xpb)?
+    let xsb: [u8; 32] = mc_x25519_shared(xb, xpa)?
+    assert mct_bytes_eq(xsa, xsb)
+    assert mc_hex_encode(xsa) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+
+    let x_low: [u8; 32] = [0u8; 32]
+    let x_err: MeshErr = try {
+        let _ = mc_x25519_shared(xa, x_low)?
+        MeshErr.Closed
+    } catch { e => e }
+    assert x_err == MeshErr.Crypto
+
+    let pa: [u8; 32] = [0x01; 32]
+    let pb: [u8; 32] = [0x02; 32]
+    let ppa: [u8; 65] = mc_p256_public(pa)?
+    let ppb: [u8; 65] = mc_p256_public(pb)?
+    let psa: [u8; 32] = mc_p256_shared(pa, ppb)?
+    let psb: [u8; 32] = mc_p256_shared(pb, ppa)?
+    assert mct_bytes_eq(psa, psb)
+
+    let p_zero_pt: [u8; 65] = [0u8; 65]
+    let p_err1: MeshErr = try {
+        let _ = mc_p256_shared(pa, p_zero_pt)?
+        MeshErr.Closed
+    } catch { e => e }
+    assert p_err1 == MeshErr.Crypto
+
+    let p_off: [u8; 65] = [0u8; 65]
+    p_off[0] = 0x04
+    let p_err2: MeshErr = try {
+        let _ = mc_p256_shared(pa, p_off)?
+        MeshErr.Closed
+    } catch { e => e }
+    assert p_err2 == MeshErr.Crypto
+
+    let p_zero_sk: [u8; 32] = [0u8; 32]
+    let p_err3: MeshErr = try {
+        let _ = mc_p256_public(p_zero_sk)?
+        MeshErr.Closed
+    } catch { e => e }
+    assert p_err3 == MeshErr.Crypto
+}
+
+test "Ed25519 and McIdentityProof binding and tamper rejection" {
+    let seed: [u8; 32] = [0x5a; 32]
+    let pk: [u8; 32] = mc_ed25519_public(seed)
+    let sig: [u8; 64] = mc_ed25519_sign(seed, "mesh-msg")
+    assert mc_ed25519_verify(pk, "mesh-msg", sig)
+    assert !mc_ed25519_verify(pk, "mesh-msG", sig)
+
+    let fp_a: [u8; 32] = [0xaa; 32]
+    let fp_b: [u8; 32] = [0xbb; 32]
+    let proof: McIdentityProof = mc_sign_identity(seed, 0, fp_a, fp_b)
+    assert mc_verify_identity(pk, 0, fp_a, fp_b, proof)
+    assert "$proof".len() == 145
+    assert !mc_verify_identity(pk, 1, fp_a, fp_b, proof)
+    assert !mc_verify_identity(pk, 0, fp_b, fp_a, proof)
+    let fp_c: [u8; 32] = fp_a
+    fp_c[31] = fp_c[31] ^ 0x01
+    assert !mc_verify_identity(pk, 0, fp_c, fp_b, proof)
+    let bad_sig: [u8; 64] = proof.sig
+    bad_sig[0] = bad_sig[0] ^ 0x01
+    assert !mc_verify_identity(pk, 0, fp_a, fp_b, McIdentityProof { sig: bad_sig })
+}
+
+test "RFC 7983 mc_demux boundary bytes and empty slice" {
+    assert mc_demux("") == DemuxKind.Unknown
+    assert mc_demux([0]) == DemuxKind.Stun
+    assert mc_demux([3]) == DemuxKind.Stun
+    assert mc_demux([4]) == DemuxKind.Unknown
+    assert mc_demux([19]) == DemuxKind.Unknown
+    assert mc_demux([20]) == DemuxKind.Dtls
+    assert mc_demux([63]) == DemuxKind.Dtls
+    assert mc_demux([64]) == DemuxKind.ChannelData
+    assert mc_demux([79]) == DemuxKind.ChannelData
+    assert mc_demux([80]) == DemuxKind.Unknown
+    assert mc_demux([255]) == DemuxKind.Unknown
+}
+
+test "RFC 1982 wrap-safe sequence comparisons" {
+    assert mc_seq32_lt(0xffffffff, 0)
+    assert !mc_seq32_lt(0, 0xffffffff)
+    assert !mc_seq32_lt(0, 0)
+    assert mc_seq32_le(0, 0)
+    assert mc_seq32_le(0xffffffff, 0)
+    assert !mc_seq32_le(0, 0xffffffff)
+    assert !mc_seq32_lt(0, 0x80000000)
+    assert !mc_seq32_lt(0x80000000, 0)
+    assert !mc_seq32_le(0, 0x80000000)
+    assert mc_seq32_lt(0, 0x7fffffff)
+    assert mc_seq32_lt(0x7fffffff, 0xfffffffe)
+    assert !mc_seq32_lt(0x7fffffff, 0xffffffff)
+
+    assert mc_seq16_lt(0xffff, 0)
+    assert !mc_seq16_lt(0, 0xffff)
+    assert mc_seq16_le(0xffff, 0xffff)
+    assert mc_seq16_le(0xffff, 0)
+    assert !mc_seq16_lt(0, 0x8000)
+    assert !mc_seq16_lt(0x8000, 0)
+    assert !mc_seq16_le(0, 0x8000)
+    assert mc_seq16_lt(0, 0x7fff)
+}
+
+test "IpAddr v4 and v6 classification including IPv4-mapped SSRF checks" {
+    let lo4 = IpAddr.from_v4_u32(0x7f000001)
+    assert lo4.is_v4() && !lo4.is_v6() && lo4.to_v4_u32() == .Some(0x7f000001)
+    assert lo4.is_loopback() && !lo4.is_private() && !lo4.is_unspecified()
+
+    assert IpAddr.V4 { octets: [10, 0, 0, 1] }.is_private()
+    assert IpAddr.V4 { octets: [172, 16, 0, 1] }.is_private()
+    assert IpAddr.V4 { octets: [172, 31, 255, 255] }.is_private()
+    assert !IpAddr.V4 { octets: [172, 15, 0, 1] }.is_private()
+    assert !IpAddr.V4 { octets: [172, 32, 0, 1] }.is_private()
+    assert IpAddr.V4 { octets: [192, 168, 1, 1] }.is_private()
+    assert !IpAddr.V4 { octets: [8, 8, 8, 8] }.is_private()
+    assert IpAddr.V4 { octets: [169, 254, 1, 2] }.is_link_local()
+    assert IpAddr.V4 { octets: [224, 0, 0, 1] }.is_multicast()
+    assert IpAddr.V4 { octets: [239, 1, 2, 3] }.is_multicast()
+    assert IpAddr.V4 { octets: [0, 0, 0, 0] }.is_unspecified()
+
+    let lo6 = IpAddr.V6 { octets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] }
+    assert lo6.is_v6() && !lo6.is_v4() && lo6.to_v4_u32() is .None
+    assert lo6.is_loopback()
+    assert IpAddr.V6 { octets: [0u8; 16] }.is_unspecified()
+    assert IpAddr.V6 { octets: [0xfd, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] }.is_private()
+    assert IpAddr.V6 { octets: [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] }.is_link_local()
+    assert IpAddr.V6 { octets: [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] }.is_multicast()
+
+    let mapped_lo = IpAddr.V6 { octets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1] }
+    let mapped_priv = IpAddr.V6 { octets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 5] }
+    let mapped_ll = IpAddr.V6 { octets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 169, 254, 169, 254] }
+    let mapped_mc = IpAddr.V6 { octets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 224, 0, 0, 1] }
+    let mapped_unspec = IpAddr.V6 { octets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0] }
+    let mapped_pub = IpAddr.V6 { octets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 1, 1, 1] }
+    assert mapped_lo.is_loopback() && mapped_priv.is_private()
+    assert mapped_ll.is_link_local() && mapped_mc.is_multicast() && mapped_unspec.is_unspecified()
+    assert !mapped_pub.is_loopback() && !mapped_pub.is_private() && !mapped_pub.is_link_local()
+
+    let sa = SocketAddr { ip: lo4, port: 4433 }
+    assert sa.port == 4433
+    assert "$lo4" == "127.0.0.1"
+    assert !ConnId { slot: 0, gen: 0 }.is_valid()
+    assert ConnId { slot: 0, gen: 1 }.is_valid()
+}
+
+test "mc_sat_add and mc_sat_sub saturation" {
+    assert mc_sat_add(std.u64.MAX, 1) == std.u64.MAX
+    assert mc_sat_add(std.u64.MAX - 5, 10) == std.u64.MAX
+    assert mc_sat_add(10, 20) == 30
+    assert mc_sat_sub(0, 1) == 0
+    assert mc_sat_sub(5, 10) == 0
+    assert mc_sat_sub(20, 7) == 13
+}
+
+test "McReader boundary truncation hex base64 and mc_ct_eq" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0xab)
+    mc_put_u16_be(mut b, 0x1234)
+    mc_put_u24_be(mut b, 0x00abcdef)
+    mc_put_u32_be(mut b, 0xdeadbeef)
+    mc_put_u48_be(mut b, 0x0000112233445566)
+    mc_put_u64_be(mut b, 0x0102030405060708)
+    b.push_u16_le(0x3412)
+    b.push_u32_le(0x78563412)
+    b.push_u64_le(0x0807060504030201)
+    b.push_bytes("xyz")
+
+    let src: [u8] = b.view_of()
+    let r = mc_reader(src)
+    assert mc_rem(r) == 41
+    assert mc_u8(mut r, src)? == 0xab
+    assert mc_u16_be(mut r, src)? == 0x1234
+    assert mc_u24_be(mut r, src)? == 0x00abcdef
+    assert mc_u32_be(mut r, src)? == 0xdeadbeef
+    assert mc_u48_be(mut r, src)? == 0x0000112233445566
+    assert mc_u64_be(mut r, src)? == 0x0102030405060708
+    assert mc_u16_le(mut r, src)? == 0x3412
+    assert mc_u32_le(mut r, src)? == 0x78563412
+    assert mc_u64_le(mut r, src)? == 0x0807060504030201
+    mc_skip(mut r, 1)?
+    let s1: std.bytes.Span = mc_take(mut r, 1)?
+    let s2: std.bytes.Span = mc_take(mut r, 1)?
+    let t1: [u8] = mc_span(src, s1)
+    let t2: [u8] = mc_span(src, s2)
+    assert mct_bytes_eq(t1, "y") && mct_bytes_eq(t2, "z")
+    assert mc_rem(r) == 0
+
+    let e_u8: MeshErr = try { let _ = mc_u8(mut r, src)?; MeshErr.Closed } catch { e => e }
+    assert e_u8 == MeshErr.Truncated
+    let e_ovf: MeshErr = try { let _ = mc_take(mut r, std.u64.MAX)?; MeshErr.Closed } catch { e => e }
+    assert e_ovf == MeshErr.Truncated
+    let short: [u8; 3] = [1, 2, 3]
+    let r_short = mc_reader(short)
+    let e_u32: MeshErr = try { let _ = mc_u32_be(mut r_short, short)?; MeshErr.Closed } catch { e => e }
+    assert e_u32 == MeshErr.Truncated
+    assert mc_rem(r_short) == 3
+
+    let raw: [u8; 4] = [0x00, 0x5f, 0xa0, 0xff]
+    let hx: str = mc_hex_encode(raw)
+    assert hx == "005fa0ff"
+    let dec = mc_hex_decode("005FA0ff")?
+    assert mct_bytes_eq(dec.view_of(), raw)
+    let e_hex: MeshErr = try { let _ = mc_hex_decode("abc")?; MeshErr.Closed } catch { e => e }
+    assert e_hex == MeshErr.InvalidFormat
+
+    let b64: str = mc_base64_encode("hello!")
+    assert b64 == "aGVsbG8h"
+    let b64d = mc_base64_decode(b64)?
+    assert mct_bytes_eq(b64d.view_of(), "hello!")
+
+    assert mc_ct_eq("secret", "secret")
+    assert !mc_ct_eq("secret", "secreT")
+    assert !mc_ct_eq("secret", "sec")
+
+    let w: [u8; 4] = [1, 2, 3, 4]
+    mc_wipe(mut w)
+    assert mct_bytes_eq(w, [0, 0, 0, 0])
+    let wv: Vec<u8> = [9, 8, 7]
+    mc_wipe_vec(mut wv)
+    assert wv.len() == 0
+
+    let e_fp: MeshErr = try { let _ = mc_fingerprint_parse("AA:BB")?; MeshErr.Closed } catch { e => e }
+    assert e_fp == MeshErr.InvalidFormat
+}
+
+test "McPrng determinism and non-trivial output" {
+    let r1 = mc_prng([7u8; 32])
+    let r2 = mc_prng([7u8; 32])
+    defer r1.wipe()
+    defer r2.wipe()
+    assert r1.next_u64() == r2.next_u64()
+    assert r1.next_u32() == r2.next_u32()
+    let a: [u8; 100] = [0u8; 100]
+    let b: [u8; 100] = [0u8; 100]
+    r1.fill(mut a)
+    r2.fill(mut b)
+    assert mct_bytes_eq(a, b)
+    assert !mct_bytes_eq(a, [0u8; 100])
+}

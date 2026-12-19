@@ -1,0 +1,190 @@
+/// Single-poll non-blocking OS UDP socket adapter, address parsing, and SDP base64 framing.
+namespace mesh_io
+
+/// Maximum IPv4 UDP datagram payload read in a single `recv_from`.
+pub const MIO_MAX_UDP_BYTES: u64 = 65535
+
+/// Upper bound on datagrams drained per `mio_step_udp` call so timers cannot be starved.
+priv const MIO_MAX_DRAIN_PER_STEP: u64 = 256
+
+/// Single-owner non-blocking UDP socket bound to a concrete local address.
+pub linear struct UdpSocket {
+    fd: std.os.Fd
+    local: mesh_core.SocketAddr
+}
+
+priv fn mio_map_io_err(err: std.sys.IoError) -> mesh_core.MeshErr {
+    match err.kind {
+        .Invalid => .InvalidFormat
+        .Denied => .Forbidden
+        .NotFound => .NotFound
+        .TimedOut => .Expired
+        .WouldBlock => .RateLimited
+        .BrokenPipe | .UnexpectedEof | .Exists | .NotDir | .IsDir | .NotEmpty | .Other { .. } => .Closed
+    }
+}
+
+/// Binds a non-blocking IPv4 UDP socket and resolves ephemeral port `0` via `Net.local_port`.
+/// Returns `.Unsupported` for IPv6 until `std.sys.Net` exposes IPv6 datagrams.
+pub fn mio_bind_udp(addr: mesh_core.SocketAddr) -> UdpSocket needs { std.sys.Net } fails { mesh_core.MeshErr } {
+    let .Some(ip_u32) = addr.ip.to_v4_u32() else { fail .Unsupported }
+    let fd = std.sys.bind_udp(ip_u32, addr.port) catch { e => fail mio_map_io_err(e) }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail mio_map_io_err(e) }
+    let port = std.sys.Net.local_port(fd) catch { e => fail mio_map_io_err(e) }
+    UdpSocket { fd: move fd, local: mesh_core.SocketAddr { ip: addr.ip, port } }
+}
+
+/// Sends one complete UDP datagram without blocking.
+/// Maps success to `.Sent`, `WouldBlock` to `.WouldBlock`, and all other failures to `.Closed`.
+pub fn mio_send_to(sock: UdpSocket, to: mesh_core.SocketAddr, bytes: [u8]) -> mesh_core.SendResult needs { std.sys.Net } {
+    let .Some(ip_u32) = to.ip.to_v4_u32() else { return .Closed }
+    try {
+        let _ = std.sys.Net.send_to(sock.fd, ip_u32, to.port, bytes)?
+        .Sent
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == .WouldBlock { .WouldBlock } else { .Closed }
+    }
+}
+
+/// Receives one UDP datagram into `buf` (cleared first) without blocking.
+/// Returns `.None` when nothing is ready (`WouldBlock`) or on a non-fatal receive error.
+pub fn mio_recv_from(sock: UdpSocket, mut buf: std.bytes.Bytes) -> Option<(mesh_core.SocketAddr, u64)> needs { std.sys.Net } {
+    buf.clear()
+    try {
+        let info = std.sys.Net.recv_from(sock.fd, mut buf, MIO_MAX_UDP_BYTES)?
+        let src = mesh_core.SocketAddr { ip: mesh_core.IpAddr.from_v4_u32(info.addr), port: info.port }
+        .Some((src, info.len))
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == .WouldBlock { .None } else { .None }
+    }
+}
+
+/// Closes `sock`, consuming its owned OS descriptor.
+pub fn mio_close(move sock: UdpSocket) needs { std.sys.Net } {
+    let UdpSocket { fd, .. } = move sock
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Returns a non-owning borrowed view of `sock`'s descriptor for `std.sys.Poll.register_fd`.
+pub fn mio_fd(sock: UdpSocket) -> std.os.BorrowedFd { sock.fd.borrow() }
+
+/// Returns the raw OS file descriptor for `std.sys.Poll.register`.
+pub fn mio_raw_fd(sock: UdpSocket) -> i32 { sock.fd.borrow().raw_fd() }
+
+/// Sends every `SendUdp` action on `sock` and appends every `Event` to `events`.
+pub fn mio_dispatch_actions(
+    sock: UdpSocket,
+    move actions: Vec<mesh_conn.MeshAction>,
+    mut events: Vec<mesh_conn.ConnEvent>,
+) needs { std.sys.Net } {
+    for item in mut actions {
+        let act = std.mem.replace(mut item, mesh_conn.MeshAction.SendRelay { bytes: [] })
+        match move act {
+            .SendUdp { to, bytes, .. } => {
+                let _ = mio_send_to(sock, to, bytes)
+            }
+            .Event { ev } => events.push(move ev)
+            .SendRelay { .. } | .SendSignal { .. } => ()
+        }
+    }
+}
+
+/// Drains pending UDP datagrams into `conn`, advances `mn_on_timer`, sends outbound datagrams,
+/// and returns all emitted connection events.
+pub fn mio_step_udp(
+    mut conn: mesh_conn.MeshConn,
+    sock: UdpSocket,
+    now_ns: u64,
+    mut rx_buf: std.bytes.Bytes,
+) -> Vec<mesh_conn.ConnEvent> needs { std.sys.Net } {
+    let events: Vec<mesh_conn.ConnEvent> = []
+    for _ in 0u64..MIO_MAX_DRAIN_PER_STEP {
+        let .Some((remote, n)) = mio_recv_from(sock, mut rx_buf) else { break }
+        let actions = mesh_conn.mn_on_udp(mut conn, sock.local, remote, rx_buf.view_range(0, n), now_ns)
+        mio_dispatch_actions(sock, move actions, mut events)
+    }
+    let timer_actions = mesh_conn.mn_on_timer(mut conn, now_ns)
+    mio_dispatch_actions(sock, move timer_actions, mut events)
+    events
+}
+
+/// Computes the next wait interval in milliseconds, rounded up to avoid sub-millisecond spins
+/// and clamped to `cap_ms`.
+pub fn mio_next_wait_ms(conn: mesh_conn.MeshConn, now_ns: u64, cap_ms: u64) -> u64 {
+    let .Some(deadline) = mesh_conn.mn_next_deadline_ns(conn) else { return cap_ms }
+    if deadline <= now_ns { return 0 }
+    let rem_ms = mesh_core.mc_sat_add(deadline - now_ns, 999999) / 1000000
+    std.num.min(rem_ms, cap_ms)
+}
+
+priv fn mio_parse_port(s: str) -> Option<u16> {
+    if s.is_empty() || s.starts_with("+") { return .None }
+    if s.len() > 1 && s.starts_with("0") { return .None }
+    let n = std.text.parse_u64(s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow => return .None
+    }
+    if n > 65535 { .None } else { .Some(n.to_u16()) }
+}
+
+/// Parses `a.b.c.d:port` or bracketed `[ipv6]:port` (port `0` is allowed for ephemeral binds).
+pub fn mio_parse_sockaddr(s: str) -> Option<mesh_core.SocketAddr> {
+    if s.is_empty() { return .None }
+    if s.starts_with("[") {
+        let close = s.find("]") catch { std.NotFound => return .None }
+        if close + 2 >= s.len() || s.byte(close + 1) != ':' { return .None }
+        let .Some(ip) = mesh_ice.mi_parse_ip(s[1..close]) else { return .None }
+        if !ip.is_v6() { return .None }
+        let .Some(port) = mio_parse_port(s[close + 2..]) else { return .None }
+        return .Some(mesh_core.SocketAddr { ip, port })
+    }
+    let colon = s.find(":") catch { std.NotFound => return .None }
+    if colon == 0 || colon + 1 >= s.len() { return .None }
+    let port_part = s[colon + 1..]
+    if port_part.contains(":") { return .None }
+    let .Some(ip) = mesh_ice.mi_parse_ip(s[0..colon]) else { return .None }
+    if !ip.is_v4() { return .None }
+    let .Some(port) = mio_parse_port(port_part) else { return .None }
+    .Some(mesh_core.SocketAddr { ip, port })
+}
+
+/// Formats a socket address as `a.b.c.d:port` or `[ipv6]:port`.
+pub fn mio_format_sockaddr(addr: mesh_core.SocketAddr) -> str {
+    let host = mesh_ice.mi_format_ip(addr.ip)
+    if addr.ip.is_v6() { "[$host]:${addr.port}" } else { "$host:${addr.port}" }
+}
+
+/// Encodes `bytes` as standard padded RFC 4648 base64 via `std.enc`.
+pub fn mio_b64_encode(bytes: [u8]) -> str {
+    let out = ""
+    std.enc.push_base64(mut out, bytes, bytes.len(), .Standard)
+    out
+}
+
+/// Decodes standard padded RFC 4648 base64 via `std.enc`, trimming outer ASCII whitespace.
+pub fn mio_b64_decode(s: str) -> Vec<u8> fails { mesh_core.MeshErr } {
+    let t = s.trim_view()
+    if t.is_empty() { return [] }
+    let out = std.bytes.Bytes.zeroed(t.len())
+    let dst = out.slice_mut(0, t.len())
+    let n = std.enc.base64_decode_into(t, .Standard, mut dst) catch {
+        std.Malformed { .. } => fail .InvalidFormat
+    }
+    out.truncate(n)
+    out.into_vec()
+}
+
+/// Formats an SDP payload as a single `SDP:<base64>` signaling line (without trailing newline).
+pub fn mio_sdp_encode_line(sdp: str) -> str {
+    let out = "SDP:"
+    std.enc.push_base64(mut out, sdp, sdp.len(), .Standard)
+    out
+}
+
+/// Decodes a `SDP:<base64>` (or bare `<base64>`) signaling line into a UTF-8 SDP string.
+pub fn mio_sdp_decode_line(line: str) -> str fails { mesh_core.MeshErr } {
+    let t = line.trim_view()
+    let raw = if t.starts_with("SDP:") { mio_b64_decode(t[4..])? } else { mio_b64_decode(t)? }
+    std.bytes.to_str(raw) catch { std.Malformed { .. } => fail .InvalidFormat }
+}

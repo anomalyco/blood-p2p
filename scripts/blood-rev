@@ -1,0 +1,4 @@
+BLOOD_REPO=anomalyco/blood-private
+BLOOD_TAG=v0.0.11
+BLOOD_REV=8b2682752babe8363091f1053fe436b597b4f0f6
+BLOOD_PKGS=(pkg/tls pkg/diff pkg/verify)

@@ -1,0 +1,218 @@
+/// Unit and loopback socket tests for `pkg/mesh_io`.
+namespace mesh_io
+
+priv fn mio_test_close_poller(mut poller: std.sys.Poller) needs { std.sys.Stdio, std.sys.Poll } {
+    std.sys.Poll.close(mut poller) catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = std.sys.IoKind.message(kind)
+            std.sys.Stdio.eprintln("[mesh-io-test] poller close failed: $msg")
+        }
+    }
+}
+
+priv fn mio_test_wait_readable(
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    timeout_ns: u64,
+) needs { std.sys.Poll } {
+    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch {
+        std.sys.IoError { kind, .. } => if kind == .WouldBlock { 0u64 } else { 0u64 }
+    }
+}
+
+test "mio_parse_sockaddr handles IPv4, ephemeral port, bracketed IPv6, and rejects bad inputs" {
+    let .Some(v4) = mio_parse_sockaddr("127.0.0.1:40001") else { assert false; return }
+    assert v4.ip == mesh_core.IpAddr.V4 { octets: [127, 0, 0, 1] }
+    assert v4.port == 40001
+    assert mio_format_sockaddr(v4) == "127.0.0.1:40001"
+
+    let .Some(eph) = mio_parse_sockaddr("0.0.0.0:0") else { assert false; return }
+    assert eph.port == 0
+    assert mio_format_sockaddr(eph) == "0.0.0.0:0"
+
+    let .Some(v6) = mio_parse_sockaddr("[::1]:8443") else { assert false; return }
+    assert v6.ip.is_v6() && v6.ip.is_loopback() && v6.port == 8443
+    assert mio_format_sockaddr(v6) == "[::1]:8443"
+
+    assert mio_parse_sockaddr("") is .None
+    assert mio_parse_sockaddr("127.0.0.1") is .None
+    assert mio_parse_sockaddr("127.0.0.1:") is .None
+    assert mio_parse_sockaddr(":80") is .None
+    assert mio_parse_sockaddr("127.0.0.1:65536") is .None
+    assert mio_parse_sockaddr("127.0.0.1:080") is .None
+    assert mio_parse_sockaddr("127.0.0.1:+80") is .None
+    assert mio_parse_sockaddr("::1:8080") is .None
+    assert mio_parse_sockaddr("[::1]") is .None
+    assert mio_parse_sockaddr("[::1]8080") is .None
+    assert mio_parse_sockaddr("[127.0.0.1]:8080") is .None
+}
+
+test "base64 and SDP signaling line round-trip across padding lengths" {
+    assert mio_b64_encode([]) == ""
+    let empty = mio_b64_decode("")?
+    assert empty.is_empty()
+
+    let s1 = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:abcd1234\r\n"
+    let line1 = mio_sdp_encode_line(s1)
+    assert line1.starts_with("SDP:")
+    let dec1 = mio_sdp_decode_line("  $line1\r\n")?
+    assert dec1 == s1
+
+    assert mio_sdp_decode_line(mio_b64_encode("a"))? == "a"
+    assert mio_sdp_decode_line(mio_b64_encode("ab"))? == "ab"
+    assert mio_sdp_decode_line(mio_b64_encode("abc"))? == "abc"
+
+    let bad: Option<mesh_core.MeshErr> = try {
+        let _ = mio_sdp_decode_line("SDP:!!!not-base64!!!")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad == .Some(mesh_core.MeshErr.InvalidFormat)
+}
+
+test "mio_parse_args parses defaults, flags, and rejects invalid arguments" {
+    let def = mio_parse_args([])?
+    assert !def.is_offer && def.bind.port == 0 && def.srflx is .None && def.expect == 3 && def.timeout_secs == 15 && !def.cookie
+
+    let full = mio_parse_args([
+        "--role", "offer",
+        "--bind", "127.0.0.1:41234",
+        "--srflx", "198.51.100.1:41234",
+        "--expect", "5",
+        "--timeout", "30",
+        "--cookie",
+    ])?
+    assert full.is_offer && full.bind.port == 41234 && full.srflx is .Some(_) && full.expect == 5 && full.timeout_secs == 30 && full.cookie
+
+    let e_role: Option<mesh_core.MeshErr> = try { let _ = mio_parse_args(["--role", "both"])?; .None } catch { e => .Some(e) }
+    let e_flag: Option<mesh_core.MeshErr> = try { let _ = mio_parse_args(["--nope"])?; .None } catch { e => .Some(e) }
+    let e_miss: Option<mesh_core.MeshErr> = try { let _ = mio_parse_args(["--bind"])?; .None } catch { e => .Some(e) }
+    let want: Option<mesh_core.MeshErr> = .Some(mesh_core.MeshErr.InvalidFormat)
+    assert e_role == want && e_flag == want && e_miss == want
+}
+
+test "mio_bind_udp returns Unsupported cleanly for IPv6" {
+    provide { std.sys.SystemNet } {
+        let .Some(v6) = mio_parse_sockaddr("[::1]:0") else { assert false; return }
+        let err: Option<mesh_core.MeshErr> = try {
+            let s = mio_bind_udp(v6)?
+            mio_close(move s)
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert err == .Some(mesh_core.MeshErr.Unsupported)
+    }
+}
+
+test "loopback UDP bind, ephemeral port, WouldBlock, send, recv, and close" {
+    provide { std.sys.SystemStdio, std.sys.SystemNet, std.sys.SystemPoll } {
+        let lo = mesh_core.SocketAddr { ip: mesh_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: 0 }
+        let a = mio_bind_udp(lo)?
+        defer mio_close(move a)
+        let b = mio_bind_udp(lo)?
+        defer mio_close(move b)
+
+        assert a.local.port != 0 && b.local.port != 0 && a.local.port != b.local.port
+        assert mio_raw_fd(a) >= 0 && mio_fd(b).raw_fd() >= 0
+
+        let poller = std.sys.Poll.open()?
+        defer mio_test_close_poller(mut poller)
+        let r = std.sys.interest(std.sys.READABLE)
+        std.sys.Poll.register(mut poller, mio_raw_fd(a), std.sys.Token { raw: 1 }, r)?
+        std.sys.Poll.register(mut poller, mio_raw_fd(b), std.sys.Token { raw: 2 }, r)?
+        let pevs: Vec<std.sys.PollEvent> = []
+
+        let rx = std.bytes.Bytes.with_capacity(2048)
+        assert mio_recv_from(b, mut rx) is .None
+
+        assert mio_send_to(a, b.local, "ping-mesh") == .Sent
+        mio_test_wait_readable(mut poller, mut pevs, 200000000)
+        let .Some((src, n)) = mio_recv_from(b, mut rx) else { assert false; return }
+        assert src == a.local && n == 9
+        assert rx.to_str_range(0, n)? == "ping-mesh"
+
+        assert mio_send_to(b, a.local, "pong") == .Sent
+        mio_test_wait_readable(mut poller, mut pevs, 200000000)
+        let .Some((rsrc, rn)) = mio_recv_from(a, mut rx) else { assert false; return }
+        assert rsrc == b.local && rn == 4
+        assert rx.to_str_range(0, rn)? == "pong"
+    }
+}
+
+test "mio_next_wait_ms clamps deadlines and mio_step_udp drives loopback handshake" {
+    provide { std.sys.SystemStdio, std.sys.SystemNet, std.sys.SystemClock, std.sys.SystemPoll } {
+        let lo = mesh_core.SocketAddr { ip: mesh_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: 0 }
+        let sa = mio_bind_udp(lo)?
+        defer mio_close(move sa)
+        let sb = mio_bind_udp(lo)?
+        defer mio_close(move sb)
+
+        let poller = std.sys.Poll.open()?
+        defer mio_test_close_poller(mut poller)
+        let r = std.sys.interest(std.sys.READABLE)
+        std.sys.Poll.register(mut poller, mio_raw_fd(sa), std.sys.Token { raw: 1 }, r)?
+        std.sys.Poll.register(mut poller, mio_raw_fd(sb), std.sys.Token { raw: 2 }, r)?
+        let pevs: Vec<std.sys.PollEvent> = []
+
+        let t0 = std.sys.Clock.now()
+        let ca_cfg = mesh_conn.mn_config(mesh_core.ConnId { slot: 0, gen: 1 }, [11u8; 32], true, "ufragAAA", "passwordPasswordPassAAAA", 101)
+        ca_cfg.raw_datachannel_mode = true
+        ca_cfg.data_channel_label = "mesh"
+        ca_cfg.require_dtls_cookie = false
+        let cb_cfg = mesh_conn.mn_config(mesh_core.ConnId { slot: 0, gen: 1 }, [22u8; 32], false, "ufragBBB", "passwordPasswordPassBBBB", 202)
+        cb_cfg.raw_datachannel_mode = true
+        cb_cfg.data_channel_label = "mesh"
+        cb_cfg.require_dtls_cookie = false
+
+        let ca = mesh_conn.mn_new(ca_cfg, [33u8; 32], 1797700000, t0)
+        defer mesh_conn.mn_wipe(mut ca)
+        let cb = mesh_conn.mn_new(cb_cfg, [44u8; 32], 1797700000, t0)
+        defer mesh_conn.mn_wipe(mut cb)
+
+        mio_add_candidates(mut ca, sa.local, .None, t0)
+        mio_add_candidates(mut cb, sb.local, .None, t0)
+        assert mio_next_wait_ms(ca, t0, 25) <= 25
+
+        let ev_a: Vec<mesh_conn.ConnEvent> = []
+        let ev_b: Vec<mesh_conn.ConnEvent> = []
+        let (offer, oa) = mesh_conn.mn_create_offer(mut ca, t0)
+        mio_dispatch_actions(sa, move oa, mut ev_a)
+        let .Ok((answer, aa)) = mesh_conn.mn_on_offer(mut cb, offer, t0) else { assert false; return }
+        mio_dispatch_actions(sb, move aa, mut ev_b)
+        let .Ok(ana) = mesh_conn.mn_on_answer(mut ca, answer, t0) else { assert false; return }
+        mio_dispatch_actions(sa, move ana, mut ev_a)
+
+        let rx = std.bytes.Bytes.with_capacity(MIO_MAX_UDP_BYTES)
+        let a_up = false
+        let b_got = false
+        let sent = false
+        let deadline = mesh_core.mc_sat_add(t0, 5000000000)
+        while std.sys.Clock.now() < deadline {
+            let now = std.sys.Clock.now()
+            for ev in mio_step_udp(mut ca, sa, now, mut rx) {
+                if ev is .Connected { .. } { a_up = true }
+            }
+            if a_up && !sent {
+                let (res, acts) = mesh_conn.mn_send(mut ca, 0, "loopback-ok", now)
+                if res == .Sent {
+                    sent = true
+                    mio_dispatch_actions(sa, move acts, mut ev_a)
+                }
+            }
+            for ev in mio_step_udp(mut cb, sb, now, mut rx) {
+                if ev is .Frame { bytes, .. } {
+                    let s = std.bytes.to_str(bytes)?
+                    if s == "loopback-ok" { b_got = true }
+                }
+            }
+            if b_got { break }
+            let wa = mio_next_wait_ms(ca, now, 20)
+            let wb = mio_next_wait_ms(cb, now, 20)
+            let w = std.num.min(wa, wb)
+            if w > 0 { mio_test_wait_readable(mut poller, mut pevs, w * 1000000) }
+        }
+        assert a_up && b_got
+    }
+}

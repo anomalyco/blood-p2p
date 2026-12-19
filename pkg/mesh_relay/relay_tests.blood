@@ -1,0 +1,684 @@
+/// Pure sans-IO unit and integration tests for `mesh_relay` (signaling + RFC 8656 TURN server).
+namespace mesh_relay
+
+priv const T_SEC: u64 = 1_000_000_000
+priv const T_MS: u64 = 1_000_000
+
+priv fn mrt_v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> mesh_core.SocketAddr {
+    mesh_core.SocketAddr { ip: mesh_core.IpAddr.V4 { octets: [a, b, c, d] }, port }
+}
+
+priv fn mrt_v6(octets: [u8; 16], port: u16) -> mesh_core.SocketAddr {
+    mesh_core.SocketAddr { ip: mesh_core.IpAddr.V6 { octets }, port }
+}
+
+priv fn mrt_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn mrt_sig_cfg() -> SigConfig {
+    SigConfig {
+        max_peers: 8,
+        max_queue_per_peer: 16,
+        rate_burst: 20,
+        rate_per_sec: 10,
+        auth_timeout_ms: 5_000,
+        idle_timeout_ms: 30_000,
+    }
+}
+
+priv fn mrt_turn_cfg() -> TurnSrvConfig {
+    TurnSrvConfig {
+        realm: "turn.example",
+        auth_secret: [0x11; 32],
+        nonce_secret: [0x22; 32],
+        relay_ip: mesh_core.IpAddr.V4 { octets: [198, 51, 100, 1] },
+        port_min: 49152,
+        port_max: 49155,
+        max_allocs: 4,
+        max_lifetime_secs: 600,
+        default_lifetime_secs: 300,
+        nonce_ttl_secs: 60,
+        perm_ttl_secs: 300,
+        chan_ttl_secs: 600,
+        block_private_peers: true,
+        enforce_anti_amplification: true,
+    }
+}
+
+priv fn mrt_turn_users() -> Vec<TurnUser> {
+    [TurnUser { username: "alice", key: mesh_stun.ms_long_term_key("alice", "turn.example", "s3cr3t") }]
+}
+
+priv fn mrt_decode_sig(json: str) -> SigMsg fails { std.json.Bad } {
+    std.json.decode<SigMsg>(json)?
+}
+
+priv fn mrt_expect_json(outs: Vec<SigOut>, idx: u64, want_peer: mesh_core.PeerId) -> SigMsg fails { std.json.Bad } {
+    assert idx < outs.len()
+    match outs[idx] {
+        SigOut.SendJson { peer, json } => {
+            assert peer == want_peer
+            mrt_decode_sig(json)?
+        }
+        SigOut.Disconnect { .. } => {
+            assert false
+            mr_sig_msg("")
+        }
+    }
+}
+
+priv fn mrt_auth_peer(mut s: SigServer, seed: [u8; 32], now_ns: u64) -> (mesh_core.PeerId, str) fails { std.json.Bad, mesh_core.MeshErr } {
+    let acc = mr_sig_accept(mut s, now_ns)
+    let .Ok(pair) = acc else { assert false; return (mesh_core.PeerId { slot: 0, gen: 0 }, "") }
+    let (peer, outs) = pair
+    assert outs.len() == 1
+    let ch = mrt_expect_json(outs, 0, peer)?
+    assert ch.kind == "challenge"
+    let .Some(nhex) = ch.nonce_hex else { assert false; return (peer, "") }
+    let nvec = mesh_core.mc_hex_decode(nhex)?
+    assert nvec.len() == 32
+    let nonce: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut nonce, nvec)
+    let sig = mr_sig_sign_challenge(seed, nonce)
+    let pk = mesh_core.mc_ed25519_public(seed)
+    let pk_hex = mesh_core.mc_hex_encode(pk)
+    let req = mr_sig_msg("auth")
+    req.peer_key_hex = .Some(pk_hex.clone())
+    req.sig_hex = .Some(mesh_core.mc_hex_encode(sig))
+    let aout = mr_sig_on_text(mut s, peer, std.json.encode(req), now_ns + T_MS)
+    assert aout.len() == 1
+    let resp = mrt_expect_json(aout, 0, peer)?
+    assert resp.kind == "authed" && resp.peer_key_hex == .Some(pk_hex.clone())
+    (peer, pk_hex)
+}
+
+priv fn mrt_client_send_pkt(outs: Vec<mesh_stun.TurnOut>) -> Vec<u8> {
+    for o in outs {
+        if o is mesh_stun.TurnOut.Send { data, .. } { return data.clone() }
+    }
+    assert false
+    []
+}
+
+priv fn mrt_srv_client_pkt(outs: Vec<TurnSrvOut>) -> Vec<u8> {
+    assert outs.len() == 1
+    match outs[0] {
+        TurnSrvOut.SendClient { bytes, .. } => bytes.clone()
+        TurnSrvOut.SendPeer { .. } => { assert false; [] }
+    }
+}
+
+priv fn mrt_raw_signed_req(
+    method: mesh_stun.StunMethod,
+    tx_id: [u8; 12],
+    move attrs: Vec<mesh_stun.StunAttr>,
+    user: str,
+    realm: str,
+    nonce: str,
+    key: [u8; 16],
+) -> Vec<u8> {
+    attrs.push(mesh_stun.StunAttr.Username { value: user.clone() })
+    attrs.push(mesh_stun.StunAttr.Realm { value: realm.clone() })
+    attrs.push(mesh_stun.StunAttr.Nonce { value: nonce.clone() })
+    let msg = mesh_stun.StunMsg { class: mesh_stun.StunClass.Request, method, tx_id, attrs }
+    mesh_stun.ms_encode_signed(msg, .Some(key), true)
+}
+
+priv fn mrt_alloc_via_raw(
+    mut srv: TurnServer,
+    client: mesh_core.SocketAddr,
+    now_ns: u64,
+    tx_seed: u8,
+) -> (mesh_core.SocketAddr, str, [u8; 16]) fails { mesh_core.MeshErr } {
+    let key = mesh_stun.ms_long_term_key("alice", "turn.example", "s3cr3t")
+    let req1 = mesh_stun.StunMsg {
+        class: mesh_stun.StunClass.Request,
+        method: mesh_stun.StunMethod.Allocate,
+        tx_id: [tx_seed; 12],
+        attrs: [mesh_stun.StunAttr.RequestedTransport { proto: mesh_stun.TURN_TRANSPORT_UDP }],
+    }
+    let o1 = mr_turn_on_client_packet(mut srv, client, mesh_stun.ms_encode_signed(req1, .None, true), now_ns)
+    let r1 = mesh_stun.ms_decode(mrt_srv_client_pkt(o1))?
+    let .Some(e1) = mesh_stun.ms_find_error(r1) else { assert false; return (client, "", key) }
+    assert e1.code == 401
+    let .Some(nonce) = mesh_stun.ms_find_nonce(r1) else { assert false; return (client, "", key) }
+    let .Some(realm) = mesh_stun.ms_find_realm(r1) else { assert false; return (client, "", key) }
+    assert realm == "turn.example"
+    let raw2 = mrt_raw_signed_req(
+        mesh_stun.StunMethod.Allocate,
+        [tx_seed + 1; 12],
+        move [mesh_stun.StunAttr.RequestedTransport { proto: mesh_stun.TURN_TRANSPORT_UDP }],
+        "alice",
+        realm,
+        nonce,
+        key,
+    )
+    let o2 = mr_turn_on_client_packet(mut srv, client, raw2, now_ns + T_MS)
+    let r2 = mesh_stun.ms_decode(mrt_srv_client_pkt(o2))?
+    assert r2.class == mesh_stun.StunClass.Success
+    let .Some(relayed) = mesh_stun.ms_find_xor_relayed(r2) else { assert false; return (client, "", key) }
+    (relayed, nonce, key)
+}
+
+test "signaling challenge-auth happy path and anti-spoof from overwrite" {
+    let s = mr_sig_new(mrt_sig_cfg(), [0x01; 32])
+    let (pa, ka) = mrt_auth_peer(mut s, [0x10; 32], 100 * T_MS)?
+    let (pb, kb) = mrt_auth_peer(mut s, [0x20; 32], 200 * T_MS)?
+    assert mr_sig_authed_count(s) == 2
+
+    // Offer with spoofed `from` must be overwritten with Alice's verified key.
+    let offer = mr_sig_msg("offer")
+    offer.from_peer = .Some(kb.clone())
+    offer.to = .Some(kb.clone())
+    offer.sdp = .Some("v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\n")
+    let o1 = mr_sig_on_text(mut s, pa, std.json.encode(offer), 300 * T_MS)
+    assert o1.len() == 1
+    let fwd_offer = mrt_expect_json(o1, 0, pb)?
+    assert fwd_offer.kind == "offer" && fwd_offer.from_peer == .Some(ka.clone())
+    assert fwd_offer.to == .Some(kb.clone())
+    assert fwd_offer.sdp == .Some("v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\n")
+
+    // Answer back from Bob to Alice.
+    let ans = mr_sig_msg("answer")
+    ans.from_peer = .Some("deadbeef")
+    ans.to = .Some(ka.clone())
+    ans.sdp = .Some("v=0\r\n")
+    let o2 = mr_sig_on_text(mut s, pb, std.json.encode(ans), 310 * T_MS)
+    let fwd_ans = mrt_expect_json(o2, 0, pa)?
+    assert fwd_ans.kind == "answer" && fwd_ans.from_peer == .Some(kb.clone())
+
+    // Candidate with sdp_mid.
+    let cand = mr_sig_msg("candidate")
+    cand.to = .Some(kb.clone())
+    cand.candidate = .Some("candidate:1 1 UDP 2122252543 192.0.2.1 5000 typ host")
+    cand.sdp_mid = .Some("0")
+    let o3 = mr_sig_on_text(mut s, pa, std.json.encode(cand), 320 * T_MS)
+    let fwd_cand = mrt_expect_json(o3, 0, pb)?
+    assert fwd_cand.kind == "candidate" && fwd_cand.sdp_mid == .Some("0")
+    assert fwd_cand.from_peer == .Some(ka.clone())
+
+    // relay_data valid and oversized (> 65536 decoded bytes).
+    let rd = mr_sig_msg("relay_data")
+    rd.to = .Some(kb.clone())
+    rd.payload_hex = .Some("deadbeef")
+    let o4 = mr_sig_on_text(mut s, pa, std.json.encode(rd), 330 * T_MS)
+    let fwd_rd = mrt_expect_json(o4, 0, pb)?
+    assert fwd_rd.kind == "relay_data" && fwd_rd.payload_hex == .Some("deadbeef")
+    assert fwd_rd.from_peer == .Some(ka.clone())
+
+    let big_hex = std.bytes.Bytes.with_capacity((MR_SIG_MAX_RELAY_DATA + 1) * 2)
+    for _i in 0u64..(MR_SIG_MAX_RELAY_DATA + 1) { big_hex.push_str("aa") }
+    let big_str = std.bytes.to_str(big_hex.view_of())?
+    let rd_big = mr_sig_msg("relay_data")
+    rd_big.to = .Some(kb.clone())
+    rd_big.payload_hex = .Some(big_str)
+    let o5 = mr_sig_on_text(mut s, pa, std.json.encode(rd_big), 340 * T_MS)
+    let e5 = mrt_expect_json(o5, 0, pa)?
+    assert e5.kind == "error" && e5.code == .Some("too_large")
+
+    // ice_restart forwarding with spoofed from.
+    let rst = mr_sig_msg("ice_restart")
+    rst.from_peer = .Some("00")
+    rst.to = .Some(kb.clone())
+    rst.sdp = .Some("v=0\r\na=ice-ufrag:new\r\n")
+    let o_rst = mr_sig_on_text(mut s, pa, std.json.encode(rst), 345 * T_MS)
+    let fwd_rst = mrt_expect_json(o_rst, 0, pb)?
+    assert fwd_rst.kind == "ice_restart" && fwd_rst.from_peer == .Some(ka.clone())
+
+    // Ping/pong and omit_empty check (absent optional fields omitted on wire).
+    let op = mr_sig_on_text(mut s, pa, "{\"type\":\"ping\"}", 350 * T_MS)
+    assert op.len() == 1
+    assert op[0] is SigOut.SendJson { json: pj, .. } && pj == "{\"type\":\"pong\"}"
+    let pong = mrt_expect_json(op, 0, pa)?
+    assert pong.kind == "pong"
+
+    // Raw JSON > 192 KiB rejected with too_large + Disconnect.
+    let huge = std.bytes.Bytes.with_capacity(MR_SIG_MAX_JSON_BYTES + 16)
+    huge.push_str("{\"type\":\"")
+    for _i in 0u64..MR_SIG_MAX_JSON_BYTES { huge.push_byte('x') }
+    huge.push_str("\"}")
+    let huge_str = std.bytes.to_str(huge.view_of())?
+    let oh = mr_sig_on_text(mut s, pa, huge_str, 360 * T_MS)
+    assert oh.len() == 2 && mrt_expect_json(oh, 0, pa)?.code == .Some("too_large")
+    assert oh[1] is SigOut.Disconnect { .. }
+    assert mr_sig_authed_count(s) == 1
+    mr_sig_wipe(mut s)
+    assert mr_sig_authed_count(s) == 0
+}
+
+test "signaling bad sig unauthed stale PeerId duplicate kick rate limit and timeouts" {
+    let cfg = SigConfig {
+        max_peers: 4,
+        max_queue_per_peer: 8,
+        rate_burst: 3,
+        rate_per_sec: 1,
+        auth_timeout_ms: 1_000,
+        idle_timeout_ms: 5_000,
+    }
+    let s = mr_sig_new(cfg, [0x02; 32])
+
+    // Unauthenticated offer gets error + Disconnect.
+    let .Ok(a1) = mr_sig_accept(mut s, 0) else { assert false; return }
+    let (p1, _) = a1
+    let bad_unauth = mr_sig_msg("offer")
+    bad_unauth.to = .Some("00")
+    bad_unauth.sdp = .Some("x")
+    let uo = mr_sig_on_text(mut s, p1, std.json.encode(bad_unauth), 10 * T_MS)
+    assert uo.len() == 2
+    let ue = mrt_expect_json(uo, 0, p1)?
+    assert ue.kind == "error" && ue.code == .Some("unauthenticated")
+    assert uo[1] is SigOut.Disconnect { peer: dp, .. } && dp == p1
+
+    // Reusing slot bumps gen; stale p1 is silently ignored.
+    let .Ok(a2) = mr_sig_accept(mut s, 20 * T_MS) else { assert false; return }
+    let (p2, _) = a2
+    assert p2.slot == p1.slot && p2.gen > p1.gen
+    assert mr_sig_on_text(mut s, p1, "{\"type\":\"ping\"}", 25 * T_MS).len() == 0
+
+    // Bad signature gets error + Disconnect.
+    let pk = mesh_core.mc_ed25519_public([0x33; 32])
+    let bad_auth = mr_sig_msg("auth")
+    bad_auth.peer_key_hex = .Some(mesh_core.mc_hex_encode(pk))
+    bad_auth.sig_hex = .Some(mesh_core.mc_hex_encode([0u8; 64]))
+    let bo = mr_sig_on_text(mut s, p2, std.json.encode(bad_auth), 30 * T_MS)
+    assert bo.len() == 2
+    let be = mrt_expect_json(bo, 0, p2)?
+    assert be.code == .Some("auth_failed")
+    assert bo[1] is SigOut.Disconnect { .. }
+
+    // Duplicate login kicks old peer.
+    let (pa1, ka) = mrt_auth_peer(mut s, [0x44; 32], 100 * T_MS)?
+    let .Ok(dup_acc) = mr_sig_accept(mut s, 110 * T_MS) else { assert false; return }
+    let (pa2, dup_outs) = dup_acc
+    let dup_ch = mrt_expect_json(dup_outs, 0, pa2)?
+    let .Some(dnhex) = dup_ch.nonce_hex else { assert false; return }
+    let dnvec = mesh_core.mc_hex_decode(dnhex)?
+    let dnonce: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut dnonce, dnvec)
+    let dreq = mr_sig_msg("auth")
+    dreq.peer_key_hex = .Some(ka.clone())
+    dreq.sig_hex = .Some(mesh_core.mc_hex_encode(mr_sig_sign_challenge([0x44; 32], dnonce)))
+    let do1 = mr_sig_on_text(mut s, pa2, std.json.encode(dreq), 115 * T_MS)
+    assert do1.len() == 2
+    assert do1[0] is SigOut.Disconnect { peer: kicked, .. } && kicked == pa1
+    let dok = mrt_expect_json(do1, 1, pa2)?
+    assert dok.kind == "authed"
+    assert mr_sig_authed_count(s) == 1
+    assert mr_sig_on_text(mut s, pa1, "{\"type\":\"ping\"}", 120 * T_MS).len() == 0
+
+    // Rate limit: burst=3, 1 token spent on auth -> 2 pings succeed, 3rd is rate_limited.
+    let r1 = mr_sig_on_text(mut s, pa2, "{\"type\":\"ping\"}", 115 * T_MS)
+    assert mrt_expect_json(r1, 0, pa2)?.kind == "pong"
+    let r2 = mr_sig_on_text(mut s, pa2, "{\"type\":\"ping\"}", 115 * T_MS)
+    assert mrt_expect_json(r2, 0, pa2)?.kind == "pong"
+    let r3 = mr_sig_on_text(mut s, pa2, "{\"type\":\"ping\"}", 115 * T_MS)
+    assert mrt_expect_json(r3, 0, pa2)?.code == .Some("rate_limited")
+    // After 1s, 1 token refills.
+    let r4 = mr_sig_on_text(mut s, pa2, "{\"type\":\"ping\"}", 1_115 * T_MS)
+    assert mrt_expect_json(r4, 0, pa2)?.kind == "pong"
+
+    // Auth timeout & idle timeout.
+    let .Ok(idle_acc) = mr_sig_accept(mut s, 1_200 * T_MS) else { assert false; return }
+    let (pu, _) = idle_acc
+    assert mr_sig_next_deadline_ns(s) == .Some(2_200 * T_MS)
+    let t1 = mr_sig_on_timer(mut s, 2_200 * T_MS)
+    assert t1.len() == 2 && (t1[1] is SigOut.Disconnect { peer: dp1, .. } && dp1 == pu)
+    assert mr_sig_next_deadline_ns(s) == .Some(6_115 * T_MS)
+    let t2 = mr_sig_on_timer(mut s, 6_115 * T_MS)
+    assert t2.len() == 2 && (t2[1] is SigOut.Disconnect { peer: dp2, .. } && dp2 == pa2)
+    assert mr_sig_authed_count(s) == 0
+    assert mr_sig_next_deadline_ns(s) == .None
+    mr_sig_disconnect(mut s, pa2)
+
+    // max_peers capacity enforcement.
+    for i in 0u64..4 {
+        assert mr_sig_accept(mut s, 7_000 * T_MS + i) is .Ok(_)
+    }
+    assert mr_sig_accept(mut s, 7_010 * T_MS) is .Err(mesh_core.MeshErr.Full)
+}
+
+test "end-to-end TurnClient and TurnServer full lifecycle with stale nonce recovery" {
+    let srv_addr = mrt_v4(203, 0, 113, 10, 3478)
+    let cli_addr = mrt_v4(192, 0, 2, 10, 51000)
+    let peer = mrt_v4(192, 0, 2, 99, 6000)
+    let srv = mr_turn_new(mrt_turn_cfg(), mrt_turn_users())
+    let cli = mesh_stun.turn_new(mesh_core.AllocId { slot: 0, gen: 1 }, srv_addr, "alice", "s3cr3t", [0x55; 32])
+    let t: u64 = 10 * T_SEC
+
+    // Allocate -> 401 -> retry -> Allocated.
+    let c1 = mesh_stun.turn_start(mut cli, t)
+    let s1 = mr_turn_on_client_packet(mut srv, cli_addr, mrt_client_send_pkt(c1), t + T_MS)
+    let p401 = mrt_srv_client_pkt(s1)
+    assert mesh_stun.ms_find_error(mesh_stun.ms_decode(p401)?).is_some()
+    let c2 = mesh_stun.turn_on_packet(mut cli, p401, t + 2 * T_MS)
+    let s2 = mr_turn_on_client_packet(mut srv, cli_addr, mrt_client_send_pkt(c2), t + 3 * T_MS)
+    let c3 = mesh_stun.turn_on_packet(mut cli, mrt_srv_client_pkt(s2), t + 4 * T_MS)
+    assert cli.state == mesh_stun.TurnState.Allocated
+    let .Some(relayed) = cli.relayed else { assert false; return }
+    assert c3.len() == 1 && (c3[0] is mesh_stun.TurnOut.Allocated { .. })
+    assert mr_turn_alloc_count(srv) == 1
+
+    // CreatePermission.
+    let cp1 = mesh_stun.turn_ensure_permission(mut cli, peer, t + 10 * T_MS)
+    let sp1 = mr_turn_on_client_packet(mut srv, cli_addr, mrt_client_send_pkt(cp1), t + 11 * T_MS)
+    let cp2 = mesh_stun.turn_on_packet(mut cli, mrt_srv_client_pkt(sp1), t + 12 * T_MS)
+    assert cp2.len() == 1 && cp2[0] == mesh_stun.TurnOut.PermissionReady { peer_ip: peer.ip }
+
+    // Send indication -> peer receives -> peer replies -> Data indication.
+    let cs1 = mesh_stun.turn_send_to_peer(mut cli, peer, "hello", t + 20 * T_MS)
+    let ss1 = mr_turn_on_client_packet(mut srv, cli_addr, mrt_client_send_pkt(cs1), t + 21 * T_MS)
+    assert ss1.len() == 1
+    match ss1[0] {
+        TurnSrvOut.SendPeer { from_relay, to, bytes, .. } => {
+            assert from_relay == relayed && to == peer && mrt_bytes_eq(bytes, "hello")
+        }
+        TurnSrvOut.SendClient { .. } => assert false
+    }
+    let pr1 = mr_turn_on_peer_packet(mut srv, relayed, peer, "world", t + 22 * T_MS)
+    let cd_in = mesh_stun.turn_on_packet(mut cli, mrt_srv_client_pkt(pr1), t + 23 * T_MS)
+    assert cd_in.len() == 1 && cd_in[0] == mesh_stun.TurnOut.PeerData { peer, data: [0x77, 0x6f, 0x72, 0x6c, 0x64] }
+
+    // ChannelBind -> ChannelData both ways.
+    let cb1 = mesh_stun.turn_bind_channel(mut cli, peer, t + 30 * T_MS)
+    let sb1 = mr_turn_on_client_packet(mut srv, cli_addr, mrt_client_send_pkt(cb1), t + 31 * T_MS)
+    let cb2 = mesh_stun.turn_on_packet(mut cli, mrt_srv_client_pkt(sb1), t + 32 * T_MS)
+    assert cb2.len() == 1 && cb2[0] == mesh_stun.TurnOut.ChannelBound { peer, channel: 0x4000 }
+
+    let cf1 = mesh_stun.turn_send_to_peer(mut cli, peer, "fast", t + 40 * T_MS)
+    let cf_pkt = mrt_client_send_pkt(cf1)
+    assert mesh_core.mc_demux(cf_pkt) == mesh_core.DemuxKind.ChannelData
+    let sf1 = mr_turn_on_client_packet(mut srv, cli_addr, cf_pkt, t + 41 * T_MS)
+    assert sf1.len() == 1 && (sf1[0] is TurnSrvOut.SendPeer { to: pt, bytes: pb, .. } && pt == peer && mrt_bytes_eq(pb, "fast"))
+
+    let pr2 = mr_turn_on_peer_packet(mut srv, relayed, peer, "back", t + 42 * T_MS)
+    let pr2_pkt = mrt_srv_client_pkt(pr2)
+    assert mesh_core.mc_demux(pr2_pkt) == mesh_core.DemuxKind.ChannelData
+    let cf_in = mesh_stun.turn_on_packet(mut cli, pr2_pkt, t + 43 * T_MS)
+    assert cf_in.len() == 1 && cf_in[0] == mesh_stun.TurnOut.PeerData { peer, data: [0x62, 0x61, 0x63, 0x6b] }
+
+    // Advance past nonce TTL (60s) to allocation refresh (225s) -> 438 Stale Nonce -> retry -> Refreshed.
+    let .Some(dl) = mesh_stun.turn_next_deadline_ns(cli) else { assert false; return }
+    let t_ref: u64 = dl
+    let cr1 = mesh_stun.turn_on_timer(mut cli, t_ref)
+    assert cli.state == mesh_stun.TurnState.Refreshing
+    let sr1 = mr_turn_on_client_packet(mut srv, cli_addr, mrt_client_send_pkt(cr1), t_ref + T_MS)
+    let p438 = mrt_srv_client_pkt(sr1)
+    let .Some(e438) = mesh_stun.ms_find_error(mesh_stun.ms_decode(p438)?) else { assert false; return }
+    assert e438.code == 438
+    let cr2 = mesh_stun.turn_on_packet(mut cli, p438, t_ref + 2 * T_MS)
+    let sr2 = mr_turn_on_client_packet(mut srv, cli_addr, mrt_client_send_pkt(cr2), t_ref + 3 * T_MS)
+    let cr3 = mesh_stun.turn_on_packet(mut cli, mrt_srv_client_pkt(sr2), t_ref + 4 * T_MS)
+    assert cli.state == mesh_stun.TurnState.Allocated
+    assert cr3.len() == 1 && cr3[0] == mesh_stun.TurnOut.Refreshed { lifetime_s: 600 }
+
+    // Close (lifetime=0) -> Closed & allocation freed.
+    let cl1 = mesh_stun.turn_close(mut cli, t_ref + 10 * T_MS)
+    let sl1 = mr_turn_on_client_packet(mut srv, cli_addr, mrt_client_send_pkt(cl1), t_ref + 11 * T_MS)
+    let cl2 = mesh_stun.turn_on_packet(mut cli, mrt_srv_client_pkt(sl1), t_ref + 12 * T_MS)
+    assert cli.state == mesh_stun.TurnState.Closed
+    assert cl2.len() == 1 && cl2[0] == mesh_stun.TurnOut.Closed
+    assert mr_turn_alloc_count(srv) == 0
+    mr_turn_wipe(mut srv)
+    mesh_stun.turn_wipe(mut cli)
+}
+
+test "TURN SSRF and private IP blocking on CreatePermission and ChannelBind" {
+    let srv = mr_turn_new(mrt_turn_cfg(), mrt_turn_users())
+    let cli = mrt_v4(192, 0, 2, 11, 52000)
+    let (_, nonce, key) = mrt_alloc_via_raw(mut srv, cli, 0, 0x10)?
+
+    let v6_lo: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let v6_mapped_lo: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]
+    let blocked_ips: [mesh_core.SocketAddr; 6] = [
+        mrt_v4(127, 0, 0, 1, 5000),
+        mrt_v4(10, 0, 0, 1, 5000),
+        mrt_v4(192, 168, 1, 1, 5000),
+        mrt_v4(169, 254, 1, 1, 5000),
+        mrt_v6(v6_lo, 5000),
+        mrt_v6(v6_mapped_lo, 5000),
+    ]
+    let tx: u8 = 0x20
+    for addr in blocked_ips {
+        assert mr_turn_is_blocked_peer(addr.ip, addr.port)
+        let cp = mrt_raw_signed_req(
+            mesh_stun.StunMethod.CreatePermission,
+            [tx; 12],
+            move [mesh_stun.StunAttr.XorPeerAddr { addr }],
+            "alice", "turn.example", nonce, key,
+        )
+        let rcp = mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, cp, T_MS)))?
+        assert mesh_stun.ms_find_error(rcp).is_some()
+        let .Some(ecp) = mesh_stun.ms_find_error(rcp) else { assert false; return }
+        assert ecp.code == 403
+
+        let cb = mrt_raw_signed_req(
+            mesh_stun.StunMethod.ChannelBind,
+            [tx + 1; 12],
+            move [mesh_stun.StunAttr.ChannelNumber { number: 0x4000 }, mesh_stun.StunAttr.XorPeerAddr { addr }],
+            "alice", "turn.example", nonce, key,
+        )
+        let rcb = mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, cb, T_MS)))?
+        let .Some(ecb) = mesh_stun.ms_find_error(rcb) else { assert false; return }
+        assert ecb.code == 403
+        tx += 2
+    }
+
+    // Port 0 blocked in mr_turn_is_blocked_peer and ChannelBind (and silently dropped on Send).
+    let pub_p0 = mrt_v4(192, 0, 2, 55, 0)
+    assert mr_turn_is_blocked_peer(pub_p0.ip, 0)
+    assert !mr_turn_is_blocked_peer(pub_p0.ip, 5000)
+    let cb0 = mrt_raw_signed_req(
+        mesh_stun.StunMethod.ChannelBind,
+        [0x80; 12],
+        move [mesh_stun.StunAttr.ChannelNumber { number: 0x4000 }, mesh_stun.StunAttr.XorPeerAddr { addr: pub_p0 }],
+        "alice", "turn.example", nonce, key,
+    )
+    let rcb0 = mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, cb0, T_MS)))?
+    let .Some(ecb0) = mesh_stun.ms_find_error(rcb0) else { assert false; return }
+    assert ecb0.code == 403
+
+    // Also confirm CreatePermission allows IP then Send to port 0 is silently dropped.
+    let cp_ok = mrt_raw_signed_req(
+        mesh_stun.StunMethod.CreatePermission,
+        [0x81; 12],
+        move [mesh_stun.StunAttr.XorPeerAddr { addr: pub_p0 }],
+        "alice", "turn.example", nonce, key,
+    )
+    let rcp_ok = mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, cp_ok, T_MS)))?
+    assert rcp_ok.class == mesh_stun.StunClass.Success
+    let send0 = mesh_stun.ms_encode(mesh_stun.StunMsg {
+        class: mesh_stun.StunClass.Indication,
+        method: mesh_stun.StunMethod.Send,
+        tx_id: [0x82; 12],
+        attrs: [mesh_stun.StunAttr.XorPeerAddr { addr: pub_p0 }, mesh_stun.StunAttr.Data { bytes: [1u8, 2] }],
+    })
+    assert mr_turn_on_client_packet(mut srv, cli, send0, T_MS).len() == 0
+}
+
+test "TURN unpermitted drop and permission or allocation expiry reclaims port" {
+    let cfg = mrt_turn_cfg()
+    cfg.port_min = 50000
+    cfg.port_max = 50000
+    cfg.default_lifetime_secs = 20
+    cfg.perm_ttl_secs = 10
+    let srv = mr_turn_new(cfg, mrt_turn_users())
+    let cli = mrt_v4(192, 0, 2, 12, 53000)
+    let peer = mrt_v4(192, 0, 2, 77, 7000)
+    let (relayed, nonce, key) = mrt_alloc_via_raw(mut srv, cli, 0, 0x01)?
+    assert relayed.port == 50000
+
+    // Unpermitted peer packet silently dropped.
+    assert mr_turn_on_peer_packet(mut srv, relayed, peer, "hi", T_MS).len() == 0
+
+    // Install permission, verify delivery, then expire permission at t=11s.
+    let cp = mrt_raw_signed_req(
+        mesh_stun.StunMethod.CreatePermission,
+        [0x03; 12],
+        move [mesh_stun.StunAttr.XorPeerAddr { addr: peer }],
+        "alice", "turn.example", nonce, key,
+    )
+    let _ = mr_turn_on_client_packet(mut srv, cli, cp, T_SEC)
+    assert mr_turn_on_peer_packet(mut srv, relayed, peer, "hi", 2 * T_SEC).len() == 1
+    assert mr_turn_on_peer_packet(mut srv, relayed, peer, "hi", 11 * T_SEC).len() == 0
+
+    // Expire allocation at t=21s, verify port 50000 is reclaimed for a new client.
+    mr_turn_on_timer(mut srv, 21 * T_SEC)
+    assert mr_turn_alloc_count(srv) == 0
+    let cli2 = mrt_v4(192, 0, 2, 13, 53001)
+    let (relayed2, _, _) = mrt_alloc_via_raw(mut srv, cli2, 22 * T_SEC, 0x04)?
+    assert relayed2.port == 50000
+}
+
+test "TURN capacity 508 wrong transport 442 duplicate 437 binding and malformed packets" {
+    let cfg = mrt_turn_cfg()
+    cfg.max_allocs = 1
+    cfg.port_min = 50010
+    cfg.port_max = 50011
+    let srv = mr_turn_new(cfg, mrt_turn_users())
+    let cli1 = mrt_v4(192, 0, 2, 21, 54000)
+    let cli2 = mrt_v4(192, 0, 2, 22, 54001)
+    let (_, nonce1, key) = mrt_alloc_via_raw(mut srv, cli1, 0, 0x10)?
+
+    // Duplicate allocation -> 437.
+    let dup = mrt_raw_signed_req(
+        mesh_stun.StunMethod.Allocate,
+        [0x15; 12],
+        move [mesh_stun.StunAttr.RequestedTransport { proto: 17 }],
+        "alice", "turn.example", nonce1, key,
+    )
+    let rdup = mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, dup, T_MS)))?
+    let .Some(edup) = mesh_stun.ms_find_error(rdup) else { assert false; return }
+    assert edup.code == 437
+
+    // Wrong transport (TCP=6) -> 442.
+    let tcp = mrt_raw_signed_req(
+        mesh_stun.StunMethod.Allocate,
+        [0x16; 12],
+        move [mesh_stun.StunAttr.RequestedTransport { proto: 6 }],
+        "alice", "turn.example", nonce1, key,
+    )
+    let rtcp = mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, tcp, T_MS)))?
+    let .Some(etcp) = mesh_stun.ms_find_error(rtcp) else { assert false; return }
+    assert etcp.code == 442
+
+    // Capacity cap (max_allocs=1) -> 508 for cli2.
+    let req2 = mesh_stun.ms_encode_signed(mesh_stun.StunMsg {
+        class: mesh_stun.StunClass.Request,
+        method: mesh_stun.StunMethod.Allocate,
+        tx_id: [0x20; 12],
+        attrs: [mesh_stun.StunAttr.RequestedTransport { proto: 17 }],
+    }, .None, true)
+    let c401 = mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli2, req2, T_MS)))?
+    let .Some(nonce2) = mesh_stun.ms_find_nonce(c401) else { assert false; return }
+    let cap = mrt_raw_signed_req(
+        mesh_stun.StunMethod.Allocate,
+        [0x21; 12],
+        move [mesh_stun.StunAttr.RequestedTransport { proto: 17 }],
+        "alice", "turn.example", nonce2, key,
+    )
+    let rcap = mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli2, cap, 2 * T_MS)))?
+    let .Some(ecap) = mesh_stun.ms_find_error(rcap) else { assert false; return }
+    assert ecap.code == 508
+
+    // Plain STUN Binding on TURN port returns XOR-MAPPED-ADDRESS + valid FINGERPRINT.
+    let bcli = mrt_v4(192, 0, 2, 30, 55555)
+    let breq = mesh_stun.ms_encode(mesh_stun.ms_make_binding_req([0x99; 12]))
+    let bresp_raw = mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, bcli, breq, 3 * T_MS))
+    assert mesh_stun.ms_verify_fingerprint(bresp_raw)
+    assert bresp_raw.len() <= breq.len() * 3
+    let bresp = mesh_stun.ms_decode(bresp_raw)?
+    assert mesh_stun.ms_find_xor_mapped(bresp) == .Some(bcli)
+
+    // Anti-amplification drops unauthed tiny 20-byte Allocate (401 > 60 bytes).
+    let tiny_cli = mrt_v4(192, 0, 2, 31, 55556)
+    let tiny_req = mesh_stun.ms_encode(mesh_stun.StunMsg {
+        class: mesh_stun.StunClass.Request,
+        method: mesh_stun.StunMethod.Allocate,
+        tx_id: [0x9a; 12],
+        attrs: [],
+    })
+    assert mr_turn_on_client_packet(mut srv, tiny_cli, tiny_req, 4 * T_MS).len() == 0
+
+    // Conflicting ChannelBind returns 400.
+    let peer_a = mrt_v4(192, 0, 2, 80, 8000)
+    let peer_b = mrt_v4(192, 0, 2, 81, 8001)
+    let cb_a = mrt_raw_signed_req(
+        mesh_stun.StunMethod.ChannelBind,
+        [0x30; 12],
+        move [mesh_stun.StunAttr.ChannelNumber { number: 0x4001 }, mesh_stun.StunAttr.XorPeerAddr { addr: peer_a }],
+        "alice", "turn.example", nonce1, key,
+    )
+    assert mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, cb_a, 5 * T_MS)))?.class == mesh_stun.StunClass.Success
+    let cb_b = mrt_raw_signed_req(
+        mesh_stun.StunMethod.ChannelBind,
+        [0x31; 12],
+        move [mesh_stun.StunAttr.ChannelNumber { number: 0x4001 }, mesh_stun.StunAttr.XorPeerAddr { addr: peer_b }],
+        "alice", "turn.example", nonce1, key,
+    )
+    let rcb_b = mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, cb_b, 5 * T_MS)))?
+    let .Some(ecb_b) = mesh_stun.ms_find_error(rcb_b) else { assert false; return }
+    assert ecb_b.code == 400
+
+    // Same peer on a different channel also returns 400.
+    let cb_c = mrt_raw_signed_req(
+        mesh_stun.StunMethod.ChannelBind,
+        [0x32; 12],
+        move [mesh_stun.StunAttr.ChannelNumber { number: 0x4002 }, mesh_stun.StunAttr.XorPeerAddr { addr: peer_a }],
+        "alice", "turn.example", nonce1, key,
+    )
+    let rcb_c = mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, cb_c, 5 * T_MS)))?
+    let .Some(ecb_c) = mesh_stun.ms_find_error(rcb_c) else { assert false; return }
+    assert ecb_c.code == 400
+
+    // Send with DONT-FRAGMENT propagates flag; Refresh with > max_lifetime clamps to max_lifetime.
+    let send_df = mesh_stun.ms_encode(mesh_stun.StunMsg {
+        class: mesh_stun.StunClass.Indication,
+        method: mesh_stun.StunMethod.Send,
+        tx_id: [0x33; 12],
+        attrs: [
+            mesh_stun.StunAttr.XorPeerAddr { addr: peer_a },
+            mesh_stun.StunAttr.DontFragment,
+            mesh_stun.StunAttr.Data { bytes: [0x2au8] },
+        ],
+    })
+    let sdf_out = mr_turn_on_client_packet(mut srv, cli1, send_df, 5 * T_MS)
+    assert sdf_out.len() == 1 && (sdf_out[0] is TurnSrvOut.SendPeer { dont_fragment: true, .. })
+
+    let ref_big = mrt_raw_signed_req(
+        mesh_stun.StunMethod.Refresh,
+        [0x34; 12],
+        move [mesh_stun.StunAttr.Lifetime { secs: 9999 }],
+        "alice", "turn.example", nonce1, key,
+    )
+    let rref = mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, ref_big, 5 * T_MS)))?
+    assert mesh_stun.ms_find_lifetime(rref) == .Some(600)
+
+    // Bad HMAC and unknown user -> 401; tampered nonce -> 438.
+    let bad_key: [u8; 16] = [0x99u8; 16]
+    let bad_hmac = mrt_raw_signed_req(mesh_stun.StunMethod.Refresh, [0x35; 12], move [], "alice", "turn.example", nonce1, bad_key)
+    let rbh = mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, bad_hmac, 5 * T_MS)))?
+    assert mesh_stun.ms_find_error(rbh) is .Some(mesh_stun.StunError { code: 401, .. })
+
+    let unk_u = mrt_raw_signed_req(mesh_stun.StunMethod.Refresh, [0x36; 12], move [], "mallory", "turn.example", nonce1, key)
+    let ruu = mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, unk_u, 5 * T_MS)))?
+    assert mesh_stun.ms_find_error(ruu) is .Some(mesh_stun.StunError { code: 401, .. })
+
+    let bad_nonce = mrt_raw_signed_req(mesh_stun.StunMethod.Refresh, [0x37; 12], move [], "alice", "turn.example", "0:00000000000000000000000000000000", key)
+    let rbn = mesh_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, bad_nonce, 5 * T_MS)))?
+    assert mesh_stun.ms_find_error(rbn) is .Some(mesh_stun.StunError { code: 438, .. })
+
+    // Malformed packets never panic and emit nothing.
+    assert mr_turn_on_client_packet(mut srv, cli1, [], 6 * T_MS).len() == 0
+    assert mr_turn_on_client_packet(mut srv, cli1, [0x00, 0x01, 0x00], 6 * T_MS).len() == 0
+    assert mr_turn_on_client_packet(mut srv, cli1, [0x40, 0x01, 0x00, 0x0a, 0x01], 6 * T_MS).len() == 0
+    assert mr_turn_on_client_packet(mut srv, cli1, [0xffu8; 32], 6 * T_MS).len() == 0
+    assert mr_turn_on_client_packet(mut srv, cli1, [0x00u8; 20], 6 * T_MS).len() == 0
+
+    // Wipe zeroes all secrets.
+    mr_turn_wipe(mut srv)
+    assert srv.cfg.auth_secret == [0u8; 32] && srv.cfg.nonce_secret == [0u8; 32]
+    assert mr_turn_alloc_count(srv) == 0
+}
