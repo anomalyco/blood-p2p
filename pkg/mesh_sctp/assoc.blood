@@ -175,7 +175,7 @@ priv fn sc_live(a: ScAssoc) -> bool {
     a.state == .Established || a.state == .ShutdownPending || a.state == .ShutdownReceived || a.state == .ShutdownSent
 }
 
-priv fn sc_establish(mut a: ScAssoc, peer: ScInit, reset: bool, now: u64, mut out: Vec<SctpOut>) {
+priv fn sc_establish(mut a: ScAssoc, peer: ScInit, reset: bool, now: u64) {
     a.peer = peer
     a.peer_seq = peer.init_tsn
     a.has_reset_seq = false
@@ -187,7 +187,6 @@ priv fn sc_establish(mut a: ScAssoc, peer: ScInit, reset: bool, now: u64, mut ou
     a.retry_at = .None
     mesh_core.mc_wipe_vec(mut a.control)
     a.heartbeat_at = .Some(mesh_core.mc_sat_add(now, 30000000000))
-    out.push(.Connected)
 }
 
 priv fn sc_on_init(mut a: ScAssoc, ack: bool, info: ScInit, params: [ScParam], now: u64, mut out: Vec<SctpOut>) {
@@ -219,13 +218,16 @@ priv fn sc_on_init(mut a: ScAssoc, ack: bool, info: ScInit, params: [ScParam], n
 
 priv fn sc_echo(mut a: ScAssoc, cookie: [u8], now: u64, mut out: Vec<SctpOut>) -> bool {
     let .Some(peer) = sc_verify_cookie(a, cookie, now) else { return false }
+    let notify = false
     if a.state == .Established {
         if peer.init_tag != a.peer.init_tag || peer.init_tsn != a.peer.init_tsn { return false }
     } else {
         if a.state != .Closed && a.state != .CookieWait && a.state != .CookieEchoed { return false }
-        sc_establish(mut a, peer, cookie[36] == 1, now, mut out)
+        sc_establish(mut a, peer, cookie[36] == 1, now)
+        notify = true
     }
     sc_emit(mut out, sc_packet(a, .CookieAck))
+    if notify { out.push(.Connected) }
     true
 }
 
@@ -342,7 +344,8 @@ pub fn sc_on_packet(mut a: ScAssoc, raw: [u8], now_ns: u64) -> Vec<SctpOut> {
                 if a.state == .CookieEchoed {
                     let peer = a.peer
                     let reset = a.reconfig
-                    sc_establish(mut a, peer, reset, now_ns, mut out)
+                    sc_establish(mut a, peer, reset, now_ns)
+                    out.push(.Connected)
                 }
             }
             .Abort { .. } => {

@@ -674,7 +674,9 @@ test "INIT-ACK initializes ssthresh, CookieWait rejects T=1 ABORT and P3 guards"
     let reply = sc_test_packet(sc_on_packet(mut b, init[0], 2))
     let echo = sc_test_packet(sc_on_packet(mut a, reply, 3))
     assert a.state == .CookieEchoed && a.tx.peer_rwnd == 262144 && a.tx.cc.ssthresh == 262144
-    let ack = sc_test_packet(sc_on_packet(mut b, echo, 4))
+    let ack_events = sc_on_packet(mut b, echo, 4)
+    assert ack_events.len() == 2 && ack_events[0] is .SendPacket { .. } && ack_events[1] is .Connected
+    let ack = sc_test_packet(ack_events)
     let _ = sc_on_packet(mut a, ack, 5)
     a.heartbeat_misses = 2
     let empty_hb = sc_packet(b, .Heartbeat { ack: true, info: [] })

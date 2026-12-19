@@ -49,7 +49,7 @@ Both offer and answer SDP host candidates are rewritten onto the proxy's two soc
 
 | Rung | Profile | `mesh ↔ mesh` | `mesh → str0m` |
 |---|---|---|---|
-| 0 | `broadband` (16 ms, 0.1%) | Pass (1.76 s, `mtu=0`) | Pass (0.62 s, `mtu=0`) |
+| 0 | `broadband` (16 ms, 0.1%) | Pass (0.77 s, 223 ms connect, `mtu=0`) | Pass (0.62 s, `mtu=0`) |
 | 1 | `wifi_4g` (40 ms, 12 ms jit, 1.0%, burst 6) | Pass (5.45 s, 1 drop recovered, `mtu=0`) | Pass (0.88 s, `mtu=0`) |
 | 2 | `cong_4g` (90 ms, 15 ms jit, 2.0%, burst 8) | Pass (6.06 s, `mtu=0`) | Pass (1.32 s, `mtu=0`) |
 | 3 | `weak_3g` (200 ms, 30 ms jit, 3.0%, burst 10) | Pass (6.12 s, `mtu=0`) | Pass (3.30 s, `mtu=0`) |
