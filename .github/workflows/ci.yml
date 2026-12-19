@@ -180,6 +180,4 @@ jobs:
             -library .build/xcf/libblood_mesh-ios-arm64-simulator.a -headers .build/xcf/headers-ios-arm64-simulator \
             -output .build/xcf/BloodMesh.xcframework
           ls -lh .build/mesh-peer .build/libblood_mesh.dylib .build/blood_mesh.h .build/xcf/*.a
-          ls -la .build/xcf/BloodMesh.xcframework          blood --no-color build mesh_ffi.main --target wasm32-unknown-unknown --cdylib --release -o .build/blood_mesh.wasm
-          ls -lh .build/blood_mesh.wasm
-          node -e 'const fs=require("fs"); const m=new WebAssembly.Module(fs.readFileSync(".build/blood_mesh.wasm")); console.log("wasm-release imports:", WebAssembly.Module.imports(m).length, "exports:", WebAssembly.Module.exports(m).length); if (WebAssembly.Module.imports(m).length !== 0) process.exit(1);'
+          ls -la .build/xcf/BloodMesh.xcframework
