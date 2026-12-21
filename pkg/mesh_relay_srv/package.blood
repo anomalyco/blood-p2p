@@ -1,0 +1,18 @@
+/// `mesh_relay_srv`: deployable STUN/TURN + WebSocket signaling relay server wrapping `mesh_relay`.
+Package {
+    name: "mesh_relay_srv"
+    entry: "mesh_relay_srv.main"
+    caps: [.Stdio, .Env, .Fs, .Random, .Clock, .Net]
+    test_caps: [.Stdio, .Env, .Fs, .Random, .Clock, .Net]
+    ffi: .Some { value: Ffi {} }
+    deps: [
+        Dep { name: "mesh_core", caps: [] }
+        Dep { name: "mesh_stun", caps: [] }
+        Dep { name: "mesh_ice", caps: [] }
+        Dep { name: "mesh_relay", caps: [] }
+    ]
+    batches: [
+        Batch { name: "mesh_relay_srv", include: ["pkg/mesh_relay_srv/*.blood"], exclude: ["pkg/mesh_relay_srv/*_tests.blood"] }
+        Batch { name: "mesh_relay_srv-tests", marks: [.Leaf], include: ["pkg/mesh_relay_srv/*_tests.blood"] }
+    ]
+}

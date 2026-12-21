@@ -1,0 +1,18 @@
+{
+  "id": "prj_700ca1a4",
+  "name": "mesh-relay",
+  "thermite": "0.0.5",
+  "backend": "s3://anomaly-inferno-dev-state/mesh-relay?region=us-east-1&kms=alias/thermite/inferno",
+  "plugins": {
+    "github.com/anomalyco/inferno/thermite": {
+      "name": "inferno",
+      "hash": "sha256:300a9732e9138e5cad3a3b39834e234400f5a5f8b902cf04d8a1981f397fa370",
+      "commit": "cd97c410f41c7a5dbc597acbb475124cd01a9a2f"
+    },
+    "thermite:build": {
+      "name": "build",
+      "version": "0.0.5",
+      "hash": "sha256:b7ce7627e7fbd57300998173af1a92334a6b58f427ff9994dd682e1f236efd34"
+    }
+  }
+}

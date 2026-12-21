@@ -8,4 +8,5 @@
 /pkg/tlsio/
 /interop/str0m-peer/target/
 /out/
+/.thermite/
 .DS_Store

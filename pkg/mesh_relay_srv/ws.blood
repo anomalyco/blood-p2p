@@ -1,0 +1,196 @@
+/// Pure HTTP/1.1 health + RFC 6455 WebSocket server handshake and frame codec.
+namespace mesh_relay_srv
+
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// Opcode for RFC 6455 continuation frames.
+pub const WS_OP_CONT: u8 = 0x0
+/// Opcode for RFC 6455 text frames.
+pub const WS_OP_TEXT: u8 = 0x1
+/// Opcode for RFC 6455 binary frames.
+pub const WS_OP_BINARY: u8 = 0x2
+/// Opcode for RFC 6455 close frames.
+pub const WS_OP_CLOSE: u8 = 0x8
+/// Opcode for RFC 6455 ping frames.
+pub const WS_OP_PING: u8 = 0x9
+/// Opcode for RFC 6455 pong frames.
+pub const WS_OP_PONG: u8 = 0xA
+
+/// Parsed HTTP request decision on the Unix socket.
+@derive(Eq, Show)
+pub enum HttpAction {
+    Health
+    Upgrade { accept: str }
+    NotFound
+    BadRequest
+}
+
+/// One decoded RFC 6455 client-to-server WebSocket frame.
+@derive(Eq)
+pub enum WsFrame {
+    Text { payload: Vec<u8>, fin: bool }
+    Continuation { payload: Vec<u8>, fin: bool }
+    Ping { payload: Vec<u8> }
+    Pong
+    Close
+}
+
+/// Result of attempting to decode one WebSocket frame from a byte buffer.
+@derive(Eq)
+pub enum WsDecodeResult {
+    NeedMore
+    Frame { frame: WsFrame, consumed: u64 }
+    ProtocolError
+}
+
+priv fn ws_ascii_lower(s: str) -> str {
+    let out = ""
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let lb: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        out.push_byte(lb & 127)
+    }
+    out
+}
+
+/// Computes the RFC 6455 `Sec-WebSocket-Accept` header value for `client_key`.
+pub fn ws_accept_key(client_key: str) -> str {
+    let combined = client_key.trim()
+    combined.push(WS_GUID)
+    let digest: [u8; 20] = std.crypto.sha1(combined)
+    let out = ""
+    std.enc.push_base64(mut out, digest, 20, .Standard)
+    out
+}
+
+priv fn ws_strip_query(target: str) -> str {
+    let q = target.find("?") catch { std.NotFound => target.len() }
+    target[0..q].clone()
+}
+
+/// Parses an HTTP/1.1 request header block (up to `\r\n\r\n`) into an `HttpAction`.
+pub fn ws_parse_http_request(head: str) -> HttpAction {
+    let lines = head.split("\r\n")
+    if lines.is_empty() { return .BadRequest }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() < 3 { return .BadRequest }
+    let method = req_parts[0]
+    let path = ws_strip_query(req_parts[1])
+    if method != "GET" { return .NotFound }
+    if path == "/health" { return .Health }
+    if path != "/" && path != "/ws" { return .NotFound }
+
+    let has_upgrade_ws = false
+    let has_conn_upgrade = false
+    let has_ver_13 = false
+    let ws_key = ""
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { break }
+        let colon = line.find(":") catch { std.NotFound => continue }
+        let name = ws_ascii_lower(line[0..colon].trim())
+        let val = line[(colon + 1)..line.len()].trim()
+        if name == "upgrade" {
+            if ws_ascii_lower(val) == "websocket" { has_upgrade_ws = true }
+        } else if name == "connection" {
+            if ws_ascii_lower(val).contains("upgrade") { has_conn_upgrade = true }
+        } else if name == "sec-websocket-version" {
+            if val == "13" { has_ver_13 = true }
+        } else if name == "sec-websocket-key" {
+            ws_key = val
+        }
+    }
+    if has_upgrade_ws && has_conn_upgrade && has_ver_13 && !ws_key.is_empty() {
+        .Upgrade { accept: ws_accept_key(ws_key) }
+    } else if has_upgrade_ws {
+        .BadRequest
+    } else {
+        .NotFound
+    }
+}
+
+/// Formats a plain-text HTTP/1.1 response with `Connection: close`.
+pub fn ws_http_response(status: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+/// Formats a `101 Switching Protocols` WebSocket handshake response.
+pub fn ws_upgrade_response(accept: str) -> str {
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+}
+
+/// Decodes one masked RFC 6455 client-to-server frame from `buf`.
+pub fn ws_decode_frame(buf: [u8], max_payload: u64) -> WsDecodeResult {
+    if buf.len() < 2 { return .NeedMore }
+    let b0 = buf[0]
+    let b1 = buf[1]
+    if (b0 & 0x70) != 0 { return .ProtocolError }
+    let fin = (b0 & 0x80) != 0
+    let opcode = b0 & 0x0F
+    let masked = (b1 & 0x80) != 0
+    if !masked { return .ProtocolError }
+    let len7: u64 = (b1 & 0x7F).to_u64()
+    let off: u64 = 2
+    let plen: u64 = if len7 < 126 {
+        len7
+    } else if len7 == 126 {
+        if buf.len() < 4 { return .NeedMore }
+        off = 4
+        (buf[2].to_u64() << 8) | buf[3].to_u64()
+    } else {
+        if buf.len() < 10 { return .NeedMore }
+        if (buf[2] & 0x80) != 0 { return .ProtocolError }
+        off = 10
+        (buf[2].to_u64() << 56)
+            | (buf[3].to_u64() << 48)
+            | (buf[4].to_u64() << 40)
+            | (buf[5].to_u64() << 32)
+            | (buf[6].to_u64() << 24)
+            | (buf[7].to_u64() << 16)
+            | (buf[8].to_u64() << 8)
+            | buf[9].to_u64()
+    }
+    let is_ctrl = opcode >= 0x8
+    if is_ctrl && (!fin || plen > 125) { return .ProtocolError }
+    if plen > max_payload { return .ProtocolError }
+    let need = mesh_core.mc_sat_add(off + 4, plen)
+    if buf.len() < need { return .NeedMore }
+    let mask = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+    let pstart = off + 4
+    let payload: Vec<u8> = Vec.with_capacity(plen)
+    for i in 0u64..plen {
+        payload.push(buf[pstart + i] ^ mask[i & 3])
+    }
+    if opcode == WS_OP_TEXT {
+        .Frame { frame: .Text { payload, fin }, consumed: need }
+    } else if opcode == WS_OP_CONT {
+        .Frame { frame: .Continuation { payload, fin }, consumed: need }
+    } else if opcode == WS_OP_PING {
+        .Frame { frame: .Ping { payload }, consumed: need }
+    } else if opcode == WS_OP_PONG {
+        .Frame { frame: .Pong, consumed: need }
+    } else if opcode == WS_OP_CLOSE {
+        .Frame { frame: .Close, consumed: need }
+    } else {
+        .ProtocolError
+    }
+}
+
+/// Encodes one unmasked server-to-client RFC 6455 frame (FIN=1).
+pub fn ws_encode_frame(opcode: u8, payload: [u8]) -> Vec<u8> {
+    let plen = payload.len()
+    let out = std.bytes.Bytes.with_capacity(plen + 10)
+    out.push_byte(0x80 | (opcode & 0x0F))
+    if plen < 126 {
+        out.push_byte(plen.to_u8())
+    } else if plen <= 65535 {
+        out.push_byte(126)
+        out.push_byte(((plen >> 8) & 0xFF).to_u8())
+        out.push_byte((plen & 0xFF).to_u8())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(plen)
+    }
+    out.push_bytes(payload)
+    out.into_vec()
+}

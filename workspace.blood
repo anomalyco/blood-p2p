@@ -13,6 +13,7 @@ Workspace {
         "pkg/mesh_verify",
         "pkg/mesh_io",
         "pkg/mesh_ffi",
+        "pkg/mesh_relay_srv",
     ]
     default: [
         "pkg/mesh_core",
@@ -25,5 +26,6 @@ Workspace {
         "pkg/mesh_verify",
         "pkg/mesh_io",
         "pkg/mesh_ffi",
+        "pkg/mesh_relay_srv",
     ]
 }

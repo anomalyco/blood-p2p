@@ -1,0 +1,280 @@
+/// Non-blocking OS UDP socket adapter driving `mesh_relay.TurnServer`.
+namespace mesh_relay_srv
+
+/// Poll token for the main STUN/TURN UDP listener socket.
+pub const MRS_TOKEN_TURN_MAIN: u64 = 2
+/// Poll token base for allocated TURN relay UDP sockets (`MRS_TOKEN_RELAY_BASE + port`).
+pub const MRS_TOKEN_RELAY_BASE: u64 = 0x1000_0000
+/// Poll token upper bound (exclusive) for allocated TURN relay UDP sockets.
+pub const MRS_TOKEN_RELAY_END: u64 = 0x1001_0000
+
+priv const MRS_MAX_UDP_BYTES: u64 = 65535
+priv const MRS_MAX_UDP_DRAIN: u64 = 256
+
+/// One bound relay UDP socket for an active TURN allocation port.
+pub struct RelaySock {
+    port: u16
+    fd: Option<std.os.Fd>
+}
+
+/// Host UDP I/O state wrapping a sans-IO `mesh_relay.TurnServer`.
+pub struct TurnIo {
+    server: mesh_relay.TurnServer
+    main_fd: Option<std.os.Fd>
+    relay_ip: mesh_core.IpAddr
+    relay_socks: Vec<RelaySock>
+    last_wall_ns: u64
+    rx_buf: std.bytes.Bytes
+}
+
+/// Returns a monotonic wall-clock timestamp in Unix nanoseconds for `TurnServer`.
+/// Never moves backward even if the system wall clock steps backward.
+pub fn turn_io_now_ns(mut io: TurnIo) -> u64 needs { std.sys.Clock } {
+    let wall: i64 = std.sys.Clock.wall().ns
+    let wall_u64: u64 = if wall > 0 { wall.to_u64() } else { 0 }
+    if wall_u64 > io.last_wall_ns {
+        io.last_wall_ns = wall_u64
+    }
+    io.last_wall_ns
+}
+
+/// Binds the main STUN/TURN UDP socket on `0.0.0.0:config.turn_port` and registers it with `poller`.
+pub fn turn_io_new(
+    config: RelayConfig,
+    mut poller: std.sys.Poller,
+) -> Result<TurnIo, str> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let main_fd = std.sys.bind_udp(0, config.turn_port) catch {
+        e => return .Err("bind UDP :${config.turn_port} failed: $e")
+    }
+    try { std.sys.Net.set_nonblocking(main_fd, true)? } catch {
+        e => {
+            std.sys.Net.close_quiet(move main_fd)
+            return .Err("set_nonblocking UDP failed: $e")
+        }
+    }
+    let tok = std.sys.Token { raw: MRS_TOKEN_TURN_MAIN }
+    try { std.sys.Poll.register(mut poller, main_fd.borrow().raw_fd(), tok, std.sys.interest(std.sys.READABLE))? } catch {
+        e => {
+            std.sys.Net.close_quiet(move main_fd)
+            return .Err("poll register UDP failed: $e")
+        }
+    }
+    let turn_cfg = mesh_relay.TurnSrvConfig {
+        realm: config.realm.clone(),
+        auth_secret: config.auth_secret,
+        nonce_secret: config.nonce_secret,
+        relay_ip: config.public_ip,
+        port_min: config.port_min,
+        port_max: config.port_max,
+        max_allocs: 256,
+        max_lifetime_secs: 600,
+        default_lifetime_secs: 300,
+        nonce_ttl_secs: 300,
+        perm_ttl_secs: 300,
+        chan_ttl_secs: 600,
+        block_private_peers: true,
+        enforce_anti_amplification: true,
+    }
+    let srv = mesh_relay.mr_turn_new(turn_cfg, [])
+    let wall: i64 = std.sys.Clock.wall().ns
+    let start_ns: u64 = if wall > 0 { wall.to_u64() } else { 0 }
+    .Ok(TurnIo {
+        server: srv,
+        main_fd: .Some(move main_fd),
+        relay_ip: config.public_ip,
+        relay_socks: [],
+        last_wall_ns: start_ns,
+        rx_buf: std.bytes.Bytes.with_capacity(MRS_MAX_UDP_BYTES),
+    })
+}
+
+priv fn turn_io_ports_contains(ports: [u16], port: u16) -> bool {
+    for p in ports { if p == port { return true } }
+    false
+}
+
+priv fn turn_io_has_sock(socks: [RelaySock], port: u16) -> bool {
+    for s in socks { if s.port == port { return true } }
+    false
+}
+
+/// Synchronizes bound relay UDP sockets with `TurnServer`'s active allocations.
+pub fn turn_io_sync_sockets(
+    mut io: TurnIo,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let active = mesh_relay.mr_turn_active_ports(io.server)
+    for i in 0u64..io.relay_socks.len() {
+        let p = io.relay_socks[i].port
+        if p != 0 && !turn_io_ports_contains(active, p) {
+            io.relay_socks[i].port = 0
+            let old_fd = std.mem.take(mut io.relay_socks[i].fd)
+            match move old_fd {
+                .Some(f) => {
+                    let _ = try { std.sys.Poll.deregister(mut poller, f.borrow().raw_fd())?; true } catch { std.sys.IoError { .. } => false }
+                    std.sys.Net.close_quiet(move f)
+                }
+                .None => ()
+            }
+        }
+    }
+
+    for port in active {
+        if turn_io_has_sock(io.relay_socks, port) { continue }
+        let fd = std.sys.bind_udp(0, port) catch {
+            e => {
+                std.sys.Stdio.eprintln("mesh-relay: bind relay UDP :$port failed: $e")
+                continue
+            }
+        }
+        try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("mesh-relay: nonblocking relay UDP :$port failed: $e")
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+        }
+        let tok = std.sys.Token { raw: MRS_TOKEN_RELAY_BASE + port.to_u64() }
+        try { std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), tok, std.sys.interest(std.sys.READABLE))? } catch {
+            e => {
+                std.sys.Stdio.eprintln("mesh-relay: poll register relay UDP :$port failed: $e")
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+        }
+        let free_idx: Option<u64> = .None
+        for i in 0u64..io.relay_socks.len() {
+            if io.relay_socks[i].port == 0 { free_idx = .Some(i); break }
+        }
+        match free_idx {
+            .Some(i) => {
+                io.relay_socks[i].port = port
+                let prev = std.mem.replace(mut io.relay_socks[i].fd, .Some(move fd))
+                match move prev {
+                    .Some(old) => std.sys.Net.close_quiet(move old)
+                    .None => ()
+                }
+            }
+            .None => io.relay_socks.push(RelaySock { port, fd: .Some(move fd) })
+        }
+    }
+}
+
+priv fn turn_io_send_fd(fd_opt: Option<std.os.Fd>, to: mesh_core.SocketAddr, bytes: [u8]) needs { std.sys.Net } {
+    let .Some(ip_u32) = to.ip.to_v4_u32() else { return }
+    if fd_opt is .Some(fd) {
+        let _ = try { let _ = std.sys.Net.send_to(fd, ip_u32, to.port, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn turn_io_dispatch(
+    mut io: TurnIo,
+    outs: Vec<mesh_relay.TurnSrvOut>,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    turn_io_sync_sockets(mut io, mut poller)
+    for item in outs {
+        match item {
+            mesh_relay.TurnSrvOut.SendClient { to, bytes } => {
+                turn_io_send_fd(io.main_fd, to, bytes)
+            }
+            mesh_relay.TurnSrvOut.SendPeer { from_relay, to, bytes, .. } => {
+                for s in io.relay_socks {
+                    if s.port == from_relay.port {
+                        turn_io_send_fd(s.fd, to, bytes)
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Drains inbound datagrams on the main STUN/TURN UDP socket into `TurnServer`.
+pub fn turn_io_on_main_readable(
+    mut io: TurnIo,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let now_ns = turn_io_now_ns(mut io)
+    for _ in 0u64..MRS_MAX_UDP_DRAIN {
+        io.rx_buf.clear()
+        let fd_opt = std.mem.take(mut io.main_fd)
+        let fd = match move fd_opt { .Some(f) => f, .None => return }
+        let recv_res: Option<(mesh_core.SocketAddr, u64)> = try {
+            let info = std.sys.Net.recv_from(fd, mut io.rx_buf, MRS_MAX_UDP_BYTES)?
+            let src = mesh_core.SocketAddr { ip: mesh_core.IpAddr.from_v4_u32(info.addr), port: info.port }
+            .Some((src, info.len))
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if std.mem.replace(mut io.main_fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+        let .Some((client, n)) = recv_res else { break }
+        let outs = mesh_relay.mr_turn_on_client_packet(mut io.server, client, io.rx_buf.view_range(0, n), now_ns)
+        turn_io_dispatch(mut io, outs, mut poller)
+    }
+}
+
+/// Drains inbound datagrams on an allocated relay UDP socket `port` into `TurnServer`.
+pub fn turn_io_on_relay_readable(
+    mut io: TurnIo,
+    port: u16,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let now_ns = turn_io_now_ns(mut io)
+    let sock_idx: Option<u64> = .None
+    for i in 0u64..io.relay_socks.len() {
+        if io.relay_socks[i].port == port { sock_idx = .Some(i); break }
+    }
+    let .Some(idx) = sock_idx else { return }
+    let relay_addr = mesh_core.SocketAddr { ip: io.relay_ip, port }
+    for _ in 0u64..MRS_MAX_UDP_DRAIN {
+        if idx >= io.relay_socks.len() || io.relay_socks[idx].port != port { break }
+        io.rx_buf.clear()
+        let fd_opt = std.mem.take(mut io.relay_socks[idx].fd)
+        let fd = match move fd_opt { .Some(f) => f, .None => break }
+        let recv_res: Option<(mesh_core.SocketAddr, u64)> = try {
+            let info = std.sys.Net.recv_from(fd, mut io.rx_buf, MRS_MAX_UDP_BYTES)?
+            let src = mesh_core.SocketAddr { ip: mesh_core.IpAddr.from_v4_u32(info.addr), port: info.port }
+            .Some((src, info.len))
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if std.mem.replace(mut io.relay_socks[idx].fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+        let .Some((peer, n)) = recv_res else { break }
+        let outs = mesh_relay.mr_turn_on_peer_packet(mut io.server, relay_addr, peer, io.rx_buf.view_range(0, n), now_ns)
+        turn_io_dispatch(mut io, outs, mut poller)
+    }
+}
+
+/// Expires stale TURN allocations/permissions/channels and closes released relay sockets.
+pub fn turn_io_on_timer(
+    mut io: TurnIo,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let now_ns = turn_io_now_ns(mut io)
+    mesh_relay.mr_turn_on_timer(mut io.server, now_ns)
+    turn_io_sync_sockets(mut io, mut poller)
+}
+
+/// Closes all sockets and zeroizes TURN secrets.
+pub fn turn_io_close(move io: TurnIo, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let TurnIo { server, main_fd, relay_socks, .. } = move io
+    mesh_relay.mr_turn_wipe(mut server)
+    match move main_fd {
+        .Some(f) => {
+            let _ = try { std.sys.Poll.deregister(mut poller, f.borrow().raw_fd())?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move f)
+        }
+        .None => ()
+    }
+    relay_socks.drain_with(|move sock| {
+        let RelaySock { fd, .. } = move sock
+        match move fd {
+            .Some(f) => {
+                let _ = try { std.sys.Poll.deregister(mut poller, f.borrow().raw_fd())?; true } catch { std.sys.IoError { .. } => false }
+                std.sys.Net.close_quiet(move f)
+            }
+            .None => ()
+        }
+    })
+}

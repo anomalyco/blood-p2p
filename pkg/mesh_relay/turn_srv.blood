@@ -108,6 +108,15 @@ pub fn mr_turn_new(cfg: TurnSrvConfig, users: Vec<TurnUser>) -> TurnServer {
 /// Returns the number of currently tracked allocations (call `mr_turn_on_timer` to reclaim expired ones).
 pub fn mr_turn_alloc_count(s: TurnServer) -> u64 { s.alloc_count }
 
+/// Returns the relay UDP ports of all currently occupied allocations.
+pub fn mr_turn_active_ports(s: TurnServer) -> Vec<u16> {
+    let ports: Vec<u16> = []
+    for a in s.allocs {
+        if a.occupied { ports.push(a.relay_port) }
+    }
+    ports
+}
+
 /// Volatile-zeroes `auth_secret`, `nonce_secret`, and all stored user keys, and clears allocations.
 pub fn mr_turn_wipe(mut s: TurnServer) {
     mesh_core.mc_wipe(mut s.cfg.auth_secret)
@@ -175,9 +184,37 @@ priv fn mr_turn_verify_nonce(s: TurnServer, client: mesh_core.SocketAddr, nonce:
     now_secs >= epoch && mesh_core.mc_sat_sub(now_secs, epoch) < s.cfg.nonce_ttl_secs
 }
 
-priv fn mr_turn_find_user_key(s: TurnServer, username: str) -> Option<[u8; 16]> {
+priv fn mr_turn_secret_nonzero(secret: [u8; 32]) -> bool {
+    let acc: u8 = 0
+    for i in 0u64..32 { acc = acc | secret[i] }
+    acc != 0
+}
+
+priv fn mr_turn_parse_expiry(username: str) -> Option<u64> {
+    if username.is_empty() { return .None }
+    let end: u64 = username.find(":") catch { std.NotFound => username.len() }
+    if end == 0 || end > 20 { return .None }
+    let acc: u64 = 0
+    for i in 0u64..end {
+        let b: u8 = username.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d: u64 = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 { return .None }
+        acc = acc * 10 + d
+    }
+    if acc == 0 { .None } else { .Some(acc) }
+}
+
+priv fn mr_turn_find_user_key(s: TurnServer, username: str, now_ns: u64) -> Option<[u8; 16]> {
     for u in s.users { if u.username == username { return .Some(u.key) } }
-    .None
+    if !mr_turn_secret_nonzero(s.cfg.auth_secret) { return .None }
+    let .Some(exp) = mr_turn_parse_expiry(username) else { return .None }
+    if exp < now_ns / MR_NS_PER_SEC { return .None }
+    let mac: [u8; 20] = mesh_core.mc_hmac_sha1(s.cfg.auth_secret, username)
+    defer mesh_core.mc_wipe(mut mac)
+    let pw: str = ""
+    std.enc.push_base64(mut pw, mac, 20, .Standard)
+    .Some(mesh_stun.ms_long_term_key(username, s.cfg.realm, pw))
 }
 
 priv fn mr_turn_amp_record_rx(mut s: TurnServer, client: mesh_core.SocketAddr, rx_len: u64, now_ns: u64) {
@@ -298,7 +335,7 @@ priv fn mr_turn_authenticate(mut s: TurnServer, client: mesh_core.SocketAddr, ra
         mr_turn_challenge(mut s, client, msg, 438, "Stale Nonce", now_ns, has_alloc, mut out); return .None
     }
     if realm != s.cfg.realm { mr_turn_challenge(mut s, client, msg, 401, ur, now_ns, has_alloc, mut out); return .None }
-    let .Some(key) = mr_turn_find_user_key(s, username) else {
+    let .Some(key) = mr_turn_find_user_key(s, username, now_ns) else {
         mr_turn_challenge(mut s, client, msg, 401, ur, now_ns, has_alloc, mut out); return .None
     }
     if !mesh_stun.ms_verify_integrity(raw, key) {

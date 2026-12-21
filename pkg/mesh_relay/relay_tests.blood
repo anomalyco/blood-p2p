@@ -988,3 +988,46 @@ test "TURN CreatePermission dedup, Send unknown attr, channel/size guards, IP ha
     let max_s: u64 = std.u64.MAX / MR_NS_PER_SEC
     assert mr_secs_to_ns(max_s) == max_s * MR_NS_PER_SEC && mr_secs_to_ns(max_s + 1) == std.u64.MAX
 }
+
+test "TURN server authenticates ephemeral REST credentials via auth_secret and reports active ports" {
+    let cfg = mrt_turn_cfg()
+    let srv = mr_turn_new(cfg, [])
+    defer mr_turn_wipe(mut srv)
+    let client = mrt_v4(203, 0, 113, 42, 50000)
+    let now: u64 = 1_700_000_000 * T_SEC
+    let username = "1700003600:testpeer"
+    let mac = mesh_core.mc_hmac_sha1(cfg.auth_secret, username)
+    defer mesh_core.mc_wipe(mut mac)
+    let pw = ""
+    std.enc.push_base64(mut pw, mac, 20, .Standard)
+
+    let cli = mesh_stun.turn_new(mesh_core.AllocId { slot: 0, gen: 1 }, mrt_v4(198, 51, 100, 1, 3478), username, pw, [0x77; 32])
+    let req1 = mrt_client_send_pkt(mesh_stun.turn_start(mut cli, now))
+    let chal_outs = mr_turn_on_client_packet(mut srv, client, req1, now)
+    assert chal_outs.len() == 1
+    let chal_pkt = mrt_srv_client_pkt(chal_outs)
+    let req2 = mrt_client_send_pkt(mesh_stun.turn_on_packet(mut cli, chal_pkt, now + T_MS))
+    let ok_outs = mr_turn_on_client_packet(mut srv, client, req2, now + 2 * T_MS)
+    assert ok_outs.len() == 1
+    let ok_pkt = mrt_srv_client_pkt(ok_outs)
+    let _ = mesh_stun.turn_on_packet(mut cli, ok_pkt, now + 3 * T_MS)
+    assert mr_turn_alloc_count(srv) == 1
+    let ports = mr_turn_active_ports(srv)
+    assert ports.len() == 1 && ports[0] >= cfg.port_min && ports[0] <= cfg.port_max
+
+    // Expired username is rejected with 401
+    let exp_user = "1699999999:oldpeer"
+    let exp_mac = mesh_core.mc_hmac_sha1(cfg.auth_secret, exp_user)
+    defer mesh_core.mc_wipe(mut exp_mac)
+    let exp_pw = ""
+    std.enc.push_base64(mut exp_pw, exp_mac, 20, .Standard)
+    let cli2 = mesh_stun.turn_new(mesh_core.AllocId { slot: 1, gen: 1 }, mrt_v4(198, 51, 100, 1, 3478), exp_user, exp_pw, [0x88; 32])
+    let client2 = mrt_v4(203, 0, 113, 43, 50001)
+    let r1 = mrt_client_send_pkt(mesh_stun.turn_start(mut cli2, now))
+    let c1 = mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, client2, r1, now))
+    let r2 = mrt_client_send_pkt(mesh_stun.turn_on_packet(mut cli2, c1, now + T_MS))
+    let resp2 = mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, client2, r2, now + 2 * T_MS))
+    let dec2 = mesh_stun.ms_decode(resp2) catch { e => { let _ = e; assert false; return } }
+    assert mesh_stun.ms_find_error(dec2).is_some()
+    assert mr_turn_alloc_count(srv) == 1
+}

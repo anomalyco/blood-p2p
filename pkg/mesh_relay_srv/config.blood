@@ -1,0 +1,130 @@
+/// Environment-driven configuration for `mesh-relay` (100% platform-unaware).
+namespace mesh_relay_srv
+
+/// Default STUN/TURN UDP listening port.
+pub const MRS_DEFAULT_TURN_PORT: u16 = 3478
+/// Default minimum TURN relayed UDP port.
+pub const MRS_DEFAULT_PORT_MIN: u16 = 49152
+/// Default maximum TURN relayed UDP port.
+pub const MRS_DEFAULT_PORT_MAX: u16 = 65535
+/// Default TURN authentication realm.
+pub const MRS_DEFAULT_REALM: str = "relay.inferno.anoma.ly"
+/// Default Unix socket path when not running under systemd socket activation.
+pub const MRS_DEFAULT_SOCKET: str = "/tmp/mesh-relay.sock"
+
+/// Runtime configuration parsed from environment variables.
+pub struct RelayConfig {
+    public_ip: mesh_core.IpAddr
+    hostname: str
+    realm: str
+    turn_port: u16
+    port_min: u16
+    port_max: u16
+    auth_secret: [u8; 32]
+    nonce_secret: [u8; 32]
+    listen_fds: bool
+    socket_path: str
+}
+
+/// Decodes a 64-character hex string (ignoring outer whitespace) into a 32-byte secret.
+pub fn mrs_parse_hex_32(raw: str) -> Option<[u8; 32]> {
+    let trimmed = raw.trim()
+    if trimmed.len() != 64 { return .None }
+    let decoded = mesh_core.mc_hex_decode(trimmed) catch { err => { let _ = err; return .None } }
+    defer mesh_core.mc_wipe_vec(mut decoded)
+    if decoded.len() != 32 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, decoded)
+    .Some(out)
+}
+
+/// Parses an unprivileged UDP port in `1025..=65535`, returning `fallback` when `raw` is empty.
+pub fn mrs_parse_port(raw: str, fallback: u16) -> Option<u16> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Some(fallback) }
+    if trimmed.starts_with("+") { return .None }
+    let val = std.text.parse_u64(trimmed) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow => return .None
+    }
+    if val < 1025 || val > 65535 { return .None }
+    .Some(val.to_u16())
+}
+
+/// Parses a required IPv4 address string.
+pub fn mrs_parse_public_ipv4(raw: str) -> Option<mesh_core.IpAddr> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let .Some(ip) = mesh_ice.mi_parse_ip(trimmed) else { return .None }
+    if !ip.is_v4() { return .None }
+    .Some(ip)
+}
+
+/// Volatile-zeroes secret material stored in `config`.
+pub fn mrs_wipe_config(mut config: RelayConfig) {
+    mesh_core.mc_wipe(mut config.auth_secret)
+    mesh_core.mc_wipe(mut config.nonce_secret)
+}
+
+priv fn mrs_env_str(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+priv fn mrs_env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = mrs_env_str(name).trim()
+    if v.is_empty() { fallback.clone() } else { v }
+}
+
+/// Loads and validates `RelayConfig` from process environment variables.
+/// Never includes secret values in error messages.
+pub fn mrs_load_config() -> Result<RelayConfig, str> needs { std.sys.Env } {
+    let pub_raw = mrs_env_str("INFERNO_PUBLIC_IP")
+    let .Some(public_ip) = mrs_parse_public_ipv4(pub_raw) else {
+        return .Err("missing or invalid INFERNO_PUBLIC_IP (expected IPv4 address)")
+    }
+    let auth_raw = mrs_env_str("TURN_AUTH_SECRET")
+    let .Some(auth_secret) = mrs_parse_hex_32(auth_raw) else {
+        return .Err("missing or invalid TURN_AUTH_SECRET (expected 64-char hex)")
+    }
+    let nonce_raw = mrs_env_str("TURN_NONCE_SECRET")
+    let .Some(nonce_secret) = mrs_parse_hex_32(nonce_raw) else {
+        mesh_core.mc_wipe(mut auth_secret)
+        return .Err("missing or invalid TURN_NONCE_SECRET (expected 64-char hex)")
+    }
+    let .Some(turn_port) = mrs_parse_port(mrs_env_str("TURN_PORT"), MRS_DEFAULT_TURN_PORT) else {
+        mesh_core.mc_wipe(mut auth_secret)
+        mesh_core.mc_wipe(mut nonce_secret)
+        return .Err("invalid TURN_PORT (expected 1025..65535)")
+    }
+    let .Some(port_min) = mrs_parse_port(mrs_env_str("TURN_PORT_MIN"), MRS_DEFAULT_PORT_MIN) else {
+        mesh_core.mc_wipe(mut auth_secret)
+        mesh_core.mc_wipe(mut nonce_secret)
+        return .Err("invalid TURN_PORT_MIN (expected 1025..65535)")
+    }
+    let .Some(port_max) = mrs_parse_port(mrs_env_str("TURN_PORT_MAX"), MRS_DEFAULT_PORT_MAX) else {
+        mesh_core.mc_wipe(mut auth_secret)
+        mesh_core.mc_wipe(mut nonce_secret)
+        return .Err("invalid TURN_PORT_MAX (expected 1025..65535)")
+    }
+    if port_min > port_max {
+        mesh_core.mc_wipe(mut auth_secret)
+        mesh_core.mc_wipe(mut nonce_secret)
+        return .Err("TURN_PORT_MIN must be <= TURN_PORT_MAX")
+    }
+    let hostname = mrs_env_or("INFERNO_HOSTNAME", "unknown")
+    let realm = mrs_env_or("TURN_REALM", MRS_DEFAULT_REALM)
+    let listen_fds = mrs_env_str("LISTEN_FDS").trim() == "1"
+    let socket_path = mrs_env_or("INFERNO_SOCKET", MRS_DEFAULT_SOCKET)
+    .Ok(RelayConfig {
+        public_ip,
+        hostname,
+        realm,
+        turn_port,
+        port_min,
+        port_max,
+        auth_secret,
+        nonce_secret,
+        listen_fds,
+        socket_path,
+    })
+}
