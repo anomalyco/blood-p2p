@@ -97,14 +97,14 @@ priv struct MVReplayNoFloorSut {
     epoch: u8 = 0
 }
 
-impl verify.Sut<MVReplay, MVRecord, bool> for MVReplayNoFloorSut {
+impl verify.Sut<MVReplay, MVRecord> for MVReplayNoFloorSut {
     fn reset(mut t: Self) { t = MVReplayNoFloorSut { window: mesh_dtls.md_replay_new() } }
     fn observe(t: Self) -> MVReplay { MVReplay { epoch: t.epoch, top: t.window.top, mask: t.window.bits } }
-    fn apply(mut t: Self, a: MVRecord) -> bool fails { verify.Refused } {
+    fn apply(mut t: Self, a: MVRecord) fails { verify.Refused } {
         let .Packet { epoch, seq, forged } = a else {
             t.epoch = 1
             t.window = mesh_dtls.md_replay_new()
-            return true
+            return
         }
         // Mutant: ignores the 64-packet floor (`seq + 64 > top`) and mutates mask on old packets.
         if !forged && epoch == t.epoch && seq < 0x1000000000000 {
@@ -114,7 +114,6 @@ impl verify.Sut<MVReplay, MVRecord, bool> for MVReplayNoFloorSut {
                 let _ = mesh_dtls.md_replay_accept(mut t.window, seq)
             }
         }
-        true
     }
 }
 
@@ -216,102 +215,85 @@ impl verify.Model<MVDead, MVDeadAct> for DeadlineWrapModel {
 
 priv fn mv_formal_mutants(mut checks: Vec<verify.BreakVerdict>) {
     // PathConnModel safety mutants (checked by real PathConnModel.check).
-    let g_drop = verify.explore<PathMutModel, MVPath, MVPathAct>(
-        "conn_drain_drops_tx", PathMutModel { kind: .DropTxOnClose }, verify.ExploreCfg.all())
-    checks.push(verify.verify_breaks_id("conn_drain_drops_tx", "close", "I12", g_drop.verdict))
+    let g_drop = verify.spec<PathMutModel, MVPath, MVPathAct>(PathMutModel { kind: .DropTxOnClose }).try_explore(verify.ExploreOptions { name: "conn_drain_drops_tx" })
+    checks.push(mv_breaks_id("conn_drain_drops_tx", "close", "I12", g_drop.verdict))
 
-    let g_flap = verify.explore<PathMutModel, MVPath, MVPathAct>(
-        "path_no_dwell_flap_model", PathMutModel { kind: .NoDwellFlap }, verify.ExploreCfg.all())
-    checks.push(verify.verify_breaks_id("path_no_dwell_flap_model", "switch", "I15", g_flap.verdict))
+    let g_flap = verify.spec<PathMutModel, MVPath, MVPathAct>(PathMutModel { kind: .NoDwellFlap }).try_explore(verify.ExploreOptions { name: "path_no_dwell_flap_model" })
+    checks.push(mv_breaks_id("path_no_dwell_flap_model", "switch", "I15", g_flap.verdict))
 
-    let g_pin = verify.explore<PathMutModel, MVPath, MVPathAct>(
-        "path_id_mismatch_stays_open", PathMutModel { kind: .IdMismatchOpen }, verify.ExploreCfg.all())
-    checks.push(verify.verify_breaks_id("path_id_mismatch_stays_open", "pin", "I3", g_pin.verdict))
+    let g_pin = verify.spec<PathMutModel, MVPath, MVPathAct>(PathMutModel { kind: .IdMismatchOpen }).try_explore(verify.ExploreOptions { name: "path_id_mismatch_stays_open" })
+    checks.push(mv_breaks_id("path_id_mismatch_stays_open", "pin", "I3", g_pin.verdict))
 
     // PathConnModel liveness mutants (checked by real PathConnModel temporal properties).
     let m_nodrain = PathMutModel { kind: .NoDrainTick }
-    let g_nodrain = verify.explore<PathMutModel, MVPath, MVPathAct>(
-        "conn_drain_no_fallback_deadline", m_nodrain, verify.ExploreCfg.all())
+    let g_nodrain = verify.spec<PathMutModel, MVPath, MVPathAct>(m_nodrain).try_explore(verify.ExploreOptions { name: "conn_drain_no_fallback_deadline" })
     let p1: Vec<verify.Property<MVPred>> = []
     let f1: Vec<verify.Fairness<u8>> = []
     verify.Temporal.properties(m_nodrain, mut p1, mut f1)
-    let l_nodrain = verify.check_liveness<PathMutModel, MVPath, MVPathAct, MVPred, u8>(
-        "conn_drain_no_fallback_deadline", m_nodrain, g_nodrain.space, mut p1, mut f1)
-    checks.push(verify.verify_breaks_id("conn_drain_no_fallback_deadline", "~>", "liveness", l_nodrain))
+    let l_nodrain = verify.spec<PathMutModel, MVPath, MVPathAct>(m_nodrain).try_liveness_of(
+        g_nodrain.space, p1, f1, verify.LivenessOptions { name: "conn_drain_no_fallback_deadline" })
+    checks.push(mv_breaks_id("conn_drain_no_fallback_deadline", "~>", "liveness", l_nodrain))
 
     let m_nofail = PathMutModel { kind: .NoFailover }
-    let g_nofail = verify.explore<PathMutModel, MVPath, MVPathAct>(
-        "path_no_failover_liveness", m_nofail, verify.ExploreCfg.all())
+    let g_nofail = verify.spec<PathMutModel, MVPath, MVPathAct>(m_nofail).try_explore(verify.ExploreOptions { name: "path_no_failover_liveness" })
     let p2: Vec<verify.Property<MVPred>> = []
     let f2: Vec<verify.Fairness<u8>> = []
     verify.Temporal.properties(m_nofail, mut p2, mut f2)
-    let l_nofail = verify.check_liveness<PathMutModel, MVPath, MVPathAct, MVPred, u8>(
-        "path_no_failover_liveness", m_nofail, g_nofail.space, mut p2, mut f2)
-    checks.push(verify.verify_breaks_id("path_no_failover_liveness", "~>", "liveness", l_nofail))
+    let l_nofail = verify.spec<PathMutModel, MVPath, MVPathAct>(m_nofail).try_liveness_of(
+        g_nofail.space, p2, f2, verify.LivenessOptions { name: "path_no_failover_liveness" })
+    checks.push(mv_breaks_id("path_no_failover_liveness", "~>", "liveness", l_nofail))
 
     // DtlsReplayModel safety mutants (checked by real DtlsReplayModel.check).
-    let g_rdup = verify.explore<ReplayMutModel, MVReplay, MVRecord>(
-        "dtls_replay_disabled", ReplayMutModel { kind: .AllowDuplicate }, verify.ExploreCfg.all())
-    checks.push(verify.verify_breaks_id("dtls_replay_disabled", "replay", "I4", g_rdup.verdict))
+    let g_rdup = verify.spec<ReplayMutModel, MVReplay, MVRecord>(ReplayMutModel { kind: .AllowDuplicate }).try_explore(verify.ExploreOptions { name: "dtls_replay_disabled" })
+    checks.push(mv_breaks_id("dtls_replay_disabled", "replay", "I4", g_rdup.verdict))
 
-    let g_radv = verify.explore<ReplayMutModel, MVReplay, MVRecord>(
-        "replay_advance_before_aead_model", ReplayMutModel { kind: .AdvanceBeforeAuth }, verify.ExploreCfg.all())
-    checks.push(verify.verify_breaks_id("replay_advance_before_aead_model", "replay", "I4", g_radv.verdict))
+    let g_radv = verify.spec<ReplayMutModel, MVReplay, MVRecord>(ReplayMutModel { kind: .AdvanceBeforeAuth }).try_explore(verify.ExploreOptions { name: "replay_advance_before_aead_model" })
+    checks.push(mv_breaks_id("replay_advance_before_aead_model", "replay", "I4", g_radv.verdict))
 
-    let g_rmax = verify.explore<ReplayMutModel, MVReplay, MVRecord>(
-        "dtls_replay_over_max_seq", ReplayMutModel { kind: .AcceptOverMaxSeq }, verify.ExploreCfg.all())
-    checks.push(verify.verify_breaks_id("dtls_replay_over_max_seq", "replay", "I4", g_rmax.verdict))
+    let g_rmax = verify.spec<ReplayMutModel, MVReplay, MVRecord>(ReplayMutModel { kind: .AcceptOverMaxSeq }).try_explore(verify.ExploreOptions { name: "dtls_replay_over_max_seq" })
+    checks.push(mv_breaks_id("dtls_replay_over_max_seq", "replay", "I4", g_rmax.verdict))
 
     // Real verify.conform_edges SUT mutants against DtlsReplayModel and SlotAbaModel.
-    let rg = verify.explore<DtlsReplayModel, MVReplay, MVRecord>("replay", DtlsReplayModel {}, verify.ExploreCfg.all())
+    let rg = verify.spec<DtlsReplayModel, MVReplay, MVRecord>(DtlsReplayModel {}).try_explore(verify.ExploreOptions { name: "replay" })
     let sut_adv = MVReplaySut { window: mesh_dtls.md_replay_new(), advance_before_auth: true }
-    let c_adv = verify.conform_edges<DtlsReplayModel, MVReplaySut, MVReplay, MVRecord, bool>(
-        "replay_advance_before_aead", DtlsReplayModel {}, rg.space, mut sut_adv, .FirstFailure)
-    checks.push(verify.verify_breaks_id("replay_advance_before_aead", "", "conform.drift", c_adv))
+    let c_adv = verify.spec<DtlsReplayModel, MVReplay, MVRecord>(DtlsReplayModel {}).try_conform(rg.space, mut sut_adv, verify.ConformOptions { name: "replay_advance_before_aead", mode: .FirstFailure })
+    checks.push(mv_breaks_id("replay_advance_before_aead", "", "conform.drift", c_adv))
 
     let sut_floor = MVReplayNoFloorSut { window: mesh_dtls.md_replay_new() }
-    let c_floor = verify.conform_edges<DtlsReplayModel, MVReplayNoFloorSut, MVReplay, MVRecord, bool>(
-        "dtls_replay_no_floor", DtlsReplayModel {}, rg.space, mut sut_floor, .FirstFailure)
-    checks.push(verify.verify_breaks_id("dtls_replay_no_floor", "", "conform.drift", c_floor))
+    let c_floor = verify.spec<DtlsReplayModel, MVReplay, MVRecord>(DtlsReplayModel {}).try_conform(rg.space, mut sut_floor, verify.ConformOptions { name: "dtls_replay_no_floor", mode: .FirstFailure })
+    checks.push(mv_breaks_id("dtls_replay_no_floor", "", "conform.drift", c_floor))
 
-    let sg = verify.explore<SlotAbaModel, MVSlots, MVSlotAct>("slots", SlotAbaModel {}, verify.ExploreCfg.all())
+    let sg = verify.spec<SlotAbaModel, MVSlots, MVSlotAct>(SlotAbaModel {}).try_explore(verify.ExploreOptions { name: "slots" })
     let sut_slot = MVSlotSut { table: mesh_conn.mn_table_new(2), template: mv_ready_template(), ignore_gen: true }
     defer mesh_conn.mn_table_wipe(mut sut_slot.table)
     defer mesh_conn.mn_wipe(mut sut_slot.template)
-    let c_slot = verify.conform_edges<SlotAbaModel, MVSlotSut, MVSlots, MVSlotAct, bool>(
-        "slot_stale_gen_lookup", SlotAbaModel {}, sg.space, mut sut_slot, .FirstFailure)
-    checks.push(verify.verify_breaks_id("slot_stale_gen_lookup", "", "conform.drift", c_slot))
+    let c_slot = verify.spec<SlotAbaModel, MVSlots, MVSlotAct>(SlotAbaModel {}).try_conform(sg.space, mut sut_slot, verify.ConformOptions { name: "slot_stale_gen_lookup", mode: .FirstFailure })
+    checks.push(mv_breaks_id("slot_stale_gen_lookup", "", "conform.drift", c_slot))
 
     // SctpLifecycleModel safety & liveness mutants.
-    let g_sctp = verify.explore<SctpMutModel, MVLife, MVLifeAct>(
-        "sctp_wrong_state_transition", SctpMutModel { kind: .SkipShutdownPending }, verify.ExploreCfg.all())
-    checks.push(verify.verify_breaks_id("sctp_wrong_state_transition", "sctp", "shutdown", g_sctp.verdict))
+    let g_sctp = verify.spec<SctpMutModel, MVLife, MVLifeAct>(SctpMutModel { kind: .SkipShutdownPending }).try_explore(verify.ExploreOptions { name: "sctp_wrong_state_transition" })
+    checks.push(mv_breaks_id("sctp_wrong_state_transition", "sctp", "shutdown", g_sctp.verdict))
 
     let m_stall = SctpMutModel { kind: .StallShutdown }
-    let g_stall = verify.explore<SctpMutModel, MVLife, MVLifeAct>(
-        "sctp_shutdown_stall_liveness", m_stall, verify.ExploreCfg.all())
+    let g_stall = verify.spec<SctpMutModel, MVLife, MVLifeAct>(m_stall).try_explore(verify.ExploreOptions { name: "sctp_shutdown_stall_liveness" })
     let ps: Vec<verify.Property<MVAssoc>> = []
     let fs: Vec<verify.Fairness<u8>> = []
     verify.Temporal.properties(m_stall, mut ps, mut fs)
-    let l_stall = verify.check_liveness<SctpMutModel, MVLife, MVLifeAct, MVAssoc, u8>(
-        "sctp_shutdown_stall_liveness", m_stall, g_stall.space, mut ps, mut fs)
-    checks.push(verify.verify_breaks_id("sctp_shutdown_stall_liveness", "~>", "liveness", l_stall))
+    let l_stall = verify.spec<SctpMutModel, MVLife, MVLifeAct>(m_stall).try_liveness_of(
+        g_stall.space, ps, fs, verify.LivenessOptions { name: "sctp_shutdown_stall_liveness" })
+    checks.push(mv_breaks_id("sctp_shutdown_stall_liveness", "~>", "liveness", l_stall))
 
     // RelaySecModel mutants (auth replay, wrong key, forged data).
-    let g_ra = verify.explore<RelayMutModel, MVRelayState, MVRelayAct>(
-        "relay_auth_replay_accepted", RelayMutModel { kind: .AcceptReplayedAuth }, verify.ExploreCfg.all())
-    checks.push(verify.verify_breaks_id("relay_auth_replay_accepted", "relay", "replay", g_ra.verdict))
+    let g_ra = verify.spec<RelayMutModel, MVRelayState, MVRelayAct>(RelayMutModel { kind: .AcceptReplayedAuth }).try_explore(verify.ExploreOptions { name: "relay_auth_replay_accepted" })
+    checks.push(mv_breaks_id("relay_auth_replay_accepted", "relay", "replay", g_ra.verdict))
 
-    let g_rk = verify.explore<RelayMutModel, MVRelayState, MVRelayAct>(
-        "relay_wrong_key_accepted", RelayMutModel { kind: .AcceptWrongKey }, verify.ExploreCfg.all())
-    checks.push(verify.verify_breaks_id("relay_wrong_key_accepted", "relay", "pin", g_rk.verdict))
+    let g_rk = verify.spec<RelayMutModel, MVRelayState, MVRelayAct>(RelayMutModel { kind: .AcceptWrongKey }).try_explore(verify.ExploreOptions { name: "relay_wrong_key_accepted" })
+    checks.push(mv_breaks_id("relay_wrong_key_accepted", "relay", "pin", g_rk.verdict))
 
-    let g_rf = verify.explore<RelayMutModel, MVRelayState, MVRelayAct>(
-        "relay_forged_data_accepted", RelayMutModel { kind: .AcceptForgedData }, verify.ExploreCfg.all())
-    checks.push(verify.verify_breaks_id("relay_forged_data_accepted", "relay", "auth", g_rf.verdict))
+    let g_rf = verify.spec<RelayMutModel, MVRelayState, MVRelayAct>(RelayMutModel { kind: .AcceptForgedData }).try_explore(verify.ExploreOptions { name: "relay_forged_data_accepted" })
+    checks.push(mv_breaks_id("relay_forged_data_accepted", "relay", "auth", g_rf.verdict))
 
     // DeadlineModel wrap mutant.
-    let g_dw = verify.explore<DeadlineWrapModel, MVDead, MVDeadAct>(
-        "deadline_wrap", DeadlineWrapModel {}, verify.ExploreCfg.all())
-    checks.push(verify.verify_breaks_id("deadline_wrap", "deadline", "wrap", g_dw.verdict))
+    let g_dw = verify.spec<DeadlineWrapModel, MVDead, MVDeadAct>(DeadlineWrapModel {}).try_explore(verify.ExploreOptions { name: "deadline_wrap" })
+    checks.push(mv_breaks_id("deadline_wrap", "deadline", "wrap", g_dw.verdict))
 }

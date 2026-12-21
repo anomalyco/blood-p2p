@@ -1,0 +1,23 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "tls"
+      url: "https://github.com/anomalyco/blood-private.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.16"
+      commit: "bcacd7b04e26af0800db9f49193a6f3a68c6b8b5"
+      hash: "blake3:fee503429809e5a314406b839280936338eec76fe500505e88d7f31fd12e66b8"
+      path: "pkg/tls"
+    }
+    LockedDep {
+      name: "verify"
+      url: "https://github.com/anomalyco/blood-private.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.16"
+      commit: "bcacd7b04e26af0800db9f49193a6f3a68c6b8b5"
+      hash: "blake3:ee604c0b152c2fb7b1924503e8df22323d16e67e550bda114385cfaec2d62016"
+      path: "pkg/verify"
+      allow_ffi: true
+    }
+  ]
+}

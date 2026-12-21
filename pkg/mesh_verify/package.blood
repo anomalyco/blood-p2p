@@ -3,7 +3,7 @@ Package {
     caps: []
     test_caps: []
     deps: [
-        Dep { name: "verify", caps: [], allow_ffi: true }
+        Dep { name: "verify", source: .Blood, caps: [], allow_ffi: true }
         Dep { name: "mesh_core", caps: [] }
         Dep { name: "mesh_stun", caps: [] }
         Dep { name: "mesh_dtls", caps: [] }

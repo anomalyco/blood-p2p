@@ -4,7 +4,7 @@ Package {
     name: "mesh_core"
     caps: []
     test_caps: []
-    deps: [Dep { name: "tls", caps: [] }]
+    deps: [Dep { name: "tls", source: .Blood, caps: [] }]
     batches: [
         Batch { name: "mesh_core", include: ["pkg/mesh_core/*.blood"], exclude: ["pkg/mesh_core/*_tests.blood"] }
         Batch { name: "rest", marks: [.Leaf], include: ["pkg/mesh_core/*_tests.blood"] }
