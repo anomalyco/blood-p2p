@@ -3,6 +3,7 @@
 //   ./deploy.sh dev        build mesh-relay (--release) and register it in the dev Inferno bucket
 
 const build = thermite.plugin("thermite:build", {})
+const random = thermite.plugin("thermite:random", {})
 const inferno = thermite.plugin("github.com/anomalyco/inferno/thermite")
 
 const binary = build.Build("mesh-relay", {
@@ -22,13 +23,26 @@ const binary = build.Build("mesh-relay", {
   timeoutMs: 600000,
 })
 
+const hexSecret = {
+  length: 64,
+  upper: false,
+  lower: false,
+  numeric: false,
+  special: true,
+  overrideSpecial: "0123456789abcdef",
+}
+const turnAuthSecret = random.Password("turn-auth-secret", hexSecret)
+const turnNonceSecret = random.Password("turn-nonce-secret", hexSecret)
+
 const relay = inferno.App("mesh-relay", {
   inferno,
   artifact: { path: binary.path, hash: binary.hash },
   routes: [{ host: thermite.stage === "production" ? "relay.inferno.anoma.ly" : "relay.dev.inferno.anoma.ly" }],
   udp: [{ port: 3478 }, { ports: "49152-65535" }],
-  secrets: ["TURN_AUTH_SECRET", "TURN_NONCE_SECRET"],
-  secretScope: "mesh",
+  env: {
+    TURN_AUTH_SECRET: turnAuthSecret.result,
+    TURN_NONCE_SECRET: turnNonceSecret.result,
+  },
 })
 
 export const fleet = relay.fleet
