@@ -35,7 +35,6 @@ const turnAuthSecret = random.Password("turn-auth-secret", hexSecret)
 const turnNonceSecret = random.Password("turn-nonce-secret", hexSecret)
 
 const relay = inferno.App("mesh-relay", {
-  inferno,
   artifact: { path: binary.path, hash: binary.hash },
   routes: [{ host: thermite.stage === "production" ? "relay.inferno.anoma.ly" : "relay.dev.inferno.anoma.ly" }],
   udp: [{ port: 3478 }, { ports: "49152-65535" }],
