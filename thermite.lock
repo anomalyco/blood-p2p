@@ -6,8 +6,8 @@
   "plugins": {
     "github.com/anomalyco/inferno/thermite": {
       "name": "inferno",
-      "hash": "sha256:593140211ee8e2a8ed38f25cd177384232bff43e2d9647ede2a746ee6e704db3",
-      "commit": "a4ab0f2923268b6f1f1bf813567457a65106bdfb"
+      "hash": "sha256:a9b774d34d76b9036b40746a1f3af2bc413faeb01d8f063415c06402cbc73924",
+      "commit": "2c580df801a2dcbdc39edf633b7bea003cc8ba63"
     },
     "thermite:build": {
       "name": "build",

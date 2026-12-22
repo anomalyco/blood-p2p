@@ -1,19 +1,29 @@
 #!/usr/bin/env bash
 # Deploy mesh-relay to an Inferno stage: builds the Blood release binary and registers it in the stage's Inferno bucket.
 #   ./deploy.sh dev
+# Runs strictly under the per-app least-privilege IAM role (inferno-<stage>-deploy-mesh-relay):
+#   - CI: GitHub OIDC (aws-actions/configure-aws-credentials sets AWS_SESSION_TOKEN).
+#   - Local: assumes the role via AWS_PROFILE=anomaly-dev and unsets AWS_PROFILE.
 set -euo pipefail
 STAGE="${1:?usage: ./deploy.sh <dev> [thermite apply args...]}"
 shift
 DIR="$(cd "$(dirname "$0")" && pwd)"
 case "$STAGE" in
-  dev) export AWS_PROFILE=anomaly-dev ;;
+  dev) ROLE_ARN="arn:aws:iam::438095551154:role/inferno-dev-deploy-mesh-relay" ;;
   *) echo "only the dev stage exists for now" >&2; exit 2 ;;
 esac
-key="$(AWS_PROFILE=anomaly-secrets aws secretsmanager get-secret-value --region us-east-1 --secret-id "inferno/$STAGE/apps/mesh-relay/DEPLOY_KEY" --query SecretString --output text)"
-INFERNO_AWS_ACCESS_KEY_ID="$(jq -er .AWS_ACCESS_KEY_ID <<<"$key")"
-INFERNO_AWS_SECRET_ACCESS_KEY="$(jq -er .AWS_SECRET_ACCESS_KEY <<<"$key")"
-export INFERNO_AWS_ACCESS_KEY_ID INFERNO_AWS_SECRET_ACCESS_KEY
-unset key
+if [[ -z "${AWS_SESSION_TOKEN:-}" ]]; then
+  read -r AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN < <(
+    AWS_PROFILE=anomaly-dev aws sts assume-role \
+      --role-arn "$ROLE_ARN" \
+      --role-session-name local-deploy \
+      --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+      --output text
+  )
+  export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+  export AWS_REGION=us-east-1
+  unset AWS_PROFILE
+fi
 
 if [[ -n "${BLOOD:-}" ]]; then
   export PATH="$(dirname "$BLOOD"):$PATH"
