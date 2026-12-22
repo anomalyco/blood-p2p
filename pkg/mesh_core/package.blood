@@ -2,9 +2,9 @@
 /// helpers shared across `blood-mesh`. Zero ambient capabilities, zero FFI, zero unsafe.
 Package {
     name: "mesh_core"
-    caps: []
+    caps: [.Fs]
     test_caps: []
-    deps: [Dep { name: "tls", source: .Blood, caps: [] }]
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
     batches: [
         Batch { name: "mesh_core", include: ["pkg/mesh_core/*.blood"], exclude: ["pkg/mesh_core/*_tests.blood"] }
         Batch { name: "rest", marks: [.Leaf], include: ["pkg/mesh_core/*_tests.blood"] }

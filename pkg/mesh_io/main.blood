@@ -159,7 +159,7 @@ priv fn mio_read_line(max_len: u64, deadline_ns: u64) -> str needs { std.sys.Std
     defer mio_close_poller(mut poller)
     let tok = std.sys.Token { raw: MIO_STDIN_TOKEN }
     let use_poll = try {
-        std.sys.Poll.register(mut poller, 0, tok, std.sys.interest(std.sys.READABLE))?
+        std.sys.Poll.register(mut poller, 0, tok, std.sys.Interest.of(.Readable))?
         true
     } catch {
         e => if e.kind == .Denied || e.kind == .Invalid { false } else { fail mio_map_io_err(e) }
@@ -421,7 +421,7 @@ priv fn mio_run_loop(
     let poller = std.sys.Poll.open() catch { e => fail mio_map_io_err(e) }
     defer mio_close_poller(mut poller)
     let tok = std.sys.Token { raw: MIO_SOCK_TOKEN }
-    std.sys.Poll.register(mut poller, mio_raw_fd(sock), tok, std.sys.interest(std.sys.READABLE)) catch {
+    std.sys.Poll.register(mut poller, mio_raw_fd(sock), tok, std.sys.Interest.of(.Readable)) catch {
         e => fail mio_map_io_err(e)
     }
     let want_writable = false
@@ -473,8 +473,8 @@ priv fn mio_run_loop(
         if after >= limit_ns { continue }
         let need_writable = !mio_out_queue_is_empty(out_q)
         if need_writable != want_writable {
-            let bits = if need_writable { std.sys.READABLE | std.sys.WRITABLE } else { std.sys.READABLE }
-            std.sys.Poll.modify(mut poller, mio_raw_fd(sock), tok, std.sys.interest(bits)) catch {
+            let want = if need_writable { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+            std.sys.Poll.modify(mut poller, mio_raw_fd(sock), tok, want) catch {
                 e => fail mio_map_io_err(e)
             }
             want_writable = need_writable
@@ -541,10 +541,10 @@ pub fn main() -> u8 {
     provide {
         std.sys.SystemStdio,
         std.sys.SystemEnv,
-        std.sys.SystemClock,
-        std.sys.SystemRandom,
-        std.sys.SystemNet,
-        std.sys.SystemPoll,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
     } {
         let raw_args = std.os.args()
         if raw_args.len() > 0 && raw_args[0] == "control" { return ctl_entry(raw_args) }

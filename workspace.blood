@@ -1,5 +1,5 @@
 Workspace {
-    toolchain: "0.0.16"
+    toolchain: "0.0.19"
     members: [
         "pkg/mesh_core",
         "pkg/mesh_stun",

@@ -83,7 +83,7 @@ test "mio_parse_args parses defaults, flags, and rejects invalid arguments" {
 }
 
 test "mio_bind_udp returns Unsupported cleanly for IPv6" {
-    provide { std.sys.SystemNet } {
+    provide { std.sys.Net.Live } {
         let .Some(v6) = mio_parse_sockaddr("[::1]:0") else { assert false; return }
         let err: Option<mesh_core.MeshErr> = try {
             let s = mio_bind_udp(v6)?
@@ -97,7 +97,7 @@ test "mio_bind_udp returns Unsupported cleanly for IPv6" {
 }
 
 test "loopback UDP bind, ephemeral port, WouldBlock, send, recv, and close" {
-    provide { std.sys.SystemStdio, std.sys.SystemNet, std.sys.SystemPoll } {
+    provide { std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live } {
         let lo = mesh_core.SocketAddr { ip: mesh_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: 0 }
         let a = mio_bind_udp(lo)?
         defer mio_close(move a)
@@ -109,7 +109,7 @@ test "loopback UDP bind, ephemeral port, WouldBlock, send, recv, and close" {
 
         let poller = std.sys.Poll.open()?
         defer mio_test_close_poller(mut poller)
-        let r = std.sys.interest(std.sys.READABLE)
+        let r = std.sys.Interest.of(.Readable)
         std.sys.Poll.register(mut poller, mio_raw_fd(a), std.sys.Token { raw: 1 }, r)?
         std.sys.Poll.register(mut poller, mio_raw_fd(b), std.sys.Token { raw: 2 }, r)?
         let pevs: Vec<std.sys.PollEvent> = []
@@ -132,7 +132,7 @@ test "loopback UDP bind, ephemeral port, WouldBlock, send, recv, and close" {
 }
 
 test "mio_next_wait_ms clamps deadlines and mio_step_udp drives loopback handshake" {
-    provide { std.sys.SystemStdio, std.sys.SystemNet, std.sys.SystemClock, std.sys.SystemPoll } {
+    provide { std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
         let lo = mesh_core.SocketAddr { ip: mesh_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: 0 }
         let sa = mio_bind_udp(lo)?
         defer mio_close(move sa)
@@ -141,7 +141,7 @@ test "mio_next_wait_ms clamps deadlines and mio_step_udp drives loopback handsha
 
         let poller = std.sys.Poll.open()?
         defer mio_test_close_poller(mut poller)
-        let r = std.sys.interest(std.sys.READABLE)
+        let r = std.sys.Interest.of(.Readable)
         std.sys.Poll.register(mut poller, mio_raw_fd(sa), std.sys.Token { raw: 1 }, r)?
         std.sys.Poll.register(mut poller, mio_raw_fd(sb), std.sys.Token { raw: 2 }, r)?
         let pevs: Vec<std.sys.PollEvent> = []
@@ -249,7 +249,7 @@ test "mio_scan_line and mio_finish_line enforce max_len on chunk and newline bou
     assert mio_test_err_of_chunks([[0xffu8, 0xfeu8, 0x0au8]], 4) == .Some(.InvalidFormat)
 
     // Expired deadline rejects immediately before reading stdin.
-    provide { std.sys.SystemStdio, std.sys.SystemClock, std.sys.SystemPoll } {
+    provide { std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Poll.Live } {
         let now = std.sys.Clock.now()
         let exp: Option<mesh_core.MeshErr> = try {
             let _ = mio_read_line(64, now)?

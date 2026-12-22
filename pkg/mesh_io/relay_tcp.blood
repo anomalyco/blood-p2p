@@ -103,7 +103,7 @@ pub fn ctl_relay_try_connect(
         sec: (timeout_ms / 1000).to_i64(),
         nsec: ((timeout_ms % 1000) * 1000000).to_i64(),
     }
-    let fd = std.sys.Net.connect(ip_u32, addr.port, .Some(timeout)) catch {
+    let fd = std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr { addr: ip_u32 }, port: addr.port }, .Some(timeout)) catch {
         std.sys.IoError { .. } => {
             ctl_relay_mark_failed(mut rt, backoff_ms)
             return false
@@ -118,7 +118,7 @@ pub fn ctl_relay_try_connect(
     }
     let raw = fd.borrow().raw_fd()
     let tok = std.sys.Token { raw: CTL_RELAY_TOKEN }
-    try { std.sys.Poll.register(mut poller, raw, tok, std.sys.interest(std.sys.READABLE | std.sys.WRITABLE))? } catch {
+    try { std.sys.Poll.register(mut poller, raw, tok, std.sys.Interest.of(.Readable).with(.Writable))? } catch {
         std.sys.IoError { .. } => {
             std.sys.Net.close_quiet(move fd)
             ctl_relay_mark_failed(mut rt, backoff_ms)
@@ -180,9 +180,9 @@ pub fn ctl_relay_flush(mut rt: RelayTcp, mut poller: std.sys.Poller) -> bool nee
     }
     let need_w = rt.tx_off < rt.tx.len()
     if ok && need_w != rt.want_writable {
-        let bits = if need_w { std.sys.READABLE | std.sys.WRITABLE } else { std.sys.READABLE }
+        let want = if need_w { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
         let tok = std.sys.Token { raw: CTL_RELAY_TOKEN }
-        try { std.sys.Poll.modify(mut poller, fd.borrow().raw_fd(), tok, std.sys.interest(bits))? } catch {
+        try { std.sys.Poll.modify(mut poller, fd.borrow().raw_fd(), tok, want)? } catch {
             std.sys.IoError { .. } => { ok = false }
         }
         rt.want_writable = need_w
@@ -243,7 +243,7 @@ pub fn ctl_rebind_udp(
 ) -> (mesh_core.SocketAddr, Option<mesh_core.SocketAddr>) needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } fails { mesh_core.MeshErr } {
     let new_s = mio_bind_udp(new_bind)?
     let tok = std.sys.Token { raw: MIO_SOCK_TOKEN }
-    std.sys.Poll.register(mut poller, mio_raw_fd(new_s), tok, std.sys.interest(std.sys.READABLE)) catch {
+    std.sys.Poll.register(mut poller, mio_raw_fd(new_s), tok, std.sys.Interest.of(.Readable)) catch {
         e => { mio_close(move new_s); fail mio_map_io_err(e) }
     }
     let srflx: Option<mesh_core.SocketAddr> = .None
@@ -273,7 +273,7 @@ pub fn mio_stun_probe(
     let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return .None }
     defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
     let tok = std.sys.Token { raw: CTL_STUN_TOKEN }
-    try { std.sys.Poll.register(mut poller, mio_raw_fd(sock), tok, std.sys.interest(std.sys.READABLE))? } catch {
+    try { std.sys.Poll.register(mut poller, mio_raw_fd(sock), tok, std.sys.Interest.of(.Readable))? } catch {
         std.sys.IoError { .. } => return .None
     }
     let start = std.sys.Clock.now()

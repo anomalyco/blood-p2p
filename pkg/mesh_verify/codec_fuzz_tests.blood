@@ -90,7 +90,7 @@ priv fn mv_flight(mut target: mesh_dtls.DtlsSession, flight: Vec<mesh_dtls.DtlsO
     for e in flight {
         if e is .SendDatagram { bytes } {
             let events = mesh_dtls.md_on_datagram(mut target, "peer", bytes, 1)
-            reply.append(events)
+            for ev in move events { reply.push(move ev) }
         }
     }
     reply

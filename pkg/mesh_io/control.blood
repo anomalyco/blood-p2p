@@ -442,7 +442,7 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
     if !args.relay_only {
         let s = mio_bind_udp(args.bind)?
         let tok = std.sys.Token { raw: MIO_SOCK_TOKEN }
-        std.sys.Poll.register(mut poller, mio_raw_fd(s), tok, std.sys.interest(std.sys.READABLE)) catch {
+        std.sys.Poll.register(mut poller, mio_raw_fd(s), tok, std.sys.Interest.of(.Readable)) catch {
             e => { mio_close(move s); fail mio_map_io_err(e) }
         }
         ctl_emit("LOCAL ${mio_format_sockaddr(s.local)}")
@@ -459,7 +459,7 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
     }
 
     let stdin_tok = std.sys.Token { raw: MIO_STDIN_TOKEN }
-    let _ = try { std.sys.Poll.register(mut poller, 0, stdin_tok, std.sys.interest(std.sys.READABLE))?; true } catch {
+    let _ = try { std.sys.Poll.register(mut poller, 0, stdin_tok, std.sys.Interest.of(.Readable))?; true } catch {
         std.sys.IoError { .. } => false
     }
 

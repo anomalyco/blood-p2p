@@ -44,7 +44,7 @@ priv fn mio_map_io_err(err: std.sys.IoError) -> mesh_core.MeshErr {
 /// Returns `.Unsupported` for IPv6 until `std.sys.Net` exposes IPv6 datagrams.
 pub fn mio_bind_udp(addr: mesh_core.SocketAddr) -> UdpSocket needs { std.sys.Net } fails { mesh_core.MeshErr } {
     let .Some(ip_u32) = addr.ip.to_v4_u32() else { fail .Unsupported }
-    let fd = std.sys.bind_udp(ip_u32, addr.port) catch { e => fail mio_map_io_err(e) }
+    let fd = std.sys.bind_udp(.V4 { ip: std.sys.Ipv4Addr { addr: ip_u32 }, port: addr.port }) catch { e => fail mio_map_io_err(e) }
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true) catch { e => fail mio_map_io_err(e) }
     let port = std.sys.Net.local_port(fd) catch { e => fail mio_map_io_err(e) }
@@ -56,7 +56,7 @@ pub fn mio_bind_udp(addr: mesh_core.SocketAddr) -> UdpSocket needs { std.sys.Net
 pub fn mio_send_to(sock: UdpSocket, to: mesh_core.SocketAddr, bytes: [u8]) -> mesh_core.SendResult needs { std.sys.Net } {
     let .Some(ip_u32) = to.ip.to_v4_u32() else { return .Closed }
     try {
-        let _ = std.sys.Net.send_to(sock.fd, ip_u32, to.port, bytes)?
+        let _ = std.sys.Net.send_to(sock.fd, .V4 { ip: std.sys.Ipv4Addr { addr: ip_u32 }, port: to.port }, bytes)?
         .Sent
     } catch {
         std.sys.IoError { kind, .. } => if kind == .WouldBlock { .WouldBlock } else { .Closed }
@@ -98,7 +98,10 @@ pub fn mio_recv_from(sock: UdpSocket, mut buf: std.bytes.Bytes) -> Option<(mesh_
             return .None
         }
     }
-    let src = mesh_core.SocketAddr { ip: mesh_core.IpAddr.from_v4_u32(info.addr), port: info.port }
+    let src = match info.addr {
+        .V4 { ip, port } => mesh_core.SocketAddr { ip: mesh_core.IpAddr.from_v4_u32(ip.addr), port },
+        .V6 { .. } => fail .Unsupported,
+    }
     .Some((src, info.len))
 }
 
