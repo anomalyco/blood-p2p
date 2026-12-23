@@ -2,15 +2,24 @@ name: Deploy
 
 on:
   workflow_dispatch:
+    inputs:
+      stage:
+        description: Inferno stage to deploy to
+        required: true
+        default: dev
+        type: choice
+        options:
+          - dev
+          - production
 
 permissions:
   id-token: write
   contents: read
 
 jobs:
-  deploy-dev:
+  deploy:
     runs-on: ubuntu-latest
-    environment: dev
+    environment: ${{ inputs.stage }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -19,11 +28,11 @@ jobs:
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::438095551154:role/inferno-dev-deploy-mesh-relay
+          role-to-assume: ${{ inputs.stage == 'production' && 'arn:aws:iam::161170470658:role/inferno-production-deploy-mesh-relay' || 'arn:aws:iam::438095551154:role/inferno-dev-deploy-mesh-relay' }}
           aws-region: us-east-1
 
       - name: Install pinned Blood toolchain (Linux)
         run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
 
-      - name: Deploy to dev
-        run: ./deploy.sh dev
+      - name: Deploy to ${{ inputs.stage }}
+        run: ./deploy.sh "${{ inputs.stage }}"
