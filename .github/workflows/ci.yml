@@ -226,3 +226,262 @@ jobs:
             EXTRA="--no-netem"
           fi
           ./interop/patchbay-runner/target/release/patchbay-runner --bin "$PWD/.build/mesh-peer" --suite all $EXTRA
+
+  blood-windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      BLOOD_DEV_JIT: "0"
+      SOURCE_DATE_EPOCH: "1700000000"
+    steps:
+      - name: Configure Git LF line endings
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          git config --global core.autocrlf false
+          if ($LASTEXITCODE -ne 0) { throw "git config core.autocrlf failed: $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
+          git config --global core.eol lf
+          if ($LASTEXITCODE -ne 0) { throw "git config core.eol failed: $LASTEXITCODE" }
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Configure Windows toolchain and cache paths
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'blood-mesh-cache'
+          $pkgCache = Join-Path (Join-Path $cacheDir 'v1') 'pkgs'
+          $tcDir = Join-Path $env:RUNNER_TEMP 'blood-toolchain'
+          $outDir = Join-Path $env:RUNNER_TEMP 'blood-mesh-out'
+          "BLOOD_CACHE_DIR=$cacheDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BLOOD_PKG_CACHE=$pkgCache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "MESH_TOOLCHAIN_DIR=$tcDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "MESH_OUT_DIR=$outDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          if (Test-Path -LiteralPath (Join-Path $llvmBin 'clang.exe')) {
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            "BLOOD_CC=$(Join-Path $llvmBin 'clang.exe')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: Verify build-windows.ps1 is pure ASCII and parses in PowerShell 5.1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scriptPath = Join-Path $PWD 'scripts\build-windows.ps1'
+          $bytes = [System.IO.File]::ReadAllBytes($scriptPath)
+          $nonAscii = @($bytes | Where-Object { $_ -gt 127 })
+          if ($nonAscii.Count -gt 0) { throw "scripts/build-windows.ps1 contains $($nonAscii.Count) non-ASCII byte(s)" }
+          $global:LASTEXITCODE = 0
+          powershell.exe -NoProfile -Command '$t=$null; $e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile("scripts\build-windows.ps1",[ref]$t,[ref]$e); if ($e.Count -gt 0) { $e | ForEach-Object { Write-Error $_ }; exit 1 }'
+          if ($LASTEXITCODE -ne 0) { throw "PowerShell 5.1 syntax check failed: $LASTEXITCODE" }
+
+      - name: Check, lint, test, and build Windows x64 artifacts
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          pwsh -NoProfile -File scripts/build-windows.ps1 `
+            -ToolchainDir $env:MESH_TOOLCHAIN_DIR `
+            -CacheDir $env:BLOOD_CACHE_DIR `
+            -OutDir $env:MESH_OUT_DIR `
+            -TestTimeoutSec 180
+          if ($LASTEXITCODE -ne 0) { throw "build-windows.ps1 failed: $LASTEXITCODE" }
+
+      - name: Verify blood_mesh.dll exports and production file size cap
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($f in @('mesh-peer.exe', 'mesh-relay.exe', 'blood_mesh.dll', 'blood_mesh.lib', 'blood_mesh.h')) {
+            $p = Join-Path $env:MESH_OUT_DIR $f
+            if (-not (Test-Path -LiteralPath $p)) { throw "missing artifact: $p" }
+          }
+          $readobj = (Get-Command llvm-readobj.exe -ErrorAction Stop).Source
+          $dll = Join-Path $env:MESH_OUT_DIR 'blood_mesh.dll'
+          $global:LASTEXITCODE = 0
+          $expLines = @(& $readobj --coff-exports $dll)
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) { throw "llvm-readobj failed: $rc" }
+          $bmExports = @($expLines | Where-Object { $_ -match '^\s*Name:\s+bm_' })
+          Write-Host "blood_mesh.dll bm_* exports: $($bmExports.Count)"
+          if ($bmExports.Count -lt 24) { throw "expected at least 24 bm_* exports, got $($bmExports.Count)" }
+
+          $prodFiles = @(Get-ChildItem -LiteralPath 'pkg' -Recurse -File -Filter '*.blood' | Where-Object { $_.Name -notlike '*_tests.blood' })
+          foreach ($pf in $prodFiles) {
+            $n = ([System.IO.File]::ReadAllLines($pf.FullName)).Length
+            if ($n -gt 680) { throw "$($pf.FullName) has $n lines (limit 680)" }
+          }
+
+      - name: Loopback smoke tests (mesh-peer and mesh-relay on 127.0.0.1)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $peer = Join-Path $env:MESH_OUT_DIR 'mesh-peer.exe'
+          $relay = Join-Path $env:MESH_OUT_DIR 'mesh-relay.exe'
+
+          function Start-LineProc {
+            param([string]$Exe, [string[]]$ArgList, [hashtable]$ExtraEnv = @{})
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $Exe
+            foreach ($a in $ArgList) { [void]$psi.ArgumentList.Add($a) }
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            foreach ($k in $ExtraEnv.Keys) {
+              if ($null -eq $ExtraEnv[$k]) { [void]$psi.Environment.Remove($k) }
+              else { $psi.Environment[$k] = [string]$ExtraEnv[$k] }
+            }
+            $proc = [System.Diagnostics.Process]::new()
+            $proc.StartInfo = $psi
+            [void]$proc.Start()
+            return $proc
+          }
+
+          function Read-UntilPrefix {
+            param([System.IO.StreamReader]$Reader, [string]$Prefix, [int]$TimeoutMs, [string]$Label)
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+              $rem = [Math]::Max(1, $TimeoutMs - [int]$sw.ElapsedMilliseconds)
+              $task = $Reader.ReadLineAsync()
+              if (-not $task.Wait($rem)) { throw "$Label timed out waiting for '$Prefix'" }
+              $line = $task.Result
+              if ($null -eq $line) { throw "$Label hit EOF waiting for '$Prefix'" }
+              if ($line.StartsWith($Prefix)) { return $line }
+            }
+            throw "$Label timed out waiting for '$Prefix'"
+          }
+
+          function Stop-ProcSafe {
+            param([System.Diagnostics.Process]$Proc)
+            if ($null -ne $Proc -and -not $Proc.HasExited) {
+              try { $Proc.Kill($true) } catch {}
+              try { [void]$Proc.WaitForExit(5000) } catch {}
+            }
+          }
+
+          # 1. mesh-peer doctor (loopback only)
+          $global:LASTEXITCODE = 0
+          $docHelp = @(& $peer doctor --help)
+          if ($LASTEXITCODE -ne 0) { throw "doctor --help failed: $LASTEXITCODE" }
+          Write-Host ($docHelp | Select-Object -First 1)
+
+          $global:LASTEXITCODE = 0
+          $docOut = @(& $peer doctor --bind 127.0.0.1:0)
+          if ($LASTEXITCODE -ne 0) { throw "doctor loopback failed: $LASTEXITCODE" }
+          $addrLine = @($docOut | Where-Object { $_ -like 'LOCAL_ADDRS *' })
+          if ($addrLine.Count -eq 0 -or $addrLine[0] -notmatch '127\.0\.0\.1') {
+            throw "doctor LOCAL_ADDRS missing 127.0.0.1"
+          }
+
+          # 2. mesh-peer <-> mesh-peer live UDP loopback (plain and --cookie)
+          foreach ($useCookie in @($false, $true)) {
+            $tag = if ($useCookie) { 'cookie' } else { 'plain' }
+            $oArgs = @('--role', 'offer', '--bind', '127.0.0.1:0', '--timeout', '12')
+            $aArgs = @('--role', 'answer', '--bind', '127.0.0.1:0', '--timeout', '12')
+            if ($useCookie) { $oArgs += '--cookie'; $aArgs += '--cookie' }
+            $po = Start-LineProc -Exe $peer -ArgList $oArgs
+            $pa = Start-LineProc -Exe $peer -ArgList $aArgs
+            try {
+              $offer = Read-UntilPrefix -Reader $po.StandardOutput -Prefix 'SDP:' -TimeoutMs 12000 -Label "offer($tag)"
+              $pa.StandardInput.WriteLine($offer)
+              $pa.StandardInput.Flush()
+              $answer = Read-UntilPrefix -Reader $pa.StandardOutput -Prefix 'SDP:' -TimeoutMs 12000 -Label "answer($tag)"
+              $po.StandardInput.WriteLine($answer)
+              $po.StandardInput.Flush()
+              $okO = Read-UntilPrefix -Reader $po.StandardOutput -Prefix 'INTEROP_OK' -TimeoutMs 12000 -Label "offer-ok($tag)"
+              $okA = Read-UntilPrefix -Reader $pa.StandardOutput -Prefix 'INTEROP_OK' -TimeoutMs 12000 -Label "answer-ok($tag)"
+              if (-not $po.WaitForExit(10000) -or -not $pa.WaitForExit(10000)) { throw "interop($tag) exit timeout" }
+              if ($po.ExitCode -ne 0 -or $pa.ExitCode -ne 0) { throw "interop($tag) rc=($($po.ExitCode),$($pa.ExitCode))" }
+              Write-Host "interop($tag): $okO / $okA"
+            } finally {
+              Stop-ProcSafe -Proc $po
+              Stop-ProcSafe -Proc $pa
+            }
+          }
+
+          # 3. mesh-peer control stdin probe (PING -> PONG, QUIT -> 0)
+          $pc = Start-LineProc -Exe $peer -ArgList @('control', '--role', 'answer', '--bind', '127.0.0.1:0', '--timeout', '10')
+          try {
+            [void](Read-UntilPrefix -Reader $pc.StandardOutput -Prefix 'LOCAL ' -TimeoutMs 10000 -Label 'ctl-local')
+            $pc.StandardInput.WriteLine('PING')
+            $pc.StandardInput.Flush()
+            $pong = Read-UntilPrefix -Reader $pc.StandardOutput -Prefix 'PONG' -TimeoutMs 10000 -Label 'ctl-pong'
+            $pc.StandardInput.WriteLine('QUIT')
+            $pc.StandardInput.Flush()
+            if (-not $pc.WaitForExit(10000) -or $pc.ExitCode -ne 0) { throw "control failed rc=$($pc.ExitCode)" }
+            Write-Host "control: $pong (rc=0)"
+          } finally {
+            Stop-ProcSafe -Proc $pc
+          }
+
+          # 4. mesh-relay missing HTTP_LISTEN_ADDR (intentional exit 1)
+          $prevEap = $ErrorActionPreference
+          $env:INFERNO_PUBLIC_IP = '127.0.0.1'
+          $env:TURN_BIND_IP = '127.0.0.1'
+          $env:TURN_AUTH_SECRET = ('01' * 32)
+          $env:TURN_NONCE_SECRET = ('02' * 32)
+          Remove-Item Env:HTTP_LISTEN_ADDR -ErrorAction SilentlyContinue
+          $global:LASTEXITCODE = 0
+          try {
+            $ErrorActionPreference = 'Continue'
+            $relErr = @(& $relay 2>&1)
+            $relRc = $LASTEXITCODE
+          } finally {
+            $ErrorActionPreference = $prevEap
+            $global:LASTEXITCODE = 0
+          }
+          if ($relRc -ne 1 -or (($relErr -join ' ') -notmatch 'HTTP_LISTEN_ADDR')) {
+            throw "expected mesh-relay exit 1 mentioning HTTP_LISTEN_ADDR, got rc=$relRc"
+          }
+          Write-Host 'mesh-relay missing HTTP_LISTEN_ADDR: clean exit 1'
+
+          # 5. mesh-relay loopback /health + STUN probe
+          $udp = [System.Net.Sockets.UdpClient]::new([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, 0))
+          $turnPort = ([System.Net.IPEndPoint]$udp.Client.LocalEndPoint).Port
+          $udp.Close()
+          $relEnv = @{
+            INFERNO_PUBLIC_IP = '127.0.0.1'
+            TURN_BIND_IP      = '127.0.0.1'
+            TURN_PORT         = [string]$turnPort
+            HTTP_LISTEN_ADDR  = '127.0.0.1:0'
+            INFERNO_HOSTNAME  = 'ci-loopback'
+            TURN_AUTH_SECRET  = ('01' * 32)
+            TURN_NONCE_SECRET = ('02' * 32)
+          }
+          $pr = Start-LineProc -Exe $relay -ArgList @() -ExtraEnv $relEnv
+          try {
+            $banner = Read-UntilPrefix -Reader $pr.StandardError -Prefix 'mesh-relay listening' -TimeoutMs 10000 -Label 'relay-banner'
+            Write-Host $banner
+            if ($banner -notmatch 'http/ws=127\.0\.0\.1:(\d+)') { throw "unexpected banner: $banner" }
+            $httpPort = [int]$Matches[1]
+
+            $tcp = [System.Net.Sockets.TcpClient]::new()
+            try {
+              $tcp.Connect('127.0.0.1', $httpPort)
+              $stream = $tcp.GetStream()
+              $stream.ReadTimeout = 5000
+              $req = [System.Text.Encoding]::ASCII.GetBytes("GET /health HTTP/1.1`r`nHost: 127.0.0.1`r`n`r`n")
+              $stream.Write($req, 0, $req.Length)
+              $sr = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::ASCII)
+              $resp = $sr.ReadToEnd()
+              if (-not $resp.StartsWith('HTTP/1.1 200 OK')) { throw "bad /health response: $resp" }
+              Write-Host 'mesh-relay /health: 200 OK'
+            } finally {
+              $tcp.Close()
+            }
+
+            $global:LASTEXITCODE = 0
+            $stunOut = @(& $peer doctor --bind 127.0.0.1:0 --stun "127.0.0.1:$turnPort" --timeout-ms 1500)
+            if ($LASTEXITCODE -ne 0) { throw "doctor STUN probe failed: $LASTEXITCODE" }
+            if (@($stunOut | Where-Object { $_ -like 'STUN1 ok mapped=127.0.0.1:*' }).Count -eq 0) {
+              throw "doctor STUN probe missing STUN1 ok: $($stunOut -join ' | ')"
+            }
+            Write-Host 'mesh-relay STUN: STUN1 ok'
+          } finally {
+            Stop-ProcSafe -Proc $pr
+            Remove-Item Env:INFERNO_PUBLIC_IP, Env:TURN_BIND_IP, Env:TURN_AUTH_SECRET, Env:TURN_NONCE_SECRET -ErrorAction SilentlyContinue
+          }
+          $global:LASTEXITCODE = 0
