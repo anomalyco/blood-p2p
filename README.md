@@ -4,7 +4,7 @@ Standalone, pure-Blood P2P transport replacing `iroh` for OpenCode (`Link.Carrie
 
 ## Architecture
 
-- **Pure sans-IO core (`caps: []`, `test_caps: []`, zero `unsafe`, zero `@intrinsic`, zero `std.rt.*`, zero C FFI):**
+- **Pure sans-IO core (`test_caps: []`, zero `unsafe`, zero `@intrinsic`, zero `std.rt.*`, zero C FFI; carries `caps: [.Fs]` solely because Blood `v0.0.23`'s `pkg/tls` maps `std.sys.TlsRoots` under `.Fs`, with zero `std.sys.Fs` / `TlsRoots` calls in core):**
   - `pkg/mesh_core` — dual-stack IPv4/IPv6 + SSRF checks, generation-stamped IDs (`ConnId`, `PeerId`, `AllocId`), saturating deadlines, RFC 1982 wrap-safe sequence helpers, RFC 7983 demux, Ed25519 identity binding, and RFC crypto/hash helpers (MD5, HMAC-SHA1, CRC-32C + bit oracle, TLS 1.2 PRF-SHA256; MD5/HMAC-SHA1/CRC-32C will switch to stdlib once Blood `v0.0.12` ships).
   - `pkg/mesh_stun` — RFC 5389/8489 STUN + RFC 8656 TURN client allocation FSM (`ChannelData`, 401/438 retry, all 4 RFC 5769 test vectors).
   - `pkg/mesh_dtls` — RFC 6347 DTLS 1.2 client and server (`0xC02B` AES-128-GCM, `0xCCA9` ChaCha20-Poly1305, X25519/P-256, stateless HVR cookie, EMS RFC 7627, handshake fragmentation/reassembly, flight backoff, 64-bit replay window, self-signed `digitalSignature` leaf cert).
@@ -15,17 +15,23 @@ Standalone, pure-Blood P2P transport replacing `iroh` for OpenCode (`Link.Carrie
 - **Verification & host adapters:**
   - `pkg/mesh_verify` — exhaustive BFS model checking, Tarjan temporal liveness, real-code conformance, deterministic 16-cell NAT + 6 extended NAT + 9-rung degradation simulator, differential codec/tamper + structure-aware fuzzing, and 33-mutant `break_gate` suite (using Blood's `pkg/verify`).
   - `pkg/mesh_io` — thin single-poll OS UDP/Clock/Random adapter (`mesh_io.main` builds the `mesh-peer` live WebRTC interop CLI).
-  - `pkg/mesh_ffi` — batched zero-hop C ABI (`--cdylib --emit-header`) and `wasm32-unknown-unknown` (`--cdylib`, 0 imports) wrapper around `mesh_conn`.
+  - `pkg/mesh_ffi` - batched zero-hop C ABI (`--emit cdylib --emit-header`) and `wasm32-unknown-unknown` (`--emit cdylib`, 0 imports) wrapper around `mesh_conn`.
+  - `pkg/mesh_relay_srv` - deployable STUN/TURN + HTTP `/health` + WebSocket signaling relay server (`mesh-relay`).
 
 ## Quickstart
 
-Requires Blood `v0.0.12` (see `scripts/blood-rev`).
+Requires Blood `v0.0.23` (see `workspace.blood` and `scripts/blood-rev`). First-party dependencies (`tls`, `verify`) are fetched from public `anomalyco/blood` and pinned by commit and BLAKE3 hash in `package.lock`.
+
+### Linux and macOS
 
 ```sh
-# Sync staged pkg/{tls,diff,verify} from anomalyco/blood-private (gitignored)
-bash scripts/sync-blood.sh
+# Install the SHA-256-verified Blood v0.0.23 compiler and fetch package.lock deps
+export PATH="$(bash scripts/install-toolchain.sh):$PATH"
 
-# Run workspace check, lint (all 10 packages), scrubbed native tests, and hygiene checks
+# Or, with Blood v0.0.23 already installed, fetch locked deps directly
+blood pkg fetch
+
+# Run workspace check, lint (all 11 packages), scrubbed native tests, and hygiene checks
 bash scripts/check-all.sh
 
 # Sweep randomized chaos seeds in mesh_verify
@@ -33,9 +39,29 @@ BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --engine native --seeds 0:100 'me
 
 # Build artifacts
 blood build mesh_io.main --release -o .build/mesh-peer
-blood build mesh_ffi.main --cdylib --release --emit-header .build/blood_mesh.h -o .build/libblood_mesh.dylib
-blood build mesh_ffi.main --target wasm32-unknown-unknown --cdylib --release -o .build/blood_mesh.wasm
+blood build mesh_relay_srv.main --release -o .build/mesh-relay
+blood build mesh_ffi.main --emit cdylib --release --emit-header .build/blood_mesh.h -o .build/libblood_mesh.dylib
+blood build mesh_ffi.main --target wasm32-unknown-unknown --emit cdylib --release -o .build/blood_mesh.wasm
 ```
+
+### Windows x64
+
+Requires Windows 10/11 x64, PowerShell 5.1 or 7, LLVM/Clang 16+ (with `lld-link`), MSVC C++ Build Tools, and the Windows SDK.
+
+```powershell
+# Download and SHA-256-verify Blood v0.0.23, fetch package.lock deps, check, lint,
+# run scrubbed native tests, and build mesh-peer.exe, mesh-relay.exe, and blood_mesh.dll
+pwsh -NoProfile -File scripts/build-windows.ps1
+
+# Reuse a pre-installed blood.exe or pre-downloaded zip, and write outputs elsewhere
+pwsh -NoProfile -File scripts/build-windows.ps1 -BloodBin C:\path\to\blood.exe -OutDir .build
+```
+
+Notes on Windows:
+- `scripts/build-windows.ps1` keeps `BLOOD_CACHE_DIR` and the Blood store outside the checkout (under `$env:RUNNER_TEMP` or `$env:TEMP` by default) and makes no global `PATH` or registry changes.
+- `mesh-peer.exe` and `mesh-peer.exe control` probe `stdin` without blocking via Win32 `PeekNamedPipe` / `WaitForSingleObject` because `std.sys.Poll` wraps `WSAPoll` (sockets only).
+- `mesh-relay.exe` requires `HTTP_LISTEN_ADDR` (for example `127.0.0.1:8080` or `127.0.0.1:0`) on Windows because Unix domain sockets and `LISTEN_FDS` are POSIX-only. Set `TURN_BIND_IP=127.0.0.1` to bind STUN/TURN UDP sockets to loopback instead of the default `0.0.0.0`.
+- `blood_mesh.dll` is built alongside `blood_mesh.lib` and `blood_mesh.h`; release binaries dynamically link `VCRUNTIME140.dll` (MSVC `/MD`).
 
 ## Docs
 

@@ -1,14 +1,14 @@
 Package {
     name: "mesh_conn"
-    caps: []
+    caps: [.Fs]
     test_caps: []
     deps: [
-        Dep { name: "mesh_core", caps: [] }
-        Dep { name: "mesh_stun", caps: [] }
-        Dep { name: "mesh_dtls", caps: [] }
-        Dep { name: "mesh_sctp", caps: [] }
-        Dep { name: "mesh_ice", caps: [] }
-        Dep { name: "mesh_relay", caps: [] }
+        Dep { name: "mesh_core", caps: [.Fs] }
+        Dep { name: "mesh_stun", caps: [.Fs] }
+        Dep { name: "mesh_dtls", caps: [.Fs] }
+        Dep { name: "mesh_sctp", caps: [.Fs] }
+        Dep { name: "mesh_ice", caps: [.Fs] }
+        Dep { name: "mesh_relay", caps: [.Fs] }
     ]
     batches: [
         Batch { name: "mesh_conn", include: ["pkg/mesh_conn/*.blood"], exclude: ["pkg/mesh_conn/*_tests.blood"] }

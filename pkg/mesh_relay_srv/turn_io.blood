@@ -21,10 +21,29 @@ pub struct RelaySock {
 pub struct TurnIo {
     server: mesh_relay.TurnServer
     main_fd: Option<std.os.Fd>
+    bind_ip_u32: u32
     relay_ip: mesh_core.IpAddr
     relay_socks: Vec<RelaySock>
     last_wall_ns: u64
     rx_buf: std.bytes.Bytes
+}
+
+priv fn mrs_sys_v4(ip_u32: u32, port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip_u32), port)
+}
+
+priv fn mrs_from_sys_addr(addr: std.sys.SocketAddr) -> mesh_core.SocketAddr {
+    match addr {
+        .V4 { ip, port } => mesh_core.SocketAddr { ip: mesh_core.IpAddr.from_v4_u32(ip.bits()), port }
+        .V6 { ip, port, .. } => mesh_core.SocketAddr { ip: mesh_core.IpAddr.V6 { octets: ip.octets() }, port }
+    }
+}
+
+priv fn mrs_is_udp_connreset(err: std.sys.IoError) -> bool {
+    if std.os.target() is .Windows {
+        if err.kind is .Other { code } && code == std.os.ECONNRESET { return true }
+    }
+    false
 }
 
 /// Returns a monotonic wall-clock timestamp in Unix nanoseconds for `TurnServer`.
@@ -38,12 +57,13 @@ pub fn turn_io_now_ns(mut io: TurnIo) -> u64 needs { std.sys.Clock } {
     io.last_wall_ns
 }
 
-/// Binds the main STUN/TURN UDP socket on `0.0.0.0:config.turn_port` and registers it with `poller`.
+/// Binds the main STUN/TURN UDP socket on `config.turn_bind_ip:config.turn_port` and registers it with `poller`.
 pub fn turn_io_new(
     config: RelayConfig,
     mut poller: std.sys.Poller,
 ) -> Result<TurnIo, str> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    let main_fd = std.sys.bind_udp(0, config.turn_port) catch {
+    let bind_ip_u32 = config.turn_bind_ip.to_v4_u32() ?? 0
+    let main_fd = std.sys.bind_udp(mrs_sys_v4(bind_ip_u32, config.turn_port)) catch {
         e => return .Err("bind UDP :${config.turn_port} failed: $e")
     }
     try { std.sys.Net.set_nonblocking(main_fd, true)? } catch {
@@ -53,7 +73,7 @@ pub fn turn_io_new(
         }
     }
     let tok = std.sys.Token { raw: MRS_TOKEN_TURN_MAIN }
-    try { std.sys.Poll.register(mut poller, main_fd.borrow().raw_fd(), tok, std.sys.interest(std.sys.READABLE))? } catch {
+    try { std.sys.Poll.register(mut poller, main_fd.borrow().raw_fd(), tok, std.sys.Interest.of(.Readable))? } catch {
         e => {
             std.sys.Net.close_quiet(move main_fd)
             return .Err("poll register UDP failed: $e")
@@ -81,6 +101,7 @@ pub fn turn_io_new(
     .Ok(TurnIo {
         server: srv,
         main_fd: .Some(move main_fd),
+        bind_ip_u32,
         relay_ip: config.public_ip,
         relay_socks: [],
         last_wall_ns: start_ns,
@@ -121,7 +142,7 @@ pub fn turn_io_sync_sockets(
 
     for port in active {
         if turn_io_has_sock(io.relay_socks, port) { continue }
-        let fd = std.sys.bind_udp(0, port) catch {
+        let fd = std.sys.bind_udp(mrs_sys_v4(io.bind_ip_u32, port)) catch {
             e => {
                 std.sys.Stdio.eprintln("mesh-relay: bind relay UDP :$port failed: $e")
                 continue
@@ -135,7 +156,7 @@ pub fn turn_io_sync_sockets(
             }
         }
         let tok = std.sys.Token { raw: MRS_TOKEN_RELAY_BASE + port.to_u64() }
-        try { std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), tok, std.sys.interest(std.sys.READABLE))? } catch {
+        try { std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), tok, std.sys.Interest.of(.Readable))? } catch {
             e => {
                 std.sys.Stdio.eprintln("mesh-relay: poll register relay UDP :$port failed: $e")
                 std.sys.Net.close_quiet(move fd)
@@ -163,7 +184,7 @@ pub fn turn_io_sync_sockets(
 priv fn turn_io_send_fd(fd_opt: Option<std.os.Fd>, to: mesh_core.SocketAddr, bytes: [u8]) needs { std.sys.Net } {
     let .Some(ip_u32) = to.ip.to_v4_u32() else { return }
     if fd_opt is .Some(fd) {
-        let _ = try { let _ = std.sys.Net.send_to(fd, ip_u32, to.port, bytes)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = std.sys.Net.send_to(fd, mrs_sys_v4(ip_u32, to.port), bytes) catch { std.sys.IoError { .. } => 0 }
     }
 }
 
@@ -200,14 +221,18 @@ pub fn turn_io_on_main_readable(
         io.rx_buf.clear()
         let fd_opt = std.mem.take(mut io.main_fd)
         let fd = match move fd_opt { .Some(f) => f, .None => return }
+        let retry = false
         let recv_res: Option<(mesh_core.SocketAddr, u64)> = try {
             let info = std.sys.Net.recv_from(fd, mut io.rx_buf, MRS_MAX_UDP_BYTES)?
-            let src = mesh_core.SocketAddr { ip: mesh_core.IpAddr.from_v4_u32(info.addr), port: info.port }
-            .Some((src, info.len))
+            .Some((mrs_from_sys_addr(info.addr), info.len))
         } catch {
-            std.sys.IoError { .. } => .None
+            e => {
+                if mrs_is_udp_connreset(e) { retry = true }
+                .None
+            }
         }
         if std.mem.replace(mut io.main_fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+        if retry { continue }
         let .Some((client, n)) = recv_res else { break }
         let outs = mesh_relay.mr_turn_on_client_packet(mut io.server, client, io.rx_buf.view_range(0, n), now_ns)
         turn_io_dispatch(mut io, outs, mut poller)
@@ -232,14 +257,18 @@ pub fn turn_io_on_relay_readable(
         io.rx_buf.clear()
         let fd_opt = std.mem.take(mut io.relay_socks[idx].fd)
         let fd = match move fd_opt { .Some(f) => f, .None => break }
+        let retry = false
         let recv_res: Option<(mesh_core.SocketAddr, u64)> = try {
             let info = std.sys.Net.recv_from(fd, mut io.rx_buf, MRS_MAX_UDP_BYTES)?
-            let src = mesh_core.SocketAddr { ip: mesh_core.IpAddr.from_v4_u32(info.addr), port: info.port }
-            .Some((src, info.len))
+            .Some((mrs_from_sys_addr(info.addr), info.len))
         } catch {
-            std.sys.IoError { .. } => .None
+            e => {
+                if mrs_is_udp_connreset(e) { retry = true }
+                .None
+            }
         }
         if std.mem.replace(mut io.relay_socks[idx].fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+        if retry { continue }
         let .Some((peer, n)) = recv_res else { break }
         let outs = mesh_relay.mr_turn_on_peer_packet(mut io.server, relay_addr, peer, io.rx_buf.view_range(0, n), now_ns)
         turn_io_dispatch(mut io, outs, mut poller)

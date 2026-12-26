@@ -3,12 +3,12 @@ namespace mesh_verify
 priv fn mv_sites() -> verify.ReachTracker {
     let rt = verify.ReachTracker.new()
     for site in ["ordered_once", "identity_pinned", "amplification", "queues_bounded"] {
-        rt.expect_always(site)
+        rt.expect(verify.ReachKind.Always, site)
     }
     for site in ["direct_upgrade", "relay_failover", "turn_fallback", "ice_restart", "clock_jump",
         "dup_suppressed", "prflx_or_hairpin", "ge_burst_drop", "drain_timeout", "backpressure_full",
         "stale_conn_rejected", "turn_ssrf_blocked", "post_consent_evict", "post_jump_evict"] {
-        rt.expect_sometimes(site)
+        rt.expect(verify.ReachKind.Sometimes, site)
     }
     rt
 }

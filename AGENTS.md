@@ -5,10 +5,12 @@ Standalone, pure-Blood P2P transport replacing `iroh` with first-class browser W
 relay-first -> direct path migration, Ed25519 identity pinning, `Link.Carrier` contract).
 
 ## Hard invariants
-- **Pure sans-IO core (`caps: []`):** `mesh_core`, `mesh_stun`, `mesh_dtls`, `mesh_sctp`,
-  `mesh_ice`, `mesh_relay`, and `mesh_conn` have `caps: []`, `test_caps: []`, zero `unsafe`,
-  zero `@intrinsic`, zero `std.rt.*`, zero C FFI (`allow_ffi` forbidden).
-- **Verified Blood `v0.0.12` discipline:**
+- **Pure sans-IO core:** `mesh_core`, `mesh_stun`, `mesh_dtls`, `mesh_sctp`,
+  `mesh_ice`, `mesh_relay`, and `mesh_conn` have `test_caps: []`, zero `unsafe`,
+  zero `@intrinsic`, zero `std.rt.*`, zero C FFI (`allow_ffi` forbidden), and zero
+  `std.sys.Fs` / `std.sys.TlsRoots` / `TrustStore` usage. They currently declare `caps: [.Fs]`
+  solely because Blood `v0.0.23`'s `pkg/tls` widens `std.sys.TlsRoots` from `.Fs`.
+- **Verified Blood `v0.0.23` discipline:**
   - Never call `str.clear()` in pure code (taints `Pure` to `HostEffectful`); use `Bytes` or `""`.
   - Never put `@budget(max_heap_allocs: 0)` on production hot leaves (only on `priv fn` test wrappers).
   - Never use `/* */` comments (Blood uses `//` and `///` only).

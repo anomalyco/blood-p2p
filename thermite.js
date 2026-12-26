@@ -13,6 +13,7 @@ const binary = build.Build("mesh-relay", {
   // Watch only source directories and workspace.blood (never .blood/ or .build/ caches).
   inputs: [
     thermite.asset("./workspace.blood"),
+    thermite.asset("./package.lock"),
     thermite.asset("./pkg/mesh_core"),
     thermite.asset("./pkg/mesh_stun"),
     thermite.asset("./pkg/mesh_ice"),

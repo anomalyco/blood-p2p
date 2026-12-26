@@ -40,7 +40,7 @@ priv fn mv_relay_sec_wipe(mut t: MVRelaySecSut) {
     mesh_conn.mn_wipe(mut t.tpl_wrong)
 }
 
-impl verify.Sut<MVRelayState, MVRelayAct, bool> for MVRelaySecSut {
+impl verify.Sut<MVRelayState, MVRelayAct> for MVRelaySecSut {
     fn reset(mut t: Self) {
         mesh_conn.mn_wipe(mut t.a)
         mesh_conn.mn_wipe(mut t.b)
@@ -65,7 +65,7 @@ impl verify.Sut<MVRelayState, MVRelayAct, bool> for MVRelaySecSut {
             auth_seen: t.auth_seen, have_e1_auth: !t.auth_epoch1.is_empty(), seq_mask: t.seq_mask,
         }
     }
-    fn apply(mut t: Self, act: MVRelayAct) -> bool fails { verify.Refused } {
+    fn apply(mut t: Self, act: MVRelayAct) fails { verify.Refused } {
         t.now += 1
         match act {
             .Wait => ()
@@ -147,7 +147,6 @@ impl verify.Sut<MVRelayState, MVRelayAct, bool> for MVRelaySecSut {
                 }
             }
         }
-        true
     }
 }
 
@@ -185,11 +184,11 @@ test "mv_conform_dtls_session_replay" {
 
 test "mv_conform_relay_sec" {
     let spec = RelaySecModel {}
-    let g = verify.explore<RelaySecModel, MVRelayState, MVRelayAct>("relay_sec", spec, verify.ExploreCfg.all())
+    let g = verify.spec<RelaySecModel, MVRelayState, MVRelayAct>(spec).try_explore(verify.ExploreOptions { name: "relay_sec" })
     let t = mv_relay_sec_start()
     defer mv_relay_sec_wipe(mut t)
-    let proof = verify.conform_edges<RelaySecModel, MVRelaySecSut, MVRelayState, MVRelayAct, bool>(
-        "relay_sec", spec, g.space, mut t, .FirstFailure)
+    let proof = verify.spec<RelaySecModel, MVRelayState, MVRelayAct>(spec).try_conform(
+        g.space, mut t, verify.ConformOptions { name: "relay_sec", mode: .FirstFailure })
     assert proof is .Proved { .. }
-    mv_counts(proof, g.space.states.len(), g.space.generated)
+    mv_counts(proof, g.space.states_len(), g.space.generated_edges())
 }
