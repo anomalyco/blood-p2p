@@ -1,12 +1,10 @@
-BLOOD_REPO=anomalyco/blood-private
-BLOOD_TAG=v0.0.12
-BLOOD_REV=0b543387349d55179a4e2653e635342730acc303
-BLOOD_PKGS=(pkg/tls pkg/diff pkg/verify)
+BLOOD_REPO=anomalyco/blood
+BLOOD_TAG=v0.0.23
+BLOOD_REV=f3fc22cb0beab5bef698feaf274a7d472deb61af
 
-# CI mirror of the above in this repo's releases (scripts/install-toolchain.sh).
-# Refresh with scripts/mirror-toolchain.sh whenever BLOOD_TAG/BLOOD_REV change.
-TOOLCHAIN_TAG=toolchain-v0.0.12-0b543387
-TOOLCHAIN_PKGS=blood-pkgs-0.0.12-0b543387.tar.gz
-TOOLCHAIN_PKGS_SHA256=57e249f486c86afc8152308d620025475af97f7da17b5729b956251850f87ac1
-TOOLCHAIN_LINUX_X86_64_SHA256=794dab6c9f1bcc99fbef93249aad6b1cc4e691a7d2ce2371b092abbe5f67be3f
-TOOLCHAIN_MACOS_ARM64_SHA256=8acac31b6434e9432c5a7a70250fa2ddce532cf6b39810aaac31ff50707d5ff7
+# Official SHA-256 digests from anomalyco/blood release v0.0.23 (SHA256SUMS.txt).
+# First-party packages (tls, verify) are pinned by commit and BLAKE3 in package.lock.
+TOOLCHAIN_LINUX_X86_64_SHA256=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+TOOLCHAIN_LINUX_ARM64_SHA256=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+TOOLCHAIN_MACOS_ARM64_SHA256=f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+TOOLCHAIN_WINDOWS_X86_64_SHA256=5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc

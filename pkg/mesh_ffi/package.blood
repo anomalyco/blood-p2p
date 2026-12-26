@@ -1,16 +1,16 @@
 Package {
     name: "mesh_ffi"
-    caps: []
+    caps: [.Fs]
     test_caps: []
     ffi: Ffi { symbols: ["bm_*"] }
     deps: [
-        Dep { name: "mesh_core", caps: [] }
-        Dep { name: "mesh_stun", caps: [] }
-        Dep { name: "mesh_dtls", caps: [] }
-        Dep { name: "mesh_sctp", caps: [] }
-        Dep { name: "mesh_ice", caps: [] }
-        Dep { name: "mesh_relay", caps: [] }
-        Dep { name: "mesh_conn", caps: [] }
+        Dep { name: "mesh_core", caps: [.Fs] }
+        Dep { name: "mesh_stun", caps: [.Fs] }
+        Dep { name: "mesh_dtls", caps: [.Fs] }
+        Dep { name: "mesh_sctp", caps: [.Fs] }
+        Dep { name: "mesh_ice", caps: [.Fs] }
+        Dep { name: "mesh_relay", caps: [.Fs] }
+        Dep { name: "mesh_conn", caps: [.Fs] }
     ]
     batches: [
         Batch { name: "mesh_ffi", include: ["pkg/mesh_ffi/*.blood"], exclude: ["pkg/mesh_ffi/*_tests.blood"] }

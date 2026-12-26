@@ -45,8 +45,11 @@ else
     Darwin-arm64) PLATFORM=macos-arm64 ;;
     *) echo "unsupported platform $(uname -s)-$(uname -m)" >&2; exit 2 ;;
   esac
-  local_blood="$DIR/.build/blood-toolchain/${BLOOD_TAG}-${PLATFORM}/blood"
-  if [[ -x "$local_blood" && -d "$DIR/pkg/tls" ]]; then
+  local_blood="$DIR/.build/blood-toolchain/${BLOOD_TAG}-${PLATFORM}/bin/blood"
+  if [[ ! -x "$local_blood" ]]; then
+    local_blood="$DIR/.build/blood-toolchain/${BLOOD_TAG}-${PLATFORM}/blood"
+  fi
+  if [[ -x "$local_blood" ]]; then
     export PATH="$(dirname "$local_blood"):$PATH"
   else
     tc_dir="$(bash "$DIR/scripts/install-toolchain.sh")"

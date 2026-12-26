@@ -153,21 +153,27 @@ priv fn mio_wait_stdin(
     }
 }
 
-priv fn mio_read_line(max_len: u64, deadline_ns: u64) -> str needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { mesh_core.MeshErr } {
+priv fn mio_read_line(max_len: u64, deadline_ns: u64) -> str needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, StdinProbe } fails { mesh_core.MeshErr } {
     if std.sys.Clock.now() >= deadline_ns { fail .Expired }
     let poller = std.sys.Poll.open() catch { e => fail mio_map_io_err(e) }
     defer mio_close_poller(mut poller)
     let tok = std.sys.Token { raw: MIO_STDIN_TOKEN }
-    let use_poll = try {
-        std.sys.Poll.register(mut poller, 0, tok, std.sys.interest(std.sys.READABLE))?
-        true
-    } catch {
-        e => if e.kind == .Denied || e.kind == .Invalid { false } else { fail mio_map_io_err(e) }
+    let use_poll = if std.os.target() is .Windows {
+        false
+    } else {
+        try {
+            std.sys.Poll.register(mut poller, 0, tok, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            e => if e.kind == .Denied || e.kind == .Invalid { false } else { fail mio_map_io_err(e) }
+        }
     }
     let pevs: Vec<std.sys.PollEvent> = []
     let buf = std.bytes.Bytes.with_capacity(4096)
     while buf.len() <= max_len {
-        if use_poll {
+        if std.os.target() is .Windows {
+            mio_wait_stdin_probe(mut poller, mut pevs, deadline_ns)?
+        } else if use_poll {
             mio_wait_stdin(mut poller, mut pevs, deadline_ns)?
         } else if std.sys.Clock.now() >= deadline_ns {
             fail .Expired
@@ -251,7 +257,7 @@ priv fn mio_exchange_sdp(
     is_offer: bool,
     deadline_ns: u64,
     mut events: Vec<mesh_conn.ConnEvent>,
-) needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { mesh_core.MeshErr } {
+) needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, StdinProbe } fails { mesh_core.MeshErr } {
     if is_offer {
         let t0 = std.sys.Clock.now()
         let (offer_sdp, offer_acts) = mesh_conn.mn_create_offer(mut conn, t0)
@@ -421,7 +427,7 @@ priv fn mio_run_loop(
     let poller = std.sys.Poll.open() catch { e => fail mio_map_io_err(e) }
     defer mio_close_poller(mut poller)
     let tok = std.sys.Token { raw: MIO_SOCK_TOKEN }
-    std.sys.Poll.register(mut poller, mio_raw_fd(sock), tok, std.sys.interest(std.sys.READABLE)) catch {
+    std.sys.Poll.register(mut poller, mio_raw_fd(sock), tok, std.sys.Interest.of(.Readable)) catch {
         e => fail mio_map_io_err(e)
     }
     let want_writable = false
@@ -473,8 +479,8 @@ priv fn mio_run_loop(
         if after >= limit_ns { continue }
         let need_writable = !mio_out_queue_is_empty(out_q)
         if need_writable != want_writable {
-            let bits = if need_writable { std.sys.READABLE | std.sys.WRITABLE } else { std.sys.READABLE }
-            std.sys.Poll.modify(mut poller, mio_raw_fd(sock), tok, std.sys.interest(bits)) catch {
+            let interest = if need_writable { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+            std.sys.Poll.modify(mut poller, mio_raw_fd(sock), tok, interest) catch {
                 e => fail mio_map_io_err(e)
             }
             want_writable = need_writable
@@ -492,7 +498,7 @@ priv fn mio_run_loop(
     0
 }
 
-priv fn mio_run_peer(args: PeerArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } fails { mesh_core.MeshErr } {
+priv fn mio_run_peer(args: PeerArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, StdinProbe } fails { mesh_core.MeshErr } {
     let sock = mio_bind_udp(args.bind)?
     defer mio_close(move sock)
     let role_str = if args.is_offer { "offer" } else { "answer" }
@@ -536,31 +542,41 @@ priv fn mio_run_peer(args: PeerArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock,
     mio_run_loop(mut conn, sock, mut out_q, mut st, deadline_ns)?
 }
 
+priv fn mio_dispatch_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, StdinProbe } {
+    let raw_args = std.os.args()
+    if raw_args.len() > 0 && raw_args[0] == "control" { return ctl_entry(raw_args) }
+    if raw_args.len() > 0 && raw_args[0] == "doctor" { return doc_entry(raw_args) }
+    let args = mio_parse_args(raw_args) catch {
+        e => {
+            std.sys.Stdio.eprintln("[mesh-peer] bad arguments: $e")
+            std.sys.Stdio.eprintln(mio_usage())
+            return 2
+        }
+    }
+    mio_run_peer(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("[mesh-peer] error: $e")
+            1
+        }
+    }
+}
+
 /// Entry point for the `mesh-peer` live WebRTC interop CLI binary.
 pub fn main() -> u8 {
     provide {
         std.sys.SystemStdio,
         std.sys.SystemEnv,
-        std.sys.SystemClock,
-        std.sys.SystemRandom,
-        std.sys.SystemNet,
-        std.sys.SystemPoll,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
     } {
-        let raw_args = std.os.args()
-        if raw_args.len() > 0 && raw_args[0] == "control" { return ctl_entry(raw_args) }
-        if raw_args.len() > 0 && raw_args[0] == "doctor" { return doc_entry(raw_args) }
-        let args = mio_parse_args(raw_args) catch {
-            e => {
-                std.sys.Stdio.eprintln("[mesh-peer] bad arguments: $e")
-                std.sys.Stdio.eprintln(mio_usage())
-                return 2
+        if std.os.target() is .Windows {
+            provide { WinStdinSys } {
+                provide { WinStdinProbe } { mio_dispatch_main() }
             }
-        }
-        mio_run_peer(args) catch {
-            e => {
-                std.sys.Stdio.eprintln("[mesh-peer] error: $e")
-                1
-            }
+        } else {
+            provide { StdinProbe.PollOnly } { mio_dispatch_main() }
         }
     }
 }

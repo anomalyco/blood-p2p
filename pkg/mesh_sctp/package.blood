@@ -1,8 +1,8 @@
 Package {
     name: "mesh_sctp"
-    caps: []
+    caps: [.Fs]
     test_caps: []
-    deps: [Dep { name: "mesh_core", caps: [] }]
+    deps: [Dep { name: "mesh_core", caps: [.Fs] }]
     batches: [
         Batch { name: "mesh_sctp", include: ["pkg/mesh_sctp/*.blood"], exclude: ["pkg/mesh_sctp/*_tests.blood"] }
         Batch { name: "mesh_sctp-tests", marks: [.Leaf], include: ["pkg/mesh_sctp/*_tests.blood"] }

@@ -158,9 +158,9 @@ priv fn mrs_conn_flush(
     }
     let need_w = conn.tx_off < conn.tx.len()
     if need_w != conn.want_writable {
-        let bits = if need_w { std.sys.READABLE | std.sys.WRITABLE } else { std.sys.READABLE }
+        let interest = if need_w { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
         let tok = std.sys.Token { raw: MRS_TOKEN_CONN_BASE + idx }
-        try { std.sys.Poll.modify(mut poller, fd.borrow().raw_fd(), tok, std.sys.interest(bits))? } catch {
+        try { std.sys.Poll.modify(mut poller, fd.borrow().raw_fd(), tok, interest)? } catch {
             std.sys.IoError { .. } => {
                 let _ = try { std.sys.Poll.deregister(mut poller, fd.borrow().raw_fd())?; true } catch { std.sys.IoError { .. } => false }
                 std.sys.Net.close_quiet(move fd)
@@ -414,14 +414,23 @@ priv fn mrs_on_conn_readable(
     }
 }
 
-priv fn mrs_accept_unix(
+priv fn mrs_accept_conns(
     listener: std.os.Fd,
+    is_tcp: bool,
     mut conns: Vec<Option<HttpConn>>,
     mut poller: std.sys.Poller,
 ) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     for _ in 0u64..64 {
-        let fd = try { std.os.unix_accept(listener)? } catch {
-            std.os.Errno { .. } => break
+        let fd = if is_tcp {
+            try { std.sys.Net.accept_nonblocking(listener)? } catch {
+                std.sys.IoError { .. } => break
+            }
+        } else if std.os.target() is .Linux | .MacOs {
+            try { std.os.unix_accept(listener)? } catch {
+                std.os.Errno { .. } => break
+            }
+        } else {
+            break
         }
         try { std.sys.Net.set_nonblocking(fd, true)? } catch {
             std.sys.IoError { .. } => {
@@ -446,7 +455,7 @@ priv fn mrs_accept_unix(
             }
         }
         let tok = std.sys.Token { raw: MRS_TOKEN_CONN_BASE + idx }
-        try { std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), tok, std.sys.interest(std.sys.READABLE))? } catch {
+        try { std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), tok, std.sys.Interest.of(.Readable))? } catch {
             std.sys.IoError { .. } => {
                 std.sys.Net.close_quiet(move fd)
                 continue
@@ -456,7 +465,38 @@ priv fn mrs_accept_unix(
     }
 }
 
-priv fn mrs_open_unix_listener(config: RelayConfig) -> Result<std.os.Fd, str> needs { std.os.Libc, std.sys.Fs } {
+priv fn mrs_close_listener(move fd: std.os.Fd, is_tcp: bool) needs { std.os.Libc, std.sys.Net } {
+    if is_tcp || std.os.target() is .Windows {
+        std.sys.Net.close_quiet(move fd)
+    } else {
+        std.os.close_quiet(move fd)
+    }
+}
+
+priv fn mrs_open_listener(config: RelayConfig, mut is_tcp: bool, mut label: str) -> Result<std.os.Fd, str> needs { std.os.Libc, std.sys.Fs, std.sys.Net } {
+    if config.http_listen_addr is .Some(addr) {
+        let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 }) catch {
+            e => return .Err("tcp listen ${addr.text()}: $e")
+        }
+        try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("set_nonblocking tcp listener: $e")
+            }
+        }
+        let port = std.sys.Net.local_port(fd) catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("local_port tcp listener: $e")
+            }
+        }
+        is_tcp = true
+        label = addr.with_port(port).text()
+        return .Ok(move fd)
+    }
+    if !(std.os.target() is .Linux | .MacOs) {
+        return .Err("Unix domain sockets and LISTEN_FDS are unsupported on this OS; set HTTP_LISTEN_ADDR (for example 127.0.0.1:8080)")
+    }
     let fd = if config.listen_fds {
         std.os.from_raw(3)
     } else {
@@ -471,6 +511,8 @@ priv fn mrs_open_unix_listener(config: RelayConfig) -> Result<std.os.Fd, str> ne
             return .Err("set_nonblocking listener: $e")
         }
     }
+    is_tcp = false
+    label = if config.listen_fds { "systemd fd 3" } else { config.socket_path.clone() }
     .Ok(move fd)
 }
 
@@ -505,7 +547,9 @@ priv fn mrs_run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.St
     }
     defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
 
-    let listener = match mrs_open_unix_listener(config) {
+    let is_tcp = false
+    let sock_mode = ""
+    let listener = match mrs_open_listener(config, mut is_tcp, mut sock_mode) {
         .Ok(fd) => fd
         .Err(msg) => {
             std.sys.Stdio.eprintln("mesh-relay: $msg")
@@ -513,10 +557,10 @@ priv fn mrs_run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.St
         }
     }
     let listen_tok = std.sys.Token { raw: MRS_TOKEN_UNIX_LISTEN }
-    try { std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), listen_tok, std.sys.interest(std.sys.READABLE))? } catch {
+    try { std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), listen_tok, std.sys.Interest.of(.Readable))? } catch {
         e => {
             std.sys.Stdio.eprintln("mesh-relay: poll register listener failed: $e")
-            std.os.close_quiet(move listener)
+            mrs_close_listener(move listener, is_tcp)
             return 1
         }
     }
@@ -525,7 +569,7 @@ priv fn mrs_run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.St
         .Ok(t) => t
         .Err(msg) => {
             std.sys.Stdio.eprintln("mesh-relay: $msg")
-            std.os.close_quiet(move listener)
+            mrs_close_listener(move listener, is_tcp)
             return 1
         }
     }
@@ -534,7 +578,7 @@ priv fn mrs_run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.St
         e => {
             std.sys.Stdio.eprintln("mesh-relay: random seed failed: $e")
             turn_io_close(move turn_io, mut poller)
-            std.os.close_quiet(move listener)
+            mrs_close_listener(move listener, is_tcp)
             return 1
         }
     }
@@ -553,7 +597,6 @@ priv fn mrs_run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.St
     mesh_core.mc_wipe(mut sig_seed)
 
     let ip_str = mesh_ice.mi_format_ip(config.public_ip)
-    let sock_mode = if config.listen_fds { "systemd fd 3" } else { config.socket_path.clone() }
     std.sys.Stdio.eprintln("mesh-relay listening on ${config.hostname}: http/ws=$sock_mode udp=$ip_str:${config.turn_port} relay=${config.port_min}-${config.port_max} realm=${config.realm}")
 
     let conns: Vec<Option<HttpConn>> = []
@@ -571,7 +614,7 @@ priv fn mrs_run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.St
         for ev in events {
             let tok = ev.token.raw
             if tok == MRS_TOKEN_UNIX_LISTEN {
-                mrs_accept_unix(listener, mut conns, mut poller)
+                mrs_accept_conns(listener, is_tcp, mut conns, mut poller)
             } else if tok == MRS_TOKEN_TURN_MAIN {
                 turn_io_on_main_readable(mut turn_io, mut poller)
             } else if tok >= MRS_TOKEN_RELAY_BASE && tok < MRS_TOKEN_RELAY_END {
@@ -606,7 +649,7 @@ priv fn mrs_run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.St
     })
     mesh_relay.mr_sig_wipe(mut sig)
     turn_io_close(move turn_io, mut poller)
-    std.os.close_quiet(move listener)
+    mrs_close_listener(move listener, is_tcp)
     0
 }
 

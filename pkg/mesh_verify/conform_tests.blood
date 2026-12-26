@@ -90,7 +90,7 @@ priv fn mv_first_ack(actions: Vec<mesh_conn.MeshAction>) -> Option<Vec<u8>> {
     .None
 }
 
-impl verify.Sut<MVPath, MVPathAct, bool> for MVPathSut {
+impl verify.Sut<MVPath, MVPathAct> for MVPathSut {
     fn reset(mut t: Self) {
         mesh_conn.mn_wipe(mut t.a)
         mesh_conn.mn_wipe(mut t.b)
@@ -140,7 +140,7 @@ impl verify.Sut<MVPath, MVPathAct, bool> for MVPathSut {
             flap: t.flap,
         }
     }
-    fn apply(mut t: Self, a: MVPathAct) -> bool fails { verify.Refused } {
+    fn apply(mut t: Self, a: MVPathAct) fails { verify.Refused } {
         match a {
             .Wait => ()
             .RelayToggle => {
@@ -272,7 +272,6 @@ impl verify.Sut<MVPath, MVPathAct, bool> for MVPathSut {
                 t.pending = false
             }
         }
-        true
     }
 }
 
@@ -298,7 +297,7 @@ priv fn mv_ready_template() -> mesh_conn.MeshConn {
     a
 }
 
-impl verify.Sut<MVSlots, MVSlotAct, bool> for MVSlotSut {
+impl verify.Sut<MVSlots, MVSlotAct> for MVSlotSut {
     fn reset(mut t: Self) {
         mesh_conn.mn_table_wipe(mut t.table)
         t.table = mesh_conn.mn_table_new(2)
@@ -307,7 +306,7 @@ impl verify.Sut<MVSlots, MVSlotAct, bool> for MVSlotSut {
     fn observe(t: Self) -> MVSlots {
         MVSlots { a: mv_live(t.table, 0), b: mv_live(t.table, 1), issued: t.table.next_gen - 1, stale_ok: t.stale_ok }
     }
-    fn apply(mut t: Self, a: MVSlotAct) -> bool fails { verify.Refused } {
+    fn apply(mut t: Self, a: MVSlotAct) fails { verify.Refused } {
         match a {
             .Insert => {
                 let c = t.template.clone()
@@ -329,7 +328,6 @@ impl verify.Sut<MVSlots, MVSlotAct, bool> for MVSlotSut {
                 }
             }
         }
-        true
     }
 }
 
@@ -341,16 +339,16 @@ priv struct MVReplaySut {
     advance_before_auth: bool = false
 }
 
-impl verify.Sut<MVReplay, MVRecord, bool> for MVReplaySut {
+impl verify.Sut<MVReplay, MVRecord> for MVReplaySut {
     fn reset(mut t: Self) { t = MVReplaySut { window: mesh_dtls.md_replay_new(), advance_before_auth: t.advance_before_auth } }
     fn observe(t: Self) -> MVReplay {
         MVReplay { epoch: t.epoch, top: t.window.top, mask: t.window.bits, invalid: t.invalid }
     }
-    fn apply(mut t: Self, a: MVRecord) -> bool fails { verify.Refused } {
+    fn apply(mut t: Self, a: MVRecord) fails { verify.Refused } {
         let .Packet { epoch, seq, forged } = a else {
             t.epoch = 1
             t.window = mesh_dtls.md_replay_new()
-            return true
+            return
         }
         let s = MVReplay { epoch: t.epoch, top: t.window.top, mask: t.window.bits }
         let ok = mesh_dtls.md_replay_check(t.window, seq)
@@ -361,7 +359,6 @@ impl verify.Sut<MVReplay, MVRecord, bool> for MVReplaySut {
             let accepted = mesh_dtls.md_replay_accept(mut t.window, seq)
             if accepted != ok { fail verify.Refused {} }
         }
-        true
     }
 }
 
@@ -409,7 +406,7 @@ priv fn mv_first_sctp(out: Vec<mesh_sctp.SctpOut>) -> Vec<u8> fails { verify.Ref
     fail verify.Refused {}
 }
 
-impl verify.Sut<MVLife, MVLifeAct, bool> for MVSctpSut {
+impl verify.Sut<MVLife, MVLifeAct> for MVSctpSut {
     fn reset(mut t: Self) {
         mv_sctp_wipe(mut t)
         t = mv_sctp_start()
@@ -422,7 +419,7 @@ impl verify.Sut<MVLife, MVLifeAct, bool> for MVSctpSut {
             finished: t.a.finished,
         }
     }
-    fn apply(mut t: Self, act: MVLifeAct) -> bool fails { verify.Refused } {
+    fn apply(mut t: Self, act: MVLifeAct) fails { verify.Refused } {
         t.now += 1
         match act {
             .Wait => ()
@@ -491,31 +488,30 @@ impl verify.Sut<MVLife, MVLifeAct, bool> for MVSctpSut {
                 t.has_cookie = false
             }
         }
-        true
     }
 }
 
 test "mv_conform_path_and_carrier" {
     let spec = PathConnModel {}
-    let g = verify.explore<PathConnModel, MVPath, MVPathAct>("path", spec, verify.ExploreCfg.all())
+    let g = verify.spec<PathConnModel, MVPath, MVPathAct>(spec).try_explore(verify.ExploreOptions { name: "path" })
     let t = mv_path_start()
     defer mv_path_wipe(mut t)
-    let proof = verify.conform_edges<PathConnModel, MVPathSut, MVPath, MVPathAct, bool>(
-        "path", spec, g.space, mut t, .FirstFailure)
+    let proof = verify.spec<PathConnModel, MVPath, MVPathAct>(spec).try_conform(
+        g.space, mut t, verify.ConformOptions { name: "path", mode: .FirstFailure })
     assert proof is .Proved { .. }
-    mv_counts(proof, g.space.states.len(), g.space.generated)
+    mv_counts(proof, g.space.states_len(), g.space.generated_edges())
 }
 
 test "mv_conform_conn_table" {
     let spec = SlotAbaModel {}
-    let g = verify.explore<SlotAbaModel, MVSlots, MVSlotAct>("slots", spec, verify.ExploreCfg.all())
+    let g = verify.spec<SlotAbaModel, MVSlots, MVSlotAct>(spec).try_explore(verify.ExploreOptions { name: "slots" })
     let t = MVSlotSut { table: mesh_conn.mn_table_new(2), template: mv_ready_template() }
     defer mesh_conn.mn_table_wipe(mut t.table)
     defer mesh_conn.mn_wipe(mut t.template)
-    let proof = verify.conform_edges<SlotAbaModel, MVSlotSut, MVSlots, MVSlotAct, bool>(
-        "slots", spec, g.space, mut t, .FirstFailure)
+    let proof = verify.spec<SlotAbaModel, MVSlots, MVSlotAct>(spec).try_conform(
+        g.space, mut t, verify.ConformOptions { name: "slots", mode: .FirstFailure })
     assert proof is .Proved { .. }
-    mv_counts(proof, g.space.states.len(), g.space.generated)
+    mv_counts(proof, g.space.states_len(), g.space.generated_edges())
     // Pre-auth send returns .Sent with zero emitted actions until RelayAuth completes.
     let pre = mv_conn(true)
     defer mesh_conn.mn_wipe(mut pre)
@@ -526,22 +522,22 @@ test "mv_conform_conn_table" {
 
 test "mv_conform_replay_window" {
     let spec = DtlsReplayModel {}
-    let g = verify.explore<DtlsReplayModel, MVReplay, MVRecord>("replay", spec, verify.ExploreCfg.all())
+    let g = verify.spec<DtlsReplayModel, MVReplay, MVRecord>(spec).try_explore(verify.ExploreOptions { name: "replay" })
     let t = MVReplaySut { window: mesh_dtls.md_replay_new() }
-    let proof = verify.conform_edges<DtlsReplayModel, MVReplaySut, MVReplay, MVRecord, bool>(
-        "replay", spec, g.space, mut t, .FirstFailure)
+    let proof = verify.spec<DtlsReplayModel, MVReplay, MVRecord>(spec).try_conform(
+        g.space, mut t, verify.ConformOptions { name: "replay", mode: .FirstFailure })
     assert proof is .Proved { .. }
-    mv_counts(proof, g.space.states.len(), g.space.generated)
+    mv_counts(proof, g.space.states_len(), g.space.generated_edges())
 }
 
 test "mv_conform_sctp_lifecycle" {
     let spec = SctpLifecycleModel {}
-    let g = verify.explore<SctpLifecycleModel, MVLife, MVLifeAct>("sctp", spec, verify.ExploreCfg.all())
+    let g = verify.spec<SctpLifecycleModel, MVLife, MVLifeAct>(spec).try_explore(verify.ExploreOptions { name: "sctp" })
     let t = mv_sctp_start()
     defer mv_sctp_wipe(mut t)
-    let proof = verify.conform_edges<SctpLifecycleModel, MVSctpSut, MVLife, MVLifeAct, bool>(
-        "sctp", spec, g.space, mut t, .FirstFailure)
+    let proof = verify.spec<SctpLifecycleModel, MVLife, MVLifeAct>(spec).try_conform(
+        g.space, mut t, verify.ConformOptions { name: "sctp", mode: .FirstFailure })
     assert proof is .Proved { .. }
-    mv_counts(proof, g.space.states.len(), g.space.generated)
+    mv_counts(proof, g.space.states_len(), g.space.generated_edges())
 }
 

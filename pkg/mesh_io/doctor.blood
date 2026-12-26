@@ -51,7 +51,7 @@ priv fn doc_run(raw_args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std
     let local_list = ""
     for k in 0u64..addrs.len() {
         if k > 0 { local_list.push(",") }
-        let ip = mesh_core.IpAddr.from_v4_u32(addrs[k])
+        let ip = mesh_core.IpAddr.from_v4_u32(addrs[k].bits())
         local_list.push("$ip")
     }
     ctl_emit("LOCAL_ADDRS $local_list")
@@ -96,7 +96,7 @@ priv fn doc_run(raw_args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std
             if m1.ip == m2.ip && m1.port == m2.port {
                 let is_direct = false
                 if m1.ip.to_v4_u32() is .Some(mu) {
-                    for a in addrs { if a == mu { is_direct = true } }
+                    for a in addrs { if a.bits() == mu { is_direct = true } }
                 }
                 nat = if is_direct { "DIRECT" } else { "EIM" }
             } else {
@@ -106,7 +106,7 @@ priv fn doc_run(raw_args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std
         (.Some(m1), .None) => {
             let is_direct = false
             if m1.ip.to_v4_u32() is .Some(mu) {
-                for a in addrs { if a == mu { is_direct = true } }
+                for a in addrs { if a.bits() == mu { is_direct = true } }
             }
             nat = if is_direct { "DIRECT" } else { "NAT_SINGLE_STUN" }
         }
@@ -123,7 +123,7 @@ priv fn doc_run(raw_args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std
         let t0 = std.sys.Clock.now()
         let ts = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * 1000000).to_i64() }
         let r_ok = try {
-            let fd = std.sys.Net.connect(ru, ra.port, .Some(ts))?
+            let fd = std.sys.Net.connect(mio_to_sys_v4(ru, ra.port), .Some(ts))?
             std.sys.Net.close_quiet(move fd)
             true
         } catch {

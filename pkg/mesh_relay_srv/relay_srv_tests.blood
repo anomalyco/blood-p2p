@@ -58,4 +58,10 @@ test "config parsing validates hex secrets, IPv4, and unprivileged ports" {
     assert mrs_parse_port("49152", 3478) == .Some(49152)
     assert mrs_parse_port("80", 3478) is .None
     assert mrs_parse_port("70000", 3478) is .None
+
+    assert mrs_parse_http_addr("127.0.0.1:0") is .Some(_)
+    assert mrs_parse_http_addr("127.0.0.1:8080") is .Some(_)
+    assert mrs_parse_http_addr("[::1]:8080") is .Some(_)
+    assert mrs_parse_http_addr("") is .None
+    assert mrs_parse_http_addr("not-an-addr") is .None
 }

@@ -15,6 +15,7 @@ pub const MRS_DEFAULT_SOCKET: str = "/tmp/mesh-relay.sock"
 /// Runtime configuration parsed from environment variables.
 pub struct RelayConfig {
     public_ip: mesh_core.IpAddr
+    turn_bind_ip: mesh_core.IpAddr
     hostname: str
     realm: str
     turn_port: u16
@@ -24,6 +25,7 @@ pub struct RelayConfig {
     nonce_secret: [u8; 32]
     listen_fds: bool
     socket_path: str
+    http_listen_addr: Option<std.sys.SocketAddr>
 }
 
 /// Decodes a 64-character hex string (ignoring outer whitespace) into a 32-byte secret.
@@ -58,6 +60,23 @@ pub fn mrs_parse_public_ipv4(raw: str) -> Option<mesh_core.IpAddr> {
     let .Some(ip) = mesh_ice.mi_parse_ip(trimmed) else { return .None }
     if !ip.is_v4() { return .None }
     .Some(ip)
+}
+
+/// Parses an optional IPv4/IPv6 TCP listen address (`ip:port`, port `0` allowed for ephemeral bind).
+pub fn mrs_parse_http_addr(raw: str) -> Option<std.sys.SocketAddr> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let addr = std.sys.SocketAddr.parse(trimmed) catch { std.Malformed { .. } => return .None }
+    .Some(addr)
+}
+
+/// Returns the default Unix socket path using the host temp directory on Windows and
+/// `MRS_DEFAULT_SOCKET` on POSIX so existing Inferno deployments keep `/tmp/mesh-relay.sock`.
+priv fn mrs_default_socket_path() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        return std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "mesh-relay.sock")
+    }
+    MRS_DEFAULT_SOCKET.clone()
 }
 
 /// Volatile-zeroes secret material stored in `config`.
@@ -111,12 +130,36 @@ pub fn mrs_load_config() -> Result<RelayConfig, str> needs { std.sys.Env } {
         mesh_core.mc_wipe(mut nonce_secret)
         return .Err("TURN_PORT_MIN must be <= TURN_PORT_MAX")
     }
+    let bind_raw = mrs_env_str("TURN_BIND_IP").trim()
+    let turn_bind_ip = if bind_raw.is_empty() {
+        mesh_core.IpAddr.from_v4_u32(0)
+    } else {
+        let .Some(ip) = mrs_parse_public_ipv4(bind_raw) else {
+            mesh_core.mc_wipe(mut auth_secret)
+            mesh_core.mc_wipe(mut nonce_secret)
+            return .Err("invalid TURN_BIND_IP (expected IPv4 address)")
+        }
+        ip
+    }
+    let http_raw = mrs_env_str("HTTP_LISTEN_ADDR").trim()
+    let http_listen_addr: Option<std.sys.SocketAddr> = if http_raw.is_empty() {
+        .None
+    } else {
+        let .Some(addr) = mrs_parse_http_addr(http_raw) else {
+            mesh_core.mc_wipe(mut auth_secret)
+            mesh_core.mc_wipe(mut nonce_secret)
+            return .Err("invalid HTTP_LISTEN_ADDR (expected ip:port)")
+        }
+        .Some(addr)
+    }
     let hostname = mrs_env_or("INFERNO_HOSTNAME", "unknown")
     let realm = mrs_env_or("TURN_REALM", MRS_DEFAULT_REALM)
     let listen_fds = mrs_env_str("LISTEN_FDS").trim() == "1"
-    let socket_path = mrs_env_or("INFERNO_SOCKET", MRS_DEFAULT_SOCKET)
+    let default_sock = mrs_default_socket_path()
+    let socket_path = mrs_env_or("INFERNO_SOCKET", default_sock)
     .Ok(RelayConfig {
         public_ip,
+        turn_bind_ip,
         hostname,
         realm,
         turn_port,
@@ -126,5 +169,6 @@ pub fn mrs_load_config() -> Result<RelayConfig, str> needs { std.sys.Env } {
         nonce_secret,
         listen_fds,
         socket_path,
+        http_listen_addr,
     })
 }

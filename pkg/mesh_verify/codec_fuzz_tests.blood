@@ -7,7 +7,7 @@ priv fn mv_bytes(mut tape: std.Tape, n: u64) -> Vec<u8> {
 }
 
 test "mv_crc32c_differential" {
-    verify.compare.assert_same<Vec<u8>, u32>("crc32c", verify.pbt.Opts { trials: 256 },
+    verify.compare<Vec<u8>, u32>(verify.TrialOptions { trials: 256, name: "crc32c" },
         |mut t| {
             let n = t.pick(1501)
             mv_bytes(mut t, n)
@@ -90,7 +90,7 @@ priv fn mv_flight(mut target: mesh_dtls.DtlsSession, flight: Vec<mesh_dtls.DtlsO
     for e in flight {
         if e is .SendDatagram { bytes } {
             let events = mesh_dtls.md_on_datagram(mut target, "peer", bytes, 1)
-            reply.append(events)
+            for ev in move events { reply.push(move ev) }
         }
     }
     reply

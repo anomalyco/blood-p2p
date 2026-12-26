@@ -40,11 +40,22 @@ priv fn mio_map_io_err(err: std.sys.IoError) -> mesh_core.MeshErr {
     }
 }
 
+priv fn mio_to_sys_v4(ip_u32: u32, port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip_u32), port)
+}
+
+priv fn mio_from_sys_addr(addr: std.sys.SocketAddr) -> mesh_core.SocketAddr {
+    match addr {
+        .V4 { ip, port } => mesh_core.SocketAddr { ip: mesh_core.IpAddr.from_v4_u32(ip.bits()), port }
+        .V6 { ip, port, .. } => mesh_core.SocketAddr { ip: mesh_core.IpAddr.V6 { octets: ip.octets() }, port }
+    }
+}
+
 /// Binds a non-blocking IPv4 UDP socket and resolves ephemeral port `0` via `Net.local_port`.
-/// Returns `.Unsupported` for IPv6 until `std.sys.Net` exposes IPv6 datagrams.
+/// Returns `.Unsupported` for IPv6 (IPv4-only adapter contract).
 pub fn mio_bind_udp(addr: mesh_core.SocketAddr) -> UdpSocket needs { std.sys.Net } fails { mesh_core.MeshErr } {
     let .Some(ip_u32) = addr.ip.to_v4_u32() else { fail .Unsupported }
-    let fd = std.sys.bind_udp(ip_u32, addr.port) catch { e => fail mio_map_io_err(e) }
+    let fd = std.sys.bind_udp(mio_to_sys_v4(ip_u32, addr.port)) catch { e => fail mio_map_io_err(e) }
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true) catch { e => fail mio_map_io_err(e) }
     let port = std.sys.Net.local_port(fd) catch { e => fail mio_map_io_err(e) }
@@ -56,15 +67,22 @@ pub fn mio_bind_udp(addr: mesh_core.SocketAddr) -> UdpSocket needs { std.sys.Net
 pub fn mio_send_to(sock: UdpSocket, to: mesh_core.SocketAddr, bytes: [u8]) -> mesh_core.SendResult needs { std.sys.Net } {
     let .Some(ip_u32) = to.ip.to_v4_u32() else { return .Closed }
     try {
-        let _ = std.sys.Net.send_to(sock.fd, ip_u32, to.port, bytes)?
+        let _ = std.sys.Net.send_to(sock.fd, mio_to_sys_v4(ip_u32, to.port), bytes)?
         .Sent
     } catch {
         std.sys.IoError { kind, .. } => if kind == .WouldBlock { .WouldBlock } else { .Closed }
     }
 }
 
+priv fn mio_is_udp_connreset(err: std.sys.IoError) -> bool {
+    if std.os.target() is .Windows {
+        if err.kind is .Other { code } && code == std.os.ECONNRESET { return true }
+    }
+    false
+}
+
 priv fn mio_check_recv_err(err: std.sys.IoError) fails { mesh_core.MeshErr } {
-    if err.kind == .WouldBlock { return }
+    if err.kind == .WouldBlock || mio_is_udp_connreset(err) { return }
     fail mio_map_io_err(err)
 }
 
@@ -89,17 +107,21 @@ pub fn mio_poll_wait(
 }
 
 /// Receives one UDP datagram into `buf` (cleared first) without blocking.
-/// Returns `.None` strictly when nothing is ready (`WouldBlock`); fails on terminal errors.
+/// Returns `.None` when nothing is ready (`WouldBlock`); retries past transient Windows
+/// `WSAECONNRESET` notifications from ICMP Port Unreachable and fails on terminal errors.
 pub fn mio_recv_from(sock: UdpSocket, mut buf: std.bytes.Bytes) -> Option<(mesh_core.SocketAddr, u64)> needs { std.sys.Net } fails { mesh_core.MeshErr } {
-    buf.clear()
-    let info = std.sys.Net.recv_from(sock.fd, mut buf, MIO_MAX_UDP_BYTES) catch {
-        e => {
-            mio_check_recv_err(e)?
-            return .None
+    for _ in 0u64..MIO_MAX_DRAIN_PER_STEP {
+        buf.clear()
+        let info = std.sys.Net.recv_from(sock.fd, mut buf, MIO_MAX_UDP_BYTES) catch {
+            e => {
+                if mio_is_udp_connreset(e) { continue }
+                mio_check_recv_err(e)?
+                return .None
+            }
         }
+        return .Some((mio_from_sys_addr(info.addr), info.len))
     }
-    let src = mesh_core.SocketAddr { ip: mesh_core.IpAddr.from_v4_u32(info.addr), port: info.port }
-    .Some((src, info.len))
+    .None
 }
 
 /// Creates a bounded outbound UDP retry queue retaining at most `max_len` datagrams.

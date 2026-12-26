@@ -994,7 +994,7 @@ test "asymmetric hairpin accepts DTLS on secondary validated ICE pair and reject
     }
     assert p.right.frames.len() == 1 && mesh_core.mc_ct_eq(p.right.frames[0], "hairpin")
     // After detaching, DTLS on alt must be rejected.
-    let mut dout: Vec<MeshAction> = []
+    let dout: Vec<MeshAction> = []
     mn_detach(mut p.b, p.now + 6, mut dout)
     for act in sent {
         if act is .SendUdp { bytes, .. } {
