@@ -130,7 +130,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
-      HOST: ${{ (inputs.stage || 'dev') == 'production' && 'relay.inferno.anoma.ly' || 'relay.dev.inferno.anoma.ly' }}
+      HOST: ${{ (inputs.stage || 'dev') == 'production' && 'mesh.anoma.ly' || 'dev.mesh.anoma.ly' }}
     steps:
       - name: Probe /health, /ws, STUN, and TURN
         run: |

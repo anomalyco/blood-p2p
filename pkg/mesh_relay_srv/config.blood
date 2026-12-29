@@ -8,7 +8,7 @@ pub const MRS_DEFAULT_PORT_MIN: u16 = 49152
 /// Default maximum TURN relayed UDP port.
 pub const MRS_DEFAULT_PORT_MAX: u16 = 65535
 /// Default TURN authentication realm.
-pub const MRS_DEFAULT_REALM: str = "relay.inferno.anoma.ly"
+pub const MRS_DEFAULT_REALM: str = "mesh.anoma.ly"
 /// Default Unix socket path when not running under systemd socket activation.
 pub const MRS_DEFAULT_SOCKET: str = "/tmp/mesh-relay.sock"
 
