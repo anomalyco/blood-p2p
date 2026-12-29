@@ -108,6 +108,14 @@ pub fn mr_turn_new(cfg: TurnSrvConfig, users: Vec<TurnUser>) -> TurnServer {
 /// Returns the number of currently tracked allocations (call `mr_turn_on_timer` to reclaim expired ones).
 pub fn mr_turn_alloc_count(s: TurnServer) -> u64 { s.alloc_count }
 
+/// Returns the active, non-expired `AllocId` for `client` at `now_ns`, if any.
+pub fn mr_turn_alloc_id(s: TurnServer, client: mesh_core.SocketAddr, now_ns: u64) -> Option<mesh_core.AllocId> {
+    for a in s.allocs {
+        if a.occupied && a.client == client && now_ns < a.expires_ns { return .Some(a.id) }
+    }
+    .None
+}
+
 /// Returns the relay UDP ports of all currently occupied allocations.
 pub fn mr_turn_active_ports(s: TurnServer) -> Vec<u16> {
     let ports: Vec<u16> = []
@@ -132,7 +140,7 @@ pub fn mr_turn_wipe(mut s: TurnServer) {
     s.amp = []
 }
 
-priv fn mr_turn_nonce_mac(secret: [u8; 32], epoch_secs: u64, realm: str, ip: mesh_core.IpAddr) -> [u8; 16] {
+priv fn mr_turn_nonce_mac(secret: [u8; 32], epoch_secs: u64, realm: str, ip: mesh_core.IpAddr) -> [u8; 10] {
     let buf = std.bytes.Bytes.with_capacity(MR_TURN_NONCE_DOMAIN.len() + 26 + realm.len())
     buf.push_str(MR_TURN_NONCE_DOMAIN)
     buf.push_u64_be(epoch_secs)
@@ -145,41 +153,39 @@ priv fn mr_turn_nonce_mac(secret: [u8; 32], epoch_secs: u64, realm: str, ip: mes
     }
     let full: [u8; 32] = mesh_core.mc_hmac_sha256(secret, buf.view_of())
     defer mesh_core.mc_wipe(mut full)
-    let out: [u8; 16] = [0u8; 16]
-    let _ = std.slice.copy_bytes(mut out, full[0..16])
+    let out: [u8; 10] = [0u8; 10]
+    let _ = std.slice.copy_bytes(mut out, full[0..10])
     out
 }
 
 priv fn mr_turn_make_nonce(s: TurnServer, client: mesh_core.SocketAddr, now_ns: u64) -> str {
-    let epoch: u64 = now_ns / MR_NS_PER_SEC
-    let mac: [u8; 16] = mr_turn_nonce_mac(s.cfg.nonce_secret, epoch, s.cfg.realm, client.ip)
+    let epoch: u64 = (now_ns / MR_NS_PER_SEC) & 0x0000_00FF_FFFF_FFFF
+    let mac: [u8; 10] = mr_turn_nonce_mac(s.cfg.nonce_secret, epoch, s.cfg.realm, client.ip)
     defer mesh_core.mc_wipe(mut mac)
+    let raw: [u8; 15] = [
+        ((epoch >> 32) & 0xFF).to_u8(), ((epoch >> 24) & 0xFF).to_u8(),
+        ((epoch >> 16) & 0xFF).to_u8(), ((epoch >> 8) & 0xFF).to_u8(), (epoch & 0xFF).to_u8(),
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], mac[6], mac[7], mac[8], mac[9],
+    ]
+    defer mesh_core.mc_wipe(mut raw)
     let out: str = ""
-    mr_turn_push_hex_u64(mut out, epoch)
-    out.push_byte(':')
-    out.push(mesh_core.mc_hex_encode(mac))
+    std.enc.push_base64(mut out, raw, 15, .UrlNoPad)
     out
 }
 
 priv fn mr_turn_verify_nonce(s: TurnServer, client: mesh_core.SocketAddr, nonce: str, now_ns: u64) -> bool {
-    let colon: Option<u64> = .None
-    for i in 0u64..nonce.len() {
-        let b: u8 = nonce.byte(i)
-        if b >= 128 { return false }
-        if b == ':' && (colon is .None) { colon = .Some(i) }
+    if nonce.len() != 20 { return false }
+    let raw: [u8; 15] = [0u8; 15]
+    defer mesh_core.mc_wipe(mut raw)
+    let dec_len: u64 = std.enc.base64_decode_into(std.bytes.of_str(nonce), .UrlNoPad, mut raw) catch {
+        std.Malformed { .. } => return false
     }
-    let .Some(ci) = colon else { return false }
-    if ci == 0 || ci > 16 || nonce.len() - ci - 1 != 32 { return false }
-    let left: str = ""
-    for i in 0u64..ci { left.push_byte(nonce.byte(i) & 127) }
-    let right: str = ""
-    for i in (ci + 1)..nonce.len() { right.push_byte(nonce.byte(i) & 127) }
-    let .Some(epoch) = mr_turn_parse_hex_u64(left) else { return false }
-    let got = mesh_core.mc_hex_decode(right) catch { err => { let _ = err; return false } }
-    if got.len() != 16 { return false }
-    let want: [u8; 16] = mr_turn_nonce_mac(s.cfg.nonce_secret, epoch, s.cfg.realm, client.ip)
+    if dec_len != 15 { return false }
+    let epoch: u64 = (raw[0].to_u64() << 32) | (raw[1].to_u64() << 24)
+        | (raw[2].to_u64() << 16) | (raw[3].to_u64() << 8) | raw[4].to_u64()
+    let want: [u8; 10] = mr_turn_nonce_mac(s.cfg.nonce_secret, epoch, s.cfg.realm, client.ip)
     defer mesh_core.mc_wipe(mut want)
-    if !mesh_core.mc_ct_eq(got, want) { return false }
+    if !mesh_core.mc_ct_eq(raw[5..15], want) { return false }
     let now_secs: u64 = now_ns / MR_NS_PER_SEC
     now_secs >= epoch && mesh_core.mc_sat_sub(now_secs, epoch) < s.cfg.nonce_ttl_secs
 }
@@ -320,7 +326,9 @@ priv fn mr_turn_err(mut s: TurnServer, client: mesh_core.SocketAddr, msg: mesh_s
 }
 
 priv fn mr_turn_authenticate(mut s: TurnServer, client: mesh_core.SocketAddr, raw: [u8], msg: mesh_stun.StunMsg, now_ns: u64, has_alloc: bool, mut out: Vec<TurnSrvOut>) -> Option<TurnAuthOk> {
-    let ur: str = if s.cfg.realm.len() <= 16 { "Unauthorized" } else { "Auth" }
+    let ur: str = if s.cfg.realm.len() <= 16 { "Unauthorized" }
+        else if s.cfg.realm.len() <= 24 { "Auth" }
+        else { "" }
     if !mr_turn_has_mi(msg) { mr_turn_challenge(mut s, client, msg, 401, ur, now_ns, has_alloc, mut out); return .None }
     let .Some(username) = mesh_stun.ms_find_username(msg) else {
         mr_turn_err(mut s, client, msg, 400, "Bad Request", .None, has_alloc, mut out); return .None

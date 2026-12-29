@@ -4,7 +4,10 @@ Package {
     entry: "mesh_relay_srv.main"
     caps: [.Stdio, .Env, .Fs, .Random, .Clock, .Net]
     test_caps: [.Stdio, .Env, .Fs, .Random, .Clock, .Net]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["mrs_enable_pktinfo", "mrs_recvfrom_pktinfo", "mrs_sendto_pktinfo"]
+        linux: Link { c_sources: ["pktinfo_linux.c"] }
+    }
     deps: [
         Dep { name: "mesh_core", caps: [.Fs] }
         Dep { name: "mesh_stun", caps: [.Fs] }
