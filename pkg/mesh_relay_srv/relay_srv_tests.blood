@@ -65,3 +65,167 @@ test "config parsing validates hex secrets, IPv4, and unprivileged ports" {
     assert mrs_parse_http_addr("") is .None
     assert mrs_parse_http_addr("not-an-addr") is .None
 }
+
+test "turn_io wildcard bind uses IP_PKTINFO for exact source IP, resists hijack, and forgets on Refresh(0)" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, PktInfoSys } {
+        let poller = std.sys.Poll.open() catch { e => { let _ = e; assert false; return } }
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+
+        let ip1 = mesh_core.IpAddr.V4 { octets: [127, 0, 0, 1] }
+        let ip2 = mesh_core.IpAddr.V4 { octets: [127, 0, 0, 2] }
+        let cfg = RelayConfig {
+            public_ip: ip1,
+            turn_bind_ip: mesh_core.IpAddr.from_v4_u32(0),
+            hostname: "test-vip",
+            realm: MRS_DEFAULT_REALM.clone(),
+            turn_port: 0,
+            port_min: 49200,
+            port_max: 49220,
+            auth_secret: [0x11; 32],
+            nonce_secret: [0x22; 32],
+            listen_fds: false,
+            socket_path: "",
+            http_listen_addr: .None,
+        }
+        let io = match turn_io_new(cfg, mut poller) {
+            .Ok(t) => t
+            .Err(msg) => { let _ = msg; assert false; return }
+        }
+        defer turn_io_close(move io, mut poller)
+        let port = io.turn_port
+        assert port != 0 && io.pktinfo && io.bind_ip_u32 == 0 && io.main_fd is .Some(_)
+
+        let cli = std.sys.bind_udp(mrs_sys_v4(0x7F00_0001, 0)) catch { e => { let _ = e; assert false; return } }
+        defer std.sys.Net.close_quiet(move cli)
+        let cli_port = std.sys.Net.local_port(cli) catch { e => { let _ = e; assert false; return } }
+        assert cli_port != 0
+        let _ = try { std.sys.Net.set_nonblocking(cli, true)?; true } catch { std.sys.IoError { .. } => false }
+        let client_addr = mesh_core.SocketAddr { ip: ip1, port: cli_port }
+        let rx = std.bytes.Bytes.with_capacity(1500)
+
+        // 1. STUN Binding addressed to 127.0.0.2 must reply with source IP 127.0.0.2.
+        let stun_req = mesh_stun.ms_encode(mesh_stun.ms_make_binding_req([0x51; 12]))
+        let _ = std.sys.Net.send_to(cli, mrs_sys_v4(0x7F00_0002, port), stun_req) catch { e => { let _ = e; assert false; return } }
+        turn_io_on_main_readable(mut io, mut poller)
+        rx.clear()
+        let info = std.sys.Net.recv_from(cli, mut rx, 1500) catch { e => { let _ = e; assert false; return } }
+        assert mrs_from_sys_addr(info.addr) == mesh_core.SocketAddr { ip: ip2, port }
+        let stun_resp = mesh_stun.ms_decode(rx.view_range(0, info.len)) catch { e => { let _ = e; assert false; return } }
+        assert stun_resp.class == mesh_stun.StunClass.Success && stun_resp.method == mesh_stun.StunMethod.Binding
+
+        // 2. Standard 28-byte unauthenticated TURN Allocate to 127.0.0.2 gets 401 challenge from 127.0.0.2.
+        let alloc_req = mesh_stun.ms_encode(mesh_stun.StunMsg {
+            class: mesh_stun.StunClass.Request,
+            method: mesh_stun.StunMethod.Allocate,
+            tx_id: [0x52; 12],
+            attrs: [mesh_stun.StunAttr.RequestedTransport { proto: mesh_stun.TURN_TRANSPORT_UDP }],
+        })
+        assert alloc_req.len() == 28
+        let _ = std.sys.Net.send_to(cli, mrs_sys_v4(0x7F00_0002, port), alloc_req) catch { e => { let _ = e; assert false; return } }
+        turn_io_on_main_readable(mut io, mut poller)
+        rx.clear()
+        let info2 = std.sys.Net.recv_from(cli, mut rx, 1500) catch { e => { let _ = e; assert false; return } }
+        assert mrs_from_sys_addr(info2.addr) == mesh_core.SocketAddr { ip: ip2, port }
+        assert info2.len <= 84
+        let chal = mesh_stun.ms_decode(rx.view_range(0, info2.len)) catch { e => { let _ = e; assert false; return } }
+        assert mesh_stun.ms_find_error(chal) is .Some(mesh_stun.StunError { code: 401, .. })
+        assert mesh_stun.ms_find_realm(chal) == .Some(MRS_DEFAULT_REALM)
+        let .Some(nonce) = mesh_stun.ms_find_nonce(chal) else { assert false; return }
+
+        // 3. Authenticated Allocate to 127.0.0.2 succeeds from 127.0.0.2 and records client local IP 127.0.0.2.
+        let wall_s: u64 = turn_io_now_ns(mut io) / 1_000_000_000
+        let username = "${wall_s + 3600}:vipclient"
+        let mac = mesh_core.mc_hmac_sha1([0x11u8; 32], username)
+        defer mesh_core.mc_wipe(mut mac)
+        let pw = ""
+        std.enc.push_base64(mut pw, mac, 20, .Standard)
+        let key = mesh_stun.ms_long_term_key(username, MRS_DEFAULT_REALM, pw)
+        defer mesh_core.mc_wipe(mut key)
+        let auth_alloc = mesh_stun.ms_encode_signed(mesh_stun.StunMsg {
+            class: mesh_stun.StunClass.Request,
+            method: mesh_stun.StunMethod.Allocate,
+            tx_id: [0x53; 12],
+            attrs: [
+                mesh_stun.StunAttr.RequestedTransport { proto: mesh_stun.TURN_TRANSPORT_UDP },
+                mesh_stun.StunAttr.Username { value: username.clone() },
+                mesh_stun.StunAttr.Realm { value: MRS_DEFAULT_REALM.clone() },
+                mesh_stun.StunAttr.Nonce { value: nonce.clone() },
+            ],
+        }, .Some(key), true)
+        let _ = std.sys.Net.send_to(cli, mrs_sys_v4(0x7F00_0002, port), auth_alloc) catch { e => { let _ = e; assert false; return } }
+        turn_io_on_main_readable(mut io, mut poller)
+        rx.clear()
+        let info3 = std.sys.Net.recv_from(cli, mut rx, 1500) catch { e => { let _ = e; assert false; return } }
+        assert mrs_from_sys_addr(info3.addr) == mesh_core.SocketAddr { ip: ip2, port }
+        let ok_alloc = mesh_stun.ms_decode(rx.view_range(0, info3.len)) catch { e => { let _ = e; assert false; return } }
+        assert ok_alloc.class == mesh_stun.StunClass.Success
+        assert mesh_relay.mr_turn_alloc_count(io.server) == 1
+        assert mesh_relay.mr_turn_alloc_id(io.server, client_addr, turn_io_now_ns(mut io) + 1_000_000_000).is_some()
+        assert io.client_locals.len() == 1 && io.client_locals[0].local_ip_u32 == 0x7F00_0002
+
+        // 4a. Unauthenticated garbage to 127.0.0.1 must not overwrite the recorded local IP.
+        let garbage: [u8; 8] = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]
+        let _ = std.sys.Net.send_to(cli, mrs_sys_v4(0x7F00_0001, port), garbage) catch { e => { let _ = e; assert false; return } }
+        turn_io_on_main_readable(mut io, mut poller)
+        assert io.client_locals.len() == 1 && io.client_locals[0].local_ip_u32 == 0x7F00_0002
+
+        // 4b. A valid STUN Binding to 127.0.0.1 replies from 127.0.0.1 while preserving 127.0.0.2.
+        let bind_req = mesh_stun.ms_encode(mesh_stun.ms_make_binding_req([0x55; 12]))
+        let _ = std.sys.Net.send_to(cli, mrs_sys_v4(0x7F00_0001, port), bind_req) catch { e => { let _ = e; assert false; return } }
+        turn_io_on_main_readable(mut io, mut poller)
+        rx.clear()
+        let info_h = std.sys.Net.recv_from(cli, mut rx, 1500) catch { e => { let _ = e; assert false; return } }
+        assert mrs_from_sys_addr(info_h.addr) == mesh_core.SocketAddr { ip: ip1, port }
+        let bind_resp = mesh_stun.ms_decode(rx.view_range(0, info_h.len)) catch { e => { let _ = e; assert false; return } }
+        assert bind_resp.class == mesh_stun.StunClass.Success && bind_resp.method == mesh_stun.StunMethod.Binding
+        assert io.client_locals.len() == 1 && io.client_locals[0].local_ip_u32 == 0x7F00_0002
+
+        // 5. Refresh(lifetime=0) to 127.0.0.2 replies from 127.0.0.2 and forgets the client immediately.
+        let close_req = mesh_stun.ms_encode_signed(mesh_stun.StunMsg {
+            class: mesh_stun.StunClass.Request,
+            method: mesh_stun.StunMethod.Refresh,
+            tx_id: [0x54; 12],
+            attrs: [
+                mesh_stun.StunAttr.Lifetime { secs: 0 },
+                mesh_stun.StunAttr.Username { value: username },
+                mesh_stun.StunAttr.Realm { value: MRS_DEFAULT_REALM.clone() },
+                mesh_stun.StunAttr.Nonce { value: nonce },
+            ],
+        }, .Some(key), true)
+        let _ = std.sys.Net.send_to(cli, mrs_sys_v4(0x7F00_0002, port), close_req) catch { e => { let _ = e; assert false; return } }
+        turn_io_on_main_readable(mut io, mut poller)
+        rx.clear()
+        let info4 = std.sys.Net.recv_from(cli, mut rx, 1500) catch { e => { let _ = e; assert false; return } }
+        assert mrs_from_sys_addr(info4.addr) == mesh_core.SocketAddr { ip: ip2, port }
+        let close_resp = mesh_stun.ms_decode(rx.view_range(0, info4.len)) catch { e => { let _ = e; assert false; return } }
+        assert close_resp.class == mesh_stun.StunClass.Success
+        assert mesh_stun.ms_find_lifetime(close_resp) == .Some(0)
+        assert mesh_relay.mr_turn_alloc_count(io.server) == 0 && io.client_locals.is_empty()
+    }
+}
+
+test "turn_io_bind_relay_fd widens to 0.0.0.0 only on EADDRNOTAVAIL when wildcard fallback is allowed" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host } {
+        let bad_ip: u32 = 0xC63364FA
+        let strict = turn_io_bind_relay_fd(bad_ip, false, 0)
+        let strict_ok = match move strict {
+            .Ok(f) => { std.sys.Net.close_quiet(move f); true }
+            .Err(msg) => { let _ = msg; false }
+        }
+        assert !strict_ok
+        let relaxed = turn_io_bind_relay_fd(bad_ip, true, 0)
+        let fallback_fd = match relaxed {
+            .Ok(f) => f
+            .Err(msg) => { let _ = msg; assert false; return }
+        }
+        std.sys.Net.close_quiet(move fallback_fd)
+        let wild = turn_io_bind_relay_fd(0, false, 0)
+        let wild_fd = match wild {
+            .Ok(f) => f
+            .Err(msg) => { let _ = msg; assert false; return }
+        }
+        std.sys.Net.close_quiet(move wild_fd)
+    }
+}

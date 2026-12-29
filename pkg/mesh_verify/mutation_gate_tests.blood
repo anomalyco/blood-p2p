@@ -100,13 +100,45 @@ priv fn mv_check_turn_amp(enforce: bool, mut t: std.Tape) -> verify.Check {
     for i in 0u64..12 { tx[i] = t.pick(256).to_u8() }
     let msg = mesh_stun.ms_make_binding_req(tx)
     msg.method = .Allocate
-    msg.attrs.push(.Software { value: "test" })
     let raw = mesh_stun.ms_encode(msg)
     let out = mesh_relay.mr_turn_on_client_packet(mut s, peer, raw, 1)
     let sent: u64 = 0
     for ev in out { if ev is .SendClient { bytes, .. } { sent += bytes.len() } }
     if sent > raw.len() * 3 {
         return mv_check_fail("turn", "anti_amp", "response exceeded 3x amplification budget")
+    }
+    verify.Check.Pass
+}
+
+priv fn mv_check_turn_alloc28(mut t: std.Tape) -> verify.Check {
+    let cfg = mesh_relay.TurnSrvConfig {
+        realm: "relay.inferno.anoma.ly", auth_secret: [17u8; 32], nonce_secret: [34u8; 32],
+        relay_ip: mesh_core.IpAddr.from_v4_u32(0xc6336401), port_min: 49152, port_max: 49155,
+        max_allocs: 4, max_lifetime_secs: 600, default_lifetime_secs: 300,
+        nonce_ttl_secs: 300, perm_ttl_secs: 300, chan_ttl_secs: 600,
+        block_private_peers: true, enforce_anti_amplification: true,
+    }
+    defer mesh_core.mc_wipe(mut cfg.auth_secret)
+    defer mesh_core.mc_wipe(mut cfg.nonce_secret)
+    let s = mesh_relay.mr_turn_new(cfg, [])
+    defer mesh_relay.mr_turn_wipe(mut s)
+    let peer = mv_addr(0xc000020b, (4000 + t.pick(2000)).to_u16())
+    let tx = [0u8; 12]
+    for i in 0u64..12 { tx[i] = t.pick(256).to_u8() }
+    let raw = mesh_stun.ms_encode(mesh_stun.StunMsg {
+        class: mesh_stun.StunClass.Request,
+        method: mesh_stun.StunMethod.Allocate,
+        tx_id: tx,
+        attrs: [mesh_stun.StunAttr.RequestedTransport { proto: mesh_stun.TURN_TRANSPORT_UDP }],
+    })
+    let out = mesh_relay.mr_turn_on_client_packet(mut s, peer, raw, 1_798_500_000_000_000_000)
+    if out.len() != 1 {
+        return mv_check_fail("turn", "alloc28", "standard 28B Allocate did not emit 401 challenge")
+    }
+    let sent: u64 = 0
+    for ev in out { if ev is .SendClient { bytes, .. } { sent += bytes.len() } }
+    if sent > raw.len() * 3 {
+        return mv_check_fail("turn", "alloc28", "401 challenge exceeded 3x budget")
     }
     verify.Check.Pass
 }
@@ -262,8 +294,9 @@ priv fn mv_wire_mutants(mut checks: Vec<verify.BreakVerdict>) {
     checks.push(mv_breaks_id("turn_ssrf_cgnat", "turn", "ssrf_cgnat",
         verify.simulate("turn_ssrf_cgnat", mv_sim_opts(4), |mut t, mut _rt| mv_check_turn_ssrf("100.64.0.1", "ssrf_cgnat", false, mut t))))
 
-    // 6. TURN enforce_anti_amplification: true vs false.
+    // 6. TURN enforce_anti_amplification: true vs false, plus first-packet 28B Allocate challenge budget.
     mv_assert_clean(verify.simulate("tamp_ok", mv_sim_opts(8), |mut t, mut _rt| mv_check_turn_amp(true, mut t)))
+    mv_assert_clean(verify.simulate("talloc28_ok", mv_sim_opts(8), |mut t, mut _rt| mv_check_turn_alloc28(mut t)))
     checks.push(mv_breaks_id("turn_anti_amp_disabled", "turn", "anti_amp",
         verify.simulate("turn_anti_amp_disabled", mv_sim_opts(8), |mut t, mut _rt| mv_check_turn_amp(false, mut t))))
 

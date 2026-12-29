@@ -1031,3 +1031,94 @@ test "TURN server authenticates ephemeral REST credentials via auth_secret and r
     assert mesh_stun.ms_find_error(dec2).is_some()
     assert mr_turn_alloc_count(srv) == 1
 }
+test "TURN 401 challenge fits 3x anti-amplification for standard 28-byte RFC 8656 Allocate on prod realm" {
+    let cfg = TurnSrvConfig {
+        realm: "relay.inferno.anoma.ly",
+        auth_secret: [0x11; 32],
+        nonce_secret: [0x22; 32],
+        relay_ip: mrt_v4(198, 51, 100, 1, 0).ip,
+        port_min: 49152,
+        port_max: 49160,
+        max_allocs: 4,
+        max_lifetime_secs: 600,
+        default_lifetime_secs: 300,
+        nonce_ttl_secs: 300,
+        perm_ttl_secs: 300,
+        chan_ttl_secs: 600,
+        block_private_peers: true,
+        enforce_anti_amplification: true,
+    }
+    let srv = mr_turn_new(cfg, [])
+    defer mr_turn_wipe(mut srv)
+    let client = mrt_v4(203, 0, 113, 55, 51234)
+    let now: u64 = 1_798_500_000 * T_SEC
+
+    // Standard RFC 8656 initial Allocate: 20B header + 8B REQUESTED-TRANSPORT(UDP=17) = 28 bytes.
+    let req1 = mesh_stun.ms_encode(mesh_stun.StunMsg {
+        class: mesh_stun.StunClass.Request,
+        method: mesh_stun.StunMethod.Allocate,
+        tx_id: [0xab; 12],
+        attrs: [mesh_stun.StunAttr.RequestedTransport { proto: mesh_stun.TURN_TRANSPORT_UDP }],
+    })
+    assert req1.len() == 28
+
+    let outs = mr_turn_on_client_packet(mut srv, client, req1, now)
+    assert outs.len() == 1
+    let chal_raw = mrt_srv_client_pkt(outs)
+    assert chal_raw.len() <= req1.len() * 3
+    let chal = mesh_stun.ms_decode(chal_raw) catch { e => { let _ = e; assert false; return } }
+    assert mesh_stun.ms_find_error(chal) is .Some(mesh_stun.StunError { code: 401, .. })
+    assert mesh_stun.ms_find_realm(chal) == .Some("relay.inferno.anoma.ly")
+    let .Some(nonce) = mesh_stun.ms_find_nonce(chal) else { assert false; return }
+    assert nonce.len() == 20
+
+    // Complete authenticated Allocate using that exact compact nonce on the prod realm.
+    let username = "1798503600:prodpeer"
+    let mac = mesh_core.mc_hmac_sha1(cfg.auth_secret, username)
+    defer mesh_core.mc_wipe(mut mac)
+    let pw = ""
+    std.enc.push_base64(mut pw, mac, 20, .Standard)
+    let key = mesh_stun.ms_long_term_key(username, "relay.inferno.anoma.ly", pw)
+    defer mesh_core.mc_wipe(mut key)
+    let req2 = mrt_raw_signed_req(
+        mesh_stun.StunMethod.Allocate,
+        [0xac; 12],
+        move [mesh_stun.StunAttr.RequestedTransport { proto: mesh_stun.TURN_TRANSPORT_UDP }],
+        username,
+        "relay.inferno.anoma.ly",
+        nonce,
+        key,
+    )
+    let ok_outs = mr_turn_on_client_packet(mut srv, client, req2, now + T_MS)
+    assert ok_outs.len() == 1
+    let ok_msg = mesh_stun.ms_decode(mrt_srv_client_pkt(ok_outs)) catch { e => { let _ = e; assert false; return } }
+    assert ok_msg.class == mesh_stun.StunClass.Success
+    assert mr_turn_alloc_id(srv, client, now + T_MS).is_some()
+    assert mr_turn_alloc_id(srv, client, now + 700 * T_SEC).is_none()
+
+    // Still drops a malformed/bare 20B unauthed Allocate (budget = 60B < 84B challenge).
+    let tiny_cli = mrt_v4(203, 0, 113, 56, 51235)
+    let tiny_req = mesh_stun.ms_encode(mesh_stun.StunMsg {
+        class: mesh_stun.StunClass.Request,
+        method: mesh_stun.StunMethod.Allocate,
+        tx_id: [0xad; 12],
+        attrs: [],
+    })
+    assert tiny_req.len() == 20
+    assert mr_turn_on_client_packet(mut srv, tiny_cli, tiny_req, now + 2 * T_MS).len() == 0
+
+    // Nonce bound to client IP: another IP reusing the same nonce gets 438 Stale Nonce.
+    let other_cli = mrt_v4(203, 0, 113, 57, 51236)
+    let stolen = mrt_raw_signed_req(
+        mesh_stun.StunMethod.Allocate,
+        [0xae; 12],
+        move [mesh_stun.StunAttr.RequestedTransport { proto: mesh_stun.TURN_TRANSPORT_UDP }],
+        username,
+        "relay.inferno.anoma.ly",
+        nonce,
+        key,
+    )
+    let stolen_outs = mr_turn_on_client_packet(mut srv, other_cli, stolen, now + 3 * T_MS)
+    let stolen_msg = mesh_stun.ms_decode(mrt_srv_client_pkt(stolen_outs)) catch { e => { let _ = e; assert false; return } }
+    assert mesh_stun.ms_find_error(stolen_msg) is .Some(mesh_stun.StunError { code: 438, .. })
+}

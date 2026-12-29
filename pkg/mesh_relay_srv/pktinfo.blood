@@ -1,0 +1,60 @@
+/// Linux `IP_PKTINFO` C bridge for single-socket wildcard UDP binds under systemd sandboxing.
+namespace mesh_relay_srv
+
+/// C ABI metadata for one received UDP datagram (`MrsPktMeta` in `pktinfo_linux.c`).
+@repr(C) @derive(Copy)
+pub struct MrsPktMeta {
+    peer_ip_u32: u32
+    peer_port: u16
+    pad: u16
+    local_ip_u32: u32
+}
+
+@target(os: "linux")
+priv shareable extern service PktInfoSys {
+    fn enable(fd: i32) -> i32 = "mrs_enable_pktinfo"
+    fn recvfrom(fd: i32, @ptr mut buf: [u8], cap: u64, mut meta: MrsPktMeta) -> i64 = "mrs_recvfrom_pktinfo"
+    fn sendto(fd: i32, @ptr buf: [u8], len: u64, peer_ip: u32, peer_port: u16, src_ip: u32) -> i64 = "mrs_sendto_pktinfo"
+}
+
+/// Enables `IP_PKTINFO` on `fd` on Linux; returns `ENOTSUP` on other targets.
+pub fn mrs_pktinfo_enable(fd: i32) -> Result<(), i32> needs { PktInfoSys } {
+    if std.os.target() is .Linux {
+        let rc = PktInfoSys.enable(fd)
+        if rc == 0 { return .Ok(()) }
+        return .Err(-rc)
+    }
+    .Err(std.os.ENOTSUP)
+}
+
+/// Receives one datagram with `IP_PKTINFO` local address capture on Linux; `ENOTSUP` elsewhere.
+pub fn mrs_pktinfo_recv(
+    fd: i32,
+    mut buf: [u8],
+    cap: u64,
+    mut meta: MrsPktMeta,
+) -> Result<i64, i32> needs { PktInfoSys } {
+    if std.os.target() is .Linux {
+        let n = PktInfoSys.recvfrom(fd, mut buf, cap, mut meta)
+        if n >= 0 { return .Ok(n) }
+        return .Err((-n).to_i32())
+    }
+    .Err(std.os.ENOTSUP)
+}
+
+/// Sends one datagram from an explicit IPv4 source address on Linux; `ENOTSUP` elsewhere.
+pub fn mrs_pktinfo_send(
+    fd: i32,
+    buf: [u8],
+    len: u64,
+    peer_ip: u32,
+    peer_port: u16,
+    src_ip: u32,
+) -> Result<i64, i32> needs { PktInfoSys } {
+    if std.os.target() is .Linux {
+        let n = PktInfoSys.sendto(fd, buf, len, peer_ip, peer_port, src_ip)
+        if n >= 0 { return .Ok(n) }
+        return .Err((-n).to_i32())
+    }
+    .Err(std.os.ENOTSUP)
+}

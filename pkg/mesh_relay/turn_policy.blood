@@ -133,30 +133,4 @@ priv fn mr_turn_has_fp(msg: mesh_stun.StunMsg) -> bool {
     false
 }
 
-priv fn mr_turn_push_hex_u64(mut out: str, v: u64) {
-    if v == 0 { out.push_byte('0'); return }
-    let digits: [u8; 16] = [0u8; 16]
-    let n: u64 = 0
-    let cur: u64 = v
-    while cur > 0 {
-        let nib: u8 = (cur & 0x0f).to_u8()
-        digits[n] = if nib < 10 { '0' + nib } else { 'a' + (nib - 10) }
-        n += 1
-        cur = cur >> 4
-    }
-    while n > 0 { n -= 1; out.push_byte(digits[n] & 127) }
-}
 
-priv fn mr_turn_parse_hex_u64(s: str) -> Option<u64> {
-    if s.len() == 0 || s.len() > 16 { return .None }
-    let acc: u64 = 0
-    for i in 0u64..s.len() {
-        let b: u8 = s.byte(i)
-        let nib: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
-            else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u64() }
-            else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u64() }
-            else { return .None }
-        acc = (acc << 4) | nib
-    }
-    .Some(acc)
-}
