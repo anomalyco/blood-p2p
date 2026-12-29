@@ -50,7 +50,7 @@ jobs:
       - name: Sanitizer and guard tests (ASan, UBSan, --guard)
         run: |
           set -euo pipefail
-          PKGS="pkg/mesh_core pkg/mesh_stun pkg/mesh_dtls pkg/mesh_sctp pkg/mesh_ice pkg/mesh_relay pkg/mesh_conn pkg/mesh_verify pkg/mesh_io pkg/mesh_ffi"
+          PKGS="pkg/mesh_core pkg/mesh_stun pkg/mesh_dtls pkg/mesh_sctp pkg/mesh_ice pkg/mesh_relay pkg/mesh_conn pkg/mesh_verify pkg/mesh_io pkg/mesh_ffi pkg/mesh_relay_srv"
           blood --no-color --frozen test --engine native --asan --timeout 180 $PKGS
           blood --no-color --frozen test --engine native --ubsan --timeout 180 $PKGS
           blood --no-color --frozen test --engine native --guard pkg/mesh_core pkg/mesh_dtls pkg/mesh_sctp pkg/mesh_ice pkg/mesh_conn pkg/mesh_ffi
@@ -86,6 +86,36 @@ jobs:
             console.log("wasm imports:", imps.length, "exports:", exps.length);
             if (imps.length !== 0) { console.error(imps); process.exit(1); }
           '
+
+  linux-relay-release:
+    # Matches deploy.yml's build environment (Ubuntu 24.04 / glibc 2.39 <= Inferno's Debian 13 / glibc 2.41).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure clang >= 19 and lld
+        run: |
+          set -euo pipefail
+          major="$(clang --version 2>/dev/null | grep -oE 'version [0-9]+' | head -n1 | awk '{print $2}' || echo 0)"
+          if [ "$major" -lt 19 ] || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -yqq --no-install-recommends clang-19 lld-19 binutils >/dev/null
+            mkdir -p "$RUNNER_TEMP/bin"
+            ln -sf "$(command -v clang-19)" "$RUNNER_TEMP/bin/clang"
+            ln -sf "$(command -v ld.lld-19)" "$RUNNER_TEMP/bin/ld.lld"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Install pinned Blood toolchain (Linux)
+        run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
+
+      - name: Build mesh-relay release binary and verify glibc <= 2.41
+        run: |
+          set -euo pipefail
+          bash scripts/build-relay.sh .build/mesh-relay
+          ls -lh .build/mesh-relay
 
   linux-interop-netns:
     runs-on: ubuntu-latest

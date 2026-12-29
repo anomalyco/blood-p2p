@@ -1,6 +1,23 @@
 name: Deploy
 
 on:
+  push:
+    branches: [dev]
+    paths:
+      - "workspace.blood"
+      - "package.lock"
+      - "pkg/mesh_core/**"
+      - "pkg/mesh_stun/**"
+      - "pkg/mesh_ice/**"
+      - "pkg/mesh_relay/**"
+      - "pkg/mesh_relay_srv/**"
+      - "scripts/blood-rev"
+      - "scripts/install-toolchain.sh"
+      - "scripts/build-relay.sh"
+      - "thermite.js"
+      - "thermite.lock"
+      - "deploy.sh"
+      - ".github/workflows/deploy.yml"
   workflow_dispatch:
     inputs:
       stage:
@@ -13,26 +30,162 @@ on:
           - production
 
 permissions:
-  id-token: write
   contents: read
+
+concurrency:
+  group: deploy-${{ inputs.stage || 'dev' }}
+  cancel-in-progress: false
+
+env:
+  THERMITE_VERSION: "0.0.6"
+  THERMITE_SHA256: "dbc559c2c3b11aa2522235a22ae660dd5a069b0cf624a8c04204fe17e551cde8"
+  # SHA-256-pinned mirror of private github.com/anomalyco/inferno/thermite at
+  # the commit locked in thermite.lock, hosted as a private prerelease on this
+  # repo so CI only needs GITHUB_TOKEN.
+  INFERNO_PLUGIN_TAG: "inferno-plugin-2b32a75f"
+  INFERNO_PLUGIN_ASSET: "inferno-thermite-2b32a75f.tar.gz"
+  INFERNO_PLUGIN_SHA256: "71e9c695540f332057849e42eb836dc65410ff85aa240b024cdb2ac11e507f8a"
 
 jobs:
   deploy:
-    runs-on: ubuntu-latest
-    environment: ${{ inputs.stage }}
+    name: deploy ${{ inputs.stage || 'dev' }}
+    if: github.ref == 'refs/heads/dev'
+    # Inferno nodes run Debian 13 (glibc 2.41). Build on Ubuntu 24.04 (glibc 2.39)
+    # so the binary never links against GLIBC_2.42+ (scripts/build-relay.sh enforces <= 2.41).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: ${{ inputs.stage || 'dev' }}
+    permissions:
+      id-token: write
+      contents: read
     env:
-      GH_TOKEN: ${{ github.token }}
+      STAGE: ${{ inputs.stage || 'dev' }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          role-to-assume: ${{ inputs.stage == 'production' && 'arn:aws:iam::161170470658:role/inferno-production-deploy-mesh-relay' || 'arn:aws:iam::438095551154:role/inferno-dev-deploy-mesh-relay' }}
-          aws-region: us-east-1
+          persist-credentials: false
+
+      - name: Ensure clang >= 19 and lld
+        run: |
+          set -euo pipefail
+          major="$(clang --version 2>/dev/null | grep -oE 'version [0-9]+' | head -n1 | awk '{print $2}' || echo 0)"
+          if [ "$major" -lt 19 ] || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -yqq --no-install-recommends clang-19 lld-19 binutils >/dev/null
+            mkdir -p "$RUNNER_TEMP/bin"
+            ln -sf "$(command -v clang-19)" "$RUNNER_TEMP/bin/clang"
+            ln -sf "$(command -v ld.lld-19)" "$RUNNER_TEMP/bin/ld.lld"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Install pinned Blood toolchain (Linux)
         run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
 
-      - name: Deploy to ${{ inputs.stage }}
-        run: ./deploy.sh "${{ inputs.stage }}"
+      - name: Install pinned Thermite
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/thermite-linux-x64.tar.gz"
+          curl --fail --location --retry 3 --max-time 180 \
+            "https://github.com/anomalyco/thermite/releases/download/v${THERMITE_VERSION}/thermite-linux-x64.tar.gz" \
+            -o "$archive"
+          echo "${THERMITE_SHA256}  ${archive}" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bin" thermite
+          chmod 755 "$RUNNER_TEMP/bin/thermite"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/thermite" --version
+
+      - name: Restore pinned Inferno Thermite plugin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/${INFERNO_PLUGIN_ASSET}"
+          gh release download "${INFERNO_PLUGIN_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "${INFERNO_PLUGIN_ASSET}" \
+            --output "$archive"
+          echo "${INFERNO_PLUGIN_SHA256}  ${archive}" | sha256sum -c -
+          mkdir -p .thermite/packs
+          tar -xzf "$archive" -C .thermite/packs
+          env -u GH_TOKEN -u GITHUB_TOKEN thermite lock
+          git diff --exit-code thermite.lock
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ (inputs.stage || 'dev') == 'production' && 'arn:aws:iam::161170470658:role/inferno-production-deploy-mesh-relay' || 'arn:aws:iam::438095551154:role/inferno-dev-deploy-mesh-relay' }}
+          role-session-name: mesh-relay-${{ github.run_id }}
+          aws-region: us-east-1
+
+      - name: Deploy to ${{ inputs.stage || 'dev' }}
+        run: |
+          set -euo pipefail
+          case "$STAGE" in dev|production) ;; *) exit 1 ;; esac
+          BLOOD="$(command -v blood)" ./deploy.sh "$STAGE"
+
+  verify:
+    name: verify ${{ inputs.stage || 'dev' }}
+    needs: deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      HOST: ${{ (inputs.stage || 'dev') == 'production' && 'relay.inferno.anoma.ly' || 'relay.dev.inferno.anoma.ly' }}
+    steps:
+      - name: Probe /health, /ws, STUN, and TURN
+        run: |
+          set -euo pipefail
+          # Allow wave 1 a moment to swap onto the newly published artifact.
+          sleep 10
+          python3 - <<'PY'
+          import os, socket, struct, sys, time, urllib.request
+
+          host = os.environ["HOST"]
+
+          def check_once():
+              with urllib.request.urlopen(f"https://{host}/health", timeout=5) as resp:
+                  body = resp.read().decode("utf-8", "replace").strip()
+                  if resp.status != 200 or body != "ok":
+                      raise RuntimeError(f"/health: {resp.status} {body!r}")
+
+              ips = sorted({ai[4][0] for ai in socket.getaddrinfo(host, 3478, socket.AF_INET, socket.SOCK_DGRAM)})
+              for ip in ips:
+                  tx = os.urandom(12)
+                  with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                      s.settimeout(3.0)
+                      s.sendto(struct.pack("!HHI", 0x0001, 0, 0x2112A442) + tx, (ip, 3478))
+                      d, src = s.recvfrom(2048)
+                      mtype = struct.unpack("!H", d[:2])[0]
+                      if src[0] != ip or mtype != 0x0101 or d[8:20] != tx:
+                          raise RuntimeError(f"STUN {ip}: src={src} type=0x{mtype:04x}")
+
+                  tx2 = os.urandom(12)
+                  attr = struct.pack("!HHBBBB", 0x0019, 4, 17, 0, 0, 0)
+                  with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                      s.settimeout(3.0)
+                      s.sendto(struct.pack("!HHI", 0x0003, len(attr), 0x2112A442) + tx2 + attr, (ip, 3478))
+                      d, src = s.recvfrom(2048)
+                      mtype = struct.unpack("!H", d[:2])[0]
+                      if src[0] != ip or mtype != 0x0113 or len(d) > 84:
+                          raise RuntimeError(f"TURN {ip}: src={src} type=0x{mtype:04x} len={len(d)}")
+              return ips
+
+          last_err = None
+          for attempt in range(1, 13):
+              try:
+                  ips = check_once()
+                  print(f"ok: {host} ({ips}) /health, STUN, and TURN 401 verified on attempt {attempt}")
+                  sys.exit(0)
+              except Exception as exc:
+                  last_err = exc
+                  print(f"attempt {attempt} failed: {exc}", flush=True)
+                  time.sleep(5)
+          raise SystemExit(f"verification failed for {host}: {last_err}")
+          PY
+
+          ws_status="$(curl -sS -m 3 -o /dev/null -w '%{http_code}' --http1.1 \
+            -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+            -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+            "https://${HOST}/ws" 2>/dev/null || true)"
+          echo "/ws status: ${ws_status}"
+          test "$ws_status" = "101"
