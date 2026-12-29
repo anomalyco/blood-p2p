@@ -8,12 +8,14 @@ const inferno = thermite.plugin("github.com/anomalyco/inferno/thermite")
 
 const binary = build.Build("mesh-relay", {
   cwd: ".",
-  command: ["blood", "build", "mesh_relay_srv.main", "--release", "-o", "./out/mesh-relay"],
+  command: ["bash", "scripts/build-relay.sh", "./out/mesh-relay"],
   inherit: ["HOME"],
   // Watch only source directories and workspace.blood (never .blood/ or .build/ caches).
   inputs: [
     thermite.asset("./workspace.blood"),
     thermite.asset("./package.lock"),
+    thermite.asset("./scripts/blood-rev"),
+    thermite.asset("./scripts/build-relay.sh"),
     thermite.asset("./pkg/mesh_core"),
     thermite.asset("./pkg/mesh_stun"),
     thermite.asset("./pkg/mesh_ice"),
