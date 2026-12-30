@@ -341,7 +341,7 @@ priv fn mrs_handle_http_head(
 priv fn mrs_process_ws_frames(
     mut ct: ConnTable, idx: u64, peer: p2p_core.PeerId, buf: [u8], mut off: u64,
     mut sig: p2p_relay.SigServer, mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
     while off < buf.len() {
         if idx >= ct.slots.len() { return }
         let alive = ct.slots[idx] is .Some(c) && c.phase == (.WebSocket { peer })
@@ -434,7 +434,7 @@ priv fn mrs_process_ws_frames(
 priv fn mrs_on_conn_readable(
     mut ct: ConnTable, idx: u64, mut sig: p2p_relay.SigServer,
     mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
     if idx >= ct.slots.len() { return }
     let taken = std.mem.replace(mut ct.slots[idx], .None)
     let conn = match move taken { .Some(c) => c, .None => return }

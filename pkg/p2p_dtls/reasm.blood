@@ -113,7 +113,7 @@ priv fn md_queue(mut s: DtlsSession, kind: u8, body: [u8]) fails { p2p_core.P2pE
     }
 }
 
-priv fn md_flush(mut s: DtlsSession, mut out: Vec<DtlsOut>) fails { p2p_core.P2pErr } {
+priv fn md_flush(mut s: DtlsSession, mut out: Vec<DtlsOut>) needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     let pack = std.bytes.Bytes.new()
     for item in s.flight {
         let bytes = md_emit(s.tx, s.suite, mut s.seq, item.epoch, item.kind, item.data)?

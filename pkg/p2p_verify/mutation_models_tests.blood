@@ -213,7 +213,7 @@ impl verify.Model<MVDead, MVDeadAct> for DeadlineWrapModel {
     }
 }
 
-priv fn mv_formal_mutants(mut checks: Vec<verify.BreakVerdict>) {
+priv fn mv_formal_mutants(mut checks: Vec<verify.BreakVerdict>) needs { crypto.Crypto } {
     // PathConnModel safety mutants (checked by real PathConnModel.check).
     let g_drop = verify.spec<PathMutModel, MVPath, MVPathAct>(PathMutModel { kind: .DropTxOnClose }).try_explore(
         verify.ExploreOptions { name: "conn_drain_drops_tx" })

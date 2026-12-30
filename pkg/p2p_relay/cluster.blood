@@ -166,7 +166,7 @@ pub fn mr_cl_compute_auth_mac(
     sender_id: [u8; 16], peer_id: [u8; 16],
     sender_nonce: [u8; 32], peer_nonce: [u8; 32],
     sender_adv: str, peer_adv: str,
-) -> [u8; 32] {
+) -> [u8; 32] needs { crypto.Crypto } {
     let cap = MR_CL_AUTH_DOMAIN.len() + 99 + sender_adv.len() + peer_adv.len()
     let buf = std.bytes.Bytes.with_capacity(cap)
     defer buf.zeroize()
@@ -511,7 +511,7 @@ priv fn mr_cl_emit_snapshot(sig: SigServer, link: LinkId, now_ns: u64, mut out: 
     }
 }
 
-priv fn mr_cl_handle_auth(mut cl: Cluster, mut sig: SigServer, idx: u64, link: LinkId, mac: [u8; 32], now_ns: u64, mut out: Vec<ClusterOut>) {
+priv fn mr_cl_handle_auth(mut cl: Cluster, mut sig: SigServer, idx: u64, link: LinkId, mac: [u8; 32], now_ns: u64, mut out: Vec<ClusterOut>) needs { crypto.Crypto } {
     let expected = mr_cl_compute_auth_mac(
         cl.secret, !cl.slots[idx].outbound, cl.slots[idx].peer_node_id, cl.node_id,
         cl.slots[idx].peer_nonce, cl.slots[idx].my_nonce, cl.slots[idx].peer_adv, cl.advertise,
@@ -544,7 +544,7 @@ priv fn mr_cl_handle_auth(mut cl: Cluster, mut sig: SigServer, idx: u64, link: L
 }
 
 /// Processes one decoded frame on `link`. Stale or unknown `LinkId`s are ignored.
-pub fn mr_cl_on_frame(mut cl: Cluster, mut sig: SigServer, link: LinkId, frame: ClFrame, now_ns: u64) -> Vec<ClusterOut> {
+pub fn mr_cl_on_frame(mut cl: Cluster, mut sig: SigServer, link: LinkId, frame: ClFrame, now_ns: u64) -> Vec<ClusterOut> needs { crypto.Crypto } {
     let out: Vec<ClusterOut> = []
     let .Some(idx) = mr_cl_lookup(cl, link) else { return out }
     if now_ns > cl.slots[idx].last_rx_ns { cl.slots[idx].last_rx_ns = now_ns }

@@ -108,7 +108,7 @@ priv fn mr_pair_sign_msg(seq: u64, status: u8, host_pub: [u8; 32]) -> [u8; 63] {
     msg
 }
 
-priv fn mr_pair_verify(lookup_pub: [u8; 32], seq: u64, status: u8, host_pub: [u8; 32], sig: [u8; 64]) -> bool {
+priv fn mr_pair_verify(lookup_pub: [u8; 32], seq: u64, status: u8, host_pub: [u8; 32], sig: [u8; 64]) -> bool needs { crypto.Crypto } {
     if !mr_pair_status_valid(status) { return false }
     let msg = mr_pair_sign_msg(seq, status, host_pub)
     p2p_core.mc_ed25519_verify(lookup_pub, msg, sig)
@@ -161,7 +161,7 @@ priv fn mr_pair_upsert(
     ttl_secs: u64,
     sig: [u8; 64],
     now_ns: u64,
-) -> Result<u16, (str, str)> {
+) -> Result<u16, (str, str)> needs { crypto.Crypto } {
     if ttl_secs == 0 { return .Err(("invalid_message", "ttl_secs must be >= 1")) }
     let clamped: u64 = std.num.min(ttl_secs, MR_PAIR_MAX_TTL_SECS)
     if !mr_pair_verify(lookup_pub, seq, status, host_pub, sig) {
@@ -242,7 +242,7 @@ priv fn mr_pair_snapshot(t: PairTable, now_ns: u64) -> Vec<PairPubDelta> {
 priv fn mr_sig_handle_pair_publish(
     mut s: SigServer, peer: p2p_core.PeerId, sender_key: [u8; 32],
     msg: SigMsg, now_ns: u64, mut out: Vec<SigOut>,
-) {
+) needs { crypto.Crypto } {
     let .Some(lp_hex) = msg.lookup_pub_hex else {
         mr_sig_send_err(mut out, peer, "invalid_message", "missing lookup_pub_hex"); return
     }
@@ -349,6 +349,6 @@ priv fn mr_cl_decode_pair_pub(body: [u8]) -> Option<PairPubDelta> {
 
 /// Applies a 1-hop replicated `PairPub` from an authenticated cluster link.
 /// Re-verifies `sig` and `seq > prev_seq` and never re-queues onto `pending_pairs`.
-priv fn mr_sig_apply_remote_pair_pub(mut s: SigServer, d: PairPubDelta, now_ns: u64) {
+priv fn mr_sig_apply_remote_pair_pub(mut s: SigServer, d: PairPubDelta, now_ns: u64) needs { crypto.Crypto } {
     let _ = mr_pair_upsert(mut s.pairs, d.lookup_pub, d.host_pub, d.seq, d.status, d.ttl_secs.to_u64(), d.sig, now_ns)
 }

@@ -19,7 +19,7 @@ priv struct MVRelaySecSut {
     now: u64 = 1
 }
 
-priv fn mv_relay_sec_start() -> MVRelaySecSut {
+priv fn mv_relay_sec_start() -> MVRelaySecSut needs { crypto.Crypto } {
     let ta = mv_conn(true)
     let tb = mv_conn(false)
     let wc = mv_cfg(false)
@@ -65,7 +65,7 @@ impl verify.Sut<MVRelayState, MVRelayAct> for MVRelaySecSut {
             auth_seen: t.auth_seen, have_e1_auth: !t.auth_epoch1.is_empty(), seq_mask: t.seq_mask,
         }
     }
-    fn apply(mut t: Self, act: MVRelayAct) fails { verify.Refused } {
+    fn apply(mut t: Self, act: MVRelayAct) fails { verify.Refused } { provide { crypto.Unaudited } {
         t.now += 1
         match act {
             .Wait => ()
@@ -147,10 +147,10 @@ impl verify.Sut<MVRelayState, MVRelayAct> for MVRelaySecSut {
                 }
             }
         }
-    }
+    }}
 }
 
-test "mv_conform_dtls_session_replay" {
+test "mv_conform_dtls_session_replay" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
     for suite in [p2p_dtls.MD_AES, p2p_dtls.MD_CHACHA] {
         let p = mv_tls(suite, false)?
         defer mv_tls_wipe(mut p)
@@ -180,9 +180,9 @@ test "mv_conform_dtls_session_replay" {
         assert ok2.len() == 1 && ok2[0] is .AppData { .. }
         assert p2p_dtls.md_on_datagram(mut p.server, "peer", r2, 8).is_empty()
     }
-}
+}}
 
-test "mv_conform_relay_sec" {
+test "mv_conform_relay_sec" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
     let spec = RelaySecModel {}
     let g = verify.spec<RelaySecModel, MVRelayState, MVRelayAct>(spec).try_explore(verify.ExploreOptions { name: "relay_sec" })
     let t = mv_relay_sec_start()
@@ -191,4 +191,4 @@ test "mv_conform_relay_sec" {
         g.space, mut t, verify.ConformOptions { name: "relay_sec", mode: .FirstFailure })
     assert proof is .Proved { .. }
     mv_counts(proof, g.space.states_len(), g.space.generated_edges())
-}
+}}

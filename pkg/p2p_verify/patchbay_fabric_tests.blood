@@ -156,7 +156,7 @@ priv struct mv_Fabric {
     key_b: [u8; 32]
 }
 
-priv fn mv_fabric(l: MVNat, r: MVNat, seed: u64) -> mv_Fabric {
+priv fn mv_fabric(l: MVNat, r: MVNat, seed: u64) -> mv_Fabric needs { crypto.Crypto } {
     let wan = mv_ladder(0)
     wan.permille = 0
     mv_Fabric {
@@ -267,7 +267,7 @@ priv fn mv_actions(mut f: mv_Fabric, left: bool, move out: Vec<p2p_conn.P2pActio
     }
 }
 
-priv fn mv_deliver(mut f: mv_Fabric, move p: MVPacket) {
+priv fn mv_deliver(mut f: mv_Fabric, move p: MVPacket) needs { crypto.Crypto } {
     let out: Vec<p2p_conn.P2pAction> = []
     if p.relay {
         if !f.relay_up || !f.access { return }
@@ -295,7 +295,7 @@ priv fn mv_deliver(mut f: mv_Fabric, move p: MVPacket) {
     assert f.pins
 }
 
-priv fn mv_tick(mut f: mv_Fabric, now: u64) {
+priv fn mv_tick(mut f: mv_Fabric, now: u64) needs { crypto.Crypto } {
     f.now = now
     let l = p2p_conn.mn_on_timer(mut f.a, now)
     let r = p2p_conn.mn_on_timer(mut f.b, now)
@@ -305,7 +305,7 @@ priv fn mv_tick(mut f: mv_Fabric, now: u64) {
 
 priv fn mv_direct(f: mv_Fabric) -> bool { f.a.phase == .Connected && f.b.phase == .Connected }
 
-priv fn mv_run(mut f: mv_Fabric, ms: u64, until_direct: bool) {
+priv fn mv_run(mut f: mv_Fabric, ms: u64, until_direct: bool) needs { crypto.Crypto } {
     let end = p2p_core.mc_sat_add(f.now, ms * MV_MS)
     let steps: u64 = 0
     while f.now < end {
@@ -328,7 +328,7 @@ priv fn mv_run(mut f: mv_Fabric, ms: u64, until_direct: bool) {
     }
 }
 
-priv fn mv_relay(mut f: mv_Fabric, up: bool) {
+priv fn mv_relay(mut f: mv_Fabric, up: bool) needs { crypto.Crypto } {
     f.relay_up = up
     if !up { f.queue.retain(|p| !p.relay) }
     let l = p2p_conn.mn_set_relay_ready(mut f.a, up, f.now)
@@ -365,7 +365,7 @@ priv fn mv_advertise(mut f: mv_Fabric, left: bool, gen: u32) {
     }
 }
 
-priv fn mv_exchange(mut f: mv_Fabric, offer: str, left: bool) {
+priv fn mv_exchange(mut f: mv_Fabric, offer: str, left: bool) needs { crypto.Crypto } {
     let result = if left { p2p_conn.mn_on_offer(mut f.b, offer, f.now) }
         else { p2p_conn.mn_on_offer(mut f.a, offer, f.now) }
     let .Ok((answer, actions)) = result else { assert false; return }
@@ -376,7 +376,7 @@ priv fn mv_exchange(mut f: mv_Fabric, offer: str, left: bool) {
     mv_actions(mut f, left, move out)
 }
 
-priv fn mv_offer(mut f: mv_Fabric) {
+priv fn mv_offer(mut f: mv_Fabric) needs { crypto.Crypto } {
     mv_advertise(mut f, true, 0)
     mv_advertise(mut f, false, 0)
     let (offer, actions) = p2p_conn.mn_create_offer(mut f.a, f.now)
@@ -384,7 +384,7 @@ priv fn mv_offer(mut f: mv_Fabric) {
     mv_exchange(mut f, offer, true)
 }
 
-priv fn mv_send_dir(mut f: mv_Fabric, from_left: bool) -> u64 {
+priv fn mv_send_dir(mut f: mv_Fabric, from_left: bool) -> u64 needs { crypto.Crypto } {
     let seq = if from_left { f.sent_a } else { f.sent_b }
     let payload = mv_frame_payload(from_left, seq)
     let n = payload.len()
@@ -399,9 +399,9 @@ priv fn mv_send_dir(mut f: mv_Fabric, from_left: bool) -> u64 {
     n
 }
 
-priv fn mv_send(mut f: mv_Fabric) { let _ = mv_send_dir(mut f, true) }
+priv fn mv_send(mut f: mv_Fabric) needs { crypto.Crypto } { let _ = mv_send_dir(mut f, true) }
 
-priv fn mv_flush(mut f: mv_Fabric) {
+priv fn mv_flush(mut f: mv_Fabric) needs { crypto.Crypto } {
     for _ in 0u64..120 {
         let done_a = f.got_b == f.sent_a && !p2p_conn.mn_car_has_unacked(f.a.carrier)
         let done_b = f.got_a == f.sent_b && !p2p_conn.mn_car_has_unacked(f.b.carrier)

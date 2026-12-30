@@ -378,7 +378,7 @@ pub fn mn_open_stream(mut c: P2pConn) -> Result<u16, p2p_core.P2pErr> {
 
 /// Half-close the local send side of `stream_id`, fencing all earlier DATA on
 /// that stream. Idempotent; returns empty actions if already closed or unknown.
-pub fn mn_close_stream(mut c: P2pConn, stream_id: u16, now_ns: u64) -> Vec<P2pAction> {
+pub fn mn_close_stream(mut c: P2pConn, stream_id: u16, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
     let out: Vec<P2pAction> = []
     if c.phase == .Closed || c.phase == .Draining || c.raw { return out }
     let .Some(i) = mn_st_find(c.carrier, stream_id) else { return out }
@@ -398,7 +398,7 @@ pub fn mn_close_stream(mut c: P2pConn, stream_id: u16, now_ns: u64) -> Vec<P2pAc
 
 /// Abruptly reset `stream_id` in both directions, immediately wiping queued
 /// unacked TX and out-of-order RX bytes and releasing credit to other streams.
-pub fn mn_reset_stream(mut c: P2pConn, stream_id: u16, code: u16, now_ns: u64) -> Vec<P2pAction> {
+pub fn mn_reset_stream(mut c: P2pConn, stream_id: u16, code: u16, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
     let out: Vec<P2pAction> = []
     if c.phase == .Closed || c.raw { return out }
     let .Some(i) = mn_st_find(c.carrier, stream_id) else { return out }

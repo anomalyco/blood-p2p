@@ -69,7 +69,7 @@ test "mv_stun_single_bit_integrity_and_fingerprint" {
 
 priv struct MVPair { client: p2p_dtls.DtlsSession, server: p2p_dtls.DtlsSession }
 
-priv fn mv_tls(suite: u16, mismatch: bool) -> MVPair fails { p2p_core.P2pErr } {
+priv fn mv_tls(suite: u16, mismatch: bool) -> MVPair needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     let c = p2p_dtls.md_config(.Client, p2p_dtls.md_cert_generate([7u8; 32], [1u8; 16], 1797700000)?)
     defer p2p_core.mc_wipe_cert(mut c.cert)
     let s = p2p_dtls.md_config(.Server, p2p_dtls.md_cert_generate([9u8; 32], [2u8; 16], 1797700000)?)
@@ -85,7 +85,7 @@ priv fn mv_tls_wipe(mut p: MVPair) {
     p2p_dtls.md_wipe(mut p.client)
 }
 
-priv fn mv_flight(mut target: p2p_dtls.DtlsSession, flight: Vec<p2p_dtls.DtlsOut>) -> Vec<p2p_dtls.DtlsOut> {
+priv fn mv_flight(mut target: p2p_dtls.DtlsSession, flight: Vec<p2p_dtls.DtlsOut>) -> Vec<p2p_dtls.DtlsOut> needs { crypto.Crypto } {
     let reply: Vec<p2p_dtls.DtlsOut> = []
     for e in flight {
         if e is .SendDatagram { bytes } {
@@ -96,7 +96,7 @@ priv fn mv_flight(mut target: p2p_dtls.DtlsSession, flight: Vec<p2p_dtls.DtlsOut
     reply
 }
 
-priv fn mv_handshake(mut p: MVPair) -> bool {
+priv fn mv_handshake(mut p: MVPair) -> bool needs { crypto.Crypto } {
     let _ = p2p_dtls.md_start(mut p.server, 0)
     let flight = p2p_dtls.md_start(mut p.client, 0)
     for _ in 0u64..8 {
@@ -107,7 +107,7 @@ priv fn mv_handshake(mut p: MVPair) -> bool {
     p.client.state == .Established && p.server.state == .Established
 }
 
-test "mv_dtls_single_bit_record_integrity" {
+test "mv_dtls_single_bit_record_integrity" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
     for suite in [0xc02bu16, 0xcca9] {
         let p = mv_tls(suite, false)?
         defer mv_tls_wipe(mut p)
@@ -124,7 +124,7 @@ test "mv_dtls_single_bit_record_integrity" {
         assert delivered.len() == 1 && delivered[0] is .AppData { bytes } && p2p_core.mc_ct_eq(bytes, "record")
         assert p2p_dtls.md_on_datagram(mut p.server, "peer", record, 4).is_empty()
     }
-}
+}}
 
 priv fn mv_packet(out: Vec<p2p_sctp.SctpOut>) -> Vec<u8> {
     for e in out { if e is .SendPacket { bytes } { return bytes.clone() } }
@@ -137,7 +137,7 @@ priv fn mv_crc_ok(raw: [u8]) -> bool {
     true
 }
 
-test "mv_sctp_single_bit_packet_and_cookie_integrity" {
+test "mv_sctp_single_bit_packet_and_cookie_integrity" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
     let a = p2p_sctp.sc_new(true, [1u8; 32])
     let b = p2p_sctp.sc_new(false, [2u8; 32])
     defer p2p_sctp.sc_wipe(mut a)
@@ -164,7 +164,7 @@ test "mv_sctp_single_bit_packet_and_cookie_integrity" {
     }
     let _ = p2p_sctp.sc_on_packet(mut b, echo, 5)
     assert b.state == .Established
-}
+}}
 
 @budget(max_heap_allocs: 0)
 priv fn mv_hot_demux(b: [u8]) -> p2p_core.DemuxKind { p2p_core.mc_demux(b) }
@@ -315,7 +315,7 @@ priv fn mv_sig_new() -> p2p_relay.SigServer {
     }, [2u8; 32])
 }
 
-test "mv_negative_wire_fixtures" {
+test "mv_negative_wire_fixtures" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
     let t = std.tape.fresh(20261219)
     let c = mv_conn(true)
     defer p2p_conn.mn_wipe(mut c)
@@ -377,4 +377,4 @@ test "mv_negative_wire_fixtures" {
     assert p2p_relay.mr_turn_alloc_count(turn) == 0 && assoc.state == .Closed
     // Malformed epoch-0 DTLS records are silently discarded without aborting the session.
     assert tls.server.state == .Handshaking
-}
+}}

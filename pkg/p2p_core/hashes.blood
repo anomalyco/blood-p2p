@@ -5,49 +5,48 @@ namespace p2p_core
 @inline
 pub fn mc_sha256(data: [u8]) -> [u8; 32] { std.crypto.sha256(data) }
 
-/// Computes RFC 2104 HMAC-SHA256.
+/// Computes RFC 2104 HMAC-SHA256 via `crypto.Crypto`. Traps (fail-closed) on backend failure.
 @inline
-pub fn mc_hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] { std.crypto.hmac_sha256(key, data) }
+pub fn mc_hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] needs { crypto.Crypto } {
+    match try crypto.hmac.sha256(key, data) {
+        .Ok(tag) => tag,
+        .Err(_) => { assert false; [0u8; 32] },
+    }
+}
 
 /// Computes RFC 2104 HMAC-SHA1 via `std.crypto.hmac_sha1` (for STUN/TURN `MESSAGE-INTEGRITY`).
 @inline
 pub fn mc_hmac_sha1(key: [u8], data: [u8]) -> [u8; 20] { std.crypto.hmac_sha1(key, data) }
 
-/// Computes RFC 5246 §5 TLS 1.2 `PRF(secret, label, seed) = P_SHA256(secret, label || seed)`.
-/// Wipes all intermediate HMAC states, `A(i)`, label||seed, and block scratch buffers.
-pub fn mc_tls12_prf_sha256(secret: [u8], label: str, seed: [u8], out_len: u64) -> Vec<u8> {
+/// Computes RFC 5246 §5 TLS 1.2 `PRF(secret, label, seed) = P_SHA256(secret, label || seed)`
+/// over `crypto.Crypto`. Wipes `A(i)`, `A(i) || label || seed`, and block scratch buffers.
+pub fn mc_tls12_prf_sha256(secret: [u8], label: str, seed: [u8], out_len: u64) -> Vec<u8> needs { crypto.Crypto } {
     if out_len == 0 { return [] }
-    let ls = std.bytes.Bytes.with_capacity(label.len() + seed.len())
-    defer ls.zeroize()
-    ls.push_str(label)
-    ls.push_bytes(seed)
-    let base = std.crypto.HmacSha256.new(secret)
-    defer base.wipe()
+    let ls_len: u64 = label.len() + seed.len()
+    let buf = std.bytes.Bytes.with_capacity(32 + ls_len)
+    defer buf.zeroize()
     let a: [u8; 32] = [0u8; 32]
     defer std.mem.volatile_zero(mut a)
-    let next_a: [u8; 32] = [0u8; 32]
-    defer std.mem.volatile_zero(mut next_a)
+    buf.push_bytes(a)
+    buf.push_str(label)
+    buf.push_bytes(seed)
+    a = mc_hmac_sha256(secret, buf.view_range(32, 32 + ls_len))
     let block: [u8; 32] = [0u8; 32]
     defer std.mem.volatile_zero(mut block)
-    let ha = base.fork()
-    ha.update(ls.view_of())
-    ha.finish_into_wipe(mut a)
     let out = std.bytes.Bytes.with_capacity(out_len)
     let produced: u64 = 0
     while produced < out_len {
-        let hb = base.fork()
-        hb.update(a)
-        hb.update(ls.view_of())
-        hb.finish_into_wipe(mut block)
+        {
+            let dst = buf.slice_mut(0, 32)
+            let _ = std.slice.copy_bytes(mut dst, a)
+        }
+        block = mc_hmac_sha256(secret, buf.view_of())
         let rem: u64 = out_len - produced
         let take: u64 = if rem < 32 { rem } else { 32 }
         out.push_bytes(block[0..take])
         produced += take
         if produced < out_len {
-            let hn = base.fork()
-            hn.update(a)
-            hn.finish_into_wipe(mut next_a)
-            let _ = std.slice.copy_bytes(mut a, next_a)
+            a = mc_hmac_sha256(secret, a)
         }
     }
     out.into_vec()

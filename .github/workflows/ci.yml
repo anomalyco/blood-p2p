@@ -76,7 +76,7 @@ jobs:
           export BLOOD_WASM_LD="$(command -v wasm-ld-23)"
           "$BLOOD_CC" --version | head -n 1
           "$BLOOD_WASM_LD" --version
-          blood --no-color --frozen build p2p_ffi.main --target wasm32-unknown-unknown --cdylib --release -o .build/blood_p2p.wasm
+          blood --no-color --frozen build p2p_ffi_wasm.main --target wasm32-unknown-unknown --cdylib --release -o .build/blood_p2p.wasm
           ls -lh .build/p2p-peer .build/blood_p2p.wasm
           node -e '
             const fs = require("fs");
@@ -209,7 +209,8 @@ jobs:
           SO="$OUT_DIR/libblood_p2p.so"
           HDR="$OUT_DIR/blood_p2p.h"
           mkdir -p "$OUT_DIR"
-          blood --no-color --frozen build p2p_ffi.main \
+          # Omit --frozen so Blood can fetch the pinned android-arm64 crypto.awslc archive on demand.
+          blood --no-color build p2p_ffi.main \
             --target android-arm64 \
             --emit cdylib \
             --release \
@@ -271,7 +272,8 @@ jobs:
           mkdir -p .build/xcf
           blood --no-color build p2p_io.main --release -o .build/p2p-peer
           blood --no-color build p2p_ffi.main --cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.dylib
-          blood --no-color --frozen build p2p_ffi.main --target x86_64-apple-darwin --emit cdylib --release --emit-header .build/blood_p2p-x64.h -o .build/libblood_p2p-x64.dylib
+          # Omit --frozen so Blood can fetch the pinned macos-x64 crypto.awslc archive on demand.
+          blood --no-color build p2p_ffi.main --target x86_64-apple-darwin --emit cdylib --release --emit-header .build/blood_p2p-x64.h -o .build/libblood_p2p-x64.dylib
           lipo -info .build/libblood_p2p-x64.dylib
           x64_exports="$(nm -gU .build/libblood_p2p-x64.dylib | grep -c ' _bp_')"
           echo "libblood_p2p-x64.dylib bp_* exports: $x64_exports"

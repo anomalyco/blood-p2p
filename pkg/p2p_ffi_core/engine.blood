@@ -5,7 +5,7 @@
 /// engine, connections are held directly in `BmConnSlot` (rather than `ConnTable`, whose
 /// `ConnSlot.conn` field is private and does not expose signaling or candidate methods)
 /// with 16-bit engine-tag, non-wrapping 32-bit generation (`>= 1`), and 16-bit slot index.
-namespace p2p_ffi
+namespace p2p_ffi_core
 
 @derive(Eq, Copy)
 priv enum BmPendingSdpKind {
@@ -136,7 +136,7 @@ priv fn bp_slot_wipe(mut slot: BmConnSlot) {
     bp_clear_pending_sdp(mut slot)
 }
 
-priv fn bp_engine_new_impl(max_conns: u32) -> u64 {
+pub fn bp_engine_new_impl(max_conns: u32) -> u64 {
     if max_conns == 0u32 || max_conns > BP_MAX_CONNS { return 0u64 }
     let eng = BmEngine { slots: [], next_gen: 1u32, max_conns: max_conns.to_u64() }
     match std.hot.try_box_new_shared<BmEngine>(move eng) {
@@ -145,14 +145,14 @@ priv fn bp_engine_new_impl(max_conns: u32) -> u64 {
     }
 }
 
-priv fn bp_engine_free_impl(engine: u64) -> i32 {
+pub fn bp_engine_free_impl(engine: u64) -> i32 {
     let .Some(eng) = std.hot.try_box_into_inner<BmEngine>(engine) else { return BP_ERR_INVALID }
     for slot in mut eng.slots { bp_slot_wipe(mut slot) }
     eng.slots = []
     BP_OK
 }
 
-priv fn bp_conn_new_impl(engine: u64, is_initiator: u32, raw_dc: u32, seed: [u8], now_secs: u64, now_ns: u64) -> u64 {
+pub fn bp_conn_new_impl(engine: u64, is_initiator: u32, raw_dc: u32, seed: [u8], now_secs: u64, now_ns: u64) -> u64 {
     let slen = seed.len()
     if slen != 32u64 && slen != 64u64 { return 0u64 }
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
@@ -214,7 +214,7 @@ priv fn bp_conn_new_impl(engine: u64, is_initiator: u32, raw_dc: u32, seed: [u8]
     handle
 }
 
-priv fn bp_conn_free_impl(engine: u64, conn: u64) -> i32 {
+pub fn bp_conn_free_impl(engine: u64, conn: u64) -> i32 {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -226,7 +226,7 @@ priv fn bp_conn_free_impl(engine: u64, conn: u64) -> i32 {
     BP_OK
 }
 
-priv fn bp_conn_add_candidate_impl(engine: u64, conn: u64, ip_v4_be: u32, port: u16, kind: u8, now_ns: u64) -> i32 {
+pub fn bp_conn_add_candidate_impl(engine: u64, conn: u64, ip_v4_be: u32, port: u16, kind: u8, now_ns: u64) -> i32 {
     if port == 0u16 { return BP_ERR_INVALID }
     let .Some(ck) = bp_cand_kind(kind) else { return BP_ERR_INVALID }
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
@@ -258,7 +258,7 @@ priv fn bp_conn_add_candidate_impl(engine: u64, conn: u64, ip_v4_be: u32, port: 
     res
 }
 
-priv fn bp_conn_create_offer_impl(engine: u64, conn: u64, now_ns: u64, mut out: [u8]) -> i32 {
+pub fn bp_conn_create_offer_impl(engine: u64, conn: u64, now_ns: u64, mut out: [u8]) -> i32 {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -284,7 +284,7 @@ priv fn bp_conn_create_offer_impl(engine: u64, conn: u64, now_ns: u64, mut out: 
     bp_emit_or_cache_sdp(mut eng.slots[idx], .Offer, zero_hash, sdp, mut out)
 }
 
-priv fn bp_conn_on_offer_impl(engine: u64, conn: u64, sdp: [u8], now_ns: u64, mut out: [u8]) -> i32 {
+pub fn bp_conn_on_offer_impl(engine: u64, conn: u64, sdp: [u8], now_ns: u64, mut out: [u8]) -> i32 needs { crypto.Crypto } {
     let sdp_str = std.bytes.to_str(sdp) catch { std.Malformed { .. } => return BP_ERR_INVALID_FORMAT }
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
@@ -320,7 +320,7 @@ priv fn bp_conn_on_offer_impl(engine: u64, conn: u64, sdp: [u8], now_ns: u64, mu
     }
 }
 
-priv fn bp_conn_on_answer_impl(engine: u64, conn: u64, sdp: [u8], now_ns: u64) -> i32 {
+pub fn bp_conn_on_answer_impl(engine: u64, conn: u64, sdp: [u8], now_ns: u64) -> i32 needs { crypto.Crypto } {
     let sdp_str = std.bytes.to_str(sdp) catch { std.Malformed { .. } => return BP_ERR_INVALID_FORMAT }
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
@@ -344,7 +344,7 @@ priv fn bp_conn_on_answer_impl(engine: u64, conn: u64, sdp: [u8], now_ns: u64) -
     }
 }
 
-priv fn bp_conn_set_relay_ready_impl(engine: u64, conn: u64, ready: u32, now_ns: u64) -> i32 {
+pub fn bp_conn_set_relay_ready_impl(engine: u64, conn: u64, ready: u32, now_ns: u64) -> i32 needs { crypto.Crypto } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -359,7 +359,7 @@ priv fn bp_conn_set_relay_ready_impl(engine: u64, conn: u64, ready: u32, now_ns:
     BP_OK
 }
 
-priv fn bp_conn_update_relay_impl(engine: u64, conn: u64, ready: u32, now_ns: u64) -> i32 {
+pub fn bp_conn_update_relay_impl(engine: u64, conn: u64, ready: u32, now_ns: u64) -> i32 needs { crypto.Crypto } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -375,10 +375,10 @@ priv fn bp_conn_update_relay_impl(engine: u64, conn: u64, ready: u32, now_ns: u6
     BP_OK
 }
 
-priv fn bp_conn_on_udp_v4_impl(
+pub fn bp_conn_on_udp_v4_impl(
     engine: u64, conn: u64, local_ip: u32, local_port: u16,
     remote_ip: u32, remote_port: u16, data: [u8], now_ns: u64,
-) -> i32 {
+) -> i32 needs { crypto.Crypto } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -395,7 +395,7 @@ priv fn bp_conn_on_udp_v4_impl(
     BP_OK
 }
 
-priv fn bp_conn_on_relay_impl(engine: u64, conn: u64, data: [u8], now_ns: u64) -> i32 {
+pub fn bp_conn_on_relay_impl(engine: u64, conn: u64, data: [u8], now_ns: u64) -> i32 needs { crypto.Crypto } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -410,7 +410,7 @@ priv fn bp_conn_on_relay_impl(engine: u64, conn: u64, data: [u8], now_ns: u64) -
     BP_OK
 }
 
-priv fn bp_conn_send_impl(engine: u64, conn: u64, stream_id: u16, data: [u8], now_ns: u64) -> i32 {
+pub fn bp_conn_send_impl(engine: u64, conn: u64, stream_id: u16, data: [u8], now_ns: u64) -> i32 needs { crypto.Crypto } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -428,7 +428,7 @@ priv fn bp_conn_send_impl(engine: u64, conn: u64, stream_id: u16, data: [u8], no
 /// Sends `[stream_id: u16_le][len: u32_le][payload]*` in one call.
 /// Returns the count of frames accepted (`0` if the first frame hits `Full`), stopping
 /// cleanly on the first non-`Sent` outcome so the caller can retry the tail.
-priv fn bp_conn_send_batch_impl(engine: u64, conn: u64, batch: [u8], now_ns: u64) -> i32 {
+pub fn bp_conn_send_batch_impl(engine: u64, conn: u64, batch: [u8], now_ns: u64) -> i32 needs { crypto.Crypto } {
     if !bp_validate_send_batch(batch) { return BP_ERR_INVALID_FORMAT }
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
@@ -471,7 +471,7 @@ priv fn bp_conn_send_batch_impl(engine: u64, conn: u64, batch: [u8], now_ns: u64
 /// Packs queued actions into `out` as `[kind: u8][stream_id: u16_le][len: u32_le][payload]*`.
 /// Returns total bytes written, `0` when empty, or `BP_ERR_BUF_TOO_SMALL` (`-2`) if `out`
 /// cannot fit even the next single record (leaving all remaining actions queued).
-priv fn bp_drain_queue(mut q: std.VecDeque<p2p_conn.P2pAction>, mut out: [u8]) -> i32 {
+pub fn bp_drain_queue(mut q: std.VecDeque<p2p_conn.P2pAction>, mut out: [u8]) -> i32 {
     let max_ret: u64 = std.i32.MAX.to_u64()
     let max_payload: u64 = max_ret - BP_POLL_HDR_LEN
     let cap: u64 = std.num.min(out.len(), max_ret)
@@ -494,7 +494,7 @@ priv fn bp_drain_queue(mut q: std.VecDeque<p2p_conn.P2pAction>, mut out: [u8]) -
     written.to_i32()
 }
 
-priv fn bp_conn_poll_batch_impl(engine: u64, conn: u64, mut out: [u8]) -> i32 {
+pub fn bp_conn_poll_batch_impl(engine: u64, conn: u64, mut out: [u8]) -> i32 {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -505,7 +505,7 @@ priv fn bp_conn_poll_batch_impl(engine: u64, conn: u64, mut out: [u8]) -> i32 {
     bp_drain_queue(mut eng.slots[idx].queue, mut out)
 }
 
-priv fn bp_conn_on_timer_impl(engine: u64, conn: u64, now_ns: u64) -> i32 {
+pub fn bp_conn_on_timer_impl(engine: u64, conn: u64, now_ns: u64) -> i32 needs { crypto.Crypto } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -520,7 +520,7 @@ priv fn bp_conn_on_timer_impl(engine: u64, conn: u64, now_ns: u64) -> i32 {
     BP_OK
 }
 
-priv fn bp_conn_next_deadline_ns_impl(engine: u64, conn: u64) -> u64 {
+pub fn bp_conn_next_deadline_ns_impl(engine: u64, conn: u64) -> u64 {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy | .Invalid => return BP_NO_DEADLINE
@@ -536,7 +536,7 @@ priv fn bp_conn_next_deadline_ns_impl(engine: u64, conn: u64) -> u64 {
     }
 }
 
-priv fn bp_conn_close_impl(engine: u64, conn: u64, now_ns: u64) -> i32 {
+pub fn bp_conn_close_impl(engine: u64, conn: u64, now_ns: u64) -> i32 needs { crypto.Crypto } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -552,7 +552,7 @@ priv fn bp_conn_close_impl(engine: u64, conn: u64, now_ns: u64) -> i32 {
     BP_OK
 }
 
-priv fn bp_conn_abort_impl(engine: u64, conn: u64, reason_code: u8) -> i32 {
+pub fn bp_conn_abort_impl(engine: u64, conn: u64, reason_code: u8) -> i32 {
     let .Some(reason) = bp_close_reason_from_code(reason_code) else { return BP_ERR_INVALID }
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
@@ -570,7 +570,7 @@ priv fn bp_conn_abort_impl(engine: u64, conn: u64, reason_code: u8) -> i32 {
     BP_OK
 }
 
-priv fn bp_conn_open_stream_impl(engine: u64, conn: u64) -> i32 {
+pub fn bp_conn_open_stream_impl(engine: u64, conn: u64) -> i32 {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -590,7 +590,7 @@ priv fn bp_conn_open_stream_impl(engine: u64, conn: u64) -> i32 {
     }
 }
 
-priv fn bp_conn_close_stream_impl(engine: u64, conn: u64, stream_id: u16, now_ns: u64) -> i32 {
+pub fn bp_conn_close_stream_impl(engine: u64, conn: u64, stream_id: u16, now_ns: u64) -> i32 needs { crypto.Crypto } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -605,7 +605,7 @@ priv fn bp_conn_close_stream_impl(engine: u64, conn: u64, stream_id: u16, now_ns
     BP_OK
 }
 
-priv fn bp_conn_reset_stream_impl(engine: u64, conn: u64, stream_id: u16, code: u16, now_ns: u64) -> i32 {
+pub fn bp_conn_reset_stream_impl(engine: u64, conn: u64, stream_id: u16, code: u16, now_ns: u64) -> i32 needs { crypto.Crypto } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -620,7 +620,7 @@ priv fn bp_conn_reset_stream_impl(engine: u64, conn: u64, stream_id: u16, code: 
     BP_OK
 }
 
-priv fn bp_conn_phase_impl(engine: u64, conn: u64) -> i32 {
+pub fn bp_conn_phase_impl(engine: u64, conn: u64) -> i32 {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY

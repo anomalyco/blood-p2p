@@ -73,7 +73,7 @@ test "RFC 9382 Appendix A reproduces edwards25519 M (iter 21) and N (iter 7)" {
     assert mp_ct_eq(hn, MP_SPAKE2_N)
 }
 
-test "RFC 9382 Appendix B all 4 transcript and key-schedule vectors" {
+test "RFC 9382 Appendix B all 4 transcript and key-schedule vectors" { provide { crypto.Unaudited } {
     // Vector 1: A='server', B='client'
     let pa1 = mpt_hex("04a56fa807caaa53a4d28dbb9853b9815c61a411118a6fe516a8798434751470f9010153ac33d0d5f2047ffdb1a3e42c9b4e6be662766e1eeb4116988ede5f912c")?
     let pb1 = mpt_hex("0406557e482bd03097ad0cbaa5df82115460d951e3451962f1eaf4367a420676d09857ccbc522686c83d1852abfa8ed6e4a1155cf8f1543ceca528afb591a1e0b7")?
@@ -137,7 +137,7 @@ test "RFC 9382 Appendix B all 4 transcript and key-schedule vectors" {
     assert std.enc.hex_str(sk4.kc_b) == "7689b4654407a5faeffdc8f18359d8a3"
     assert std.enc.hex_str(sk4.conf_a) == "dfb4db8d48ae5a675963ea5e6c19d98d4ea028d8e898dad96ea19a80ade95dca"
     assert std.enc.hex_str(sk4.conf_b) == "d0f0609d1613138d354f7e95f19fb556bf52d751947241e8c7118df5ef0ae175"
-}
+}}
 
 test "edwards25519 group laws, std.crypto.ed25519_public parity, and scalar reduction" {
     let b = mp_ed_basepoint()
@@ -189,7 +189,7 @@ test "edwards25519 group laws, std.crypto.ed25519_public parity, and scalar redu
     assert (try mp_spake2_msg_b(one, MP_ED_L_LE, cfg)) is .Err(PairErr.InvalidScalar)
 }
 
-test "lookup bucket saturation and invalid Argon2id parameters" {
+test "lookup bucket saturation and invalid Argon2id parameters" { provide { crypto.Unaudited } {
     let b0 = mp_lookup_buckets(0u64)
     assert b0[0] == 0u64 && b0[1] == 0u64 && b0[2] == 1u64
     let bmax = mp_lookup_buckets_with(std.u64.MAX, 1u64)?
@@ -207,9 +207,9 @@ test "lookup bucket saturation and invalid Argon2id parameters" {
     defer k2.wipe()
     assert mp_ct_eq(k1.seed, k2.seed)
     assert mp_ct_eq(k1.pub_key, k2.pub_key)
-}
+}}
 
-test "wire framing: invalid UTF-8, bounds, trailing bytes, and open-string role" {
+test "wire framing: invalid UTF-8, bounds, trailing bytes, and open-string role" { provide { crypto.Unaudited } {
     let key: [u8; 32] = [0x55u8; 32]
     let pk: [u8; 32] = std.crypto.ed25519_public([0x11u8; 32])
 
@@ -246,9 +246,9 @@ test "wire framing: invalid UTF-8, bounds, trailing bytes, and open-string role"
     for _i in 0u64..17 { urls.push("wss://r.example/ws") }
     let big_resp = EnrollResp { server_pub: pk, device_id: "dev_1", assigned_name: "", relay_urls: urls }
     assert (try mp_encode_enroll_resp(big_resp, key)) is .Err(PairErr.TooLarge)
-}
+}}
 
-test "state machine: forged enroll pubkey with valid MAC, saturating TTL, and out-of-order calls" {
+test "state machine: forged enroll pubkey with valid MAC, saturating TTL, and out-of-order calls" { provide { crypto.Unaudited } {
     let cfg = mp_pair_config_default()
     let code = "violin-garden-tiger-lamp"
     let lookup_pub = std.crypto.ed25519_public([0x01u8; 32])
@@ -298,9 +298,9 @@ test "state machine: forged enroll pubkey with valid MAC, saturating TTL, and ou
 
     // Joiner refuses to send EnrollReq with a key != joiner_pub.
     assert (try mp_joiner_send_enroll(mut j, EnrollReq { ed25519_pub: other_pub, role: "worker", name: "w1", platform: "linux" })) is .Err(PairErr.IdentityMismatch)
-}
+}}
 
-test "PendingTable: routing, generation stamps, capacity, prune, and cancel" {
+test "PendingTable: routing, generation stamps, capacity, prune, and cancel" { provide { crypto.Unaudited } {
     let cfg = mp_pair_config_default()
     let host_pub = std.crypto.ed25519_public([0x10u8; 32])
     let joiner_pub = std.crypto.ed25519_public([0x20u8; 32])
@@ -346,4 +346,4 @@ test "PendingTable: routing, generation stamps, capacity, prune, and cancel" {
     let freed = mp_table_prune(mut tbl, 200u64 + MP_DEFAULT_TTL_NS)
     assert freed == 2u64
     assert mp_table_active_count(tbl) == 0u64
-}
+}}

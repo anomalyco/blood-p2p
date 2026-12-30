@@ -185,7 +185,7 @@ pub fn mp_decode_confirm(frame: [u8], want_type: u8) -> [u8; 32] fails { PairErr
 }
 
 /// Encodes and HMAC-SHA256-authenticates an `EnrollReq` frame.
-pub fn mp_encode_enroll_req(req: EnrollReq, mac_key: [u8; 32]) -> Vec<u8> fails { PairErr } {
+pub fn mp_encode_enroll_req(req: EnrollReq, mac_key: [u8; 32]) -> Vec<u8> needs { crypto.Crypto } fails { PairErr } {
     let cap: u64 = 2 + 32 + 6 + req.role.len() + req.name.len() + req.platform.len() + 32
     let out = std.bytes.Bytes.with_capacity(cap)
     out.push_byte(MP_WIRE_VERSION)
@@ -194,20 +194,20 @@ pub fn mp_encode_enroll_req(req: EnrollReq, mac_key: [u8; 32]) -> Vec<u8> fails 
     mp_push_u16_str(mut out, req.role, 1, MP_MAX_ROLE_LEN)?
     mp_push_u16_str(mut out, req.name, 0, MP_MAX_NAME_LEN)?
     mp_push_u16_str(mut out, req.platform, 0, MP_MAX_PLATFORM_LEN)?
-    let mac: [u8; 32] = std.crypto.hmac_sha256(mac_key, out.view_of())
+    let mac: [u8; 32] = mp_hmac_sha256(mac_key, out.view_of())?
     defer std.mem.volatile_zero(mut mac)
     out.push_bytes(mac)
     out.into_vec()
 }
 
 /// Verifies the HMAC-SHA256 (in constant time, before parsing fields) and decodes an `EnrollReq`.
-pub fn mp_decode_enroll_req(frame: [u8], mac_key: [u8; 32]) -> EnrollReq fails { PairErr } {
+pub fn mp_decode_enroll_req(frame: [u8], mac_key: [u8; 32]) -> EnrollReq needs { crypto.Crypto } fails { PairErr } {
     // Minimum: hdr(2) + pub(32) + 3*u16(6) + role(1) + mac(32) = 73 bytes.
     if frame.len() < 73 || frame[0] != MP_WIRE_VERSION || frame[1] != MP_MSG_ENROLL_REQ {
         fail .InvalidFrame
     }
     let body_end: u64 = frame.len() - 32
-    let want_mac: [u8; 32] = std.crypto.hmac_sha256(mac_key, frame[0..body_end])
+    let want_mac: [u8; 32] = mp_hmac_sha256(mac_key, frame[0..body_end])?
     defer std.mem.volatile_zero(mut want_mac)
     if !mp_ct_eq(frame[body_end..frame.len()], want_mac) { fail .BadMac }
 
@@ -222,7 +222,7 @@ pub fn mp_decode_enroll_req(frame: [u8], mac_key: [u8; 32]) -> EnrollReq fails {
 }
 
 /// Encodes and HMAC-SHA256-authenticates an `EnrollResp` frame.
-pub fn mp_encode_enroll_resp(resp: EnrollResp, mac_key: [u8; 32]) -> Vec<u8> fails { PairErr } {
+pub fn mp_encode_enroll_resp(resp: EnrollResp, mac_key: [u8; 32]) -> Vec<u8> needs { crypto.Crypto } fails { PairErr } {
     if resp.relay_urls.len() > MP_MAX_RELAY_URLS { fail .TooLarge }
     let url_bytes: u64 = 0
     for i in 0u64..resp.relay_urls.len() {
@@ -239,20 +239,20 @@ pub fn mp_encode_enroll_resp(resp: EnrollResp, mac_key: [u8; 32]) -> Vec<u8> fai
     for i in 0u64..resp.relay_urls.len() {
         mp_push_u16_str(mut out, resp.relay_urls[i], 1, MP_MAX_RELAY_URL_LEN)?
     }
-    let mac: [u8; 32] = std.crypto.hmac_sha256(mac_key, out.view_of())
+    let mac: [u8; 32] = mp_hmac_sha256(mac_key, out.view_of())?
     defer std.mem.volatile_zero(mut mac)
     out.push_bytes(mac)
     out.into_vec()
 }
 
 /// Verifies the HMAC-SHA256 (in constant time, before parsing fields) and decodes an `EnrollResp`.
-pub fn mp_decode_enroll_resp(frame: [u8], mac_key: [u8; 32]) -> EnrollResp fails { PairErr } {
+pub fn mp_decode_enroll_resp(frame: [u8], mac_key: [u8; 32]) -> EnrollResp needs { crypto.Crypto } fails { PairErr } {
     // Minimum: hdr(2) + pub(32) + 3*u16(6) + device_id(1) + mac(32) = 73 bytes.
     if frame.len() < 73 || frame[0] != MP_WIRE_VERSION || frame[1] != MP_MSG_ENROLL_RESP {
         fail .InvalidFrame
     }
     let body_end: u64 = frame.len() - 32
-    let want_mac: [u8; 32] = std.crypto.hmac_sha256(mac_key, frame[0..body_end])
+    let want_mac: [u8; 32] = mp_hmac_sha256(mac_key, frame[0..body_end])?
     defer std.mem.volatile_zero(mut want_mac)
     if !mp_ct_eq(frame[body_end..frame.len()], want_mac) { fail .BadMac }
 

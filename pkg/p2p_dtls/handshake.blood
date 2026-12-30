@@ -178,18 +178,15 @@ priv fn md_parse_hello(mut s: DtlsSession, src: [u8]) fails { p2p_core.P2pErr } 
     s.formats = h.formats
 }
 
-priv fn md_cookie_mac(secret: [u8; 32], tag: [u8], bucket: u64, body_size: u32, head: [u8], tail: [u8]) -> [u8; 32] {
-    let meta = std.bytes.Bytes.with_capacity(11)
-    meta.push_u64_be(bucket)
-    p2p_core.mc_put_u24_be(mut meta, body_size)
-    let mac = std.crypto.HmacSha256.new(secret)
-    mac.update(p2p_core.mc_sha256(tag))
-    mac.update(meta)
-    mac.update(head)
-    mac.update(tail)
-    let out: [u8; 32] = [0u8; 32]
-    mac.finish_into_wipe(mut out)
-    out
+priv fn md_cookie_mac(secret: [u8; 32], tag: [u8], bucket: u64, body_size: u32, head: [u8], tail: [u8]) -> [u8; 32] needs { crypto.Crypto } {
+    let buf = std.bytes.Bytes.with_capacity(43 + head.len() + tail.len())
+    defer buf.zeroize()
+    buf.push_bytes(p2p_core.mc_sha256(tag))
+    buf.push_u64_be(bucket)
+    p2p_core.mc_put_u24_be(mut buf, body_size)
+    buf.push_bytes(head)
+    buf.push_bytes(tail)
+    p2p_core.mc_hmac_sha256(secret, buf.view_of())
 }
 
 @derive(Copy)
@@ -216,7 +213,7 @@ priv fn md_cookie_slice(src: [u8]) -> Option<DtlsCookieSlice> fails { p2p_core.P
 // Unverified ClientHellos bypass the reassembly pool and flight cache.
 // Fragment 0 may carry a truncated extension tail; only header fields through
 // compression_methods and the cookie-stripped total body size are hashed (§4.2.1).
-priv fn md_cookie_check(mut s: DtlsSession, tag: [u8], f: DtlsFragment, src: [u8], now: u64, mut out: Vec<DtlsOut>) -> bool fails { p2p_core.P2pErr } {
+priv fn md_cookie_check(mut s: DtlsSession, tag: [u8], f: DtlsFragment, src: [u8], now: u64, mut out: Vec<DtlsOut>) -> bool needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     if f.kind != 1 || f.number > 1 || f.offset != 0 { return false }
     let parsed = try { md_cookie_slice(src)? } catch {
         p2p_core.P2pErr.Truncated | p2p_core.P2pErr.InvalidFormat => return false
@@ -266,7 +263,7 @@ priv fn md_hvr_cookie(src: [u8]) -> Option<std.bytes.Span> fails { p2p_core.P2pE
     .Some(span)
 }
 
-priv fn md_handle_hvr(mut s: DtlsSession, src: [u8], now: u64, mut out: Vec<DtlsOut>) -> bool fails { p2p_core.P2pErr } {
+priv fn md_handle_hvr(mut s: DtlsSession, src: [u8], now: u64, mut out: Vec<DtlsOut>) -> bool needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     let parsed = try { md_hvr_cookie(src)? } catch {
         p2p_core.P2pErr.Truncated | p2p_core.P2pErr.InvalidFormat => return false
         e => fail e
@@ -385,7 +382,7 @@ priv fn md_shared(s: DtlsSession) -> [u8; 32] fails { p2p_core.P2pErr } {
 
 // Both roles arrive here with the normalized transcript through CKE, before
 // CertificateVerify. Only the legacy master secret uses client-first randoms.
-priv fn md_derive(mut s: DtlsSession) fails { p2p_core.P2pErr } {
+priv fn md_derive(mut s: DtlsSession) needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     let pms = md_shared(s)?
     defer p2p_core.mc_wipe(mut pms)
     p2p_core.mc_wipe(mut s.ephemeral)
@@ -408,12 +405,12 @@ priv fn md_derive(mut s: DtlsSession) fails { p2p_core.P2pErr } {
     md_install(mut s.rx, block, !s.server, s.suite)
 }
 
-priv fn md_finished(s: DtlsSession, server: bool) -> Vec<u8> {
+priv fn md_finished(s: DtlsSession, server: bool) -> Vec<u8> needs { crypto.Crypto } {
     let label = if server { "server finished" } else { "client finished" }
     p2p_core.mc_tls12_prf_sha256(s.master, label, p2p_core.mc_sha256(s.transcript), 12)
 }
 
-priv fn md_finish_flight(mut s: DtlsSession) fails { p2p_core.P2pErr } {
+priv fn md_finish_flight(mut s: DtlsSession) needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     s.flight.push(DtlsFlightRecord { epoch: 0, kind: 20, data: [1u8] })
     let verify = md_finished(s, s.server)
     defer p2p_core.mc_wipe_vec(mut verify)
@@ -438,7 +435,7 @@ priv fn md_server_flight(mut s: DtlsSession) fails { p2p_core.P2pErr } {
     s.phase = if s.client_cert { .ClientCert } else { .ClientKey }
 }
 
-priv fn md_client_flight(mut s: DtlsSession) fails { p2p_core.P2pErr } {
+priv fn md_client_flight(mut s: DtlsSession) needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     md_forget_flight(mut s)
     if s.client_cert { md_send_cert(mut s)? }
     let key = std.bytes.Bytes.new()
@@ -454,7 +451,7 @@ priv fn md_client_flight(mut s: DtlsSession) fails { p2p_core.P2pErr } {
     s.phase = .Change
 }
 
-priv fn md_connected(mut s: DtlsSession, body: [u8], now: u64, mut out: Vec<DtlsOut>) fails { p2p_core.P2pErr } {
+priv fn md_connected(mut s: DtlsSession, body: [u8], now: u64, mut out: Vec<DtlsOut>) needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     md_forget_flight(mut s)
     if s.server {
         let _ = std.slice.copy_bytes(mut s.last_finished, body)
@@ -472,7 +469,7 @@ priv fn md_connected(mut s: DtlsSession, body: [u8], now: u64, mut out: Vec<Dtls
 
 // Only complete, in-order messages reach this transition. Signatures and
 // verify_data see the preceding transcript; replies include the new message.
-priv fn md_step(mut s: DtlsSession, p: DtlsPartial, now: u64, mut out: Vec<DtlsOut>) fails { p2p_core.P2pErr } {
+priv fn md_step(mut s: DtlsSession, p: DtlsPartial, now: u64, mut out: Vec<DtlsOut>) needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     let kind = p.kind
     let body = p.data.view_of()
     match s.phase {

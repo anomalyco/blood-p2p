@@ -192,16 +192,29 @@ pub fn mp_spake2_transcript(
     buf.into_vec()
 }
 
-/// Runs HKDF-SHA256-Expand into a fixed 32-byte output buffer (never exceeds `255 * 32`).
-pub fn mp_hkdf_expand_32(prk: [u8; 32], info: [u8]) -> [u8; 32] fails { PairErr } {
-    let out: [u8; 32] = [0u8; 32]
-    errdefer std.mem.volatile_zero(mut out)
-    try {
-        std.crypto.hkdf_sha256_expand_into(prk, info, mut out)?
-    } catch {
-        std.crypto.HkdfError.OutputTooLong => fail .InvalidParams
+/// Computes RFC 2104 HMAC-SHA-256 via `crypto.Crypto`, mapping backend errors to `PairErr.InvalidParams`.
+@inline
+priv fn mp_hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { PairErr } {
+    match try crypto.hmac.sha256(key, data) {
+        .Ok(tag) => tag,
+        .Err(_) => fail .InvalidParams,
     }
-    out
+}
+
+/// Computes RFC 5869 §2.2 HKDF-Extract (SHA-256) with an empty/zero 32-byte salt over `crypto.Crypto`.
+@inline
+priv fn mp_hkdf_extract_zero(ikm: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { PairErr } {
+    let salt: [u8; 32] = [0u8; 32]
+    mp_hmac_sha256(salt, ikm)?
+}
+
+/// Runs RFC 5869 §2.3 HKDF-SHA256-Expand for a single 32-byte block (`T(1) = HMAC(PRK, info || 0x01)`).
+pub fn mp_hkdf_expand_32(prk: [u8; 32], info: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { PairErr } {
+    let buf = std.bytes.Bytes.with_capacity(info.len() + 1)
+    defer buf.zeroize()
+    buf.push_bytes(info)
+    buf.push_byte(1u8)
+    mp_hmac_sha256(prk, buf.view_of())?
 }
 
 /// Computes the RFC 9382 §4 key schedule (`SHA-256`, `HKDF-SHA256`, `HMAC-SHA256`):
@@ -212,7 +225,7 @@ pub fn mp_spake2_derive_keys(
     tt: [u8],
     aad: [u8],
     confirm_info_prefix: str,
-) -> Spake2Keys fails { PairErr } {
+) -> Spake2Keys needs { crypto.Crypto } fails { PairErr } {
     let h: [u8; 32] = std.crypto.sha256(tt)
     defer std.mem.volatile_zero(mut h)
     let ke: [u8; 16] = [0u8; 16]
@@ -222,7 +235,7 @@ pub fn mp_spake2_derive_keys(
     let _ = std.slice.copy_bytes(mut ke, h[0..16])
     let _ = std.slice.copy_bytes(mut ka, h[16..32])
 
-    let prk: [u8; 32] = std.crypto.hkdf_sha256_extract(b"", ka)
+    let prk: [u8; 32] = mp_hkdf_extract_zero(ka)?
     defer std.mem.volatile_zero(mut prk)
     let info = std.bytes.Bytes.with_capacity(confirm_info_prefix.len() + aad.len())
     defer info.zeroize()
@@ -235,7 +248,7 @@ pub fn mp_spake2_derive_keys(
     let kc_b: [u8; 16] = [0u8; 16]
     let _ = std.slice.copy_bytes(mut kc_a, kc[0..16])
     let _ = std.slice.copy_bytes(mut kc_b, kc[16..32])
-    let conf_a: [u8; 32] = std.crypto.hmac_sha256(kc_a, tt)
-    let conf_b: [u8; 32] = std.crypto.hmac_sha256(kc_b, tt)
+    let conf_a: [u8; 32] = mp_hmac_sha256(kc_a, tt)?
+    let conf_b: [u8; 32] = mp_hmac_sha256(kc_b, tt)?
     Spake2Keys { ke, ka, kc_a, kc_b, conf_a, conf_b }
 }

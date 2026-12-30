@@ -8,7 +8,6 @@ priv const MD_VERSION: u16 = 0xfefd
 
 struct DtlsTraffic {
     aes: [u8; 16]
-    aes_key: std.crypto.AesGcmKey
     aes_ready: bool
     chacha: [u8; 32]
     iv: [u8; 12]
@@ -16,14 +15,13 @@ struct DtlsTraffic {
 
 priv fn md_empty_keys() -> DtlsTraffic {
     DtlsTraffic {
-        aes: [0u8; 16], aes_key: std.crypto.Wipe.wipe_blank(), aes_ready: false,
+        aes: [0u8; 16], aes_ready: false,
         chacha: [0u8; 32], iv: [0u8; 12],
     }
 }
 
 priv fn md_clear_keys(mut k: DtlsTraffic) {
     k.aes_ready = false
-    k.aes_key.wipe()
     p2p_core.mc_wipe(mut k.aes)
     p2p_core.mc_wipe(mut k.chacha)
     p2p_core.mc_wipe(mut k.iv)
@@ -34,15 +32,7 @@ priv fn md_install(mut k: DtlsTraffic, block: [u8], server: bool, suite: u16) {
     if suite == MD_AES {
         let _ = std.slice.copy_bytes(mut k.aes, block[side * 16..side * 16 + 16])
         let _ = std.slice.copy_bytes(mut k.iv, block[32 + side * 4..36 + side * 4])
-        k.aes_ready = try {
-            k.aes_key.init_in_place(k.aes)?
-            true
-        } catch {
-            std.crypto.AeadError.BadTag
-                | std.crypto.AeadError.InvalidKeyLength
-                | std.crypto.AeadError.InvalidNonceLength
-                | std.crypto.AeadError.InputTooLong => false
-        }
+        k.aes_ready = true
     } else {
         let _ = std.slice.copy_bytes(mut k.chacha, block[side * 32..side * 32 + 32])
         let _ = std.slice.copy_bytes(mut k.iv, block[64 + side * 12..76 + side * 12])
@@ -70,31 +60,17 @@ priv fn md_nonce(k: DtlsTraffic, suite: u16, explicit: [u8]) -> [u8; 12] {
     nonce
 }
 
-priv fn md_aes_seal(k: DtlsTraffic, nonce: [u8; 12], aad: [u8], plain: [u8], mut out: std.bytes.Bytes) fails { p2p_core.P2pErr } {
+priv fn md_aes_seal(k: DtlsTraffic, nonce: [u8; 12], aad: [u8], plain: [u8], mut out: std.bytes.Bytes) needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     if !k.aes_ready { fail .BadState }
-    try {
-        k.aes_key.seal(nonce, aad, plain, mut out)?
-    } catch {
-        std.crypto.AeadError.BadTag
-            | std.crypto.AeadError.InvalidKeyLength
-            | std.crypto.AeadError.InvalidNonceLength
-            | std.crypto.AeadError.InputTooLong => fail .Crypto
-    }
+    p2p_core.mc_aes128_gcm_seal(k.aes, nonce, aad, plain, mut out)?
 }
 
-priv fn md_aes_open(k: DtlsTraffic, nonce: [u8; 12], aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) fails { p2p_core.P2pErr } {
+priv fn md_aes_open(k: DtlsTraffic, nonce: [u8; 12], aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     if !k.aes_ready { fail .BadState }
-    try {
-        k.aes_key.open(nonce, aad, sealed, mut out)?
-    } catch {
-        std.crypto.AeadError.BadTag => fail .BadAuth
-        std.crypto.AeadError.InvalidKeyLength
-            | std.crypto.AeadError.InvalidNonceLength
-            | std.crypto.AeadError.InputTooLong => fail .Crypto
-    }
+    p2p_core.mc_aes128_gcm_open(k.aes, nonce, aad, sealed, mut out)?
 }
 
-priv fn md_encode(k: DtlsTraffic, suite: u16, epoch: u16, seq: u64, kind: u8, plain: [u8]) -> Vec<u8> fails { p2p_core.P2pErr } {
+priv fn md_encode(k: DtlsTraffic, suite: u16, epoch: u16, seq: u64, kind: u8, plain: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     if seq > MD_MAX_SEQ { fail .Replay }
     if plain.len() > 16384 { fail .TooLarge }
     let number = md_number(epoch, seq)
@@ -123,7 +99,7 @@ priv fn md_encode(k: DtlsTraffic, suite: u16, epoch: u16, seq: u64, kind: u8, pl
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn md_decrypt(k: DtlsTraffic, suite: u16, seq: u64, kind: u8, data: [u8]) -> Vec<u8> fails { p2p_core.P2pErr } {
+priv fn md_decrypt(k: DtlsTraffic, suite: u16, seq: u64, kind: u8, data: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     let extra: u64 = if suite == MD_AES { 24 } else { 16 }
     if data.len() < extra || data.len() > 16384 + extra { fail .InvalidFormat }
     let aad = md_aad(md_number(1, seq), kind, data.len() - extra)
@@ -144,7 +120,7 @@ priv fn md_decrypt(k: DtlsTraffic, suite: u16, seq: u64, kind: u8, data: [u8]) -
     std.bytes.Bytes.into_vec(move plain)
 }
 
-priv fn md_emit(k: DtlsTraffic, suite: u16, mut seq: [u64; 2], epoch: u16, kind: u8, data: [u8]) -> Vec<u8> fails { p2p_core.P2pErr } {
+priv fn md_emit(k: DtlsTraffic, suite: u16, mut seq: [u64; 2], epoch: u16, kind: u8, data: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     let i = epoch.to_u64()
     let wire = md_encode(k, suite, epoch, seq[i], kind, data)?
     seq[i] += 1

@@ -1,7 +1,7 @@
 #requires -Version 5.1
-# Build, check, lint, and test anomalyco/blood-p2p on Windows x64 with Blood 0.0.27.
+# Build, check, lint, and test anomalyco/blood-p2p on Windows x64 with Blood 0.0.28.
 # Compatible with Windows PowerShell 5.1 and PowerShell 7 (pure ASCII).
-# Downloads and SHA-256-verifies the official blood-0.0.27-windows-x86_64.zip
+# Downloads and SHA-256-verifies the official blood-0.0.28-windows-x86_64.zip
 # unless -BloodBin or -BloodZip is supplied. Keeps BLOOD_CACHE_DIR and the
 # workspace store outside the checkout and never edits global PATH or registry.
 [CmdletBinding()]
@@ -284,8 +284,8 @@ try {
     }
 
     if (-not $SkipLint) {
-        Write-Host '==> lint (all 12 packages)'
-        foreach ($p in $AllPkgs) {
+        Write-Host '==> lint (all 14 packages)'
+        foreach ($p in ($AllPkgs + @('pkg/p2p_ffi_core', 'pkg/p2p_ffi_wasm'))) {
             Invoke-Native -Exe $BloodBin -Arguments @('--db', $DbDir, '--no-color', 'lint', $p) -Label "blood lint $p"
         }
     }

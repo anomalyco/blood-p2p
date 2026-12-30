@@ -294,7 +294,7 @@ pub fn mio_step_udp(
     mut out_q: UdpOutQueue,
     now_ns: u64,
     mut rx_buf: std.bytes.Bytes,
-) -> Vec<p2p_conn.ConnEvent> needs { std.sys.Net } fails { p2p_core.P2pErr } {
+) -> Vec<p2p_conn.ConnEvent> needs { std.sys.Net, crypto.Crypto } fails { p2p_core.P2pErr } {
     mio_flush_udp(sock, mut out_q)?
     let events: Vec<p2p_conn.ConnEvent> = []
     for _ in 0u64..MIO_MAX_DRAIN_PER_STEP {

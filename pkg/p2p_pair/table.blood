@@ -98,7 +98,7 @@ pub fn mp_table_claim_hello(
     y_rand64: [u8; 64],
     nonce_b: [u8; 32],
     now_ns: u64,
-) -> (PairId, Vec<u8>) fails { PairErr } {
+) -> (PairId, Vec<u8>) needs { crypto.Crypto } fails { PairErr } {
     let hello: JoinerHello = mp_decode_joiner_hello(hello_frame)?
     let found: Option<u64> = .None
     for i in 0u64..t.slots.len() {
@@ -133,7 +133,7 @@ pub fn mp_table_recv_enroll(
     remote_id: [u8; 32],
     enroll_frame: [u8],
     now_ns: u64,
-) -> EnrollReq fails { PairErr } {
+) -> EnrollReq needs { crypto.Crypto } fails { PairErr } {
     let .Some(idx) = mp_table_valid_idx(t, id) else { fail .UnknownLookup }
     mp_host_recv_enroll(mut t.slots[idx].sess, remote_id, enroll_frame, now_ns)?
 }
@@ -144,7 +144,7 @@ pub fn mp_table_send_enroll_resp(
     id: PairId,
     resp: EnrollResp,
     now_ns: u64,
-) -> Vec<u8> fails { PairErr } {
+) -> Vec<u8> needs { crypto.Crypto } fails { PairErr } {
     let .Some(idx) = mp_table_valid_idx(t, id) else { fail .UnknownLookup }
     mp_host_send_enroll_resp(mut t.slots[idx].sess, resp, now_ns)?
 }

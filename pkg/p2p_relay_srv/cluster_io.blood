@@ -355,7 +355,7 @@ priv fn cl_finish_connect(
 priv fn cl_on_readable(
     mut io: ClusterIo, idx: u64, mut sig: p2p_relay.SigServer,
     mut poller: std.sys.Poller, now_ns: u64, mut deliver: Vec<p2p_relay.SigOut>,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
     if idx >= io.conns.len() { return }
     let taken = std.mem.replace(mut io.conns[idx], .None)
     let conn = match move taken { .Some(c) => c, .None => return }
@@ -519,7 +519,7 @@ pub fn cluster_io_owns_token(tok: u64) -> bool {
 pub fn cluster_io_on_event(
     mut io: ClusterIo, ev: std.sys.PollEvent, mut sig: p2p_relay.SigServer,
     mut poller: std.sys.Poller, now_ns: u64,
-) -> Vec<p2p_relay.SigOut> needs { std.sys.Net, std.sys.Poll } {
+) -> Vec<p2p_relay.SigOut> needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
     let deliver: Vec<p2p_relay.SigOut> = []
     if !io.enabled { return deliver }
     let tok = ev.token.raw

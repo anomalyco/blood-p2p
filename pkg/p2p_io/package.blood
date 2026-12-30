@@ -5,6 +5,8 @@ Package {
     test_caps: [.Stdio, .Env, .Fs, .Random, .Clock, .Net]
     ffi: Ffi { symbols: ["GetStdHandle", "GetFileType", "PeekNamedPipe", "WaitForSingleObject"] }
     deps: [
+        Dep { name: "crypto", source: .Blood, caps: [] }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true, caps: [] }
         Dep { name: "p2p_core", caps: [.Fs] }
         Dep { name: "p2p_stun", caps: [.Fs] }
         Dep { name: "p2p_dtls", caps: [.Fs] }

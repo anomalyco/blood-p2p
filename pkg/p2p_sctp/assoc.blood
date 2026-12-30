@@ -137,7 +137,7 @@ pub fn sc_connect(mut a: ScAssoc, now_ns: u64) -> Vec<Vec<u8>> {
 
 /// Ports and both association identities are bound by a per-transport HMAC.
 /// No per-INIT peer state or retransmission timer on the passive side.
-priv fn sc_cookie(a: ScAssoc, peer: ScInit, reset: bool, now: u64) -> Vec<u8> {
+priv fn sc_cookie(a: ScAssoc, peer: ScInit, reset: bool, now: u64) -> Vec<u8> needs { crypto.Crypto } {
     let b = std.bytes.Bytes.new()
     b.push_u64_be(now)
     b.push_u16_be(a.local_port)
@@ -156,7 +156,7 @@ priv fn sc_cookie(a: ScAssoc, peer: ScInit, reset: bool, now: u64) -> Vec<u8> {
     b.into_vec()
 }
 
-priv fn sc_verify_cookie(a: ScAssoc, raw: [u8], now: u64) -> Option<ScInit> {
+priv fn sc_verify_cookie(a: ScAssoc, raw: [u8], now: u64) -> Option<ScInit> needs { crypto.Crypto } {
     if raw.len() != 69 { return .None }
     let stamp = std.bytes.load_u64_be(raw, 0)
     if stamp > now || now - stamp > 60000000000 { return .None }
@@ -189,7 +189,7 @@ priv fn sc_establish(mut a: ScAssoc, peer: ScInit, reset: bool, now: u64) {
     a.heartbeat_at = .Some(p2p_core.mc_sat_add(now, 30000000000))
 }
 
-priv fn sc_on_init(mut a: ScAssoc, ack: bool, info: ScInit, params: [ScParam], now: u64, mut out: Vec<SctpOut>) {
+priv fn sc_on_init(mut a: ScAssoc, ack: bool, info: ScInit, params: [ScParam], now: u64, mut out: Vec<SctpOut>) needs { crypto.Crypto } {
     if !ack {
         if sc_live(a) && info.init_tag != a.peer.init_tag { return }
         let p = sc_extensions()
@@ -216,7 +216,7 @@ priv fn sc_on_init(mut a: ScAssoc, ack: bool, info: ScInit, params: [ScParam], n
     }
 }
 
-priv fn sc_echo(mut a: ScAssoc, cookie: [u8], now: u64, mut out: Vec<SctpOut>) -> bool {
+priv fn sc_echo(mut a: ScAssoc, cookie: [u8], now: u64, mut out: Vec<SctpOut>) -> bool needs { crypto.Crypto } {
     let .Some(peer) = sc_verify_cookie(a, cookie, now) else { return false }
     let notify = false
     if a.state == .Established {
@@ -327,7 +327,7 @@ priv fn sc_late_ack(a: ScAssoc, pkt: ScPacket) -> Vec<SctpOut> {
     out
 }
 
-pub fn sc_on_packet(mut a: ScAssoc, raw: [u8], now_ns: u64) -> Vec<SctpOut> {
+pub fn sc_on_packet(mut a: ScAssoc, raw: [u8], now_ns: u64) -> Vec<SctpOut> needs { crypto.Crypto } {
     let out: Vec<SctpOut> = []
     let pkt = sc_decode(raw) ?? return []
     if !sc_tag_ok(a, pkt) { return [] }
