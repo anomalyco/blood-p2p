@@ -278,10 +278,12 @@ jobs:
           x64_exports="$(nm -gU .build/libblood_p2p-x64.dylib | grep -c ' _bp_')"
           echo "libblood_p2p-x64.dylib bp_* exports: $x64_exports"
           test "$x64_exports" -ge 24
+          # Temporary until Blood's link_apple.blood allows --staticlib with Ffi.archives
+          # (v0.0.28 rejects crypto.awslc's -l/ld_flags on --staticlib; switch back to p2p_ffi.main once fixed).
           for spec in macos-arm64:macos-arm64 ios-arm64:ios-arm64 ios-sim-arm64:ios-arm64-simulator; do
             t=${spec%%:*}; label=${spec#*:}
             mkdir -p ".build/xcf/headers-$label"
-            blood --no-color build p2p_ffi.main --staticlib --release --target "$t" \
+            blood --no-color build p2p_ffi_wasm.main --staticlib --release --target "$t" \
               --rt-prefix blood_p2p \
               --emit-header ".build/xcf/headers-$label/blood_p2p.h" \
               -o ".build/xcf/libblood_p2p-$label.a"
