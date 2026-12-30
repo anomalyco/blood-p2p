@@ -1,0 +1,673 @@
+name: Release
+
+# Builds all native blood-p2p artifacts, packs and smoke-tests @anomaly/p2p and
+# its 5 per-platform packages, publishes them to npm via OIDC trusted publishing
+# (no NPM_TOKEN), and creates the GitHub Release v<version>.
+#
+# Dispatch from dev:
+#   gh workflow run release.yml --ref dev -f version=0.1.0
+#   gh workflow run release.yml --ref dev -f version=0.1.0 -f dry_run=true
+#
+# Build and pack jobs run with contents: read and no environment or id-token.
+# Only the publish job enters the `release` environment (restricted to `dev`)
+# on a GitHub-hosted runner (required by npm trusted publishing).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (semver without leading v, e.g. 0.1.0)
+        required: true
+        type: string
+      dry_run:
+        description: Build, pack, and smoke-test without publishing to npm or GitHub Releases
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-p2p-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      dist_tag: ${{ steps.plan.outputs.dist_tag }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+    steps:
+      - id: plan
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != "refs/heads/dev" && "${DRY_RUN}" != "true" ]]; then
+            echo "::error::Run release.yml on dev (got ${GITHUB_REF})"
+            exit 1
+          fi
+          ver="${INPUT_VERSION#v}"
+          if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Invalid semver version: ${INPUT_VERSION}"
+            exit 1
+          fi
+          if [[ "$ver" == *-* ]]; then
+            dist_tag="next"
+            prerelease="true"
+          else
+            dist_tag="latest"
+            prerelease="false"
+          fi
+          {
+            echo "version=$ver"
+            echo "dist_tag=$dist_tag"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "planned version=$ver dist_tag=$dist_tag prerelease=$prerelease dry_run=$DRY_RUN"
+
+  build-linux:
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 24.04 (glibc 2.39) keeps required GLIBC <= 2.41 (Debian 13 / Inferno).
+          - platform: linux-x64
+            runner: ubuntu-24.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+    env:
+      BLOOD_DEV_JIT: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Ensure clang >= 19 and lld
+        run: |
+          set -euo pipefail
+          major="$(clang --version 2>/dev/null | grep -oE 'version [0-9]+' | head -n1 | awk '{print $2}' || echo 0)"
+          if [ "$major" -lt 19 ] || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -yqq --no-install-recommends clang-19 lld-19 binutils >/dev/null
+            mkdir -p "$RUNNER_TEMP/bin"
+            ln -sf "$(command -v clang-19)" "$RUNNER_TEMP/bin/clang"
+            ln -sf "$(command -v ld.lld-19)" "$RUNNER_TEMP/bin/ld.lld"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Install pinned Blood toolchain
+        run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
+
+      - name: Build and verify ${{ matrix.platform }} cdylib
+        run: |
+          set -euo pipefail
+          OUT=".build/out"
+          SO="$OUT/libblood_p2p.so"
+          HDR="$OUT/blood_p2p.h"
+          mkdir -p "$OUT"
+          # Omit --frozen so Blood can fetch the pinned crypto.awslc archive on demand.
+          blood --no-color build p2p_ffi.main --emit cdylib --release --emit-header "$HDR" -o "$SO"
+          ls -lh "$SO" "$HDR"
+          test -s "$HDR"
+
+          bp_count="$(nm -D --defined-only "$SO" | awk '$3 ~ /^bp_/ { print $3 }' | wc -l | tr -d ' ')"
+          echo "bp_* exports: $bp_count"
+          test "$bp_count" -ge 24
+
+          needed="$(readelf -d "$SO" | grep NEEDED || true)"
+          printf '%s\n' "$needed"
+          if printf '%s\n' "$needed" | grep -qiE 'libcrypto|libssl'; then
+            echo "::error::$SO dynamically links libcrypto/libssl"
+            exit 1
+          fi
+
+          MAX_GLIBC="2.41"
+          max_found="$(objdump -T "$SO" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1 || true)"
+          if [[ -n "$max_found" ]]; then
+            highest="$(printf '%s\n%s\n' "$MAX_GLIBC" "$max_found" | sort -V | tail -n 1)"
+            if [[ "$highest" != "$MAX_GLIBC" ]]; then
+              echo "::error::$SO requires GLIBC_${max_found}, exceeding ${MAX_GLIBC}"
+              exit 1
+            fi
+            echo "glibc check ok: max GLIBC_${max_found} <= ${MAX_GLIBC}"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.platform }}
+          path: .build/out
+          if-no-files-found: error
+
+  build-wasm:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BLOOD_DEV_JIT: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install pinned Blood toolchain
+        run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
+
+      - name: Build and verify WASM32 cdylib (0 imports)
+        run: |
+          set -euo pipefail
+          mkdir -p .build/wasm
+          if ! command -v clang-23 >/dev/null 2>&1 || ! command -v wasm-ld-23 >/dev/null 2>&1; then
+            codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
+              sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+            echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-23 main" |
+              sudo tee /etc/apt/sources.list.d/apt-llvm-23.list >/dev/null
+            sudo apt-get update -qq
+            sudo apt-get install -yqq --no-install-recommends clang-23 lld-23 >/dev/null
+          fi
+          export BLOOD_CC="$(command -v clang-23)"
+          export BLOOD_WASM_LD="$(command -v wasm-ld-23)"
+          blood --no-color --frozen build p2p_ffi_wasm.main --target wasm32-unknown-unknown --cdylib --release -o .build/wasm/blood_p2p.wasm
+          ls -lh .build/wasm/blood_p2p.wasm
+          node -e '
+            const fs = require("fs");
+            const m = new WebAssembly.Module(fs.readFileSync(".build/wasm/blood_p2p.wasm"));
+            const imps = WebAssembly.Module.imports(m);
+            const exps = WebAssembly.Module.exports(m);
+            console.log("wasm imports:", imps.length, "exports:", exps.length);
+            if (imps.length !== 0) { console.error(imps); process.exit(1); }
+          '
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: extra-wasm
+          path: .build/wasm/blood_p2p.wasm
+          if-no-files-found: error
+
+  build-android:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BLOOD_DEV_JIT: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Locate preinstalled Android NDK
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            echo "::error::Android NDK not found"
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+
+      - name: Install pinned Blood toolchain
+        run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
+
+      - name: Build and verify Android arm64 cdylib
+        run: |
+          set -euo pipefail
+          OUT=".build/android-arm64"
+          SO="$OUT/libblood_p2p-android-arm64.so"
+          HDR="$OUT/blood_p2p.h"
+          mkdir -p "$OUT"
+          # Omit --frozen so Blood can fetch the pinned android-arm64 crypto.awslc archive on demand.
+          blood --no-color build p2p_ffi.main \
+            --target android-arm64 \
+            --emit cdylib \
+            --release \
+            --emit-header "$HDR" \
+            -o "$SO"
+          ls -lh "$SO" "$HDR"
+          test -s "$HDR"
+
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          READELF="$NDK_BIN/llvm-readelf"
+          NM="$NDK_BIN/llvm-nm"
+          [ -x "$READELF" ] || READELF="$(command -v readelf)"
+          [ -x "$NM" ] || NM="$(command -v nm)"
+
+          "$READELF" -h "$SO" | grep -q 'AArch64'
+          load_count=0
+          while read -r align; do
+            load_count=$((load_count + 1))
+            val=$((align))
+            if [ "$val" -lt 16384 ] || [ $((val % 16384)) -ne 0 ]; then
+              echo "::error::LOAD segment alignment $align ($val) is not >= 0x4000 (16 KiB)"
+              exit 1
+            fi
+          done < <("$READELF" -lW "$SO" | awk '$1 == "LOAD" { print $NF }')
+          test "$load_count" -gt 0
+
+          bp_count="$("$NM" -D --defined-only "$SO" | awk '$3 ~ /^bp_/ { print $3 }' | wc -l | tr -d ' ')"
+          echo "android-arm64 bp_* exports: $bp_count"
+          test "$bp_count" -ge 24
+
+          needed="$("$READELF" -d "$SO" | grep NEEDED || true)"
+          printf '%s\n' "$needed"
+          if printf '%s\n' "$needed" | grep -qiE 'libcrypto|libssl'; then
+            echo "::error::$SO dynamically links libcrypto/libssl"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: extra-android-arm64
+          path: .build/android-arm64/libblood_p2p-android-arm64.so
+          if-no-files-found: error
+
+  build-apple:
+    needs: plan
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      BLOOD_DEV_JIT: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install pinned Blood toolchain
+        run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
+
+      - name: Build and verify darwin-arm64, darwin-x64, and BloodP2P.xcframework
+        run: |
+          set -euo pipefail
+          mkdir -p .build/darwin-arm64 .build/darwin-x64 .build/xcf
+
+          blood --no-color build p2p_ffi.main \
+            --emit cdylib --release \
+            --emit-header .build/darwin-arm64/blood_p2p.h \
+            -o .build/darwin-arm64/libblood_p2p.dylib
+
+          # Omit --frozen so Blood can fetch the pinned macos-x64 crypto.awslc archive on demand.
+          blood --no-color build p2p_ffi.main \
+            --target x86_64-apple-darwin \
+            --emit cdylib --release \
+            --emit-header .build/darwin-x64/blood_p2p.h \
+            -o .build/darwin-x64/libblood_p2p.dylib
+
+          for plat in darwin-arm64 darwin-x64; do
+            dylib=".build/$plat/libblood_p2p.dylib"
+            test -s ".build/$plat/blood_p2p.h"
+            lipo -info "$dylib"
+            bp_count="$(nm -gU "$dylib" | grep -c ' _bp_')"
+            echo "$plat bp_* exports: $bp_count"
+            test "$bp_count" -ge 24
+            deps="$(otool -L "$dylib")"
+            printf '%s\n' "$deps"
+            if printf '%s\n' "$deps" | grep -qiE 'libcrypto|libssl'; then
+              echo "::error::$dylib dynamically links libcrypto/libssl"
+              exit 1
+            fi
+          done
+
+          # Temporary until Blood v0.0.29's link_apple.blood allows --staticlib with Ffi.archives
+          # (v0.0.28 rejects crypto.awslc's -l/ld_flags on --staticlib; switch back to p2p_ffi.main once fixed).
+          for spec in macos-arm64:macos-arm64 ios-arm64:ios-arm64 ios-sim-arm64:ios-arm64-simulator; do
+            t=${spec%%:*}; label=${spec#*:}
+            mkdir -p ".build/xcf/headers-$label"
+            blood --no-color build p2p_ffi_wasm.main --staticlib --release --target "$t" \
+              --rt-prefix blood_p2p \
+              --emit-header ".build/xcf/headers-$label/blood_p2p.h" \
+              -o ".build/xcf/libblood_p2p-$label.a"
+            printf 'module BloodP2P {\n  header "blood_p2p.h"\n  export *\n}\n' > ".build/xcf/headers-$label/module.modulemap"
+            lipo -info ".build/xcf/libblood_p2p-$label.a"
+          done
+          xcodebuild -create-xcframework \
+            -library .build/xcf/libblood_p2p-macos-arm64.a         -headers .build/xcf/headers-macos-arm64 \
+            -library .build/xcf/libblood_p2p-ios-arm64.a           -headers .build/xcf/headers-ios-arm64 \
+            -library .build/xcf/libblood_p2p-ios-arm64-simulator.a -headers .build/xcf/headers-ios-arm64-simulator \
+            -output .build/xcf/BloodP2P.xcframework
+          ditto -c -k --sequesterRsrc --keepParent .build/xcf/BloodP2P.xcframework .build/xcf/BloodP2P.xcframework.zip
+          ls -lh .build/darwin-arm64/* .build/darwin-x64/* .build/xcf/BloodP2P.xcframework.zip
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-darwin-arm64
+          path: .build/darwin-arm64
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-darwin-x64
+          path: .build/darwin-x64
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: extra-xcframework
+          path: .build/xcf/BloodP2P.xcframework.zip
+          if-no-files-found: error
+
+  build-windows:
+    needs: plan
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      BLOOD_DEV_JIT: "0"
+      SOURCE_DATE_EPOCH: "1700000000"
+    steps:
+      - name: Configure Git LF line endings
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.autocrlf false
+          if ($LASTEXITCODE -ne 0) { throw "git config core.autocrlf failed" }
+          git config --global core.eol lf
+          if ($LASTEXITCODE -ne 0) { throw "git config core.eol failed" }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Configure Windows toolchain and cache paths
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'blood-p2p-cache'
+          $tcDir = Join-Path $env:RUNNER_TEMP 'blood-toolchain'
+          $outDir = Join-Path $env:RUNNER_TEMP 'blood-p2p-out'
+          "BLOOD_CACHE_DIR=$cacheDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "P2P_TOOLCHAIN_DIR=$tcDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "P2P_OUT_DIR=$outDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          if (Test-Path -LiteralPath (Join-Path $llvmBin 'clang.exe')) {
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            "BLOOD_CC=$(Join-Path $llvmBin 'clang.exe')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: Build Windows x64 cdylib
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -File scripts/build-windows.ps1 `
+            -ToolchainDir $env:P2P_TOOLCHAIN_DIR `
+            -CacheDir $env:BLOOD_CACHE_DIR `
+            -OutDir $env:P2P_OUT_DIR `
+            -SkipCheck -SkipLint -SkipTests
+          if ($LASTEXITCODE -ne 0) { throw "build-windows.ps1 failed: $LASTEXITCODE" }
+
+      - name: Verify blood_p2p.dll exports and imports
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dll = Join-Path $env:P2P_OUT_DIR 'blood_p2p.dll'
+          $hdr = Join-Path $env:P2P_OUT_DIR 'blood_p2p.h'
+          if (-not (Test-Path -LiteralPath $dll) -or (Get-Item -LiteralPath $dll).Length -eq 0) { throw "missing/empty $dll" }
+          if (-not (Test-Path -LiteralPath $hdr) -or (Get-Item -LiteralPath $hdr).Length -eq 0) { throw "missing/empty $hdr" }
+
+          $readobj = (Get-Command llvm-readobj.exe -ErrorAction Stop).Source
+          $expLines = @(& $readobj --coff-exports $dll)
+          if ($LASTEXITCODE -ne 0) { throw "llvm-readobj --coff-exports failed" }
+          $bpExports = @($expLines | Where-Object { $_ -match '^\s*Name:\s+bp_' })
+          Write-Host "blood_p2p.dll bp_* exports: $($bpExports.Count)"
+          if ($bpExports.Count -lt 24) { throw "expected at least 24 bp_* exports, got $($bpExports.Count)" }
+
+          $impLines = @(& $readobj --coff-imports $dll)
+          if ($LASTEXITCODE -ne 0) { throw "llvm-readobj --coff-imports failed" }
+          $impDlls = @($impLines | Where-Object { $_ -match '^\s*Name:\s+.*\.dll' })
+          $impDlls | ForEach-Object { Write-Host $_ }
+          $bad = @($impDlls | Where-Object { $_ -match 'libcrypto|libssl' })
+          if ($bad.Count -gt 0) { throw "blood_p2p.dll dynamically imports libcrypto/libssl: $($bad -join ', ')" }
+
+          $stage = Join-Path $env:RUNNER_TEMP 'win32-x64'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -LiteralPath $dll -Destination (Join-Path $stage 'blood_p2p.dll')
+          Copy-Item -LiteralPath $hdr -Destination (Join-Path $stage 'blood_p2p.h')
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-win32-x64
+          path: ${{ runner.temp }}/win32-x64
+          if-no-files-found: error
+
+  pack:
+    needs: [plan, build-linux, build-wasm, build-android, build-apple, build-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.4"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*
+          path: ${{ runner.temp }}/native-in
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: extra-*
+          path: ${{ runner.temp }}/extra-in
+
+      - name: Build TypeScript SDK
+        working-directory: sdk/ts
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run build
+
+      - name: Pack npm tarballs and run install smoke test
+        run: |
+          set -euo pipefail
+          arts="$RUNNER_TEMP/artifacts"
+          npm_out="$RUNNER_TEMP/npm"
+          mkdir -p "$arts" "$npm_out"
+          for plat in linux-x64 linux-arm64 darwin-arm64 darwin-x64 win32-x64; do
+            mv "$RUNNER_TEMP/native-in/native-$plat" "$arts/$plat"
+          done
+          bun scripts/package-npm.ts --version "$VERSION" --artifacts "$arts" --out "$npm_out"
+          ls -lh "$npm_out"
+          env -u BLOOD_P2P_LIB bash scripts/smoke-npm.sh "$npm_out" "$VERSION" linux-x64
+
+      - name: Assemble GitHub Release assets and SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          arts="$RUNNER_TEMP/artifacts"
+          extra="$RUNNER_TEMP/extra-in"
+          rel="$RUNNER_TEMP/gh-release"
+          mkdir -p "$rel"
+          cp "$arts/linux-x64/libblood_p2p.so" "$rel/libblood_p2p-linux-x64.so"
+          cp "$arts/linux-arm64/libblood_p2p.so" "$rel/libblood_p2p-linux-arm64.so"
+          cp "$arts/darwin-arm64/libblood_p2p.dylib" "$rel/libblood_p2p-darwin-arm64.dylib"
+          cp "$arts/darwin-x64/libblood_p2p.dylib" "$rel/libblood_p2p-darwin-x64.dylib"
+          cp "$arts/win32-x64/blood_p2p.dll" "$rel/blood_p2p-win32-x64.dll"
+          cp "$arts/linux-x64/blood_p2p.h" "$rel/blood_p2p.h"
+          cp "$extra/extra-android-arm64/libblood_p2p-android-arm64.so" "$rel/libblood_p2p-android-arm64.so"
+          cp "$extra/extra-xcframework/BloodP2P.xcframework.zip" "$rel/BloodP2P.xcframework.zip"
+          cp "$extra/extra-wasm/blood_p2p.wasm" "$rel/blood_p2p.wasm"
+          (cd "$rel" && sha256sum -- * | sort -k2 > "$RUNNER_TEMP/SHA256SUMS.txt")
+          mv "$RUNNER_TEMP/SHA256SUMS.txt" "$rel/SHA256SUMS.txt"
+          cat "$rel/SHA256SUMS.txt"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/npm
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/gh-release
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, pack]
+    if: ${{ !inputs.dry_run && github.ref == 'refs/heads/dev' && github.repository == 'anomalyco/blood-p2p' }}
+    # npm trusted publishing requires a GitHub-hosted runner.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      DIST_TAG: ${{ needs.plan.outputs.dist_tag }}
+      PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+      PROVENANCE: ${{ github.event.repository.visibility == 'public' }}
+    steps:
+      # Trusted publishing requires npm >= 11.5.1 (shipped with Node 24).
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          check-latest: true
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/npm
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/gh-release
+
+      - name: Publish npm packages via OIDC (platforms first, @anomaly/p2p last)
+        run: |
+          set -euo pipefail
+          npm_ver="$(npm --version)"
+          echo "npm $npm_ver (provenance=$PROVENANCE, dist-tag=$DIST_TAG)"
+          if [[ "$(printf '%s\n%s\n' "11.5.1" "$npm_ver" | sort -V | head -n1)" != "11.5.1" ]]; then
+            echo "::error::npm >= 11.5.1 required for OIDC trusted publishing, got $npm_ver"
+            exit 1
+          fi
+
+          npm_dir="$RUNNER_TEMP/npm"
+          platform_names=(
+            "@anomaly/p2p-linux-x64"
+            "@anomaly/p2p-linux-arm64"
+            "@anomaly/p2p-darwin-arm64"
+            "@anomaly/p2p-darwin-x64"
+            "@anomaly/p2p-win32-x64"
+          )
+          expected=("${platform_names[@]}" "@anomaly/p2p")
+
+          shopt -s nullglob
+          files=("$npm_dir"/*.tgz)
+          if [[ "${#files[@]}" -ne "${#expected[@]}" ]]; then
+            echo "::error::Expected ${#expected[@]} tarballs, found ${#files[@]}"
+            exit 1
+          fi
+
+          list="$(mktemp)"
+          trap 'rm -f "$list"' EXIT
+          for file in "${files[@]}"; do
+            IFS=$'\t' read -r name version extra_config has_install < <(
+              tar -xzOf "$file" package/package.json |
+                jq -r '[.name, .version, ((.publishConfig // {}) | keys - ["access"] | length > 0),
+                  ((.scripts // {}) | (has("preinstall") or has("install") or has("postinstall")))] | @tsv'
+            )
+            printf '%s\n' "${expected[@]}" | grep -qxF -- "$name" || { echo "::error::Unexpected package $name"; exit 1; }
+            if cut -f1 "$list" | grep -qxF -- "$name"; then echo "::error::Duplicate package $name"; exit 1; fi
+            [[ "$version" == "$VERSION" ]] || { echo "::error::$name version $version != $VERSION"; exit 1; }
+            [[ "$extra_config" == "false" ]] || { echo "::error::$name sets publishConfig beyond access"; exit 1; }
+            [[ "$has_install" == "false" ]] || { echo "::error::$name has an install script"; exit 1; }
+            printf '%s\t%s\n' "$name" "$file" >> "$list"
+          done
+
+          # Clean npmrc so nothing can redirect the registry.
+          printf 'registry=https://registry.npmjs.org/\n' > "$RUNNER_TEMP/npmrc"
+          export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/npmrc"
+          # npm rejects provenance attestations for private repositories; enable only when public.
+          flags=(--access public --ignore-scripts --tag "$DIST_TAG" "--provenance=$PROVENANCE")
+
+          publish_one() {
+            local name="$1" file="$2" work local_integrity remote_integrity attempt
+            work="$(mktemp -d)"
+            local_integrity="sha512-$(openssl dgst -sha512 -binary "$file" | base64 | tr -d '\r\n')"
+            (
+              trap 'rm -rf "$work"' EXIT
+              cd "$work"
+              for attempt in 1 2 3; do
+                if npm view --prefer-online "$name@$VERSION" version >/dev/null 2>&1; then
+                  remote_integrity="$(npm view --prefer-online "$name@$VERSION" dist.integrity 2>/dev/null | tr -d ' \t\r\n')"
+                  if [[ "$remote_integrity" != "$local_integrity" ]]; then
+                    echo "::error::$name@$VERSION already published with mismatched integrity (remote=${remote_integrity:-missing}, local=$local_integrity)"
+                    exit 1
+                  fi
+                  echo "already published $name@$VERSION (integrity verified)"
+                  exit 0
+                fi
+                if npm publish "$file" --cache "$work/cache" "${flags[@]}"; then
+                  exit 0
+                fi
+                [[ "$attempt" -lt 3 ]] || exit 1
+                echo "::warning::npm publish attempt $attempt failed for $name@$VERSION; retrying" >&2
+                sleep $((attempt * 5))
+              done
+            )
+          }
+
+          for name in "${platform_names[@]}"; do
+            file="$(awk -F'\t' -v n="$name" '$1 == n { print $2 }' "$list")"
+            publish_one "$name" "$file"
+          done
+
+          # Wait for every platform package to resolve before publishing @anomaly/p2p.
+          for name in "${platform_names[@]}"; do
+            for attempt in $(seq 1 60); do
+              if [[ "$(npm view --prefer-online "$name@$VERSION" version 2>/dev/null | tr -d ' \t\r\n')" == "$VERSION" ]]; then
+                break
+              fi
+              if [[ "$attempt" -eq 60 ]]; then
+                echo "::error::$name@$VERSION did not appear in the npm registry"
+                exit 1
+              fi
+              echo "waiting for $name@$VERSION on npm..."
+              sleep 10
+            done
+          done
+
+          main_file="$(awk -F'\t' '$1 == "@anomaly/p2p" { print $2 }' "$list")"
+          publish_one "@anomaly/p2p" "$main_file"
+
+      - name: Create or update GitHub Release v${{ needs.plan.outputs.version }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rel="$RUNNER_TEMP/gh-release"
+          (cd "$rel" && sha256sum -c SHA256SUMS.txt)
+          tag="v$VERSION"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $tag already exists; uploading assets with --clobber"
+            gh release upload "$tag" "$rel"/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            args=(--repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" --generate-notes)
+            if [[ "$PRERELEASE" == "true" ]]; then
+              args+=(--prerelease)
+            fi
+            gh release create "$tag" "$rel"/* "${args[@]}"
+          fi

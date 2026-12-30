@@ -117,6 +117,71 @@ jobs:
           bash scripts/build-relay.sh .build/p2p-relay
           ls -lh .build/p2p-relay
 
+  sdk-ts:
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_DEV_JIT: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure clang >= 19 and lld
+        run: |
+          set -euo pipefail
+          major="$(clang --version 2>/dev/null | grep -oE 'version [0-9]+' | head -n1 | awk '{print $2}' || echo 0)"
+          if [ "$major" -lt 19 ] || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -yqq --no-install-recommends clang-19 lld-19 binutils >/dev/null
+            mkdir -p "$RUNNER_TEMP/bin"
+            ln -sf "$(command -v clang-19)" "$RUNNER_TEMP/bin/clang"
+            ln -sf "$(command -v ld.lld-19)" "$RUNNER_TEMP/bin/ld.lld"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Install pinned Blood toolchain (Linux)
+        run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
+
+      - name: Build and verify libblood_p2p.so
+        run: |
+          set -euo pipefail
+          mkdir -p .build
+          blood --no-color build p2p_ffi.main --emit cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.so
+          bp_count="$(nm -D --defined-only .build/libblood_p2p.so | awk '$3 ~ /^bp_/ { print $3 }' | wc -l | tr -d ' ')"
+          echo "bp_* exports: $bp_count"
+          test "$bp_count" -ge 24
+          if readelf -d .build/libblood_p2p.so | grep NEEDED | grep -qiE 'libcrypto|libssl'; then
+            echo "::error::libblood_p2p.so dynamically links libcrypto/libssl"
+            exit 1
+          fi
+
+      - name: Typecheck, build, and test sdk/ts
+        working-directory: sdk/ts
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run build
+          bun test test/sdk.test.ts
+
+      - name: Pack and smoke-test @anomaly/p2p + @anomaly/p2p-linux-x64
+        run: |
+          set -euo pipefail
+          ver="$(jq -r .version sdk/ts/package.json)"
+          mkdir -p .build/npm-artifacts/linux-x64 .build/npm-out
+          cp .build/libblood_p2p.so .build/blood_p2p.h .build/npm-artifacts/linux-x64/
+          bun scripts/package-npm.ts --version "$ver" --artifacts .build/npm-artifacts --out .build/npm-out --platforms linux-x64
+          env -u BLOOD_P2P_LIB bash scripts/smoke-npm.sh .build/npm-out "$ver" linux-x64
+
   linux-interop-netns:
     runs-on: ubuntu-latest
     env:

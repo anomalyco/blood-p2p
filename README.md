@@ -85,6 +85,7 @@ Notes on Windows:
 - **CI (`.github/workflows/ci.yml`):** Linux check/lint/scrubbed tests (all 14 packages), ASan/UBSan/`--guard`, 50-seed chaos sweep, 0-import WASM32 cdylib, `p2p-relay` release build (`GLIBC <= 2.41`), `str0m` + 72-cell `netns` NAT matrix, `patchbay` suite, `android-arm64` (16 KiB `PT_LOAD`), `macos-apple-slices` (arm64 `BloodP2P.xcframework` + `x86_64-apple-darwin` dylib), `webkit-interop` (headless `WKWebView` on `macos-15`), and `windows-2025`.
 - **Browser & Iroh parity:** Verified live against OpenSSL 3/4, `str0m`, Chromium/Brave, and Safari/WebKit 26.2 (10/10 `interop/webkit-interop.py` matrix). `.github/workflows/iroh-parity.yml` runs head-to-head `patchbay` parity against Iroh 1.7 (34/34).
 - **Relay (`.github/workflows/deploy.yml`):** Deploys `p2p-relay` to Inferno (`p2p.dev.anoma.ly` on `dev` pushes, `p2p.anoma.ly` via `workflow_dispatch`) using GitHub OIDC and Thermite, with cross-box `wg0` clustering and binary WS `relay_data` ([`docs/RELAY_WIRE.md`](docs/RELAY_WIRE.md)).
+- **Releases & npm (`.github/workflows/release.yml`):** Dispatched from `dev` (`version`, optional `dry_run`). Builds all 5 native `cdylib` targets plus `android-arm64`, `BloodP2P.xcframework.zip`, and `blood_p2p.wasm`, publishes `@anomaly/p2p` ([`sdk/ts/README.md`](sdk/ts/README.md)) and `@anomaly/p2p-{linux-x64,linux-arm64,darwin-arm64,darwin-x64,win32-x64}` via npm OIDC trusted publishing (`release` environment), and attaches native artifacts + `SHA256SUMS.txt` to the GitHub Release.
 
 ## Docs
 

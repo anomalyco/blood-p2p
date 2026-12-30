@@ -94,7 +94,7 @@ export interface BindOptions {
   readonly bindPort?: number
   /** Set `false` to disable UDP completely (relay-only mode). */
   readonly udp?: boolean
-  /** Path to `libblood_p2p.{so,dylib,dll}` (default `BLOOD_P2P_LIB` or repo `.build/`). */
+  /** Path to `libblood_p2p.{so,dylib,dll}` (default `BLOOD_P2P_LIB`, `@anomaly/p2p-<platform>-<arch>`, or repo `.build/`). */
   readonly libPath?: string
   /** Maximum concurrent connections in the native engine (default 256). */
   readonly maxConns?: number

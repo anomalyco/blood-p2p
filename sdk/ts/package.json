@@ -1,23 +1,56 @@
 {
-  "name": "@anomalyco/blood-p2p",
+  "name": "@anomaly/p2p",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
+  "license": "MIT",
   "description": "Minimal, zero-dependency TypeScript SDK for blood-p2p (Bun FFI and browser WebRTC).",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/anomalyco/blood-p2p.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "exports": {
-    ".": "./src/index.ts",
-    "./signal": "./src/signal.ts",
-    "./bun": "./src/bun.ts",
-    "./ffi": "./src/ffi.ts",
-    "./stun": "./src/stun.ts",
-    "./browser": "./src/browser.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./signal": {
+      "types": "./dist/signal.d.ts",
+      "default": "./dist/signal.js"
+    },
+    "./bun": {
+      "types": "./dist/bun.d.ts",
+      "default": "./dist/bun.js"
+    },
+    "./ffi": {
+      "types": "./dist/ffi.d.ts",
+      "default": "./dist/ffi.js"
+    },
+    "./stun": {
+      "types": "./dist/stun.d.ts",
+      "default": "./dist/stun.js"
+    },
+    "./browser": {
+      "types": "./dist/browser.d.ts",
+      "default": "./dist/browser.js"
+    }
   },
   "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "test": "bun test",
     "test:live": "LIVE=1 bun test test/live.test.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "devDependencies": {
-    "@types/bun": "^1.3.0"
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.9.3"
   }
 }

@@ -1,5 +1,6 @@
 import { FFIType, dlopen, ptr, suffix, type Pointer } from "bun:ffi"
 import { existsSync } from "node:fs"
+import { createRequire } from "node:module"
 import { fileURLToPath } from "node:url"
 import {
   PATH_MODES,
@@ -123,16 +124,43 @@ export type BloodP2pSymbols = ReturnType<typeof dlopen<typeof SYMBOLS>>["symbols
 
 const libCache = new Map<string, BloodP2pSymbols>()
 
+const require = createRequire(import.meta.url)
+
+/**
+ * Resolves `libblood_p2p.{so,dylib}` / `blood_p2p.dll` from the matching
+ * `@anomaly/p2p-<platform>-<arch>` optional package, falling back to the
+ * in-repo `.build/` directory for local development.
+ */
 export function defaultLibPath(): string {
   const file = process.platform === "win32" ? "blood_p2p.dll" : `libblood_p2p.${suffix}`
+  const pkg = `@anomaly/p2p-${process.platform}-${process.arch}`
+  const specifier = `${pkg}/${file}`
+  const tried: string[] = []
+
+  try {
+    const pkgLib = require.resolve(specifier)
+    if (existsSync(pkgLib)) return pkgLib
+    tried.push(`${pkgLib} (missing)`)
+  } catch {
+    tried.push(`${specifier} (package not installed)`)
+  }
+
   const repoBuild = fileURLToPath(new URL(`../../../.build/${file}`, import.meta.url))
   if (existsSync(repoBuild)) return repoBuild
-  return file
+  tried.push(`${repoBuild} (missing)`)
+
+  throw new Error(
+    `Could not find native blood-p2p library for ${process.platform}-${process.arch}.\n` +
+      `Tried:\n${tried.map((t) => `  - ${t}`).join("\n")}\n` +
+      `Reinstall @anomaly/p2p with optional dependencies enabled (expected ${pkg}), ` +
+      `or set BLOOD_P2P_LIB (or pass libPath) to a built ${file}.`,
+  )
 }
 
 /** Loads and caches `libblood_p2p.{so,dylib,dll}`, verifying the ABI version. */
 export function loadBloodP2p(libPath?: string): BloodP2pSymbols {
-  const resolved = libPath ?? process.env.BLOOD_P2P_LIB ?? defaultLibPath()
+  const envPath = process.env.BLOOD_P2P_LIB || undefined
+  const resolved = libPath ?? envPath ?? defaultLibPath()
   const cached = libCache.get(resolved)
   if (cached) return cached
   const lib = dlopen(resolved, SYMBOLS)
