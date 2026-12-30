@@ -87,7 +87,7 @@ fn main() {
 
     if role == "offer" {
         let mut api = rtc.sdp_api();
-        cid = Some(api.add_channel("mesh".into()));
+        cid = Some(api.add_channel("p2p".into()));
         let (offer, pending) = api.apply().expect("apply offer");
         let sdp = offer.to_sdp_string();
         writeln!(stdout, "SDP:{}", b64_encode(sdp.as_bytes())).unwrap();

@@ -1,0 +1,344 @@
+/// Wire-format constants, error codes, enum mappings, and batched action codec
+/// for the `p2p_ffi` C ABI and WASM32 wrapper.
+namespace p2p_ffi
+
+/// ABI version (`major << 16 | minor << 8 | patch` = 1.0.0).
+pub const BP_VERSION: u32 = 0x00010000u32
+
+/// Sentinel returned by `bp_conn_next_deadline_ns` when no timer is armed or the handle is invalid.
+pub const BP_NO_DEADLINE: u64 = 0xffff_ffff_ffff_ffffu64
+
+/// Maximum connections allowed per engine instance (16-bit slot index).
+pub const BP_MAX_CONNS: u32 = 65535u32
+
+/// Status and error codes returned by `bp_*` entrypoints.
+pub const BP_OK: i32 = 0i32
+pub const BP_ERR_INVALID: i32 = -1i32
+pub const BP_ERR_BUF_TOO_SMALL: i32 = -2i32
+pub const BP_ERR_BUSY: i32 = -3i32
+pub const BP_ERR_FULL: i32 = -4i32
+pub const BP_ERR_WOULD_BLOCK: i32 = -5i32
+pub const BP_ERR_CLOSED: i32 = -6i32
+pub const BP_ERR_BAD_STATE: i32 = -7i32
+pub const BP_ERR_INVALID_FORMAT: i32 = -8i32
+pub const BP_ERR_OVERFLOW: i32 = -9i32
+pub const BP_ERR_INTERNAL: i32 = -10i32
+
+/// Action record kind tags emitted by `bp_conn_poll_batch`.
+/// Record layout: `[kind: u8][stream_id: u16_le][len: u32_le][payload: len bytes]`.
+pub const BP_ACT_SEND_UDP: u8 = 1u8
+pub const BP_ACT_SEND_RELAY: u8 = 2u8
+pub const BP_ACT_EVENT_CONNECTED: u8 = 3u8
+pub const BP_ACT_EVENT_PATH_CHANGED: u8 = 4u8
+pub const BP_ACT_EVENT_FRAME: u8 = 5u8
+pub const BP_ACT_EVENT_HALF_CLOSED: u8 = 6u8
+pub const BP_ACT_EVENT_CLOSED: u8 = 7u8
+pub const BP_ACT_EVENT_NEED_ICE_RESTART: u8 = 8u8
+pub const BP_ACT_SEND_SIGNAL: u8 = 9u8
+pub const BP_ACT_EVENT_STREAM_OPENED: u8 = 10u8
+pub const BP_ACT_EVENT_STREAM_HALF_CLOSED: u8 = 11u8
+pub const BP_ACT_EVENT_STREAM_RESET: u8 = 12u8
+
+/// Header lengths for `bp_conn_poll_batch` (output) and `bp_conn_send_batch` (input).
+priv const BP_POLL_HDR_LEN: u64 = 7u64
+priv const BP_SEND_HDR_LEN: u64 = 6u64
+
+@inline
+priv fn bp_put_u16_le(mut out: [u8], at: u64, v: u16) {
+    if at + 2u64 > out.len() { return }
+    out[at] = (v & 0xffu16).to_u8()
+    out[at + 1u64] = ((v >> 8u16) & 0xffu16).to_u8()
+}
+
+@inline
+priv fn bp_put_u16_be(mut out: [u8], at: u64, v: u16) {
+    if at + 2u64 > out.len() { return }
+    out[at] = ((v >> 8u16) & 0xffu16).to_u8()
+    out[at + 1u64] = (v & 0xffu16).to_u8()
+}
+
+@inline
+priv fn bp_put_u32_le(mut out: [u8], at: u64, v: u32) {
+    if at + 4u64 > out.len() { return }
+    out[at] = (v & 0xffu32).to_u8()
+    out[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    out[at + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    out[at + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+@inline
+priv fn bp_put_u64_le(mut out: [u8], at: u64, v: u64) {
+    if at + 8u64 > out.len() { return }
+    for i in 0u64..8u64 {
+        out[at + i] = ((v >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+}
+
+@inline
+priv fn bp_get_u16_le(src: [u8], at: u64) -> u16 {
+    if at + 2u64 > src.len() { return 0u16 }
+    src[at].to_u16() | (src[at + 1u64].to_u16() << 8u16)
+}
+
+@inline
+priv fn bp_get_u32_le(src: [u8], at: u64) -> u32 {
+    if at + 4u64 > src.len() { return 0u32 }
+    src[at].to_u32()
+        | (src[at + 1u64].to_u32() << 8u32)
+        | (src[at + 2u64].to_u32() << 16u32)
+        | (src[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn bp_copy_str_at(mut out: [u8], at: u64, s: str) {
+    let n = s.len()
+    if at > out.len() || n > out.len() - at { return }
+    for i in 0u64..n { out[at + i] = s.byte(i) }
+}
+
+priv fn bp_copy_str_out(s: str, mut out: [u8]) -> i32 {
+    let n = s.len()
+    if n > std.i32.MAX.to_u64() { return BP_ERR_OVERFLOW }
+    if out.len() < n { return BP_ERR_BUF_TOO_SMALL }
+    for i in 0u64..n { out[i] = s.byte(i) }
+    n.to_i32()
+}
+
+priv fn bp_copy_bytes_at(mut out: [u8], at: u64, src: [u8]) {
+    let n = src.len()
+    if at > out.len() || n > out.len() - at { return }
+    let _ = std.slice.copy_bytes(mut out[at..at + n], src)
+}
+
+priv fn bp_phase_code(p: p2p_conn.ConnPhase) -> i32 {
+    match p {
+        .Init => 0i32
+        .Connecting => 1i32
+        .RelayOnly => 2i32
+        .Connected => 3i32
+        .Draining => 4i32
+        .Closed => 5i32
+    }
+}
+
+priv fn bp_path_mode_code(m: p2p_core.PathMode) -> u8 {
+    match m {
+        .None => 0u8
+        .Relay => 1u8
+        .DirectV4 => 2u8
+        .DirectV6 => 3u8
+        .DirectLan => 4u8
+    }
+}
+
+priv fn bp_close_reason_code(r: p2p_conn.CloseReason) -> u8 {
+    match r {
+        .LocalClose => 0u8
+        .RemoteClose => 1u8
+        .DrainTimeout => 2u8
+        .IdleTimeout => 3u8
+        .IceFailed => 4u8
+        .DtlsFailed => 5u8
+        .SctpFailed => 6u8
+        .IdentityMismatch => 7u8
+        .Aborted => 8u8
+        .Revoked => 9u8
+        .PolicyDenied => 10u8
+        .Transient => 11u8
+    }
+}
+
+priv fn bp_close_reason_from_code(code: u8) -> Option<p2p_conn.CloseReason> {
+    match code {
+        0u8 => .Some(.LocalClose)
+        1u8 => .Some(.RemoteClose)
+        2u8 => .Some(.DrainTimeout)
+        3u8 => .Some(.IdleTimeout)
+        4u8 => .Some(.IceFailed)
+        5u8 => .Some(.DtlsFailed)
+        6u8 => .Some(.SctpFailed)
+        7u8 => .Some(.IdentityMismatch)
+        8u8 => .Some(.Aborted)
+        9u8 => .Some(.Revoked)
+        10u8 => .Some(.PolicyDenied)
+        11u8 => .Some(.Transient)
+        _ => .None
+    }
+}
+
+priv fn bp_cand_kind(k: u8) -> Option<p2p_ice.CandKind> {
+    match k {
+        0u8 => .Some(.Host)
+        1u8 => .Some(.Srflx)
+        2u8 => .Some(.Prflx)
+        3u8 => .Some(.Relay)
+        _ => .None
+    }
+}
+
+priv fn bp_map_err(e: p2p_core.P2pErr) -> i32 {
+    match e {
+        .Closed => BP_ERR_CLOSED
+        .BadState => BP_ERR_BAD_STATE
+        .InvalidFormat | .Truncated | .TooLarge => BP_ERR_INVALID_FORMAT
+        .Full => BP_ERR_FULL
+        _ => BP_ERR_INTERNAL
+    }
+}
+
+priv fn bp_map_send_result(r: p2p_core.SendResult) -> i32 {
+    match r {
+        .Sent => BP_OK
+        .Full => BP_ERR_FULL
+        .WouldBlock => BP_ERR_WOULD_BLOCK
+        .Closed => BP_ERR_CLOSED
+    }
+}
+
+/// Validates `[stream_id: u16_le][len: u32_le][payload: len bytes]*` without sending any frames.
+priv fn bp_validate_send_batch(batch: [u8]) -> bool {
+    let n = batch.len()
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    let max_count: u64 = std.i32.MAX.to_u64()
+    while pos < n {
+        if n - pos < BP_SEND_HDR_LEN { return false }
+        let len: u64 = bp_get_u32_le(batch, pos + 2u64).to_u64()
+        if len > n - pos - BP_SEND_HDR_LEN { return false }
+        pos += BP_SEND_HDR_LEN + len
+        count += 1u64
+        if count > max_count { return false }
+    }
+    true
+}
+
+/// Returns the encoded payload byte length for `a`, or `std.u64.MAX` on overflow.
+priv fn bp_action_payload_len(a: p2p_conn.P2pAction) -> u64 {
+    match a {
+        .SendUdp { to, bytes, .. } => {
+            let hdr: u64 = match to.ip {
+                .V4 { .. } => 7u64
+                .V6 { .. } => 19u64
+            }
+            p2p_core.mc_sat_add(hdr, bytes.len())
+        }
+        .SendRelay { bytes } => bytes.len()
+        .SendSignal { kind, sdp_or_cand } => {
+            if kind.len() > 65535u64 { return std.u64.MAX }
+            p2p_core.mc_sat_add(2u64 + kind.len(), sdp_or_cand.len())
+        }
+        .Event { ev } => match ev {
+            .Connected { peer_key, .. } => if peer_key is .Some(_) { 34u64 } else { 2u64 }
+            .PathChanged { .. } => 9u64
+            .Frame { bytes, .. } => bytes.len()
+            .StreamOpened { .. } => 0u64
+            .StreamHalfClosed { .. } => 0u64
+            .StreamReset { .. } => 2u64
+            .HalfClosed => 0u64
+            .Closed { .. } => 2u64
+            .NeedIceRestart => 0u64
+        }
+    }
+}
+
+priv fn bp_put_header(mut out: [u8], at: u64, kind: u8, stream_id: u16, payload_len: u32) {
+    if at + BP_POLL_HDR_LEN > out.len() { return }
+    out[at] = kind
+    bp_put_u16_le(mut out, at + 1u64, stream_id)
+    bp_put_u32_le(mut out, at + 3u64, payload_len)
+}
+
+/// Writes `a` at `out[at..at + 7 + payload_len]`, wiping owned payload buffers afterwards.
+/// Caller must verify `at + 7 + payload_len <= out.len()` and `payload_len <= u32::MAX`.
+priv fn bp_encode_action_at(mut out: [u8], at: u64, move a: p2p_conn.P2pAction, payload_len: u32) {
+    let p = at + BP_POLL_HDR_LEN
+    match move a {
+        .SendUdp { to, bytes, .. } => {
+            bp_put_header(mut out, at, BP_ACT_SEND_UDP, 0u16, payload_len)
+            let off: u64 = match to.ip {
+                .V4 { octets } => {
+                    out[p] = 4u8
+                    bp_copy_bytes_at(mut out, p + 1u64, octets)
+                    5u64
+                }
+                .V6 { octets } => {
+                    out[p] = 6u8
+                    bp_copy_bytes_at(mut out, p + 1u64, octets)
+                    17u64
+                }
+            }
+            bp_put_u16_be(mut out, p + off, to.port)
+            bp_copy_bytes_at(mut out, p + off + 2u64, bytes)
+            p2p_core.mc_wipe_vec(mut bytes)
+        }
+        .SendRelay { bytes } => {
+            bp_put_header(mut out, at, BP_ACT_SEND_RELAY, 0u16, payload_len)
+            bp_copy_bytes_at(mut out, p, bytes)
+            p2p_core.mc_wipe_vec(mut bytes)
+        }
+        .SendSignal { kind, sdp_or_cand } => {
+            bp_put_header(mut out, at, BP_ACT_SEND_SIGNAL, 0u16, payload_len)
+            let klen = kind.len()
+            bp_put_u16_le(mut out, p, klen.to_u16())
+            bp_copy_str_at(mut out, p + 2u64, kind)
+            bp_copy_str_at(mut out, p + 2u64 + klen, sdp_or_cand)
+        }
+        .Event { ev } => match move ev {
+            .Connected { mode, peer_key } => {
+                bp_put_header(mut out, at, BP_ACT_EVENT_CONNECTED, 0u16, payload_len)
+                out[p] = bp_path_mode_code(mode)
+                match peer_key {
+                    .Some(pk) => {
+                        out[p + 1u64] = 1u8
+                        bp_copy_bytes_at(mut out, p + 2u64, pk)
+                    }
+                    .None => {
+                        out[p + 1u64] = 0u8
+                    }
+                }
+            }
+            .PathChanged { mode, rtt_ms } => {
+                bp_put_header(mut out, at, BP_ACT_EVENT_PATH_CHANGED, 0u16, payload_len)
+                out[p] = bp_path_mode_code(mode)
+                bp_put_u64_le(mut out, p + 1u64, rtt_ms)
+            }
+            .Frame { stream_id, bytes } => {
+                bp_put_header(mut out, at, BP_ACT_EVENT_FRAME, stream_id, payload_len)
+                bp_copy_bytes_at(mut out, p, bytes)
+                p2p_core.mc_wipe_vec(mut bytes)
+            }
+            .StreamOpened { stream_id } => {
+                bp_put_header(mut out, at, BP_ACT_EVENT_STREAM_OPENED, stream_id, 0u32)
+            }
+            .StreamHalfClosed { stream_id } => {
+                bp_put_header(mut out, at, BP_ACT_EVENT_STREAM_HALF_CLOSED, stream_id, 0u32)
+            }
+            .StreamReset { stream_id, code } => {
+                bp_put_header(mut out, at, BP_ACT_EVENT_STREAM_RESET, stream_id, 2u32)
+                bp_put_u16_le(mut out, p, code)
+            }
+            .HalfClosed => {
+                bp_put_header(mut out, at, BP_ACT_EVENT_HALF_CLOSED, 0u16, 0u32)
+            }
+            .Closed { reason, retryable } => {
+                bp_put_header(mut out, at, BP_ACT_EVENT_CLOSED, 0u16, payload_len)
+                out[p] = bp_close_reason_code(reason)
+                out[p + 1u64] = if retryable { 1u8 } else { 0u8 }
+            }
+            .NeedIceRestart => {
+                bp_put_header(mut out, at, BP_ACT_EVENT_NEED_ICE_RESTART, 0u16, 0u32)
+            }
+        }
+    }
+}
+
+priv fn bp_wipe_action(move a: p2p_conn.P2pAction) {
+    match move a {
+        .SendUdp { bytes, .. } => p2p_core.mc_wipe_vec(mut bytes)
+        .SendRelay { bytes } => p2p_core.mc_wipe_vec(mut bytes)
+        .Event { ev } => match move ev {
+            .Frame { bytes, .. } => p2p_core.mc_wipe_vec(mut bytes)
+            _ => ()
+        }
+        _ => ()
+    }
+}

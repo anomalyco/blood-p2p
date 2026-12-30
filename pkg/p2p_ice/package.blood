@@ -1,0 +1,13 @@
+Package {
+    name: "p2p_ice"
+    caps: [.Fs]
+    test_caps: []
+    deps: [
+        Dep { name: "p2p_core", caps: [.Fs] }
+        Dep { name: "p2p_stun", caps: [.Fs] }
+    ]
+    batches: [
+        Batch { name: "p2p_ice", include: ["pkg/p2p_ice/*.blood"], exclude: ["pkg/p2p_ice/*_tests.blood"] }
+        Batch { name: "p2p_ice-tests", marks: [.Leaf], include: ["pkg/p2p_ice/*_tests.blood"] }
+    ]
+}

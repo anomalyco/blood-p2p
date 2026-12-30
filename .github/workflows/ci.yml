@@ -32,7 +32,7 @@ jobs:
       - name: Verify production file size cap (<= 680 lines)
         run: |
           set -euo pipefail
-          for f in pkg/mesh_*/*.blood; do
+          for f in pkg/p2p_*/*.blood; do
             case "$f" in *_tests.blood) continue ;; esac
             n=$(wc -l < "$f" | tr -d ' ')
             if [ "$n" -gt 680 ]; then
@@ -45,21 +45,21 @@ jobs:
         env:
           BLOOD_RT_SCRUB: "1"
           BLOOD_RT_NOCACHE: "1"
-        run: blood --no-color --frozen test --engine native --seeds 0:50 'mesh_verify.mv_tape_swarm_chaos'
+        run: blood --no-color --frozen test --engine native --seeds 0:50 'p2p_verify.mv_tape_swarm_chaos'
 
       - name: Sanitizer and guard tests (ASan, UBSan, --guard)
         run: |
           set -euo pipefail
-          PKGS="pkg/mesh_core pkg/mesh_stun pkg/mesh_dtls pkg/mesh_sctp pkg/mesh_ice pkg/mesh_relay pkg/mesh_conn pkg/mesh_verify pkg/mesh_io pkg/mesh_ffi pkg/mesh_relay_srv"
+          PKGS="pkg/p2p_core pkg/p2p_stun pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_relay pkg/p2p_conn pkg/p2p_verify pkg/p2p_io pkg/p2p_ffi pkg/p2p_relay_srv"
           blood --no-color --frozen test --engine native --asan --timeout 180 $PKGS
           blood --no-color --frozen test --engine native --ubsan --timeout 180 $PKGS
-          blood --no-color --frozen test --engine native --guard pkg/mesh_core pkg/mesh_dtls pkg/mesh_sctp pkg/mesh_ice pkg/mesh_conn pkg/mesh_ffi
+          blood --no-color --frozen test --engine native --guard pkg/p2p_core pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_conn pkg/p2p_ffi
 
-      - name: Build Linux mesh-peer and WASM32 cdylib (0 imports)
+      - name: Build Linux p2p-peer and WASM32 cdylib (0 imports)
         run: |
           set -euo pipefail
           mkdir -p .build
-          blood --no-color --frozen build mesh_io.main --release -o .build/mesh-peer
+          blood --no-color --frozen build p2p_io.main --release -o .build/p2p-peer
           # LLVM 21/22 crash in wasm32 ThinLTO ISel on std.text.eq_ignore_ascii_case
           # (llvm.wasm.anytrue), while LLVM 18 rejects getelementptr nuw emitted by
           # Blood's wasm32 SHA-256 IR. Install matching clang-23 + lld-23 like blood2.
@@ -76,11 +76,11 @@ jobs:
           export BLOOD_WASM_LD="$(command -v wasm-ld-23)"
           "$BLOOD_CC" --version | head -n 1
           "$BLOOD_WASM_LD" --version
-          blood --no-color --frozen build mesh_ffi.main --target wasm32-unknown-unknown --cdylib --release -o .build/blood_mesh.wasm
-          ls -lh .build/mesh-peer .build/blood_mesh.wasm
+          blood --no-color --frozen build p2p_ffi.main --target wasm32-unknown-unknown --cdylib --release -o .build/blood_p2p.wasm
+          ls -lh .build/p2p-peer .build/blood_p2p.wasm
           node -e '
             const fs = require("fs");
-            const m = new WebAssembly.Module(fs.readFileSync(".build/blood_mesh.wasm"));
+            const m = new WebAssembly.Module(fs.readFileSync(".build/blood_p2p.wasm"));
             const imps = WebAssembly.Module.imports(m);
             const exps = WebAssembly.Module.exports(m);
             console.log("wasm imports:", imps.length, "exports:", exps.length);
@@ -111,11 +111,11 @@ jobs:
       - name: Install pinned Blood toolchain (Linux)
         run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
 
-      - name: Build mesh-relay release binary and verify glibc <= 2.41
+      - name: Build p2p-relay release binary and verify glibc <= 2.41
         run: |
           set -euo pipefail
-          bash scripts/build-relay.sh .build/mesh-relay
-          ls -lh .build/mesh-relay
+          bash scripts/build-relay.sh .build/p2p-relay
+          ls -lh .build/p2p-relay
 
   linux-interop-netns:
     runs-on: ubuntu-latest
@@ -145,17 +145,17 @@ jobs:
         working-directory: interop/str0m-peer
         run: cargo build --release
 
-      - name: Install pinned Blood toolchain and build mesh-peer
+      - name: Install pinned Blood toolchain and build p2p-peer
         run: |
           bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
           export PATH="$(tail -n 1 "$GITHUB_PATH"):$PATH"
           mkdir -p .build
-          blood --no-color build mesh_io.main --release -o .build/mesh-peer
+          blood --no-color build p2p_io.main --release -o .build/p2p-peer
 
-      - name: Live UDP loopback interop (mesh and str0m)
+      - name: Live UDP loopback interop (p2p and str0m)
         run: |
           set -euo pipefail
-          M="$PWD/.build/mesh-peer"
+          M="$PWD/.build/p2p-peer"
           S="$PWD/interop/str0m-peer/target/release/str0m-peer"
           python3 interop/run-interop.py --offer-cmd "$M --role offer --bind 127.0.0.1:0" --answer-cmd "$M --role answer --bind 127.0.0.1:0" --timeout 12
           python3 interop/run-interop.py --offer-cmd "$M --role offer --bind 127.0.0.1:0" --answer-cmd "$S --role answer --bind 127.0.0.1:0" --timeout 12
@@ -170,9 +170,9 @@ jobs:
             echo "skipping legacy iptables matrix until nftables @fullcone lands (PR #1)"
             exit 0
           fi
-          M="$PWD/.build/mesh-peer"
+          M="$PWD/.build/p2p-peer"
           S="$PWD/interop/str0m-peer/target/release/str0m-peer"
-          for pair in "mesh<->mesh:$M:$M" "mesh->str0m:$M:$S" "str0m->mesh:$S:$M" "str0m<->str0m:$S:$S"; do
+          for pair in "p2p<->p2p:$M:$M" "p2p->str0m:$M:$S" "str0m->p2p:$S:$M" "str0m<->str0m:$S:$S"; do
             IFS=: read -r name ob ab <<< "$pair"
             echo "=== $name ==="
             sudo bash interop/netns-matrix.sh "$ob" "$ab"
@@ -192,25 +192,25 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .build/xcf
-          blood --no-color build mesh_io.main --release -o .build/mesh-peer
-          blood --no-color build mesh_ffi.main --cdylib --release --emit-header .build/blood_mesh.h -o .build/libblood_mesh.dylib
+          blood --no-color build p2p_io.main --release -o .build/p2p-peer
+          blood --no-color build p2p_ffi.main --cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.dylib
           for spec in macos-arm64:macos-arm64 ios-arm64:ios-arm64 ios-sim-arm64:ios-arm64-simulator; do
             t=${spec%%:*}; label=${spec#*:}
             mkdir -p ".build/xcf/headers-$label"
-            blood --no-color build mesh_ffi.main --staticlib --release --target "$t" \
-              --rt-prefix blood_mesh \
-              --emit-header ".build/xcf/headers-$label/blood_mesh.h" \
-              -o ".build/xcf/libblood_mesh-$label.a"
-            printf 'module BloodMesh {\n  header "blood_mesh.h"\n  export *\n}\n' > ".build/xcf/headers-$label/module.modulemap"
-            lipo -info ".build/xcf/libblood_mesh-$label.a"
+            blood --no-color build p2p_ffi.main --staticlib --release --target "$t" \
+              --rt-prefix blood_p2p \
+              --emit-header ".build/xcf/headers-$label/blood_p2p.h" \
+              -o ".build/xcf/libblood_p2p-$label.a"
+            printf 'module BloodP2P {\n  header "blood_p2p.h"\n  export *\n}\n' > ".build/xcf/headers-$label/module.modulemap"
+            lipo -info ".build/xcf/libblood_p2p-$label.a"
           done
           xcodebuild -create-xcframework \
-            -library .build/xcf/libblood_mesh-macos-arm64.a         -headers .build/xcf/headers-macos-arm64 \
-            -library .build/xcf/libblood_mesh-ios-arm64.a           -headers .build/xcf/headers-ios-arm64 \
-            -library .build/xcf/libblood_mesh-ios-arm64-simulator.a -headers .build/xcf/headers-ios-arm64-simulator \
-            -output .build/xcf/BloodMesh.xcframework
-          ls -lh .build/mesh-peer .build/libblood_mesh.dylib .build/blood_mesh.h .build/xcf/*.a
-          ls -la .build/xcf/BloodMesh.xcframework
+            -library .build/xcf/libblood_p2p-macos-arm64.a         -headers .build/xcf/headers-macos-arm64 \
+            -library .build/xcf/libblood_p2p-ios-arm64.a           -headers .build/xcf/headers-ios-arm64 \
+            -library .build/xcf/libblood_p2p-ios-arm64-simulator.a -headers .build/xcf/headers-ios-arm64-simulator \
+            -output .build/xcf/BloodP2P.xcframework
+          ls -lh .build/p2p-peer .build/libblood_p2p.dylib .build/blood_p2p.h .build/xcf/*.a
+          ls -la .build/xcf/BloodP2P.xcframework
   linux-patchbay:
     runs-on: ubuntu-latest
     env:
@@ -240,12 +240,12 @@ jobs:
         working-directory: interop/patchbay-runner
         run: cargo build --release
 
-      - name: Install pinned Blood toolchain and build mesh-peer
+      - name: Install pinned Blood toolchain and build p2p-peer
         run: |
           bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
           export PATH="$(tail -n 1 "$GITHUB_PATH"):$PATH"
           mkdir -p .build
-          blood --no-color build mesh_io.main --release -o .build/mesh-peer
+          blood --no-color build p2p_io.main --release -o .build/p2p-peer
 
       - name: Run n0 patchbay suite (doctor, nat, relay, switch, nowan, affinity, degrade, bench)
         run: |
@@ -255,7 +255,7 @@ jobs:
             echo "warning: sch_netem unavailable; passing --no-netem"
             EXTRA="--no-netem"
           fi
-          ./interop/patchbay-runner/target/release/patchbay-runner --bin "$PWD/.build/mesh-peer" --suite all $EXTRA
+          ./interop/patchbay-runner/target/release/patchbay-runner --bin "$PWD/.build/p2p-peer" --suite all $EXTRA
 
   blood-windows:
     runs-on: windows-2025
@@ -286,14 +286,14 @@ jobs:
       - name: Configure Windows toolchain and cache paths
         run: |
           $ErrorActionPreference = 'Stop'
-          $cacheDir = Join-Path $env:RUNNER_TEMP 'blood-mesh-cache'
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'blood-p2p-cache'
           $pkgCache = Join-Path (Join-Path $cacheDir 'v1') 'pkgs'
           $tcDir = Join-Path $env:RUNNER_TEMP 'blood-toolchain'
-          $outDir = Join-Path $env:RUNNER_TEMP 'blood-mesh-out'
+          $outDir = Join-Path $env:RUNNER_TEMP 'blood-p2p-out'
           "BLOOD_CACHE_DIR=$cacheDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "BLOOD_PKG_CACHE=$pkgCache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "MESH_TOOLCHAIN_DIR=$tcDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "MESH_OUT_DIR=$outDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "P2P_TOOLCHAIN_DIR=$tcDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "P2P_OUT_DIR=$outDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           $llvmBin = 'C:\Program Files\LLVM\bin'
           if (Test-Path -LiteralPath (Join-Path $llvmBin 'clang.exe')) {
             $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
@@ -316,28 +316,28 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $global:LASTEXITCODE = 0
           pwsh -NoProfile -File scripts/build-windows.ps1 `
-            -ToolchainDir $env:MESH_TOOLCHAIN_DIR `
+            -ToolchainDir $env:P2P_TOOLCHAIN_DIR `
             -CacheDir $env:BLOOD_CACHE_DIR `
-            -OutDir $env:MESH_OUT_DIR `
+            -OutDir $env:P2P_OUT_DIR `
             -TestTimeoutSec 180
           if ($LASTEXITCODE -ne 0) { throw "build-windows.ps1 failed: $LASTEXITCODE" }
 
-      - name: Verify blood_mesh.dll exports and production file size cap
+      - name: Verify blood_p2p.dll exports and production file size cap
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($f in @('mesh-peer.exe', 'mesh-relay.exe', 'blood_mesh.dll', 'blood_mesh.lib', 'blood_mesh.h')) {
-            $p = Join-Path $env:MESH_OUT_DIR $f
+          foreach ($f in @('p2p-peer.exe', 'p2p-relay.exe', 'blood_p2p.dll', 'blood_p2p.lib', 'blood_p2p.h')) {
+            $p = Join-Path $env:P2P_OUT_DIR $f
             if (-not (Test-Path -LiteralPath $p)) { throw "missing artifact: $p" }
           }
           $readobj = (Get-Command llvm-readobj.exe -ErrorAction Stop).Source
-          $dll = Join-Path $env:MESH_OUT_DIR 'blood_mesh.dll'
+          $dll = Join-Path $env:P2P_OUT_DIR 'blood_p2p.dll'
           $global:LASTEXITCODE = 0
           $expLines = @(& $readobj --coff-exports $dll)
           $rc = $LASTEXITCODE
           if ($rc -ne 0) { throw "llvm-readobj failed: $rc" }
-          $bmExports = @($expLines | Where-Object { $_ -match '^\s*Name:\s+bm_' })
-          Write-Host "blood_mesh.dll bm_* exports: $($bmExports.Count)"
-          if ($bmExports.Count -lt 24) { throw "expected at least 24 bm_* exports, got $($bmExports.Count)" }
+          $bmExports = @($expLines | Where-Object { $_ -match '^\s*Name:\s+bp_' })
+          Write-Host "blood_p2p.dll bp_* exports: $($bmExports.Count)"
+          if ($bmExports.Count -lt 24) { throw "expected at least 24 bp_* exports, got $($bmExports.Count)" }
 
           $prodFiles = @(Get-ChildItem -LiteralPath 'pkg' -Recurse -File -Filter '*.blood' | Where-Object { $_.Name -notlike '*_tests.blood' })
           foreach ($pf in $prodFiles) {
@@ -345,11 +345,11 @@ jobs:
             if ($n -gt 680) { throw "$($pf.FullName) has $n lines (limit 680)" }
           }
 
-      - name: Loopback smoke tests (mesh-peer and mesh-relay on 127.0.0.1)
+      - name: Loopback smoke tests (p2p-peer and p2p-relay on 127.0.0.1)
         run: |
           $ErrorActionPreference = 'Stop'
-          $peer = Join-Path $env:MESH_OUT_DIR 'mesh-peer.exe'
-          $relay = Join-Path $env:MESH_OUT_DIR 'mesh-relay.exe'
+          $peer = Join-Path $env:P2P_OUT_DIR 'p2p-peer.exe'
+          $relay = Join-Path $env:P2P_OUT_DIR 'p2p-relay.exe'
 
           function Start-LineProc {
             param([string]$Exe, [string[]]$ArgList, [hashtable]$ExtraEnv = @{})
@@ -392,7 +392,7 @@ jobs:
             }
           }
 
-          # 1. mesh-peer doctor (loopback only)
+          # 1. p2p-peer doctor (loopback only)
           $global:LASTEXITCODE = 0
           $docHelp = @(& $peer doctor --help)
           if ($LASTEXITCODE -ne 0) { throw "doctor --help failed: $LASTEXITCODE" }
@@ -406,7 +406,7 @@ jobs:
             throw "doctor LOCAL_ADDRS missing 127.0.0.1"
           }
 
-          # 2. mesh-peer <-> mesh-peer live UDP loopback (plain and --cookie)
+          # 2. p2p-peer <-> p2p-peer live UDP loopback (plain and --cookie)
           foreach ($useCookie in @($false, $true)) {
             $tag = if ($useCookie) { 'cookie' } else { 'plain' }
             $oArgs = @('--role', 'offer', '--bind', '127.0.0.1:0', '--timeout', '12')
@@ -432,7 +432,7 @@ jobs:
             }
           }
 
-          # 3. mesh-peer control stdin probe (PING -> PONG, QUIT -> 0)
+          # 3. p2p-peer control stdin probe (PING -> PONG, QUIT -> 0)
           $pc = Start-LineProc -Exe $peer -ArgList @('control', '--role', 'answer', '--bind', '127.0.0.1:0', '--timeout', '10')
           try {
             [void](Read-UntilPrefix -Reader $pc.StandardOutput -Prefix 'LOCAL ' -TimeoutMs 10000 -Label 'ctl-local')
@@ -447,7 +447,7 @@ jobs:
             Stop-ProcSafe -Proc $pc
           }
 
-          # 4. mesh-relay missing HTTP_LISTEN_ADDR (intentional exit 1)
+          # 4. p2p-relay missing HTTP_LISTEN_ADDR (intentional exit 1)
           $prevEap = $ErrorActionPreference
           $env:INFERNO_PUBLIC_IP = '127.0.0.1'
           $env:TURN_BIND_IP = '127.0.0.1'
@@ -464,11 +464,11 @@ jobs:
             $global:LASTEXITCODE = 0
           }
           if ($relRc -ne 1 -or (($relErr -join ' ') -notmatch 'HTTP_LISTEN_ADDR')) {
-            throw "expected mesh-relay exit 1 mentioning HTTP_LISTEN_ADDR, got rc=$relRc"
+            throw "expected p2p-relay exit 1 mentioning HTTP_LISTEN_ADDR, got rc=$relRc"
           }
-          Write-Host 'mesh-relay missing HTTP_LISTEN_ADDR: clean exit 1'
+          Write-Host 'p2p-relay missing HTTP_LISTEN_ADDR: clean exit 1'
 
-          # 5. mesh-relay loopback /health + STUN probe
+          # 5. p2p-relay loopback /health + STUN probe
           $udp = [System.Net.Sockets.UdpClient]::new([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, 0))
           $turnPort = ([System.Net.IPEndPoint]$udp.Client.LocalEndPoint).Port
           $udp.Close()
@@ -483,7 +483,7 @@ jobs:
           }
           $pr = Start-LineProc -Exe $relay -ArgList @() -ExtraEnv $relEnv
           try {
-            $banner = Read-UntilPrefix -Reader $pr.StandardError -Prefix 'mesh-relay listening' -TimeoutMs 10000 -Label 'relay-banner'
+            $banner = Read-UntilPrefix -Reader $pr.StandardError -Prefix 'p2p-relay listening' -TimeoutMs 10000 -Label 'relay-banner'
             Write-Host $banner
             if ($banner -notmatch 'http/ws=127\.0\.0\.1:(\d+)') { throw "unexpected banner: $banner" }
             $httpPort = [int]$Matches[1]
@@ -498,7 +498,7 @@ jobs:
               $sr = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::ASCII)
               $resp = $sr.ReadToEnd()
               if (-not $resp.StartsWith('HTTP/1.1 200 OK')) { throw "bad /health response: $resp" }
-              Write-Host 'mesh-relay /health: 200 OK'
+              Write-Host 'p2p-relay /health: 200 OK'
             } finally {
               $tcp.Close()
             }
@@ -509,7 +509,7 @@ jobs:
             if (@($stunOut | Where-Object { $_ -like 'STUN1 ok mapped=127.0.0.1:*' }).Count -eq 0) {
               throw "doctor STUN probe missing STUN1 ok: $($stunOut -join ' | ')"
             }
-            Write-Host 'mesh-relay STUN: STUN1 ok'
+            Write-Host 'p2p-relay STUN: STUN1 ok'
           } finally {
             Stop-ProcSafe -Proc $pr
             Remove-Item Env:INFERNO_PUBLIC_IP, Env:TURN_BIND_IP, Env:TURN_AUTH_SECRET, Env:TURN_NONCE_SECRET -ErrorAction SilentlyContinue

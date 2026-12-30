@@ -9,7 +9,7 @@ TIMEOUT_SECS="${NETNS_TIMEOUT:-10}"
 ORCH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/run-interop.py"
 
 cleanup() {
-  for ns in bm_wan bm_ia bm_ib bm_ra bm_rb bm_a bm_b; do
+  for ns in bp_wan bp_ia bp_ib bp_ra bp_rb bp_a bp_b; do
     ip netns del "$ns" 2>/dev/null || true
   done
 }
@@ -58,63 +58,63 @@ run_cell() {
   local t="$TIMEOUT_SECS"
   if [[ "$expect" == "fail" ]]; then t=3; fi
   cleanup
-  ip netns add bm_wan
-  ip netns add bm_ra
-  ip netns add bm_rb
-  ip netns add bm_a
-  ip netns add bm_b
+  ip netns add bp_wan
+  ip netns add bp_ra
+  ip netns add bp_rb
+  ip netns add bp_a
+  ip netns add bp_b
 
-  ip netns exec bm_wan ip link add br0 type bridge
-  ip netns exec bm_wan ip link set br0 up
-  ip netns exec bm_wan ip addr add 198.51.100.254/24 dev br0
+  ip netns exec bp_wan ip link add br0 type bridge
+  ip netns exec bp_wan ip link set br0 up
+  ip netns exec bp_wan ip addr add 198.51.100.254/24 dev br0
   ip link add v_wa type veth peer name v_raw
   ip link add v_wb type veth peer name v_rbw
-  ip link set v_wa netns bm_wan; ip link set v_wb netns bm_wan
-  ip link set v_raw netns bm_ra; ip link set v_rbw netns bm_rb
-  ip netns exec bm_wan ip link set v_wa master br0; ip netns exec bm_wan ip link set v_wa up
-  ip netns exec bm_wan ip link set v_wb master br0; ip netns exec bm_wan ip link set v_wb up
-  ip netns exec bm_ra ip addr add 198.51.100.1/24 dev v_raw; ip netns exec bm_ra ip link set v_raw up
-  ip netns exec bm_rb ip addr add 198.51.100.2/24 dev v_rbw; ip netns exec bm_rb ip link set v_rbw up
-  ip netns exec bm_ra ip route add default via 198.51.100.254
-  ip netns exec bm_rb ip route add default via 198.51.100.254
+  ip link set v_wa netns bp_wan; ip link set v_wb netns bp_wan
+  ip link set v_raw netns bp_ra; ip link set v_rbw netns bp_rb
+  ip netns exec bp_wan ip link set v_wa master br0; ip netns exec bp_wan ip link set v_wa up
+  ip netns exec bp_wan ip link set v_wb master br0; ip netns exec bp_wan ip link set v_wb up
+  ip netns exec bp_ra ip addr add 198.51.100.1/24 dev v_raw; ip netns exec bp_ra ip link set v_raw up
+  ip netns exec bp_rb ip addr add 198.51.100.2/24 dev v_rbw; ip netns exec bp_rb ip link set v_rbw up
+  ip netns exec bp_ra ip route add default via 198.51.100.254
+  ip netns exec bp_rb ip route add default via 198.51.100.254
 
   ip link add v_ral type veth peer name v_a
   ip link add v_rbl type veth peer name v_b
-  ip link set v_ral netns bm_ra; ip link set v_a netns bm_a
-  ip link set v_rbl netns bm_rb; ip link set v_b netns bm_b
-  ip netns exec bm_ra ip addr add 10.10.0.1/24 dev v_ral; ip netns exec bm_ra ip link set v_ral up
-  ip netns exec bm_rb ip addr add 10.20.0.1/24 dev v_rbl; ip netns exec bm_rb ip link set v_rbl up
-  ip netns exec bm_a ip addr add 10.10.0.2/24 dev v_a; ip netns exec bm_a ip link set v_a up; ip netns exec bm_a ip link set lo up
-  ip netns exec bm_b ip addr add 10.20.0.2/24 dev v_b; ip netns exec bm_b ip link set v_b up; ip netns exec bm_b ip link set lo up
-  ip netns exec bm_a ip route add default via 10.10.0.1
-  ip netns exec bm_b ip route add default via 10.20.0.1
-  ip netns exec bm_ra sysctl -qw net.ipv4.ip_forward=1
-  ip netns exec bm_rb sysctl -qw net.ipv4.ip_forward=1
+  ip link set v_ral netns bp_ra; ip link set v_a netns bp_a
+  ip link set v_rbl netns bp_rb; ip link set v_b netns bp_b
+  ip netns exec bp_ra ip addr add 10.10.0.1/24 dev v_ral; ip netns exec bp_ra ip link set v_ral up
+  ip netns exec bp_rb ip addr add 10.20.0.1/24 dev v_rbl; ip netns exec bp_rb ip link set v_rbl up
+  ip netns exec bp_a ip addr add 10.10.0.2/24 dev v_a; ip netns exec bp_a ip link set v_a up; ip netns exec bp_a ip link set lo up
+  ip netns exec bp_b ip addr add 10.20.0.2/24 dev v_b; ip netns exec bp_b ip link set v_b up; ip netns exec bp_b ip link set lo up
+  ip netns exec bp_a ip route add default via 10.10.0.1
+  ip netns exec bp_b ip route add default via 10.20.0.1
+  ip netns exec bp_ra sysctl -qw net.ipv4.ip_forward=1
+  ip netns exec bp_rb sysctl -qw net.ipv4.ip_forward=1
 
   local ea="" eb=""
   if [[ "$na" == "none" ]]; then
-    ip netns exec bm_rb ip route add 10.10.0.0/24 via 198.51.100.1
+    ip netns exec bp_rb ip route add 10.10.0.0/24 via 198.51.100.1
   else
-    apply_nft bm_ra "$na" v_raw 198.51.100.1
+    apply_nft bp_ra "$na" v_raw 198.51.100.1
   fi
   if [[ "$nb" == "none" ]]; then
-    ip netns exec bm_ra ip route add 10.20.0.0/24 via 198.51.100.2
+    ip netns exec bp_ra ip route add 10.20.0.0/24 via 198.51.100.2
   else
-    apply_nft bm_rb "$nb" v_rbw 198.51.100.2
+    apply_nft bp_rb "$nb" v_rbw 198.51.100.2
   fi
   if [[ "$na" == "open" || "$na" == "moderate" ]]; then
     ea="--srflx 198.51.100.1:40001"
-    ip netns exec bm_a python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("10.10.0.2",40001)); s.sendto(b"x",("198.51.100.254",3478)); s.close()'
+    ip netns exec bp_a python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("10.10.0.2",40001)); s.sendto(b"x",("198.51.100.254",3478)); s.close()'
   fi
   if [[ "$nb" == "open" || "$nb" == "moderate" ]]; then
     eb="--srflx 198.51.100.2:40002"
-    ip netns exec bm_b python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("10.20.0.2",40002)); s.sendto(b"x",("198.51.100.254",3478)); s.close()'
+    ip netns exec bp_b python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("10.20.0.2",40002)); s.sendto(b"x",("198.51.100.254",3478)); s.close()'
   fi
 
   local out
   out=$(python3 "$ORCH" \
-    --offer-cmd "ip netns exec bm_a $OFFER_BIN --role offer --bind 10.10.0.2:40001 $ea" \
-    --answer-cmd "ip netns exec bm_b $ANSWER_BIN --role answer --bind 10.20.0.2:40002 $eb" \
+    --offer-cmd "ip netns exec bp_a $OFFER_BIN --role offer --bind 10.10.0.2:40001 $ea" \
+    --answer-cmd "ip netns exec bp_b $ANSWER_BIN --role answer --bind 10.20.0.2:40002 $eb" \
     --timeout "$t" 2>&1)
   local got="fail"
   if echo "$out" | grep -q "PAIR_INTEROP_PASS"; then got="pass"; fi
@@ -146,43 +146,43 @@ done
 
 run_cgnat_cell() {
   cleanup
-  for ns in bm_wan bm_ia bm_ib bm_ra bm_rb bm_a bm_b; do ip netns add "$ns"; done
-  ip netns exec bm_wan ip link add br0 type bridge; ip netns exec bm_wan ip link set br0 up
-  ip netns exec bm_wan ip addr add 198.51.100.254/24 dev br0
+  for ns in bp_wan bp_ia bp_ib bp_ra bp_rb bp_a bp_b; do ip netns add "$ns"; done
+  ip netns exec bp_wan ip link add br0 type bridge; ip netns exec bp_wan ip link set br0 up
+  ip netns exec bp_wan ip addr add 198.51.100.254/24 dev br0
   ip link add v_wa type veth peer name v_iaw; ip link add v_wb type veth peer name v_ibw
-  ip link set v_wa netns bm_wan; ip link set v_wb netns bm_wan; ip link set v_iaw netns bm_ia; ip link set v_ibw netns bm_ib
-  ip netns exec bm_wan ip link set v_wa master br0; ip netns exec bm_wan ip link set v_wa up
-  ip netns exec bm_wan ip link set v_wb master br0; ip netns exec bm_wan ip link set v_wb up
-  ip netns exec bm_ia ip addr add 198.51.100.1/24 dev v_iaw; ip netns exec bm_ia ip link set v_iaw up
-  ip netns exec bm_ib ip addr add 198.51.100.2/24 dev v_ibw; ip netns exec bm_ib ip link set v_ibw up
-  ip netns exec bm_ia ip route add default via 198.51.100.254
-  ip netns exec bm_ib ip route add default via 198.51.100.254
+  ip link set v_wa netns bp_wan; ip link set v_wb netns bp_wan; ip link set v_iaw netns bp_ia; ip link set v_ibw netns bp_ib
+  ip netns exec bp_wan ip link set v_wa master br0; ip netns exec bp_wan ip link set v_wa up
+  ip netns exec bp_wan ip link set v_wb master br0; ip netns exec bp_wan ip link set v_wb up
+  ip netns exec bp_ia ip addr add 198.51.100.1/24 dev v_iaw; ip netns exec bp_ia ip link set v_iaw up
+  ip netns exec bp_ib ip addr add 198.51.100.2/24 dev v_ibw; ip netns exec bp_ib ip link set v_ibw up
+  ip netns exec bp_ia ip route add default via 198.51.100.254
+  ip netns exec bp_ib ip route add default via 198.51.100.254
   # CGNAT ISP (100.64.x.0/24) -> Home router (moderate) -> LAN (10.x.0.0/24)
   ip link add v_ial type veth peer name v_raw; ip link add v_ibl type veth peer name v_rbw
-  ip link set v_ial netns bm_ia; ip link set v_raw netns bm_ra; ip link set v_ibl netns bm_ib; ip link set v_rbw netns bm_rb
-  ip netns exec bm_ia ip addr add 100.64.1.1/24 dev v_ial; ip netns exec bm_ia ip link set v_ial up
-  ip netns exec bm_ib ip addr add 100.64.2.1/24 dev v_ibl; ip netns exec bm_ib ip link set v_ibl up
-  ip netns exec bm_ra ip addr add 100.64.1.2/24 dev v_raw; ip netns exec bm_ra ip link set v_raw up
-  ip netns exec bm_rb ip addr add 100.64.2.2/24 dev v_rbw; ip netns exec bm_rb ip link set v_rbw up
-  ip netns exec bm_ra ip route add default via 100.64.1.1
-  ip netns exec bm_rb ip route add default via 100.64.2.1
+  ip link set v_ial netns bp_ia; ip link set v_raw netns bp_ra; ip link set v_ibl netns bp_ib; ip link set v_rbw netns bp_rb
+  ip netns exec bp_ia ip addr add 100.64.1.1/24 dev v_ial; ip netns exec bp_ia ip link set v_ial up
+  ip netns exec bp_ib ip addr add 100.64.2.1/24 dev v_ibl; ip netns exec bp_ib ip link set v_ibl up
+  ip netns exec bp_ra ip addr add 100.64.1.2/24 dev v_raw; ip netns exec bp_ra ip link set v_raw up
+  ip netns exec bp_rb ip addr add 100.64.2.2/24 dev v_rbw; ip netns exec bp_rb ip link set v_rbw up
+  ip netns exec bp_ra ip route add default via 100.64.1.1
+  ip netns exec bp_rb ip route add default via 100.64.2.1
   ip link add v_ral type veth peer name v_a; ip link add v_rbl type veth peer name v_b
-  ip link set v_ral netns bm_ra; ip link set v_a netns bm_a; ip link set v_rbl netns bm_rb; ip link set v_b netns bm_b
-  ip netns exec bm_ra ip addr add 10.10.0.1/24 dev v_ral; ip netns exec bm_ra ip link set v_ral up
-  ip netns exec bm_rb ip addr add 10.20.0.1/24 dev v_rbl; ip netns exec bm_rb ip link set v_rbl up
-  ip netns exec bm_a ip addr add 10.10.0.2/24 dev v_a; ip netns exec bm_a ip link set v_a up; ip netns exec bm_a ip link set lo up
-  ip netns exec bm_b ip addr add 10.20.0.2/24 dev v_b; ip netns exec bm_b ip link set v_b up; ip netns exec bm_b ip link set lo up
-  ip netns exec bm_a ip route add default via 10.10.0.1
-  ip netns exec bm_b ip route add default via 10.20.0.1
-  for ns in bm_ia bm_ib bm_ra bm_rb; do ip netns exec "$ns" sysctl -qw net.ipv4.ip_forward=1; done
-  apply_nft bm_ia open v_iaw 198.51.100.1
-  apply_nft bm_ib open v_ibw 198.51.100.2
-  apply_nft bm_ra moderate v_raw 100.64.1.2
-  apply_nft bm_rb moderate v_rbw 100.64.2.2
-  ip netns exec bm_a python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("10.10.0.2",40001)); s.sendto(b"x",("198.51.100.254",3478)); s.close()'
-  ip netns exec bm_b python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("10.20.0.2",40002)); s.sendto(b"x",("198.51.100.254",3478)); s.close()'
+  ip link set v_ral netns bp_ra; ip link set v_a netns bp_a; ip link set v_rbl netns bp_rb; ip link set v_b netns bp_b
+  ip netns exec bp_ra ip addr add 10.10.0.1/24 dev v_ral; ip netns exec bp_ra ip link set v_ral up
+  ip netns exec bp_rb ip addr add 10.20.0.1/24 dev v_rbl; ip netns exec bp_rb ip link set v_rbl up
+  ip netns exec bp_a ip addr add 10.10.0.2/24 dev v_a; ip netns exec bp_a ip link set v_a up; ip netns exec bp_a ip link set lo up
+  ip netns exec bp_b ip addr add 10.20.0.2/24 dev v_b; ip netns exec bp_b ip link set v_b up; ip netns exec bp_b ip link set lo up
+  ip netns exec bp_a ip route add default via 10.10.0.1
+  ip netns exec bp_b ip route add default via 10.20.0.1
+  for ns in bp_ia bp_ib bp_ra bp_rb; do ip netns exec "$ns" sysctl -qw net.ipv4.ip_forward=1; done
+  apply_nft bp_ia open v_iaw 198.51.100.1
+  apply_nft bp_ib open v_ibw 198.51.100.2
+  apply_nft bp_ra moderate v_raw 100.64.1.2
+  apply_nft bp_rb moderate v_rbw 100.64.2.2
+  ip netns exec bp_a python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("10.10.0.2",40001)); s.sendto(b"x",("198.51.100.254",3478)); s.close()'
+  ip netns exec bp_b python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("10.20.0.2",40002)); s.sendto(b"x",("198.51.100.254",3478)); s.close()'
   local out
-  out=$(python3 "$ORCH"     --offer-cmd "ip netns exec bm_a $OFFER_BIN --role offer --bind 10.10.0.2:40001 --srflx 198.51.100.1:40001"     --answer-cmd "ip netns exec bm_b $ANSWER_BIN --role answer --bind 10.20.0.2:40002 --srflx 198.51.100.2:40002"     --timeout "$TIMEOUT_SECS" 2>&1)
+  out=$(python3 "$ORCH"     --offer-cmd "ip netns exec bp_a $OFFER_BIN --role offer --bind 10.10.0.2:40001 --srflx 198.51.100.1:40001"     --answer-cmd "ip netns exec bp_b $ANSWER_BIN --role answer --bind 10.20.0.2:40002 --srflx 198.51.100.2:40002"     --timeout "$TIMEOUT_SECS" 2>&1)
   if echo "$out" | grep -q "PAIR_INTEROP_PASS"; then
     echo "  PASS cgnat_x_cgnat (expected=pass, got=pass)"; PASSED=$((PASSED + 1))
   else
@@ -192,23 +192,23 @@ run_cgnat_cell() {
 
 run_hairpin_cell() {
   cleanup
-  for ns in bm_wan bm_ra bm_a bm_b; do ip netns add "$ns"; done
+  for ns in bp_wan bp_ra bp_a bp_b; do ip netns add "$ns"; done
   ip link add v_wa type veth peer name v_raw
-  ip link set v_wa netns bm_wan; ip link set v_raw netns bm_ra
-  ip netns exec bm_wan ip addr add 198.51.100.254/24 dev v_wa; ip netns exec bm_wan ip link set v_wa up
-  ip netns exec bm_ra ip addr add 198.51.100.1/24 dev v_raw; ip netns exec bm_ra ip link set v_raw up
-  ip netns exec bm_ra ip route add default via 198.51.100.254
+  ip link set v_wa netns bp_wan; ip link set v_raw netns bp_ra
+  ip netns exec bp_wan ip addr add 198.51.100.254/24 dev v_wa; ip netns exec bp_wan ip link set v_wa up
+  ip netns exec bp_ra ip addr add 198.51.100.1/24 dev v_raw; ip netns exec bp_ra ip link set v_raw up
+  ip netns exec bp_ra ip route add default via 198.51.100.254
   # Isolate two peer subnets behind one hairpinning NAT so direct LAN-to-LAN host routing is blocked
   ip link add v_la type veth peer name v_a; ip link add v_lb type veth peer name v_b
-  ip link set v_la netns bm_ra; ip link set v_a netns bm_a; ip link set v_lb netns bm_ra; ip link set v_b netns bm_b
-  ip netns exec bm_ra ip addr add 10.10.1.1/24 dev v_la; ip netns exec bm_ra ip link set v_la up
-  ip netns exec bm_ra ip addr add 10.10.2.1/24 dev v_lb; ip netns exec bm_ra ip link set v_lb up
-  ip netns exec bm_a ip addr add 10.10.1.2/24 dev v_a; ip netns exec bm_a ip link set v_a up; ip netns exec bm_a ip link set lo up
-  ip netns exec bm_b ip addr add 10.10.2.2/24 dev v_b; ip netns exec bm_b ip link set v_b up; ip netns exec bm_b ip link set lo up
-  ip netns exec bm_a ip route add default via 10.10.1.1
-  ip netns exec bm_b ip route add default via 10.10.2.1
-  ip netns exec bm_ra sysctl -qw net.ipv4.ip_forward=1
-  ip netns exec bm_ra nft -f - <<'EOF'
+  ip link set v_la netns bp_ra; ip link set v_a netns bp_a; ip link set v_lb netns bp_ra; ip link set v_b netns bp_b
+  ip netns exec bp_ra ip addr add 10.10.1.1/24 dev v_la; ip netns exec bp_ra ip link set v_la up
+  ip netns exec bp_ra ip addr add 10.10.2.1/24 dev v_lb; ip netns exec bp_ra ip link set v_lb up
+  ip netns exec bp_a ip addr add 10.10.1.2/24 dev v_a; ip netns exec bp_a ip link set v_a up; ip netns exec bp_a ip link set lo up
+  ip netns exec bp_b ip addr add 10.10.2.2/24 dev v_b; ip netns exec bp_b ip link set v_b up; ip netns exec bp_b ip link set lo up
+  ip netns exec bp_a ip route add default via 10.10.1.1
+  ip netns exec bp_b ip route add default via 10.10.2.1
+  ip netns exec bp_ra sysctl -qw net.ipv4.ip_forward=1
+  ip netns exec bp_ra nft -f - <<'EOF'
 table ip nat {
     map fullcone { type inet_service : ipv4_addr . inet_service; flags dynamic,timeout; timeout 300s; size 65536; }
     chain prerouting { type nat hook prerouting priority dstnat; policy accept; ip daddr 198.51.100.1 meta l4proto udp dnat to udp dport map @fullcone; }
@@ -229,10 +229,10 @@ table ip filter {
     }
 }
 EOF
-  ip netns exec bm_a python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("10.10.1.2",40001)); s.sendto(b"x",("198.51.100.254",3478)); s.close()'
-  ip netns exec bm_b python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("10.10.2.2",40002)); s.sendto(b"x",("198.51.100.254",3478)); s.close()'
+  ip netns exec bp_a python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("10.10.1.2",40001)); s.sendto(b"x",("198.51.100.254",3478)); s.close()'
+  ip netns exec bp_b python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("10.10.2.2",40002)); s.sendto(b"x",("198.51.100.254",3478)); s.close()'
   local out
-  out=$(python3 "$ORCH"     --offer-cmd "ip netns exec bm_a $OFFER_BIN --role offer --bind 10.10.1.2:40001 --srflx 198.51.100.1:40001"     --answer-cmd "ip netns exec bm_b $ANSWER_BIN --role answer --bind 10.10.2.2:40002 --srflx 198.51.100.1:40002"     --timeout "$TIMEOUT_SECS" 2>&1)
+  out=$(python3 "$ORCH"     --offer-cmd "ip netns exec bp_a $OFFER_BIN --role offer --bind 10.10.1.2:40001 --srflx 198.51.100.1:40001"     --answer-cmd "ip netns exec bp_b $ANSWER_BIN --role answer --bind 10.10.2.2:40002 --srflx 198.51.100.1:40002"     --timeout "$TIMEOUT_SECS" 2>&1)
   if echo "$out" | grep -q "PAIR_INTEROP_PASS"; then
     echo "  PASS hairpin_same_nat (expected=pass, got=pass)"; PASSED=$((PASSED + 1))
   else

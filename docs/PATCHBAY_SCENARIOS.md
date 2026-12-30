@@ -1,7 +1,7 @@
 # iroh Patchbay Scenarios & Reliability Matrix
 
-Ported from `n0-computer/iroh/tests/patchbay/` to run `blood-mesh` (and `iroh` head-to-head)
-in both our pure `caps: []` deterministic NAT/WAN simulator (`pkg/mesh_verify`) and real
+Ported from `n0-computer/iroh/tests/patchbay/` to run `blood-p2p` (and `iroh` head-to-head)
+in both our pure `caps: []` deterministic NAT/WAN simulator (`pkg/p2p_verify`) and real
 Linux kernel network namespaces (`ip netns` + `tc netem` + `iptables` / `n0-computer/patchbay`).
 
 ## 1. 4×4 NAT Matrix (`nat.rs`) + Extensions
@@ -12,7 +12,7 @@ Linux kernel network namespaces (`ip netns` + `tc netem` + `iptables` / `n0-comp
 | **Moderate** | Direct | Direct | Direct | Relay/TURN (`#[ignore]` in iroh) |
 | **Strict** | Direct | Direct | Relay/TURN (`#[ignore]` in iroh) | Relay/TURN (`#[ignore]` in iroh) |
 
-Additional adversarial cells tested in `pkg/mesh_verify`:
+Additional adversarial cells tested in `pkg/p2p_verify`:
 - `Hairpin` (both peers behind same hairpinning NAT)
 - `DoubleNAT / CGNAT` (two-hop NAT translation)
 - `SymmetricDelta1` (EDM with sequential +1 port allocation)

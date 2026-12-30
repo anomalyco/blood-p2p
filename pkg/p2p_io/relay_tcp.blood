@@ -1,0 +1,311 @@
+/// Framed non-blocking TCP relay transport and RFC 5389 STUN probe helper for `p2p-ctl` and `p2p-doctor`.
+namespace p2p_io
+
+priv const CTL_RELAY_MAX_FRAME: u64 = 131072
+priv const CTL_RELAY_MAX_TX: u64 = 4194304
+priv const CTL_RELAY_TOKEN: u64 = 3
+priv const CTL_STUN_TOKEN: u64 = 4
+
+/// Non-blocking TCP connection to a blind `[local_pub:32][remote_pub:32]` + `[u32_be len][payload]*` relay.
+/// Owns a linear `std.os.Fd` when connected; always close with `ctl_relay_close` before dropping.
+pub struct RelayTcp {
+    fd: Option<std.os.Fd>
+    target: Option<p2p_core.SocketAddr>
+    local_pub: [u8; 32]
+    remote_pub: [u8; 32]
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    tx_off: u64
+    want_writable: bool
+    next_retry_ns: u64
+    fail_count: u32
+}
+
+pub fn ctl_relay_new(target: Option<p2p_core.SocketAddr>, local_pub: [u8; 32], remote_pub: [u8; 32]) -> RelayTcp {
+    RelayTcp {
+        fd: .None,
+        target,
+        local_pub,
+        remote_pub,
+        rx: std.bytes.Bytes.with_capacity(8192),
+        tx: std.bytes.Bytes.with_capacity(8192),
+        tx_off: 0,
+        want_writable: false,
+        next_retry_ns: 0,
+        fail_count: 0,
+    }
+}
+
+/// Returns `(connect_timeout_ms, backoff_ms)` for a relay dial attempt after `fails` prior failures.
+/// Escalates the connect timeout when no path is active so high-RTT links (3G/EDGE/satellite) can
+/// finish TCP handshake without stalling a live direct path or spinning at high duty cycle.
+pub fn ctl_relay_retry_params(fails: u32, has_active_path: bool) -> (u64, u64) {
+    let timeout_ms: u64 = if has_active_path { 200 }
+        else if fails == 0 { 250 }
+        else if fails == 1 { 800 }
+        else { 1500 }
+    let shift: u64 = if fails >= 4 { 4 } else { fails.to_u64() }
+    (timeout_ms, 250u64 << shift)
+}
+
+pub fn ctl_relay_is_connected(rt: RelayTcp) -> bool { rt.fd is .Some(_) }
+
+pub fn ctl_relay_drop(move rt: RelayTcp) needs { std.sys.Net } {
+    let RelayTcp { fd, .. } = move rt
+    match move fd { .Some(f) => std.sys.Net.close_quiet(move f), .None => () }
+}
+
+pub fn ctl_relay_close(mut rt: RelayTcp, mut poller: std.sys.Poller, has_poller: bool) needs { std.sys.Net, std.sys.Poll } {
+    if std.mem.take(mut rt.fd) is .Some(fd) {
+        if has_poller {
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    rt.rx.clear()
+    rt.tx.clear()
+    rt.tx_off = 0
+    rt.want_writable = false
+}
+
+priv fn ctl_bytes_consume(mut buf: std.bytes.Bytes, n: u64) {
+    if n == 0 { return }
+    let len = buf.len()
+    if n >= len {
+        buf.clear()
+        return
+    }
+    let keep = len - n
+    let tmp = std.bytes.Bytes.with_capacity(keep)
+    tmp.push_bytes(buf.view_range(n, len))
+    buf.clear()
+    buf.push_bytes(tmp.view_of())
+}
+
+priv fn ctl_relay_mark_failed(mut rt: RelayTcp, backoff_ms: u64) needs { std.sys.Clock } {
+    rt.fail_count = rt.fail_count.saturating_add(1)
+    rt.next_retry_ns = p2p_core.mc_sat_add(std.sys.Clock.now(), backoff_ms.saturating_mul(1000000))
+}
+
+/// Attempts a bounded TCP connect when `target` is set, disconnected, and `now_ns >= next_retry_ns`.
+/// Returns `true` if a new connection was just established.
+pub fn ctl_relay_try_connect(
+    mut rt: RelayTcp,
+    mut poller: std.sys.Poller,
+    now_ns: u64,
+    has_active_path: bool,
+) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if rt.fd is .Some(_) || now_ns < rt.next_retry_ns { return false }
+    let .Some(addr) = rt.target else { return false }
+    let .Some(ip_u32) = addr.ip.to_v4_u32() else { return false }
+    let (timeout_ms, backoff_ms) = ctl_relay_retry_params(rt.fail_count, has_active_path)
+    let timeout = std.os.Timespec {
+        sec: (timeout_ms / 1000).to_i64(),
+        nsec: ((timeout_ms % 1000) * 1000000).to_i64(),
+    }
+    let fd = std.sys.Net.connect(mio_to_sys_v4(ip_u32, addr.port), .Some(timeout)) catch {
+        std.sys.IoError { .. } => {
+            ctl_relay_mark_failed(mut rt, backoff_ms)
+            return false
+        }
+    }
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            ctl_relay_mark_failed(mut rt, backoff_ms)
+            return false
+        }
+    }
+    let raw = fd.borrow().raw_fd()
+    let tok = std.sys.Token { raw: CTL_RELAY_TOKEN }
+    try { std.sys.Poll.register(mut poller, raw, tok, std.sys.Interest.of(.Readable).with(.Writable))? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            ctl_relay_mark_failed(mut rt, backoff_ms)
+            return false
+        }
+    }
+    rt.rx.clear()
+    rt.tx.clear()
+    rt.tx_off = 0
+    rt.tx.push_bytes(rt.local_pub)
+    rt.tx.push_bytes(rt.remote_pub)
+    rt.want_writable = true
+    rt.fail_count = 0
+    rt.next_retry_ns = 0
+    if std.mem.replace(mut rt.fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+    true
+}
+
+/// Queues one length-prefixed relay frame if connected and within `CTL_RELAY_MAX_TX`.
+pub fn ctl_relay_queue(mut rt: RelayTcp, data: [u8]) {
+    if rt.fd is .None { return }
+    if data.len() > CTL_RELAY_MAX_FRAME { return }
+    let pending = rt.tx.len() - rt.tx_off
+    if pending + 4 + data.len() > CTL_RELAY_MAX_TX { return }
+    let n = data.len()
+    rt.tx.push_byte(((n >> 24) & 0xff).to_u8())
+    rt.tx.push_byte(((n >> 16) & 0xff).to_u8())
+    rt.tx.push_byte(((n >> 8) & 0xff).to_u8())
+    rt.tx.push_byte((n & 0xff).to_u8())
+    rt.tx.push_bytes(data)
+}
+
+/// Flushes outbound relay bytes. Returns `false` if the socket broke and should be closed.
+pub fn ctl_relay_flush(mut rt: RelayTcp, mut poller: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let fd_opt = std.mem.take(mut rt.fd)
+    let fd = match move fd_opt { .Some(f) => f, .None => return true }
+    let ok = true
+    while rt.tx_off < rt.tx.len() {
+        let wrote = try { std.sys.Net.send_from(fd, rt.tx, rt.tx_off)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .WouldBlock { break }
+                ok = false
+                break
+            }
+        }
+        if wrote == 0 {
+            ok = false
+            break
+        }
+        rt.tx_off += wrote
+    }
+    if rt.tx_off == rt.tx.len() {
+        rt.tx.clear()
+        rt.tx_off = 0
+    } else if rt.tx_off >= 65536 {
+        let off = rt.tx_off
+        ctl_bytes_consume(mut rt.tx, off)
+        rt.tx_off = 0
+    }
+    let need_w = rt.tx_off < rt.tx.len()
+    if ok && need_w != rt.want_writable {
+        let interest = if need_w { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+        let tok = std.sys.Token { raw: CTL_RELAY_TOKEN }
+        try { std.sys.Poll.modify(mut poller, fd.borrow().raw_fd(), tok, interest)? } catch {
+            std.sys.IoError { .. } => { ok = false }
+        }
+        rt.want_writable = need_w
+    }
+    if std.mem.replace(mut rt.fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+    ok
+}
+
+/// Reads available relay bytes and extracts all complete frames into `out`.
+/// Returns `false` on EOF, framing violation, or terminal socket error.
+pub fn ctl_relay_recv(mut rt: RelayTcp, mut out: Vec<Vec<u8>>) -> bool needs { std.sys.Net } {
+    let fd_opt = std.mem.take(mut rt.fd)
+    let fd = match move fd_opt { .Some(f) => f, .None => return true }
+    let ok = true
+    for _ in 0u64..128 {
+        if rt.rx.len() > CTL_RELAY_MAX_FRAME + 65536 { break }
+        let n = try { std.sys.Net.recv_upto(fd, mut rt.rx, 16384)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .WouldBlock { break }
+                ok = false
+                break
+            }
+        }
+        if n == 0 {
+            ok = false
+            break
+        }
+    }
+    if std.mem.replace(mut rt.fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+    // Always extract complete buffered frames before surfacing EOF/error.
+    let off: u64 = 0
+    let len = rt.rx.len()
+    while off + 4 <= len {
+        let v = rt.rx.view_range(off, off + 4)
+        let flen: u64 = (v[0].to_u64() << 24) | (v[1].to_u64() << 16) | (v[2].to_u64() << 8) | v[3].to_u64()
+        if flen > CTL_RELAY_MAX_FRAME {
+            if off > 0 { ctl_bytes_consume(mut rt.rx, off) }
+            return false
+        }
+        if off + 4 + flen > len { break }
+        let frame = std.bytes.Bytes.with_capacity(flen)
+        frame.push_bytes(rt.rx.view_range(off + 4, off + 4 + flen))
+        out.push(frame.into_vec())
+        off += 4 + flen
+    }
+    if off > 0 { ctl_bytes_consume(mut rt.rx, off) }
+    ok
+}
+
+/// Binds and registers `new_bind` before retiring the previous UDP socket so a bind/register
+/// failure leaves the active socket intact. When `probe_stun` is `.Some(sa)`, probes STUN on
+/// the new socket and returns `(local, srflx)`.
+pub fn ctl_rebind_udp(
+    new_bind: p2p_core.SocketAddr,
+    probe_stun: Option<p2p_core.SocketAddr>,
+    mut sock_opt: Option<UdpSocket>,
+    mut poller: std.sys.Poller,
+) -> (p2p_core.SocketAddr, Option<p2p_core.SocketAddr>) needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } fails { p2p_core.P2pErr } {
+    let new_s = mio_bind_udp(new_bind)?
+    let tok = std.sys.Token { raw: MIO_SOCK_TOKEN }
+    std.sys.Poll.register(mut poller, mio_raw_fd(new_s), tok, std.sys.Interest.of(.Readable)) catch {
+        e => { mio_close(move new_s); fail mio_map_io_err(e) }
+    }
+    let srflx: Option<p2p_core.SocketAddr> = .None
+    if probe_stun is .Some(sa) {
+        if mio_stun_probe(new_s, sa, 1500) is .Some((m, _)) { srflx = .Some(m) }
+    }
+    let local_addr = new_s.local
+    if std.mem.replace(mut sock_opt, .Some(move new_s)) is .Some(old_s) {
+        let _ = try { std.sys.Poll.deregister_fd(mut poller, mio_fd(old_s))?; true } catch { std.sys.IoError { .. } => false }
+        mio_close(move old_s)
+    }
+    (local_addr, srflx)
+}
+
+/// Sends up to 4 RFC 5389 STUN Binding Requests from `sock` to `stun_addr` and returns
+/// `(mapped_addr, rtt_ms)` on the first matching Binding Success response.
+pub fn mio_stun_probe(
+    sock: UdpSocket,
+    stun_addr: p2p_core.SocketAddr,
+    timeout_ms: u64,
+) -> Option<(p2p_core.SocketAddr, u64)> needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    let raw_tx = std.sys.Random.bytes(12) catch { std.os.Errno { .. } => return .None }
+    if raw_tx.len() < 12 { return .None }
+    let tx_id = [0u8; 12]
+    for i in 0u64..12 { tx_id[i] = raw_tx[i] }
+    let req = p2p_stun.ms_encode(p2p_stun.ms_make_binding_req(tx_id))
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return .None }
+    defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+    let tok = std.sys.Token { raw: CTL_STUN_TOKEN }
+    try { std.sys.Poll.register(mut poller, mio_raw_fd(sock), tok, std.sys.Interest.of(.Readable))? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let start = std.sys.Clock.now()
+    let end = p2p_core.mc_sat_add(start, timeout_ms.saturating_mul(1000000))
+    let next_send = start
+    let sent_at = start
+    let attempts: u64 = 0
+    let rx = std.bytes.Bytes.with_capacity(2048)
+    let pevs: Vec<std.sys.PollEvent> = []
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= end { return .None }
+        if attempts < 4 && now >= next_send {
+            let _ = mio_send_to(sock, stun_addr, req)
+            sent_at = now
+            attempts += 1
+            next_send = p2p_core.mc_sat_add(now, 150000000)
+        }
+        let step_end = if attempts < 4 && next_send < end { next_send } else { end }
+        let wait_ns = p2p_core.mc_sat_sub(step_end, now)
+        let _ = mio_poll_wait(mut poller, mut pevs, wait_ns) catch { e => { let _ = e; return .None } }
+        while true {
+            let got = mio_recv_from(sock, mut rx) catch { e => { let _ = e; return .None } }
+            let .Some((_, n)) = got else { break }
+            let msg = p2p_stun.ms_decode(rx.view_range(0, n)) catch { e => { let _ = e; continue } }
+            if msg.class != .Success || msg.method != .Binding { continue }
+            if msg.tx_id != tx_id { continue }
+            if p2p_stun.ms_find_xor_mapped(msg) is .Some(mapped) {
+                let rtt = p2p_core.mc_sat_sub(std.sys.Clock.now(), sent_at) / 1000000
+                return .Some((mapped, rtt))
+            }
+        }
+    }
+    .None
+}

@@ -1,0 +1,676 @@
+/// Pure sans-IO RFC 8656 UDP TURN server with SSRF blocking, stale-nonce rotation, and 3x anti-amplification.
+namespace p2p_relay
+
+priv const MR_TURN_NONCE_DOMAIN: str = "blood-p2p.v1.turn-nonce"
+priv const MR_TURN_MAX_PERMS: u64 = 64
+priv const MR_TURN_MAX_CHANS: u64 = 64
+priv const MR_TURN_MAX_AMP: u64 = 256
+priv const MR_TURN_AMP_MIN_TTL_S: u64 = 60
+
+/// Configuration for `TurnServer`.
+pub struct TurnSrvConfig {
+    realm: str
+    auth_secret: [u8; 32]
+    nonce_secret: [u8; 32]
+    relay_ip: p2p_core.IpAddr
+    port_min: u16
+    port_max: u16
+    max_allocs: u64
+    max_lifetime_secs: u32
+    default_lifetime_secs: u32
+    nonce_ttl_secs: u64
+    perm_ttl_secs: u64
+    chan_ttl_secs: u64
+    block_private_peers: bool
+    enforce_anti_amplification: bool
+}
+
+/// Pre-derived RFC 8656 long-term credential (`p2p_stun.ms_long_term_key(u, realm, pw)`).
+pub struct TurnUser {
+    username: str
+    key: [u8; 16]
+}
+
+/// Outbound datagrams emitted by `TurnServer`.
+@derive(Eq)
+pub enum TurnSrvOut {
+    SendClient { to: p2p_core.SocketAddr, bytes: Vec<u8> }
+    SendPeer { from_relay: p2p_core.SocketAddr, to: p2p_core.SocketAddr, bytes: Vec<u8>, dont_fragment: bool }
+}
+
+@derive(Copy, Eq)
+priv struct TurnSrvPerm { ip: p2p_core.IpAddr, expires_ns: u64 }
+
+@derive(Copy, Eq)
+priv struct TurnSrvChan { channel: u16, peer: p2p_core.SocketAddr, expires_ns: u64 }
+
+priv struct TurnAllocSlot {
+    occupied: bool
+    id: p2p_core.AllocId
+    client: p2p_core.SocketAddr
+    relay_port: u16
+    username: str
+    alloc_tx_id: [u8; 12]
+    alloc_resp: Vec<u8>
+    expires_ns: u64
+    perms: Vec<TurnSrvPerm>
+    chans: Vec<TurnSrvChan>
+}
+
+@derive(Copy, Eq)
+priv struct TurnAmpEntry { client: p2p_core.SocketAddr, rx_bytes: u64, tx_bytes: u64, last_ns: u64 }
+
+priv struct TurnAuthOk { username: str, key: [u8; 16] }
+
+/// Pure sans-IO RFC 8656 UDP TURN server with generation-stamped allocations.
+pub struct TurnServer {
+    cfg: TurnSrvConfig
+    priv users: Vec<TurnUser>
+    priv allocs: Vec<TurnAllocSlot>
+    priv free_list: Vec<u32>
+    priv alloc_count: u64
+    priv next_gen: u64
+    priv next_port: u16
+    priv tx_seq: u64
+    priv amp: Vec<TurnAmpEntry>
+}
+
+priv fn mr_turn_clone_cfg(c: TurnSrvConfig) -> TurnSrvConfig {
+    TurnSrvConfig {
+        realm: c.realm.clone(), auth_secret: c.auth_secret, nonce_secret: c.nonce_secret,
+        relay_ip: c.relay_ip, port_min: c.port_min, port_max: c.port_max, max_allocs: c.max_allocs,
+        max_lifetime_secs: c.max_lifetime_secs, default_lifetime_secs: c.default_lifetime_secs,
+        nonce_ttl_secs: c.nonce_ttl_secs, perm_ttl_secs: c.perm_ttl_secs, chan_ttl_secs: c.chan_ttl_secs,
+        block_private_peers: c.block_private_peers, enforce_anti_amplification: c.enforce_anti_amplification,
+    }
+}
+
+priv fn mr_empty_alloc_slot() -> TurnAllocSlot {
+    let z = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [0u8; 4] }, port: 0 }
+    TurnAllocSlot {
+        occupied: false, id: p2p_core.AllocId { slot: 0, gen: 0 }, client: z,
+        relay_port: 0, username: "", alloc_tx_id: [0u8; 12], alloc_resp: [],
+        expires_ns: 0, perms: [], chans: [],
+    }
+}
+
+/// Creates a new sans-IO TURN server with the given configuration and user credentials.
+pub fn mr_turn_new(cfg: TurnSrvConfig, users: Vec<TurnUser>) -> TurnServer {
+    let copied: Vec<TurnUser> = []
+    for u in users { copied.push(TurnUser { username: u.username.clone(), key: u.key }) }
+    let start_port: u16 = if cfg.port_min == 0 { 1 } else { cfg.port_min }
+    TurnServer {
+        cfg: mr_turn_clone_cfg(cfg), users: copied, allocs: [], free_list: [],
+        alloc_count: 0, next_gen: 1, next_port: start_port, tx_seq: 1, amp: [],
+    }
+}
+
+/// Returns the number of currently tracked allocations (call `mr_turn_on_timer` to reclaim expired ones).
+pub fn mr_turn_alloc_count(s: TurnServer) -> u64 { s.alloc_count }
+
+/// Returns the active, non-expired `AllocId` for `client` at `now_ns`, if any.
+pub fn mr_turn_alloc_id(s: TurnServer, client: p2p_core.SocketAddr, now_ns: u64) -> Option<p2p_core.AllocId> {
+    for a in s.allocs {
+        if a.occupied && a.client == client && now_ns < a.expires_ns { return .Some(a.id) }
+    }
+    .None
+}
+
+/// Returns the relay UDP ports of all currently occupied allocations.
+pub fn mr_turn_active_ports(s: TurnServer) -> Vec<u16> {
+    let ports: Vec<u16> = []
+    for a in s.allocs {
+        if a.occupied { ports.push(a.relay_port) }
+    }
+    ports
+}
+
+/// Volatile-zeroes `auth_secret`, `nonce_secret`, and all stored user keys, and clears allocations.
+pub fn mr_turn_wipe(mut s: TurnServer) {
+    p2p_core.mc_wipe(mut s.cfg.auth_secret)
+    p2p_core.mc_wipe(mut s.cfg.nonce_secret)
+    for u in mut s.users {
+        p2p_core.mc_wipe(mut u.key)
+        u.username = ""
+    }
+    s.users = []
+    s.allocs = []
+    s.free_list = []
+    s.alloc_count = 0
+    s.amp = []
+}
+
+priv fn mr_turn_nonce_mac(secret: [u8; 32], epoch_secs: u64, realm: str, ip: p2p_core.IpAddr) -> [u8; 10] {
+    let buf = std.bytes.Bytes.with_capacity(MR_TURN_NONCE_DOMAIN.len() + 26 + realm.len())
+    buf.push_str(MR_TURN_NONCE_DOMAIN)
+    buf.push_u64_be(epoch_secs)
+    buf.push_byte(':')
+    buf.push_str(realm)
+    buf.push_byte(':')
+    match ip {
+        p2p_core.IpAddr.V4 { octets } => buf.push_bytes(octets)
+        p2p_core.IpAddr.V6 { octets } => buf.push_bytes(octets)
+    }
+    let full: [u8; 32] = p2p_core.mc_hmac_sha256(secret, buf.view_of())
+    defer p2p_core.mc_wipe(mut full)
+    let out: [u8; 10] = [0u8; 10]
+    let _ = std.slice.copy_bytes(mut out, full[0..10])
+    out
+}
+
+priv fn mr_turn_make_nonce(s: TurnServer, client: p2p_core.SocketAddr, now_ns: u64) -> str {
+    let epoch: u64 = (now_ns / MR_NS_PER_SEC) & 0x0000_00FF_FFFF_FFFF
+    let mac: [u8; 10] = mr_turn_nonce_mac(s.cfg.nonce_secret, epoch, s.cfg.realm, client.ip)
+    defer p2p_core.mc_wipe(mut mac)
+    let raw: [u8; 15] = [
+        ((epoch >> 32) & 0xFF).to_u8(), ((epoch >> 24) & 0xFF).to_u8(),
+        ((epoch >> 16) & 0xFF).to_u8(), ((epoch >> 8) & 0xFF).to_u8(), (epoch & 0xFF).to_u8(),
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], mac[6], mac[7], mac[8], mac[9],
+    ]
+    defer p2p_core.mc_wipe(mut raw)
+    let out: str = ""
+    std.enc.push_base64(mut out, raw, 15, .UrlNoPad)
+    out
+}
+
+priv fn mr_turn_verify_nonce(s: TurnServer, client: p2p_core.SocketAddr, nonce: str, now_ns: u64) -> bool {
+    if nonce.len() != 20 { return false }
+    let raw: [u8; 15] = [0u8; 15]
+    defer p2p_core.mc_wipe(mut raw)
+    let dec_len: u64 = std.enc.base64_decode_into(std.bytes.of_str(nonce), .UrlNoPad, mut raw) catch {
+        std.Malformed { .. } => return false
+    }
+    if dec_len != 15 { return false }
+    let epoch: u64 = (raw[0].to_u64() << 32) | (raw[1].to_u64() << 24)
+        | (raw[2].to_u64() << 16) | (raw[3].to_u64() << 8) | raw[4].to_u64()
+    let want: [u8; 10] = mr_turn_nonce_mac(s.cfg.nonce_secret, epoch, s.cfg.realm, client.ip)
+    defer p2p_core.mc_wipe(mut want)
+    if !p2p_core.mc_ct_eq(raw[5..15], want) { return false }
+    let now_secs: u64 = now_ns / MR_NS_PER_SEC
+    now_secs >= epoch && p2p_core.mc_sat_sub(now_secs, epoch) < s.cfg.nonce_ttl_secs
+}
+
+priv fn mr_turn_secret_nonzero(secret: [u8; 32]) -> bool {
+    let acc: u8 = 0
+    for i in 0u64..32 { acc = acc | secret[i] }
+    acc != 0
+}
+
+priv fn mr_turn_parse_expiry(username: str) -> Option<u64> {
+    if username.is_empty() { return .None }
+    let end: u64 = username.find(":") catch { std.NotFound => username.len() }
+    if end == 0 || end > 20 { return .None }
+    let acc: u64 = 0
+    for i in 0u64..end {
+        let b: u8 = username.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d: u64 = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 { return .None }
+        acc = acc * 10 + d
+    }
+    if acc == 0 { .None } else { .Some(acc) }
+}
+
+priv fn mr_turn_find_user_key(s: TurnServer, username: str, now_ns: u64) -> Option<[u8; 16]> {
+    for u in s.users { if u.username == username { return .Some(u.key) } }
+    if !mr_turn_secret_nonzero(s.cfg.auth_secret) { return .None }
+    let .Some(exp) = mr_turn_parse_expiry(username) else { return .None }
+    if exp < now_ns / MR_NS_PER_SEC { return .None }
+    let mac: [u8; 20] = p2p_core.mc_hmac_sha1(s.cfg.auth_secret, username)
+    defer p2p_core.mc_wipe(mut mac)
+    let pw: str = ""
+    std.enc.push_base64(mut pw, mac, 20, .Standard)
+    .Some(p2p_stun.ms_long_term_key(username, s.cfg.realm, pw))
+}
+
+priv fn mr_turn_amp_record_rx(mut s: TurnServer, client: p2p_core.SocketAddr, rx_len: u64, now_ns: u64) {
+    if !s.cfg.enforce_anti_amplification { return }
+    let oldest_idx: u64 = 0
+    let oldest_ns: u64 = std.u64.MAX
+    for i in 0u64..s.amp.len() {
+        if s.amp[i].client == client {
+            s.amp[i].rx_bytes = p2p_core.mc_sat_add(s.amp[i].rx_bytes, rx_len)
+            s.amp[i].last_ns = now_ns
+            return
+        }
+        if s.amp[i].last_ns < oldest_ns { oldest_ns = s.amp[i].last_ns; oldest_idx = i }
+    }
+    let entry = TurnAmpEntry { client, rx_bytes: rx_len, tx_bytes: 0, last_ns: now_ns }
+    if s.amp.len() < MR_TURN_MAX_AMP { s.amp.push(entry) } else { s.amp[oldest_idx] = entry }
+}
+
+priv fn mr_turn_amp_allow_tx(mut s: TurnServer, client: p2p_core.SocketAddr, tx_len: u64, validated: bool) -> bool {
+    if validated || !s.cfg.enforce_anti_amplification { return true }
+    for i in 0u64..s.amp.len() {
+        if s.amp[i].client == client {
+            let next_tx: u64 = p2p_core.mc_sat_add(s.amp[i].tx_bytes, tx_len)
+            if next_tx <= s.amp[i].rx_bytes.saturating_mul(3) { s.amp[i].tx_bytes = next_tx; return true }
+            return false
+        }
+    }
+    false
+}
+
+priv fn mr_turn_remove_alloc(mut s: TurnServer, idx: u64) {
+    if idx >= s.allocs.len() || !s.allocs[idx].occupied { return }
+    s.allocs[idx].occupied = false
+    s.allocs[idx].relay_port = 0
+    s.allocs[idx].username = ""
+    s.allocs[idx].alloc_tx_id = [0u8; 12]
+    s.allocs[idx].alloc_resp = []
+    s.allocs[idx].expires_ns = 0
+    s.allocs[idx].perms = []
+    s.allocs[idx].chans = []
+    if s.alloc_count > 0 { s.alloc_count -= 1 }
+    s.free_list.push(idx.to_u32())
+}
+
+priv fn mr_turn_find_alloc_by_client(mut s: TurnServer, client: p2p_core.SocketAddr, now_ns: u64) -> Option<u64> {
+    for i in 0u64..s.allocs.len() {
+        if s.allocs[i].occupied && s.allocs[i].client == client {
+            if now_ns >= s.allocs[i].expires_ns { mr_turn_remove_alloc(mut s, i) } else { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn mr_turn_find_alloc_by_port(mut s: TurnServer, port: u16, now_ns: u64) -> Option<u64> {
+    for i in 0u64..s.allocs.len() {
+        if s.allocs[i].occupied && s.allocs[i].relay_port == port {
+            if now_ns >= s.allocs[i].expires_ns { mr_turn_remove_alloc(mut s, i) } else { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn mr_turn_pick_port(mut s: TurnServer, now_ns: u64) -> Option<u16> {
+    if s.cfg.port_min > s.cfg.port_max || s.cfg.port_max == 0 { return .None }
+    let lo: u16 = if s.cfg.port_min == 0 { 1 } else { s.cfg.port_min }
+    let hi: u16 = s.cfg.port_max
+    let span: u64 = (hi - lo).to_u64() + 1
+    if s.next_port < lo || s.next_port > hi { s.next_port = lo }
+    for _i in 0u64..span {
+        let cand: u16 = s.next_port
+        s.next_port = if cand == hi { lo } else { cand + 1 }
+        let used: bool = false
+        for i in 0u64..s.allocs.len() {
+            if s.allocs[i].occupied && s.allocs[i].relay_port == cand {
+                if now_ns >= s.allocs[i].expires_ns { mr_turn_remove_alloc(mut s, i) } else { used = true; break }
+            }
+        }
+        if !used { return .Some(cand) }
+    }
+    .None
+}
+
+priv fn mr_turn_emit(mut s: TurnServer, client: p2p_core.SocketAddr, move bytes: Vec<u8>, validated: bool, mut out: Vec<TurnSrvOut>) {
+    if mr_turn_amp_allow_tx(mut s, client, bytes.len(), validated) {
+        out.push(TurnSrvOut.SendClient { to: client, bytes })
+    }
+}
+
+priv fn mr_turn_challenge(mut s: TurnServer, client: p2p_core.SocketAddr, msg: p2p_stun.StunMsg, code: u16, reason: str, now_ns: u64, ok: bool, mut out: Vec<TurnSrvOut>) {
+    let resp = p2p_stun.ms_make_error_resp(msg.method, msg.tx_id, code, reason)
+    resp.attrs.push(p2p_stun.StunAttr.Realm { value: s.cfg.realm.clone() })
+    resp.attrs.push(p2p_stun.StunAttr.Nonce { value: mr_turn_make_nonce(s, client, now_ns) })
+    mr_turn_emit(mut s, client, move p2p_stun.ms_encode(resp), ok, mut out)
+}
+
+priv fn mr_turn_err(mut s: TurnServer, client: p2p_core.SocketAddr, msg: p2p_stun.StunMsg, code: u16, reason: str, key: Option<[u8; 16]>, ok: bool, mut out: Vec<TurnSrvOut>) {
+    let resp = p2p_stun.ms_make_error_resp(msg.method, msg.tx_id, code, reason)
+    let bytes: Vec<u8> = match key {
+        .Some(k) => p2p_stun.ms_encode_signed(resp, .Some(k), true)
+        .None => p2p_stun.ms_encode(resp)
+    }
+    mr_turn_emit(mut s, client, move bytes, ok, mut out)
+}
+
+priv fn mr_turn_authenticate(mut s: TurnServer, client: p2p_core.SocketAddr, raw: [u8], msg: p2p_stun.StunMsg, now_ns: u64, has_alloc: bool, mut out: Vec<TurnSrvOut>) -> Option<TurnAuthOk> {
+    let ur: str = if s.cfg.realm.len() <= 16 { "Unauthorized" }
+        else if s.cfg.realm.len() <= 24 { "Auth" }
+        else { "" }
+    if !mr_turn_has_mi(msg) { mr_turn_challenge(mut s, client, msg, 401, ur, now_ns, has_alloc, mut out); return .None }
+    let .Some(username) = p2p_stun.ms_find_username(msg) else {
+        mr_turn_err(mut s, client, msg, 400, "Bad Request", .None, has_alloc, mut out); return .None
+    }
+    let .Some(realm) = p2p_stun.ms_find_realm(msg) else {
+        mr_turn_err(mut s, client, msg, 400, "Bad Request", .None, has_alloc, mut out); return .None
+    }
+    let .Some(nonce) = p2p_stun.ms_find_nonce(msg) else {
+        mr_turn_err(mut s, client, msg, 400, "Bad Request", .None, has_alloc, mut out); return .None
+    }
+    if !mr_turn_verify_nonce(s, client, nonce, now_ns) {
+        mr_turn_challenge(mut s, client, msg, 438, "Stale Nonce", now_ns, has_alloc, mut out); return .None
+    }
+    if realm != s.cfg.realm { mr_turn_challenge(mut s, client, msg, 401, ur, now_ns, has_alloc, mut out); return .None }
+    let .Some(key) = mr_turn_find_user_key(s, username, now_ns) else {
+        mr_turn_challenge(mut s, client, msg, 401, ur, now_ns, has_alloc, mut out); return .None
+    }
+    if !p2p_stun.ms_verify_integrity(raw, key) {
+        mr_turn_challenge(mut s, client, msg, 401, ur, now_ns, has_alloc, mut out); return .None
+    }
+    .Some(TurnAuthOk { username, key })
+}
+
+priv fn mr_turn_prune_slot(mut s: TurnServer, idx: u64, now_ns: u64) {
+    let lp: Vec<TurnSrvPerm> = []
+    for p in s.allocs[idx].perms { if now_ns < p.expires_ns { lp.push(p) } }
+    s.allocs[idx].perms = lp
+    let lc: Vec<TurnSrvChan> = []
+    for ch in s.allocs[idx].chans { if now_ns < ch.expires_ns { lc.push(ch) } }
+    s.allocs[idx].chans = lc
+}
+
+priv fn mr_turn_has_perm(s: TurnServer, idx: u64, ip: p2p_core.IpAddr, now_ns: u64) -> bool {
+    for p in s.allocs[idx].perms { if p.ip == ip && now_ns < p.expires_ns { return true } }
+    false
+}
+
+priv fn mr_turn_upsert_perm(mut s: TurnServer, idx: u64, ip: p2p_core.IpAddr, now_ns: u64) {
+    let exp: u64 = p2p_core.mc_sat_add(now_ns, mr_secs_to_ns(s.cfg.perm_ttl_secs))
+    for p in mut s.allocs[idx].perms { if p.ip == ip { p.expires_ns = exp; return } }
+    if s.allocs[idx].perms.len() < MR_TURN_MAX_PERMS { s.allocs[idx].perms.push(TurnSrvPerm { ip, expires_ns: exp }) }
+}
+
+priv fn mr_turn_handle_allocate(mut s: TurnServer, client: p2p_core.SocketAddr, msg: p2p_stun.StunMsg, auth: TurnAuthOk, now_ns: u64, mut out: Vec<TurnSrvOut>) {
+    let .Some(proto) = p2p_stun.ms_find_requested_transport(msg) else {
+        mr_turn_err(mut s, client, msg, 400, "Bad Request", .Some(auth.key), true, mut out); return
+    }
+    if proto != p2p_stun.TURN_TRANSPORT_UDP {
+        mr_turn_err(mut s, client, msg, 442, "Unsupported Transport Protocol", .Some(auth.key), true, mut out); return
+    }
+    match mr_turn_check_reserve_attrs(msg) {
+        .BadRequest => { mr_turn_err(mut s, client, msg, 400, "Bad Request", .Some(auth.key), true, mut out); return }
+        .Unsupported => { mr_turn_err(mut s, client, msg, 508, "Insufficient Capacity", .Some(auth.key), true, mut out); return }
+        .Ok => {}
+    }
+    match mr_turn_check_req_family(msg, s.cfg.relay_ip) {
+        .BadFormat => { mr_turn_err(mut s, client, msg, 400, "Bad Request", .Some(auth.key), true, mut out); return }
+        .Unsupported => { mr_turn_err(mut s, client, msg, 440, "Address Family not Supported", .Some(auth.key), true, mut out); return }
+        .Ok => {}
+    }
+    if mr_turn_find_alloc_by_client(mut s, client, now_ns) is .Some(existing) {
+        if s.allocs[existing].alloc_tx_id == msg.tx_id && s.allocs[existing].username == auth.username {
+            mr_turn_emit(mut s, client, move s.allocs[existing].alloc_resp.clone(), true, mut out)
+            return
+        }
+        mr_turn_err(mut s, client, msg, 437, "Allocation Mismatch", .Some(auth.key), true, mut out); return
+    }
+    if s.alloc_count >= s.cfg.max_allocs {
+        for i in 0u64..s.allocs.len() { if s.allocs[i].occupied && now_ns >= s.allocs[i].expires_ns { mr_turn_remove_alloc(mut s, i) } }
+    }
+    if s.alloc_count >= s.cfg.max_allocs {
+        mr_turn_err(mut s, client, msg, 508, "Insufficient Capacity", .Some(auth.key), true, mut out); return
+    }
+    let .Some(relay_port) = mr_turn_pick_port(mut s, now_ns) else {
+        mr_turn_err(mut s, client, msg, 508, "Insufficient Capacity", .Some(auth.key), true, mut out); return
+    }
+    let slot_u32: u32 = if s.free_list.len() > 0 {
+        s.free_list.pop() catch { std.NotFound { .. } => {
+            mr_turn_err(mut s, client, msg, 508, "Insufficient Capacity", .Some(auth.key), true, mut out); return
+        } }
+    } else {
+        if s.allocs.len() >= std.u32.MAX_U64 {
+            mr_turn_err(mut s, client, msg, 508, "Insufficient Capacity", .Some(auth.key), true, mut out); return
+        }
+        let idx: u32 = s.allocs.len().to_u32()
+        s.allocs.push(mr_empty_alloc_slot())
+        idx
+    }
+    let gen: u64 = s.next_gen
+    s.next_gen = if s.next_gen == std.u64.MAX { 1 } else { s.next_gen + 1 }
+    let lt: u32 = mr_turn_clamp_lifetime(s.cfg, p2p_stun.ms_find_lifetime(msg))
+    let idx: u64 = slot_u32.to_u64()
+    s.allocs[idx].occupied = true
+    s.allocs[idx].id = p2p_core.AllocId { slot: slot_u32, gen }
+    s.allocs[idx].client = client
+    s.allocs[idx].relay_port = relay_port
+    s.allocs[idx].username = auth.username.clone()
+    s.allocs[idx].expires_ns = p2p_core.mc_sat_add(now_ns, mr_secs_to_ns(lt.to_u64()))
+    s.allocs[idx].perms = []
+    s.allocs[idx].chans = []
+    s.alloc_count += 1
+    let relayed = p2p_core.SocketAddr { ip: s.cfg.relay_ip, port: relay_port }
+    let resp = p2p_stun.StunMsg {
+        class: p2p_stun.StunClass.Success, method: p2p_stun.StunMethod.Allocate, tx_id: msg.tx_id,
+        attrs: [
+            p2p_stun.StunAttr.XorRelayedAddr { addr: relayed },
+            p2p_stun.StunAttr.XorMappedAddr { addr: client },
+            p2p_stun.StunAttr.Lifetime { secs: lt },
+        ],
+    }
+    let resp_bytes: Vec<u8> = p2p_stun.ms_encode_signed(resp, .Some(auth.key), true)
+    s.allocs[idx].alloc_tx_id = msg.tx_id
+    s.allocs[idx].alloc_resp = resp_bytes.clone()
+    mr_turn_emit(mut s, client, move resp_bytes, true, mut out)
+}
+
+priv fn mr_turn_require_alloc(mut s: TurnServer, client: p2p_core.SocketAddr, msg: p2p_stun.StunMsg, auth: TurnAuthOk, now_ns: u64, mut out: Vec<TurnSrvOut>) -> Option<u64> {
+    let .Some(idx) = mr_turn_find_alloc_by_client(mut s, client, now_ns) else {
+        mr_turn_err(mut s, client, msg, 437, "Allocation Mismatch", .Some(auth.key), true, mut out); return .None
+    }
+    if s.allocs[idx].username != auth.username {
+        mr_turn_err(mut s, client, msg, 441, "Wrong Credentials", .Some(auth.key), true, mut out); return .None
+    }
+    .Some(idx)
+}
+
+priv fn mr_turn_handle_refresh(mut s: TurnServer, client: p2p_core.SocketAddr, msg: p2p_stun.StunMsg, auth: TurnAuthOk, now_ns: u64, mut out: Vec<TurnSrvOut>) {
+    let .Some(idx) = mr_turn_require_alloc(mut s, client, msg, auth, now_ns, mut out) else { return }
+    let req_lt: Option<u32> = p2p_stun.ms_find_lifetime(msg)
+    let lt: u32 = if req_lt is .Some(v) && v == 0 {
+        mr_turn_remove_alloc(mut s, idx)
+        0
+    } else {
+        let clamped: u32 = mr_turn_clamp_lifetime(s.cfg, req_lt)
+        s.allocs[idx].expires_ns = p2p_core.mc_sat_add(now_ns, mr_secs_to_ns(clamped.to_u64()))
+        clamped
+    }
+    let resp = p2p_stun.StunMsg {
+        class: p2p_stun.StunClass.Success, method: p2p_stun.StunMethod.Refresh,
+        tx_id: msg.tx_id, attrs: [p2p_stun.StunAttr.Lifetime { secs: lt }],
+    }
+    mr_turn_emit(mut s, client, move p2p_stun.ms_encode_signed(resp, .Some(auth.key), true), true, mut out)
+}
+
+priv fn mr_turn_handle_create_perm(mut s: TurnServer, client: p2p_core.SocketAddr, msg: p2p_stun.StunMsg, auth: TurnAuthOk, now_ns: u64, mut out: Vec<TurnSrvOut>) {
+    let .Some(idx) = mr_turn_require_alloc(mut s, client, msg, auth, now_ns, mut out) else { return }
+    let ips: Vec<p2p_core.IpAddr> = []
+    for a in msg.attrs {
+        if a is p2p_stun.StunAttr.XorPeerAddr { addr } {
+            // RFC 8656 §10.1: permissions key on IP only; port is ignored (TurnClient sends port 0).
+            if s.cfg.block_private_peers && mr_turn_is_blocked_ip(addr.ip) {
+                mr_turn_err(mut s, client, msg, 403, "Forbidden", .Some(auth.key), true, mut out); return
+            }
+            if !mr_turn_same_family(addr.ip, s.cfg.relay_ip) {
+                mr_turn_err(mut s, client, msg, 443, "Peer Address Family Mismatch", .Some(auth.key), true, mut out); return
+            }
+            if !mr_turn_ips_contains(ips.view_of(), addr.ip) { ips.push(addr.ip) }
+        }
+    }
+    if ips.len() == 0 { mr_turn_err(mut s, client, msg, 400, "Bad Request", .Some(auth.key), true, mut out); return }
+    mr_turn_prune_slot(mut s, idx, now_ns)
+    let new_count: u64 = 0
+    for ip in ips { if !mr_turn_has_perm(s, idx, ip, now_ns) { new_count += 1 } }
+    if s.allocs[idx].perms.len() + new_count > MR_TURN_MAX_PERMS {
+        mr_turn_err(mut s, client, msg, 508, "Insufficient Capacity", .Some(auth.key), true, mut out); return
+    }
+    for ip in ips { mr_turn_upsert_perm(mut s, idx, ip, now_ns) }
+    let resp = p2p_stun.StunMsg { class: p2p_stun.StunClass.Success, method: p2p_stun.StunMethod.CreatePermission, tx_id: msg.tx_id, attrs: [] }
+    mr_turn_emit(mut s, client, move p2p_stun.ms_encode_signed(resp, .Some(auth.key), true), true, mut out)
+}
+
+priv fn mr_turn_handle_channel_bind(mut s: TurnServer, client: p2p_core.SocketAddr, msg: p2p_stun.StunMsg, auth: TurnAuthOk, now_ns: u64, mut out: Vec<TurnSrvOut>) {
+    let .Some(idx) = mr_turn_require_alloc(mut s, client, msg, auth, now_ns, mut out) else { return }
+    let .Some(ch_num) = p2p_stun.ms_find_channel_number(msg) else {
+        mr_turn_err(mut s, client, msg, 400, "Bad Request", .Some(auth.key), true, mut out); return
+    }
+    let .Some(peer) = p2p_stun.ms_find_xor_peer(msg) else {
+        mr_turn_err(mut s, client, msg, 400, "Bad Request", .Some(auth.key), true, mut out); return
+    }
+    if !mr_turn_is_valid_channel(ch_num) {
+        mr_turn_err(mut s, client, msg, 400, "Bad Request", .Some(auth.key), true, mut out); return
+    }
+    if s.cfg.block_private_peers && mr_turn_is_blocked_peer(peer.ip, peer.port) {
+        mr_turn_err(mut s, client, msg, 403, "Forbidden", .Some(auth.key), true, mut out); return
+    }
+    if !mr_turn_same_family(peer.ip, s.cfg.relay_ip) {
+        mr_turn_err(mut s, client, msg, 443, "Peer Address Family Mismatch", .Some(auth.key), true, mut out); return
+    }
+    mr_turn_prune_slot(mut s, idx, now_ns)
+    let matched: Option<u64> = .None
+    for i in 0u64..s.allocs[idx].chans.len() {
+        let ch = s.allocs[idx].chans[i]
+        if ch.channel == ch_num && ch.peer == peer { matched = .Some(i) }
+        else if ch.channel == ch_num || ch.peer == peer {
+            mr_turn_err(mut s, client, msg, 400, "Bad Request", .Some(auth.key), true, mut out); return
+        }
+    }
+    let need_ch: bool = matched is .None
+    let need_p: bool = !mr_turn_has_perm(s, idx, peer.ip, now_ns)
+    if (need_ch && s.allocs[idx].chans.len() >= MR_TURN_MAX_CHANS) || (need_p && s.allocs[idx].perms.len() >= MR_TURN_MAX_PERMS) {
+        mr_turn_err(mut s, client, msg, 508, "Insufficient Capacity", .Some(auth.key), true, mut out); return
+    }
+    let ch_exp: u64 = p2p_core.mc_sat_add(now_ns, mr_secs_to_ns(s.cfg.chan_ttl_secs))
+    match matched {
+        .Some(ci) => s.allocs[idx].chans[ci].expires_ns = ch_exp
+        .None => s.allocs[idx].chans.push(TurnSrvChan { channel: ch_num, peer, expires_ns: ch_exp })
+    }
+    mr_turn_upsert_perm(mut s, idx, peer.ip, now_ns)
+    let resp = p2p_stun.StunMsg { class: p2p_stun.StunClass.Success, method: p2p_stun.StunMethod.ChannelBind, tx_id: msg.tx_id, attrs: [] }
+    mr_turn_emit(mut s, client, move p2p_stun.ms_encode_signed(resp, .Some(auth.key), true), true, mut out)
+}
+
+priv fn mr_turn_handle_send_ind(mut s: TurnServer, client: p2p_core.SocketAddr, msg: p2p_stun.StunMsg, now_ns: u64, mut out: Vec<TurnSrvOut>) {
+    let .Some(idx) = mr_turn_find_alloc_by_client(mut s, client, now_ns) else { return }
+    let .Some(peer) = p2p_stun.ms_find_xor_peer(msg) else { return }
+    let .Some(data) = p2p_stun.ms_find_data(msg) else { return }
+    if data.len() > MR_TURN_MAX_DATA_IND { return }
+    if s.cfg.block_private_peers && mr_turn_is_blocked_peer(peer.ip, peer.port) { return }
+    if !mr_turn_has_perm(s, idx, peer.ip, now_ns) { return }
+    let from_relay = p2p_core.SocketAddr { ip: s.cfg.relay_ip, port: s.allocs[idx].relay_port }
+    out.push(TurnSrvOut.SendPeer { from_relay, to: peer, bytes: data, dont_fragment: p2p_stun.ms_find_dont_fragment(msg) })
+}
+
+priv fn mr_turn_handle_channel_data(mut s: TurnServer, client: p2p_core.SocketAddr, raw: [u8], now_ns: u64, mut out: Vec<TurnSrvOut>) {
+    let cd = p2p_stun.ms_decode_channel_data(raw, false) catch { err => { let _ = err; return } }
+    if !mr_turn_is_valid_channel(cd.channel) || cd.data.len() > MR_TURN_MAX_CHAN_DATA { return }
+    let .Some(idx) = mr_turn_find_alloc_by_client(mut s, client, now_ns) else { return }
+    let found: Option<p2p_core.SocketAddr> = .None
+    for ch in s.allocs[idx].chans {
+        if ch.channel == cd.channel && now_ns < ch.expires_ns { found = .Some(ch.peer); break }
+    }
+    let .Some(peer) = found else { return }
+    if s.cfg.block_private_peers && mr_turn_is_blocked_peer(peer.ip, peer.port) { return }
+    if !mr_turn_has_perm(s, idx, peer.ip, now_ns) { return }
+    let from_relay = p2p_core.SocketAddr { ip: s.cfg.relay_ip, port: s.allocs[idx].relay_port }
+    out.push(TurnSrvOut.SendPeer { from_relay, to: peer, bytes: cd.data, dont_fragment: false })
+}
+
+priv fn mr_turn_check_unknown_attrs(mut s: TurnServer, client: p2p_core.SocketAddr, msg: p2p_stun.StunMsg, key: Option<[u8; 16]>, ok: bool, mut out: Vec<TurnSrvOut>) -> bool {
+    let unk: Vec<u16> = mr_turn_unknown_req_attrs(msg)
+    if unk.len() == 0 { return true }
+    let resp = p2p_stun.ms_make_error_resp(msg.method, msg.tx_id, 420, "Unknown Attribute")
+    resp.attrs.push(p2p_stun.StunAttr.UnknownAttrs { types: unk })
+    let bytes: Vec<u8> = match key {
+        .Some(k) => p2p_stun.ms_encode_signed(resp, .Some(k), true)
+        .None => p2p_stun.ms_encode(resp)
+    }
+    mr_turn_emit(mut s, client, move bytes, ok, mut out)
+    false
+}
+
+/// Processes one inbound UDP datagram from `client` on the TURN server listening socket.
+pub fn mr_turn_on_client_packet(mut s: TurnServer, client: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> Vec<TurnSrvOut> {
+    let out: Vec<TurnSrvOut> = []
+    let dm = p2p_core.mc_demux(raw)
+    if dm == p2p_core.DemuxKind.ChannelData { mr_turn_handle_channel_data(mut s, client, raw, now_ns, mut out); return out }
+    if dm != p2p_core.DemuxKind.Stun { return out }
+    let msg = p2p_stun.ms_decode(raw) catch { err => { let _ = err; return out } }
+    if mr_turn_has_fp(msg) && !p2p_stun.ms_verify_fingerprint(raw) { return out }
+    if msg.class == p2p_stun.StunClass.Indication && msg.method == p2p_stun.StunMethod.Send {
+        if p2p_stun.ms_unknown_comprehension_required(msg).len() != 0 { return out }
+        mr_turn_handle_send_ind(mut s, client, msg, now_ns, mut out)
+        return out
+    }
+    if msg.class != p2p_stun.StunClass.Request { return out }
+    let has_alloc: bool = mr_turn_find_alloc_by_client(mut s, client, now_ns) is .Some(_)
+    if !has_alloc { mr_turn_amp_record_rx(mut s, client, raw.len(), now_ns) }
+    if msg.method == p2p_stun.StunMethod.Binding {
+        if !mr_turn_check_unknown_attrs(mut s, client, msg, .None, has_alloc, mut out) { return out }
+        let resp = p2p_stun.ms_make_binding_resp(msg.tx_id, client)
+        mr_turn_emit(mut s, client, move p2p_stun.ms_encode_signed(resp, .None, true), has_alloc, mut out)
+        return out
+    }
+    let is_turn_req: bool = msg.method == p2p_stun.StunMethod.Allocate
+        || msg.method == p2p_stun.StunMethod.Refresh
+        || msg.method == p2p_stun.StunMethod.CreatePermission
+        || msg.method == p2p_stun.StunMethod.ChannelBind
+    if !is_turn_req { return out }
+    let .Some(auth) = mr_turn_authenticate(mut s, client, raw, msg, now_ns, has_alloc, mut out) else { return out }
+    defer p2p_core.mc_wipe(mut auth.key)
+    if !mr_turn_check_unknown_attrs(mut s, client, msg, .Some(auth.key), true, mut out) { return out }
+    match msg.method {
+        p2p_stun.StunMethod.Allocate => mr_turn_handle_allocate(mut s, client, msg, auth, now_ns, mut out)
+        p2p_stun.StunMethod.Refresh => mr_turn_handle_refresh(mut s, client, msg, auth, now_ns, mut out)
+        p2p_stun.StunMethod.CreatePermission => mr_turn_handle_create_perm(mut s, client, msg, auth, now_ns, mut out)
+        p2p_stun.StunMethod.ChannelBind => mr_turn_handle_channel_bind(mut s, client, msg, auth, now_ns, mut out)
+        _ => {}
+    }
+    out
+}
+
+/// Processes one inbound UDP datagram arriving from `peer` at an allocated `relay_addr`.
+pub fn mr_turn_on_peer_packet(mut s: TurnServer, relay_addr: p2p_core.SocketAddr, peer: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> Vec<TurnSrvOut> {
+    let out: Vec<TurnSrvOut> = []
+    if relay_addr.ip != s.cfg.relay_ip { return out }
+    let .Some(idx) = mr_turn_find_alloc_by_port(mut s, relay_addr.port, now_ns) else { return out }
+    if !mr_turn_has_perm(s, idx, peer.ip, now_ns) { return out }
+    let client = s.allocs[idx].client
+    for ch in s.allocs[idx].chans {
+        if ch.peer == peer && now_ns < ch.expires_ns {
+            if !mr_turn_is_valid_channel(ch.channel) || raw.len() > MR_TURN_MAX_CHAN_DATA { return out }
+            out.push(TurnSrvOut.SendClient { to: client, bytes: p2p_stun.ms_encode_channel_data(ch.channel, raw) })
+            return out
+        }
+    }
+    if raw.len() > MR_TURN_MAX_DATA_IND { return out }
+    let payload = std.bytes.Bytes.with_capacity(raw.len())
+    payload.push_bytes(raw)
+    let tx_id: [u8; 12] = [0x4d, 0x52, 0x54, 0x44, 0, 0, 0, 0, 0, 0, 0, 0]
+    std.bytes.store_u64_be_slice(mut tx_id, 4, s.tx_seq)
+    s.tx_seq = s.tx_seq.wrapping_add(1)
+    let msg = p2p_stun.StunMsg {
+        class: p2p_stun.StunClass.Indication, method: p2p_stun.StunMethod.Data, tx_id,
+        attrs: [p2p_stun.StunAttr.XorPeerAddr { addr: peer }, p2p_stun.StunAttr.Data { bytes: payload.into_vec() }],
+    }
+    out.push(TurnSrvOut.SendClient { to: client, bytes: p2p_stun.ms_encode(msg) })
+    out
+}
+
+/// Expires allocations, permissions, channel bindings, and stale anti-amplification entries.
+pub fn mr_turn_on_timer(mut s: TurnServer, now_ns: u64) {
+    for i in 0u64..s.allocs.len() {
+        if s.allocs[i].occupied {
+            if now_ns >= s.allocs[i].expires_ns { mr_turn_remove_alloc(mut s, i) } else { mr_turn_prune_slot(mut s, i, now_ns) }
+        }
+    }
+    let ttl_s: u64 = if s.cfg.nonce_ttl_secs > MR_TURN_AMP_MIN_TTL_S { s.cfg.nonce_ttl_secs } else { MR_TURN_AMP_MIN_TTL_S }
+    let ttl_ns: u64 = mr_secs_to_ns(ttl_s)
+    let kept: Vec<TurnAmpEntry> = []
+    for e in s.amp { if p2p_core.mc_sat_sub(now_ns, e.last_ns) < ttl_ns { kept.push(e) } }
+    s.amp = kept
+}
+
+/// Returns the earliest monotonic deadline in nanoseconds for `mr_turn_on_timer`.
+pub fn mr_turn_next_deadline_ns(s: TurnServer) -> Option<u64> {
+    let best: Option<u64> = .None
+    for a in s.allocs {
+        if a.occupied {
+            best = mr_min_opt(best, a.expires_ns)
+            for p in a.perms { best = mr_min_opt(best, p.expires_ns) }
+            for ch in a.chans { best = mr_min_opt(best, ch.expires_ns) }
+        }
+    }
+    best
+}

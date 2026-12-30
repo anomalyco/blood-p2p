@@ -1,0 +1,32 @@
+namespace p2p_dtls
+
+priv const MD_MAX_SEQ: u64 = 0xffffffffffff
+
+/// One bitmap per epoch. Bit zero denotes the highest accepted record.
+@derive(Copy, Eq)
+pub struct DtlsReplay {
+    top: u64
+    bits: u64
+}
+
+pub fn md_replay_new() -> DtlsReplay { DtlsReplay { top: 0, bits: 0 } }
+
+pub fn md_replay_check(w: DtlsReplay, seq: u64) -> bool {
+    if seq > MD_MAX_SEQ { return false }
+    if seq > w.top { return true }
+    let gap = w.top - seq
+    gap < 64 && (w.bits & (1u64 << gap)) == 0
+}
+
+/// Commit only after authentication. Rechecking makes duplicate commits harmless.
+pub fn md_replay_accept(mut w: DtlsReplay, seq: u64) -> bool {
+    if !md_replay_check(w, seq) { return false }
+    if seq > w.top {
+        let gap = seq - w.top
+        w.bits = if gap >= 64 { 1 } else { (w.bits << gap) | 1 }
+        w.top = seq
+    } else {
+        w.bits = w.bits | (1u64 << (w.top - seq))
+    }
+    true
+}

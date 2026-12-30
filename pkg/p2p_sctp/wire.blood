@@ -1,0 +1,347 @@
+/// RFC 9260 packets carried as DTLS application data. All integers except
+/// the reflected CRC-32C are network order. Lengths never include tail padding.
+namespace p2p_sctp
+
+pub const SC_PORT: u16 = 5000
+
+@derive(Copy, Eq, Show)
+pub struct ScHeader {
+    src_port: u16
+    dst_port: u16
+    vtag: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScInit {
+    init_tag: u32
+    a_rwnd: u32
+    out_streams: u16
+    in_streams: u16
+    init_tsn: u32
+}
+
+pub struct ScData {
+    flags: u8
+    tsn: u32
+    stream_id: u16
+    ssn: u16
+    ppid: u32
+    payload: Vec<u8>
+}
+
+pub struct ScSack {
+    cum_tsn_ack: u32
+    a_rwnd: u32
+    gap_blocks: Vec<(u16, u16)>
+    dup_tsns: Vec<u32>
+}
+
+pub struct ScParam {
+    kind: u16
+    value: Vec<u8>
+}
+
+pub enum ScChunk {
+    Data(ScData)
+    Init { ack: bool, info: ScInit, params: Vec<ScParam> }
+    Sack(ScSack)
+    Heartbeat { ack: bool, info: Vec<u8> }
+    Abort { reflected: bool, causes: Vec<u8> }
+    Shutdown(u32)
+    ShutdownAck
+    Error(Vec<u8>)
+    CookieEcho(Vec<u8>)
+    CookieAck
+    ShutdownComplete { reflected: bool }
+    Reconfig(Vec<ScParam>)
+    Unknown { kind: u8, flags: u8, body: Vec<u8> }
+}
+
+pub struct ScPacket {
+    header: ScHeader
+    chunks: Vec<ScChunk>
+}
+
+priv fn sc_bytes(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src)
+    b.into_vec()
+}
+
+priv fn sc_pad(n: u64) -> u64 { (4 - (n & 3)) & 3 }
+
+priv fn sc_padding(mut b: std.bytes.Bytes) {
+    let n = sc_pad(b.len())
+    for _ in 0u64..n { b.push_byte(0) }
+}
+
+priv fn sc_skip_padding(mut r: p2p_core.McReader, n: u64) fails { p2p_core.P2pErr } {
+    if p2p_core.mc_rem(r) != 0 { p2p_core.mc_skip(mut r, sc_pad(n))? }
+}
+
+priv fn sc_params(src: [u8], kind: u8) -> Vec<ScParam> fails { p2p_core.P2pErr } {
+    let r = p2p_core.mc_reader(src)
+    let out: Vec<ScParam> = []
+    let cookie = false
+    while p2p_core.mc_rem(r) > 0 {
+        let t = p2p_core.mc_u16_be(mut r, src)?
+        let n = p2p_core.mc_u16_be(mut r, src)?.to_u64()
+        if n < 4 || out.len() >= 128 { fail .InvalidFormat }
+        let span = p2p_core.mc_take(mut r, n - 4)?
+        if kind == 1 || kind == 2 {
+            if t == 7 {
+                if cookie || kind == 1 || n == 4 { fail .InvalidFormat }
+                cookie = true
+            }
+            if (t == 0xc000 && n != 4) || (t == 0x8008 && n == 4) { fail .InvalidFormat }
+        }
+        if kind == 130 {
+            if out.len() >= 2 { fail .InvalidFormat }
+            if t == 13 && (n < 16 || n % 2 != 0) { fail .InvalidFormat }
+            if t == 16 && n != 12 && n != 20 { fail .InvalidFormat }
+        }
+        out.push(ScParam { kind: t, value: sc_bytes(p2p_core.mc_span(src, span)) })
+        sc_skip_padding(mut r, n)?
+    }
+    if kind == 2 && !cookie { fail .InvalidFormat }
+    if kind == 130 && out.len() == 0 { fail .InvalidFormat }
+    out
+}
+
+priv fn sc_init_valid(info: ScInit) -> bool {
+    info.init_tag != 0 && info.a_rwnd >= 1500 && info.out_streams != 0 && info.in_streams != 0
+}
+
+priv fn sc_read_sack(src: [u8]) -> ScSack fails { p2p_core.P2pErr } {
+    let r = p2p_core.mc_reader(src)
+    let ack = p2p_core.mc_u32_be(mut r, src)?
+    let rwnd = p2p_core.mc_u32_be(mut r, src)?
+    let ng = p2p_core.mc_u16_be(mut r, src)?.to_u64()
+    let nd = p2p_core.mc_u16_be(mut r, src)?.to_u64()
+    if p2p_core.mc_rem(r) != 4 * (ng + nd) { fail .InvalidFormat }
+    let gaps: Vec<(u16, u16)> = []
+    // Offset 1 would itself extend the cumulative acknowledgment.
+    let prev: u16 = 1
+    for _ in 0u64..ng {
+        let lo = p2p_core.mc_u16_be(mut r, src)?
+        let hi = p2p_core.mc_u16_be(mut r, src)?
+        if lo <= prev || lo > hi { fail .InvalidFormat }
+        prev = hi
+        gaps.push((lo, hi))
+    }
+    let dup: Vec<u32> = []
+    for _ in 0u64..nd { dup.push(p2p_core.mc_u32_be(mut r, src)?) }
+    ScSack { cum_tsn_ack: ack, a_rwnd: rwnd, gap_blocks: gaps, dup_tsns: dup }
+}
+
+priv fn sc_read_chunk(kind: u8, flags: u8, src: [u8]) -> ScChunk fails { p2p_core.P2pErr } {
+    let r = p2p_core.mc_reader(src)
+    let reflected = (flags & 1) != 0
+    if (kind == 8 || kind == 11 || kind == 14) && src.len() != 0 { fail .InvalidFormat }
+    match kind {
+        0 => {
+            let tsn = p2p_core.mc_u32_be(mut r, src)?
+            let stream_id = p2p_core.mc_u16_be(mut r, src)?
+            let ssn = p2p_core.mc_u16_be(mut r, src)?
+            let ppid = p2p_core.mc_u32_be(mut r, src)?
+            if src.len() == 12 { fail .InvalidFormat }
+            .Data(ScData { flags, tsn, stream_id, ssn, ppid, payload: sc_bytes(src[12..]) })
+        }
+        1 | 2 => {
+            let tag = p2p_core.mc_u32_be(mut r, src)?
+            let rwnd = p2p_core.mc_u32_be(mut r, src)?
+            let os = p2p_core.mc_u16_be(mut r, src)?
+            let ins = p2p_core.mc_u16_be(mut r, src)?
+            let tsn = p2p_core.mc_u32_be(mut r, src)?
+            let info = ScInit { init_tag: tag, a_rwnd: rwnd, out_streams: os, in_streams: ins, init_tsn: tsn }
+            if !sc_init_valid(info) { fail .InvalidFormat }
+            .Init { ack: kind == 2, info, params: sc_params(src[16..], kind)? }
+        }
+        3 => .Sack(sc_read_sack(src)?)
+        4 | 5 => {
+            let params = sc_params(src, kind)?
+            if params.len() != 1 || params[0].kind != 1 { fail .InvalidFormat }
+            .Heartbeat { ack: kind == 5, info: std.mem.take(mut params[0].value) }
+        }
+        6 => {
+            let _ = sc_params(src, kind)?
+            .Abort { reflected, causes: sc_bytes(src) }
+        }
+        7 => {
+            if src.len() != 4 { fail .InvalidFormat }
+            .Shutdown(p2p_core.mc_u32_be(mut r, src)?)
+        }
+        8 => .ShutdownAck
+        9 => {
+            if src.len() == 0 { fail .InvalidFormat }
+            let _ = sc_params(src, kind)?
+            .Error(sc_bytes(src))
+        }
+        10 => {
+            if src.len() == 0 { fail .InvalidFormat }
+            .CookieEcho(sc_bytes(src))
+        }
+        11 => .CookieAck
+        14 => .ShutdownComplete { reflected }
+        130 => .Reconfig(sc_params(src, kind)?)
+        _ => .Unknown { kind, flags, body: sc_bytes(src) }
+    }
+}
+
+/// Validate the complete packet before exposing any chunks to the association.
+pub fn sc_decode(src: [u8]) -> ScPacket fails { p2p_core.P2pErr } {
+    if src.len() < 16 || src.len() > 65535 { fail .InvalidFormat }
+    let r = p2p_core.mc_reader(src)
+    let src_port = p2p_core.mc_u16_be(mut r, src)?
+    let dst_port = p2p_core.mc_u16_be(mut r, src)?
+    let vtag = p2p_core.mc_u32_be(mut r, src)?
+    let crc = p2p_core.mc_u32_le(mut r, src)?
+    let copy = sc_bytes(src)
+    for i in 8u64..12 { copy[i] = 0 }
+    if p2p_core.mc_crc32c(copy) != crc { fail .BadChecksum }
+    if src_port == 0 || dst_port == 0 { fail .InvalidFormat }
+    let chunks: Vec<ScChunk> = []
+    while p2p_core.mc_rem(r) > 0 {
+        if chunks.len() == 64 { fail .TooLarge }
+        let kind = p2p_core.mc_u8(mut r, src)?
+        let flags = p2p_core.mc_u8(mut r, src)?
+        let n = p2p_core.mc_u16_be(mut r, src)?.to_u64()
+        if n < 4 { fail .InvalidFormat }
+        let s = p2p_core.mc_take(mut r, n - 4)?
+        sc_skip_padding(mut r, n)?
+        if (kind == 1 || kind == 2 || kind == 14) && (chunks.len() != 0 || p2p_core.mc_rem(r) != 0) {
+            fail .InvalidFormat
+        }
+        if (kind == 10 || kind == 11) && chunks.len() != 0 { fail .InvalidFormat }
+        if kind == 1 && vtag != 0 { fail .InvalidFormat }
+        chunks.push(sc_read_chunk(kind, flags, p2p_core.mc_span(src, s))?)
+    }
+    ScPacket { header: ScHeader { src_port, dst_port, vtag }, chunks }
+}
+
+priv fn sc_tlv(mut b: std.bytes.Bytes, kind: u16, value: [u8]) fails { p2p_core.P2pErr } {
+    if value.len() > 65531 { fail .TooLarge }
+    b.push_u16_be(kind)
+    b.push_u16_be((value.len() + 4).to_u16())
+    b.push_bytes(value)
+}
+
+priv fn sc_put_params(mut b: std.bytes.Bytes, params: [ScParam]) fails { p2p_core.P2pErr } {
+    for p in params {
+        sc_padding(mut b)
+        sc_tlv(mut b, p.kind, p.value)?
+        if b.len() > 65535 { fail .TooLarge }
+    }
+}
+
+priv fn sc_put_body(mut b: std.bytes.Bytes, chunk: ScChunk) -> (u8, u8) fails { p2p_core.P2pErr } {
+    match chunk {
+        .Data(d) => {
+            if d.payload.len() == 0 || d.payload.len() > 65519 { fail .InvalidFormat }
+            b.push_u32_be(d.tsn)
+            b.push_u16_be(d.stream_id)
+            b.push_u16_be(d.ssn)
+            b.push_u32_be(d.ppid)
+            b.push_bytes(d.payload)
+            (0, d.flags)
+        }
+        .Init { ack, info, params } => {
+            if !sc_init_valid(info) { fail .InvalidFormat }
+            b.push_u32_be(info.init_tag)
+            b.push_u32_be(info.a_rwnd)
+            b.push_u16_be(info.out_streams)
+            b.push_u16_be(info.in_streams)
+            b.push_u32_be(info.init_tsn)
+            sc_put_params(mut b, params)?
+            (if ack { 2 } else { 1 }, 0)
+        }
+        .Sack(s) => {
+            if s.gap_blocks.len() + s.dup_tsns.len() > 16379 { fail .TooLarge }
+            b.push_u32_be(s.cum_tsn_ack)
+            b.push_u32_be(s.a_rwnd)
+            b.push_u16_be(s.gap_blocks.len().to_u16())
+            b.push_u16_be(s.dup_tsns.len().to_u16())
+            for gap in s.gap_blocks {
+                let (lo, hi) = gap
+                b.push_u16_be(lo)
+                b.push_u16_be(hi)
+            }
+            for tsn in s.dup_tsns { b.push_u32_be(tsn) }
+            (3, 0)
+        }
+        .Heartbeat { ack, info } => {
+            sc_tlv(mut b, 1, info)?
+            (if ack { 5 } else { 4 }, 0)
+        }
+        .Abort { reflected, causes } => {
+            b.push_bytes(causes)
+            (6, if reflected { 1 } else { 0 })
+        }
+        .Shutdown(tsn) => {
+            b.push_u32_be(tsn)
+            (7, 0)
+        }
+        .ShutdownAck => (8, 0)
+        .Error(causes) => {
+            b.push_bytes(causes)
+            (9, 0)
+        }
+        .CookieEcho(cookie) => {
+            b.push_bytes(cookie)
+            (10, 0)
+        }
+        .CookieAck => (11, 0)
+        .ShutdownComplete { reflected } => (14, if reflected { 1 } else { 0 })
+        .Reconfig(params) => {
+            sc_put_params(mut b, params)?
+            (130, 0)
+        }
+        .Unknown { kind, flags, body } => {
+            b.push_bytes(body)
+            (kind, flags)
+        }
+    }
+}
+
+priv fn sc_start(h: ScHeader) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(h.src_port)
+    b.push_u16_be(h.dst_port)
+    b.push_u32_be(h.vtag)
+    b.push_u32_be(0)
+    b
+}
+
+priv fn sc_put_chunk(mut b: std.bytes.Bytes, c: ScChunk) fails { p2p_core.P2pErr } {
+    let at = b.len()
+    b.push_u32_be(0)
+    let (kind, flags) = sc_put_body(mut b, c)?
+    let n = b.len() - at
+    if b.len() > 65532 { fail .TooLarge }
+    let header = b.slice_mut(at, at + 4)
+    header[0] = kind
+    header[1] = flags
+    header[2] = (n >> 8).to_u8()
+    header[3] = (n & 255).to_u8()
+    sc_padding(mut b)
+}
+
+priv fn sc_finish(move b: std.bytes.Bytes) -> Vec<u8> {
+    let crc = p2p_core.mc_crc32c(b)
+    let field = b.slice_mut(8, 12)
+    std.bytes.store_u32_le_slice(mut field, 0, crc)
+    b.into_vec()
+}
+
+pub fn sc_encode(header: ScHeader, chunks: [ScChunk]) -> Vec<u8> fails { p2p_core.P2pErr } {
+    if chunks.len() == 0 || chunks.len() > 64 { fail .InvalidFormat }
+    let b = sc_start(header)
+    for c in chunks { sc_put_chunk(mut b, c)? }
+    sc_finish(move b)
+}
+
+priv fn sc_one(header: ScHeader, chunk: ScChunk) -> Vec<u8> {
+    let b = sc_start(header)
+    sc_put_chunk(mut b, chunk) ?? return []
+    sc_finish(move b)
+}

@@ -1,0 +1,19 @@
+Package {
+    name: "p2p_ffi"
+    caps: [.Fs]
+    test_caps: []
+    ffi: Ffi { symbols: ["bp_*"] }
+    deps: [
+        Dep { name: "p2p_core", caps: [.Fs] }
+        Dep { name: "p2p_stun", caps: [.Fs] }
+        Dep { name: "p2p_dtls", caps: [.Fs] }
+        Dep { name: "p2p_sctp", caps: [.Fs] }
+        Dep { name: "p2p_ice", caps: [.Fs] }
+        Dep { name: "p2p_relay", caps: [.Fs] }
+        Dep { name: "p2p_conn", caps: [.Fs] }
+    ]
+    batches: [
+        Batch { name: "p2p_ffi", include: ["pkg/p2p_ffi/*.blood"], exclude: ["pkg/p2p_ffi/*_tests.blood"] }
+        Batch { name: "p2p_ffi-tests", marks: [.Leaf], include: ["pkg/p2p_ffi/*_tests.blood"] }
+    ]
+}

@@ -1,12 +1,12 @@
-# blood-mesh
+# blood-p2p
 
 Standalone, pure-Blood P2P transport replacing `iroh` with first-class browser WebRTC peers
 (STUN/TURN, ICE + Trickle + Restart + Consent, DTLS 1.2, SCTP + DCEP + 64 KiB chunking,
 relay-first -> direct path migration, Ed25519 identity pinning, `Link.Carrier` contract).
 
 ## Hard invariants
-- **Pure sans-IO core:** `mesh_core`, `mesh_stun`, `mesh_dtls`, `mesh_sctp`,
-  `mesh_ice`, `mesh_relay`, and `mesh_conn` have `test_caps: []`, zero `unsafe`,
+- **Pure sans-IO core:** `p2p_core`, `p2p_stun`, `p2p_dtls`, `p2p_sctp`,
+  `p2p_ice`, `p2p_relay`, and `p2p_conn` have `test_caps: []`, zero `unsafe`,
   zero `@intrinsic`, zero `std.rt.*`, zero C FFI (`allow_ffi` forbidden), and zero
   `std.sys.Fs` / `std.sys.TlsRoots` / `TrustStore` usage. They currently declare `caps: [.Fs]`
   solely because Blood `v0.0.23`'s `pkg/tls` widens `std.sys.TlsRoots` from `.Fs`.
@@ -21,7 +21,7 @@ relay-first -> direct path migration, Ed25519 identity pinning, `Link.Carrier` c
   - Generation-stamp every slot/handle ID (`ConnId`, `PeerId`, `StreamId`, `AllocId`); never bare indices.
   - Zeroize all secret keys, nonces, and handshake/master secrets via `defer` / `errdefer`.
   - Keep tracked files free of private hostnames, home paths, accounts, and secrets.
-- **No external network/clock in core tests:** all `mesh_*` core tests run under `TestTier.Pure`
+- **No external network/clock in core tests:** all `p2p_*` core tests run under `TestTier.Pure`
   and must pass under `BLOOD_DEV_JIT=0 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`.
 - **Pre-1.0 custom crypto notice:** not yet independently audited by an external firm.
 

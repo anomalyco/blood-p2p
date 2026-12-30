@@ -1,0 +1,14 @@
+/// `p2p_core`: pure sans-I/O types, wire cursors, codecs, hashes, crypto, and DTLS certificate
+/// helpers shared across `blood-p2p`. Zero FFI, zero unsafe; declares `.Fs` solely because
+/// Blood's `pkg/tls` requires `.Fs` for `TrustStore.system()` (`std.sys.TlsRoots`). No function
+/// in `p2p_core` requests `std.sys.Fs` or `std.sys.TlsRoots`.
+Package {
+    name: "p2p_core"
+    caps: [.Fs]
+    test_caps: []
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+    batches: [
+        Batch { name: "p2p_core", include: ["pkg/p2p_core/*.blood"], exclude: ["pkg/p2p_core/*_tests.blood"] }
+        Batch { name: "rest", marks: [.Leaf], include: ["pkg/p2p_core/*_tests.blood"] }
+    ]
+}

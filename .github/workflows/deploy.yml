@@ -6,11 +6,11 @@ on:
     paths:
       - "workspace.blood"
       - "package.lock"
-      - "pkg/mesh_core/**"
-      - "pkg/mesh_stun/**"
-      - "pkg/mesh_ice/**"
-      - "pkg/mesh_relay/**"
-      - "pkg/mesh_relay_srv/**"
+      - "pkg/p2p_core/**"
+      - "pkg/p2p_stun/**"
+      - "pkg/p2p_ice/**"
+      - "pkg/p2p_relay/**"
+      - "pkg/p2p_relay_srv/**"
       - "scripts/blood-rev"
       - "scripts/install-toolchain.sh"
       - "scripts/build-relay.sh"
@@ -114,8 +114,8 @@ jobs:
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
-          role-to-assume: ${{ (inputs.stage || 'dev') == 'production' && 'arn:aws:iam::161170470658:role/inferno-production-deploy-mesh-relay' || 'arn:aws:iam::438095551154:role/inferno-dev-deploy-mesh-relay' }}
-          role-session-name: mesh-relay-${{ github.run_id }}
+          role-to-assume: ${{ (inputs.stage || 'dev') == 'production' && 'arn:aws:iam::161170470658:role/inferno-production-deploy-p2p-relay' || 'arn:aws:iam::438095551154:role/inferno-dev-deploy-p2p-relay' }}
+          role-session-name: p2p-relay-${{ github.run_id }}
           aws-region: us-east-1
 
       - name: Deploy to ${{ inputs.stage || 'dev' }}
@@ -130,7 +130,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
-      HOST: ${{ (inputs.stage || 'dev') == 'production' && 'mesh.anoma.ly' || 'dev.mesh.anoma.ly' }}
+      HOST: ${{ (inputs.stage || 'dev') == 'production' && 'p2p.anoma.ly' || 'dev.p2p.anoma.ly' }}
     steps:
       - name: Probe /health, /ws, STUN, and TURN
         run: |

@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Builds the release mesh-relay binary and enforces a maximum required glibc
+# Builds the release p2p-relay binary and enforces a maximum required glibc
 # version so binaries built on newer-glibc hosts (e.g. Arch, Ubuntu 26.04) are
 # rejected before Thermite uploads them to Inferno (Debian 13, glibc 2.41).
 set -euo pipefail
 
-OUT="${1:-./out/mesh-relay}"
+OUT="${1:-./out/p2p-relay}"
 MAX_GLIBC="${MAX_GLIBC:-2.41}"
 BLOOD="${BLOOD:-blood}"
 
 mkdir -p "$(dirname "$OUT")"
-"$BLOOD" --no-color build mesh_relay_srv.main --release -o "$OUT"
+"$BLOOD" --no-color build p2p_relay_srv.main --release -o "$OUT"
 
 if [[ "$(uname -s)" == "Linux" ]]; then
   if ! command -v objdump >/dev/null 2>&1; then

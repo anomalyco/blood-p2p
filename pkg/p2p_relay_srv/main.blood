@@ -1,0 +1,659 @@
+/// Deployable `p2p-relay` server binary: HTTP `/health` + WebSocket signaling (Unix socket / fd 3)
+/// and direct UDP STUN/TURN (`3478` + relayed port range) in a single non-blocking poll loop.
+namespace p2p_relay_srv
+
+priv const MRS_TOKEN_UNIX_LISTEN: u64 = 1
+priv const MRS_TOKEN_CONN_BASE: u64 = 0x2000_0000
+
+priv const MRS_MAX_CONNS: u64 = 1024
+priv const MRS_MAX_HTTP_HEAD: u64 = 8192
+priv const MRS_MAX_TX_BYTES: u64 = 524_288
+priv const MRS_POLL_CAP_NS: u64 = 1_000_000_000
+
+@derive(Copy, Eq)
+priv enum ConnPhase {
+    HttpHead
+    WebSocket { peer: p2p_core.PeerId }
+    Closing
+}
+
+priv struct HttpConn {
+    fd: Option<std.os.Fd>
+    phase: ConnPhase
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    tx_off: u64
+    frag: std.bytes.Bytes
+    in_frag: bool
+    want_writable: bool
+}
+
+priv fn mrs_bytes_consume(mut buf: std.bytes.Bytes, n: u64) {
+    if n == 0 { return }
+    let len = buf.len()
+    if n >= len {
+        buf.clear()
+        return
+    }
+    let keep = len - n
+    let tmp = std.bytes.Bytes.with_capacity(keep)
+    tmp.push_bytes(buf.view_range(n, len))
+    buf.clear()
+    buf.push_bytes(tmp.view_of())
+}
+
+priv fn mrs_conn_new(move fd: std.os.Fd) -> HttpConn {
+    HttpConn {
+        fd: .Some(move fd),
+        phase: .HttpHead,
+        rx: std.bytes.Bytes.with_capacity(2048),
+        tx: std.bytes.Bytes.with_capacity(2048),
+        tx_off: 0,
+        frag: std.bytes.Bytes.new(),
+        in_frag: false,
+        want_writable: false,
+    }
+}
+
+priv fn mrs_conn_drop(move conn: HttpConn) needs { std.sys.Net } {
+    let HttpConn { fd, .. } = move conn
+    match move fd {
+        .Some(f) => std.sys.Net.close_quiet(move f)
+        .None => ()
+    }
+}
+
+priv fn mrs_conn_put(mut conns: Vec<Option<HttpConn>>, idx: u64, move conn: HttpConn) needs { std.sys.Net } {
+    let prev = std.mem.replace(mut conns[idx], .Some(move conn))
+    match move prev {
+        .Some(old) => mrs_conn_drop(move old)
+        .None => ()
+    }
+}
+
+priv fn mrs_conn_close(
+    mut conns: Vec<Option<HttpConn>>,
+    idx: u64,
+    mut sig: p2p_relay.SigServer,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    if idx >= conns.len() { return }
+    let old = std.mem.replace(mut conns[idx], .None)
+    let conn = match move old {
+        .Some(c) => c
+        .None => return
+    }
+    let HttpConn { fd, phase, .. } = move conn
+    if phase is .WebSocket { peer } {
+        p2p_relay.mr_sig_disconnect(mut sig, peer)
+    }
+    match move fd {
+        .Some(f) => {
+            let _ = try { std.sys.Poll.deregister(mut poller, f.borrow().raw_fd())?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move f)
+        }
+        .None => ()
+    }
+}
+
+priv fn mrs_conn_queue(mut conn: HttpConn, data: [u8]) -> bool {
+    let pending = conn.tx.len() - conn.tx_off
+    if pending + data.len() > MRS_MAX_TX_BYTES { return false }
+    conn.tx.push_bytes(data)
+    true
+}
+
+priv fn mrs_conn_flush(
+    mut conns: Vec<Option<HttpConn>>,
+    idx: u64,
+    mut sig: p2p_relay.SigServer,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    if idx >= conns.len() { return }
+    let taken = std.mem.replace(mut conns[idx], .None)
+    let conn = match move taken {
+        .Some(c) => c
+        .None => return
+    }
+    let ok = true
+    let fd_opt = std.mem.take(mut conn.fd)
+    let fd = match move fd_opt {
+        .Some(f) => f
+        .None => {
+            mrs_conn_drop(move conn)
+            return
+        }
+    }
+    while conn.tx_off < conn.tx.len() {
+        let wrote = try { std.sys.Net.send_from(fd, conn.tx, conn.tx_off)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .WouldBlock { break }
+                ok = false
+                break
+            }
+        }
+        if wrote == 0 {
+            ok = false
+            break
+        }
+        conn.tx_off += wrote
+    }
+    if conn.tx_off == conn.tx.len() {
+        conn.tx.clear()
+        conn.tx_off = 0
+    } else if conn.tx_off >= 32768 {
+        let off = conn.tx_off
+        mrs_bytes_consume(mut conn.tx, off)
+        conn.tx_off = 0
+    }
+    let done_closing = conn.phase == .Closing && conn.tx_off == conn.tx.len()
+    if !ok || done_closing {
+        let _ = try { std.sys.Poll.deregister(mut poller, fd.borrow().raw_fd())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(move fd)
+        if conn.phase is .WebSocket { peer } {
+            p2p_relay.mr_sig_disconnect(mut sig, peer)
+        }
+        mrs_conn_drop(move conn)
+        return
+    }
+    let need_w = conn.tx_off < conn.tx.len()
+    if need_w != conn.want_writable {
+        let interest = if need_w { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+        let tok = std.sys.Token { raw: MRS_TOKEN_CONN_BASE + idx }
+        try { std.sys.Poll.modify(mut poller, fd.borrow().raw_fd(), tok, interest)? } catch {
+            std.sys.IoError { .. } => {
+                let _ = try { std.sys.Poll.deregister(mut poller, fd.borrow().raw_fd())?; true } catch { std.sys.IoError { .. } => false }
+                std.sys.Net.close_quiet(move fd)
+                if conn.phase is .WebSocket { peer } {
+                    p2p_relay.mr_sig_disconnect(mut sig, peer)
+                }
+                mrs_conn_drop(move conn)
+                return
+            }
+        }
+        conn.want_writable = need_w
+    }
+    if std.mem.replace(mut conn.fd, .Some(move fd)) is .Some(old_fd) { std.sys.Net.close_quiet(move old_fd) }
+    mrs_conn_put(mut conns, idx, move conn)
+}
+
+priv fn mrs_find_peer_conn(conns: [Option<HttpConn>], peer: p2p_core.PeerId) -> Option<u64> {
+    for i in 0u64..conns.len() {
+        if conns[i] is .Some(c) {
+            if c.phase is .WebSocket { peer: p } && p == peer { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn mrs_dispatch_sig_outs(
+    mut conns: Vec<Option<HttpConn>>,
+    outs: Vec<p2p_relay.SigOut>,
+    mut sig: p2p_relay.SigServer,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    for item in outs {
+        match item {
+            p2p_relay.SigOut.SendJson { peer, json } => {
+                let .Some(idx) = mrs_find_peer_conn(conns, peer) else { continue }
+                let frame = ws_encode_frame(WS_OP_TEXT, std.bytes.of_str(json))
+                let taken = std.mem.replace(mut conns[idx], .None)
+                let .Some(conn) = taken else { continue }
+                let queued = mrs_conn_queue(mut conn, frame)
+                mrs_conn_put(mut conns, idx, move conn)
+                if !queued {
+                    mrs_conn_close(mut conns, idx, mut sig, mut poller)
+                } else {
+                    mrs_conn_flush(mut conns, idx, mut sig, mut poller)
+                }
+            }
+            p2p_relay.SigOut.Disconnect { peer, .. } => {
+                let .Some(idx) = mrs_find_peer_conn(conns, peer) else { continue }
+                let frame = ws_encode_frame(WS_OP_CLOSE, [])
+                let taken = std.mem.replace(mut conns[idx], .None)
+                let .Some(conn) = taken else { continue }
+                let _ = mrs_conn_queue(mut conn, frame)
+                conn.phase = .Closing
+                mrs_conn_put(mut conns, idx, move conn)
+                mrs_conn_flush(mut conns, idx, mut sig, mut poller)
+            }
+        }
+    }
+}
+
+priv fn mrs_handle_http_head(
+    mut conns: Vec<Option<HttpConn>>,
+    idx: u64,
+    mut sig: p2p_relay.SigServer,
+    mut poller: std.sys.Poller,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let taken = std.mem.replace(mut conns[idx], .None)
+    let .Some(conn) = taken else { return }
+    let head_str = std.text.from_utf8_lossy(conn.rx.view_of())
+    let end_opt: Option<u64> = try { .Some(head_str.find("\r\n\r\n")?) } catch { std.NotFound => .None }
+    let .Some(end_pos) = end_opt else {
+        if conn.rx.len() > MRS_MAX_HTTP_HEAD {
+            let _ = mrs_conn_queue(mut conn, std.bytes.of_str(ws_http_response("431 Request Header Fields Too Large", "headers too large\n")))
+            conn.phase = .Closing
+            mrs_conn_put(mut conns, idx, move conn)
+            mrs_conn_flush(mut conns, idx, mut sig, mut poller)
+            return
+        }
+        mrs_conn_put(mut conns, idx, move conn)
+        return
+    }
+    let action = ws_parse_http_request(head_str[0..end_pos].clone())
+    mrs_bytes_consume(mut conn.rx, end_pos + 4)
+    let sig_outs: Vec<p2p_relay.SigOut> = []
+    match action {
+        .Health => {
+            let _ = mrs_conn_queue(mut conn, std.bytes.of_str(ws_http_response("200 OK", "ok\n")))
+            conn.phase = .Closing
+        }
+        .Upgrade { accept } => {
+            match p2p_relay.mr_sig_accept(mut sig, now_ns) {
+                .Ok(pair) => {
+                    let (peer, outs) = pair
+                    let _ = mrs_conn_queue(mut conn, std.bytes.of_str(ws_upgrade_response(accept)))
+                    conn.phase = .WebSocket { peer }
+                    sig_outs = outs
+                }
+                .Err(_) => {
+                    let _ = mrs_conn_queue(mut conn, std.bytes.of_str(ws_http_response("503 Service Unavailable", "server full\n")))
+                    conn.phase = .Closing
+                }
+            }
+        }
+        .BadRequest => {
+            let _ = mrs_conn_queue(mut conn, std.bytes.of_str(ws_http_response("400 Bad Request", "bad request\n")))
+            conn.phase = .Closing
+        }
+        .NotFound => {
+            let _ = mrs_conn_queue(mut conn, std.bytes.of_str(ws_http_response("404 Not Found", "not found\n")))
+            conn.phase = .Closing
+        }
+    }
+    mrs_conn_put(mut conns, idx, move conn)
+    mrs_conn_flush(mut conns, idx, mut sig, mut poller)
+    if !sig_outs.is_empty() {
+        mrs_dispatch_sig_outs(mut conns, sig_outs, mut sig, mut poller)
+    }
+}
+
+priv fn mrs_process_ws_frames(
+    mut conns: Vec<Option<HttpConn>>,
+    idx: u64,
+    peer: p2p_core.PeerId,
+    mut sig: p2p_relay.SigServer,
+    mut poller: std.sys.Poller,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0u64..64 {
+        if idx >= conns.len() { return }
+        let taken = std.mem.replace(mut conns[idx], .None)
+        let .Some(conn) = taken else { return }
+        if conn.phase != (.WebSocket { peer }) {
+            mrs_conn_put(mut conns, idx, move conn)
+            return
+        }
+        let decoded = ws_decode_frame(conn.rx.view_of(), p2p_relay.MR_SIG_MAX_JSON_BYTES)
+        match decoded {
+            .NeedMore => {
+                mrs_conn_put(mut conns, idx, move conn)
+                return
+            }
+            .ProtocolError => {
+                mrs_conn_put(mut conns, idx, move conn)
+                mrs_conn_close(mut conns, idx, mut sig, mut poller)
+                return
+            }
+            .Frame { frame, consumed } => {
+                mrs_bytes_consume(mut conn.rx, consumed)
+                let text_opt: Option<str> = .None
+                let send_close = false
+                let proto_err = false
+                match frame {
+                    .Text { payload, fin } => {
+                        if conn.in_frag {
+                            proto_err = true
+                        } else if fin {
+                            let s = std.text.from_utf8(payload) catch { std.Malformed { .. } => { proto_err = true; "" } }
+                            if !proto_err { text_opt = .Some(s) }
+                        } else {
+                            conn.frag.clear()
+                            conn.frag.push_bytes(payload)
+                            conn.in_frag = true
+                        }
+                    }
+                    .Continuation { payload, fin } => {
+                        if !conn.in_frag || conn.frag.len() + payload.len() > p2p_relay.MR_SIG_MAX_JSON_BYTES {
+                            proto_err = true
+                        } else {
+                            conn.frag.push_bytes(payload)
+                            if fin {
+                                let s = conn.frag.to_str() catch { std.Malformed { .. } => { proto_err = true; "" } }
+                                conn.frag.clear()
+                                conn.in_frag = false
+                                if !proto_err { text_opt = .Some(s) }
+                            }
+                        }
+                    }
+                    .Ping { payload } => {
+                        let pong = ws_encode_frame(WS_OP_PONG, payload)
+                        if !mrs_conn_queue(mut conn, pong) { proto_err = true }
+                    }
+                    .Pong => ()
+                    .Close => {
+                        let close_frame = ws_encode_frame(WS_OP_CLOSE, [])
+                        let _ = mrs_conn_queue(mut conn, close_frame)
+                        conn.phase = .Closing
+                        send_close = true
+                    }
+                }
+                mrs_conn_put(mut conns, idx, move conn)
+                if proto_err {
+                    mrs_conn_close(mut conns, idx, mut sig, mut poller)
+                    return
+                }
+                if send_close {
+                    p2p_relay.mr_sig_disconnect(mut sig, peer)
+                    mrs_conn_flush(mut conns, idx, mut sig, mut poller)
+                    return
+                }
+                mrs_conn_flush(mut conns, idx, mut sig, mut poller)
+                if text_opt is .Some(msg_json) {
+                    let outs = p2p_relay.mr_sig_on_text(mut sig, peer, msg_json, now_ns)
+                    if !outs.is_empty() {
+                        mrs_dispatch_sig_outs(mut conns, outs, mut sig, mut poller)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn mrs_on_conn_readable(
+    mut conns: Vec<Option<HttpConn>>,
+    idx: u64,
+    mut sig: p2p_relay.SigServer,
+    mut poller: std.sys.Poller,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if idx >= conns.len() { return }
+    let taken = std.mem.replace(mut conns[idx], .None)
+    let conn = match move taken { .Some(c) => c, .None => return }
+    let fd_opt = std.mem.take(mut conn.fd)
+    let fd = match move fd_opt { .Some(f) => f, .None => { mrs_conn_drop(move conn); return } }
+    let eof = false
+    for _ in 0u64..32 {
+        if conn.rx.len() > p2p_relay.MR_SIG_MAX_JSON_BYTES + 16384 { break }
+        let n = try { std.sys.Net.recv_upto(fd, mut conn.rx, 16384)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .WouldBlock { break }
+                eof = true
+                break
+            }
+        }
+        if n == 0 {
+            eof = true
+            break
+        }
+    }
+    let phase = conn.phase
+    if std.mem.replace(mut conn.fd, .Some(move fd)) is .Some(old_fd) { std.sys.Net.close_quiet(move old_fd) }
+    mrs_conn_put(mut conns, idx, move conn)
+
+    match phase {
+        .HttpHead => mrs_handle_http_head(mut conns, idx, mut sig, mut poller, now_ns)
+        .WebSocket { peer } => mrs_process_ws_frames(mut conns, idx, peer, mut sig, mut poller, now_ns)
+        .Closing => ()
+    }
+    if eof {
+        mrs_conn_close(mut conns, idx, mut sig, mut poller)
+    }
+}
+
+priv fn mrs_accept_conns(
+    listener: std.os.Fd,
+    is_tcp: bool,
+    mut conns: Vec<Option<HttpConn>>,
+    mut poller: std.sys.Poller,
+) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    for _ in 0u64..64 {
+        let fd = if is_tcp {
+            try { std.sys.Net.accept_nonblocking(listener)? } catch {
+                std.sys.IoError { .. } => break
+            }
+        } else if std.os.target() is .Linux | .MacOs {
+            try { std.os.unix_accept(listener)? } catch {
+                std.os.Errno { .. } => break
+            }
+        } else {
+            break
+        }
+        try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+        }
+        let slot: Option<u64> = .None
+        for i in 0u64..conns.len() {
+            if conns[i] is .None { slot = .Some(i); break }
+        }
+        let idx: u64 = match slot {
+            .Some(i) => i
+            .None => {
+                if conns.len() >= MRS_MAX_CONNS {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                let next_i = conns.len()
+                conns.push(.None)
+                next_i
+            }
+        }
+        let tok = std.sys.Token { raw: MRS_TOKEN_CONN_BASE + idx }
+        try { std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), tok, std.sys.Interest.of(.Readable))? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+        }
+        mrs_conn_put(mut conns, idx, mrs_conn_new(move fd))
+    }
+}
+
+priv fn mrs_close_listener(move fd: std.os.Fd, is_tcp: bool) needs { std.os.Libc, std.sys.Net } {
+    if is_tcp || std.os.target() is .Windows {
+        std.sys.Net.close_quiet(move fd)
+    } else {
+        std.os.close_quiet(move fd)
+    }
+}
+
+priv fn mrs_open_listener(config: RelayConfig, mut is_tcp: bool, mut label: str) -> Result<std.os.Fd, str> needs { std.os.Libc, std.sys.Fs, std.sys.Net } {
+    if config.http_listen_addr is .Some(addr) {
+        let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 }) catch {
+            e => return .Err("tcp listen ${addr.text()}: $e")
+        }
+        try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("set_nonblocking tcp listener: $e")
+            }
+        }
+        let port = std.sys.Net.local_port(fd) catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("local_port tcp listener: $e")
+            }
+        }
+        is_tcp = true
+        label = addr.with_port(port).text()
+        return .Ok(move fd)
+    }
+    if !(std.os.target() is .Linux | .MacOs) {
+        return .Err("Unix domain sockets and LISTEN_FDS are unsupported on this OS; set HTTP_LISTEN_ADDR (for example 127.0.0.1:8080)")
+    }
+    let fd = if config.listen_fds {
+        std.os.from_raw(3)
+    } else {
+        let _ = std.sys.Fs.remove(config.socket_path) ?? ()
+        try { std.os.unix_listen(config.socket_path, 128)? } catch {
+            e => return .Err("unix_listen ${config.socket_path}: $e")
+        }
+    }
+    try { std.os.set_nonblocking(fd)? } catch {
+        e => {
+            std.os.close_quiet(move fd)
+            return .Err("set_nonblocking listener: $e")
+        }
+    }
+    is_tcp = false
+    label = if config.listen_fds { "systemd fd 3" } else { config.socket_path.clone() }
+    .Ok(move fd)
+}
+
+priv fn mrs_wait_ns(sig: p2p_relay.SigServer, mono_ns: u64, turn: p2p_relay.TurnServer, wall_ns: u64) -> u64 {
+    let wait = MRS_POLL_CAP_NS
+    if p2p_relay.mr_sig_next_deadline_ns(sig) is .Some(dl) {
+        let d = p2p_core.mc_sat_sub(dl, mono_ns)
+        if d < wait { wait = d }
+    }
+    if p2p_relay.mr_turn_next_deadline_ns(turn) is .Some(dl) {
+        let d = p2p_core.mc_sat_sub(dl, wall_ns)
+        if d < wait { wait = d }
+    }
+    if wait < 1_000_000 { 1_000_000 } else { wait }
+}
+
+priv fn mrs_run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, PktInfoSys } {
+    let config = match mrs_load_config() {
+        .Ok(c) => c
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("p2p-relay: config error: $msg")
+            return 2
+        }
+    }
+    defer mrs_wipe_config(mut config)
+
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Stdio.eprintln("p2p-relay: poll open failed: $e")
+            return 1
+        }
+    }
+    defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+
+    let is_tcp = false
+    let sock_mode = ""
+    let listener = match mrs_open_listener(config, mut is_tcp, mut sock_mode) {
+        .Ok(fd) => fd
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("p2p-relay: $msg")
+            return 1
+        }
+    }
+    let listen_tok = std.sys.Token { raw: MRS_TOKEN_UNIX_LISTEN }
+    try { std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), listen_tok, std.sys.Interest.of(.Readable))? } catch {
+        e => {
+            std.sys.Stdio.eprintln("p2p-relay: poll register listener failed: $e")
+            mrs_close_listener(move listener, is_tcp)
+            return 1
+        }
+    }
+
+    let turn_io = match turn_io_new(config, mut poller) {
+        .Ok(t) => t
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("p2p-relay: $msg")
+            mrs_close_listener(move listener, is_tcp)
+            return 1
+        }
+    }
+
+    let seed_raw = std.sys.Random.bytes(32) catch {
+        e => {
+            std.sys.Stdio.eprintln("p2p-relay: random seed failed: $e")
+            turn_io_close(move turn_io, mut poller)
+            mrs_close_listener(move listener, is_tcp)
+            return 1
+        }
+    }
+    let sig_seed: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut sig_seed, seed_raw)
+    p2p_core.mc_wipe_vec(mut seed_raw)
+    let sig_cfg = p2p_relay.SigConfig {
+        max_peers: MRS_MAX_CONNS,
+        max_queue_per_peer: 64,
+        rate_burst: 120,
+        rate_per_sec: 60,
+        auth_timeout_ms: 15_000,
+        idle_timeout_ms: 120_000,
+    }
+    let sig = p2p_relay.mr_sig_new(sig_cfg, sig_seed)
+    p2p_core.mc_wipe(mut sig_seed)
+
+    let ip_str = p2p_ice.mi_format_ip(config.public_ip)
+    std.sys.Stdio.eprintln("p2p-relay listening on ${config.hostname}: http/ws=$sock_mode udp=$ip_str:${config.turn_port} relay=${config.port_min}-${config.port_max} realm=${config.realm}")
+
+    let conns: Vec<Option<HttpConn>> = []
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    while true {
+        let mono_ns = std.sys.Clock.now()
+        let wall_ns = turn_io_now_ns(mut turn_io)
+        let wait_ns = mrs_wait_ns(sig, mono_ns, turn_io.server, wall_ns)
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .WouldBlock || kind == .TimedOut { 0u64 } else { 0u64 }
+            }
+        }
+        let now_mono = std.sys.Clock.now()
+        for ev in events {
+            let tok = ev.token.raw
+            if tok == MRS_TOKEN_UNIX_LISTEN {
+                mrs_accept_conns(listener, is_tcp, mut conns, mut poller)
+            } else if tok == MRS_TOKEN_TURN_MAIN {
+                turn_io_on_main_readable(mut turn_io, mut poller)
+            } else if tok >= MRS_TOKEN_RELAY_BASE && tok < MRS_TOKEN_RELAY_END {
+                let port = (tok - MRS_TOKEN_RELAY_BASE).to_u16()
+                turn_io_on_relay_readable(mut turn_io, port, mut poller)
+            } else if tok >= MRS_TOKEN_CONN_BASE {
+                let idx = tok - MRS_TOKEN_CONN_BASE
+                if ev.readable {
+                    mrs_on_conn_readable(mut conns, idx, mut sig, mut poller, now_mono)
+                }
+                if ev.writable {
+                    mrs_conn_flush(mut conns, idx, mut sig, mut poller)
+                }
+                if ev.hangup || ev.error {
+                    mrs_conn_close(mut conns, idx, mut sig, mut poller)
+                }
+            }
+        }
+        let sig_timer_outs = p2p_relay.mr_sig_on_timer(mut sig, now_mono)
+        if !sig_timer_outs.is_empty() {
+            mrs_dispatch_sig_outs(mut conns, sig_timer_outs, mut sig, mut poller)
+        }
+        turn_io_on_timer(mut turn_io, mut poller)
+    }
+
+    for i in 0u64..conns.len() { mrs_conn_close(mut conns, i, mut sig, mut poller) }
+    conns.drain_with(|move opt| {
+        match move opt {
+            .Some(c) => mrs_conn_drop(move c)
+            .None => ()
+        }
+    })
+    p2p_relay.mr_sig_wipe(mut sig)
+    turn_io_close(move turn_io, mut poller)
+    mrs_close_listener(move listener, is_tcp)
+    0
+}
+
+/// Process entry point for `p2p-relay`.
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.sys.Host, PktInfoSys } { mrs_run() }
+}

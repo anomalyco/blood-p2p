@@ -1,0 +1,174 @@
+/// Environment-driven configuration for `p2p-relay` (100% platform-unaware).
+namespace p2p_relay_srv
+
+/// Default STUN/TURN UDP listening port.
+pub const MRS_DEFAULT_TURN_PORT: u16 = 3478
+/// Default minimum TURN relayed UDP port.
+pub const MRS_DEFAULT_PORT_MIN: u16 = 49152
+/// Default maximum TURN relayed UDP port.
+pub const MRS_DEFAULT_PORT_MAX: u16 = 65535
+/// Default TURN authentication realm.
+pub const MRS_DEFAULT_REALM: str = "p2p.anoma.ly"
+/// Default Unix socket path when not running under systemd socket activation.
+pub const MRS_DEFAULT_SOCKET: str = "/tmp/p2p-relay.sock"
+
+/// Runtime configuration parsed from environment variables.
+pub struct RelayConfig {
+    public_ip: p2p_core.IpAddr
+    turn_bind_ip: p2p_core.IpAddr
+    hostname: str
+    realm: str
+    turn_port: u16
+    port_min: u16
+    port_max: u16
+    auth_secret: [u8; 32]
+    nonce_secret: [u8; 32]
+    listen_fds: bool
+    socket_path: str
+    http_listen_addr: Option<std.sys.SocketAddr>
+}
+
+/// Decodes a 64-character hex string (ignoring outer whitespace) into a 32-byte secret.
+pub fn mrs_parse_hex_32(raw: str) -> Option<[u8; 32]> {
+    let trimmed = raw.trim()
+    if trimmed.len() != 64 { return .None }
+    let decoded = p2p_core.mc_hex_decode(trimmed) catch { err => { let _ = err; return .None } }
+    defer p2p_core.mc_wipe_vec(mut decoded)
+    if decoded.len() != 32 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, decoded)
+    .Some(out)
+}
+
+/// Parses an unprivileged UDP port in `1025..=65535`, returning `fallback` when `raw` is empty.
+pub fn mrs_parse_port(raw: str, fallback: u16) -> Option<u16> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Some(fallback) }
+    if trimmed.starts_with("+") { return .None }
+    let val = std.text.parse_u64(trimmed) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow => return .None
+    }
+    if val < 1025 || val > 65535 { return .None }
+    .Some(val.to_u16())
+}
+
+/// Parses a required IPv4 address string.
+pub fn mrs_parse_public_ipv4(raw: str) -> Option<p2p_core.IpAddr> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let .Some(ip) = p2p_ice.mi_parse_ip(trimmed) else { return .None }
+    if !ip.is_v4() { return .None }
+    .Some(ip)
+}
+
+/// Parses an optional IPv4/IPv6 TCP listen address (`ip:port`, port `0` allowed for ephemeral bind).
+pub fn mrs_parse_http_addr(raw: str) -> Option<std.sys.SocketAddr> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let addr = std.sys.SocketAddr.parse(trimmed) catch { std.Malformed { .. } => return .None }
+    .Some(addr)
+}
+
+/// Returns the default Unix socket path using the host temp directory on Windows and
+/// `MRS_DEFAULT_SOCKET` on POSIX so existing Inferno deployments keep `/tmp/p2p-relay.sock`.
+priv fn mrs_default_socket_path() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        return std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "p2p-relay.sock")
+    }
+    MRS_DEFAULT_SOCKET.clone()
+}
+
+/// Volatile-zeroes secret material stored in `config`.
+pub fn mrs_wipe_config(mut config: RelayConfig) {
+    p2p_core.mc_wipe(mut config.auth_secret)
+    p2p_core.mc_wipe(mut config.nonce_secret)
+}
+
+priv fn mrs_env_str(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+priv fn mrs_env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = mrs_env_str(name).trim()
+    if v.is_empty() { fallback.clone() } else { v }
+}
+
+/// Loads and validates `RelayConfig` from process environment variables.
+/// Never includes secret values in error messages.
+pub fn mrs_load_config() -> Result<RelayConfig, str> needs { std.sys.Env } {
+    let pub_raw = mrs_env_str("INFERNO_PUBLIC_IP")
+    let .Some(public_ip) = mrs_parse_public_ipv4(pub_raw) else {
+        return .Err("missing or invalid INFERNO_PUBLIC_IP (expected IPv4 address)")
+    }
+    let auth_raw = mrs_env_str("TURN_AUTH_SECRET")
+    let .Some(auth_secret) = mrs_parse_hex_32(auth_raw) else {
+        return .Err("missing or invalid TURN_AUTH_SECRET (expected 64-char hex)")
+    }
+    let nonce_raw = mrs_env_str("TURN_NONCE_SECRET")
+    let .Some(nonce_secret) = mrs_parse_hex_32(nonce_raw) else {
+        p2p_core.mc_wipe(mut auth_secret)
+        return .Err("missing or invalid TURN_NONCE_SECRET (expected 64-char hex)")
+    }
+    let .Some(turn_port) = mrs_parse_port(mrs_env_str("TURN_PORT"), MRS_DEFAULT_TURN_PORT) else {
+        p2p_core.mc_wipe(mut auth_secret)
+        p2p_core.mc_wipe(mut nonce_secret)
+        return .Err("invalid TURN_PORT (expected 1025..65535)")
+    }
+    let .Some(port_min) = mrs_parse_port(mrs_env_str("TURN_PORT_MIN"), MRS_DEFAULT_PORT_MIN) else {
+        p2p_core.mc_wipe(mut auth_secret)
+        p2p_core.mc_wipe(mut nonce_secret)
+        return .Err("invalid TURN_PORT_MIN (expected 1025..65535)")
+    }
+    let .Some(port_max) = mrs_parse_port(mrs_env_str("TURN_PORT_MAX"), MRS_DEFAULT_PORT_MAX) else {
+        p2p_core.mc_wipe(mut auth_secret)
+        p2p_core.mc_wipe(mut nonce_secret)
+        return .Err("invalid TURN_PORT_MAX (expected 1025..65535)")
+    }
+    if port_min > port_max {
+        p2p_core.mc_wipe(mut auth_secret)
+        p2p_core.mc_wipe(mut nonce_secret)
+        return .Err("TURN_PORT_MIN must be <= TURN_PORT_MAX")
+    }
+    let bind_raw = mrs_env_str("TURN_BIND_IP").trim()
+    let turn_bind_ip = if bind_raw.is_empty() {
+        p2p_core.IpAddr.from_v4_u32(0)
+    } else {
+        let .Some(ip) = mrs_parse_public_ipv4(bind_raw) else {
+            p2p_core.mc_wipe(mut auth_secret)
+            p2p_core.mc_wipe(mut nonce_secret)
+            return .Err("invalid TURN_BIND_IP (expected IPv4 address)")
+        }
+        ip
+    }
+    let http_raw = mrs_env_str("HTTP_LISTEN_ADDR").trim()
+    let http_listen_addr: Option<std.sys.SocketAddr> = if http_raw.is_empty() {
+        .None
+    } else {
+        let .Some(addr) = mrs_parse_http_addr(http_raw) else {
+            p2p_core.mc_wipe(mut auth_secret)
+            p2p_core.mc_wipe(mut nonce_secret)
+            return .Err("invalid HTTP_LISTEN_ADDR (expected ip:port)")
+        }
+        .Some(addr)
+    }
+    let hostname = mrs_env_or("INFERNO_HOSTNAME", "unknown")
+    let realm = mrs_env_or("TURN_REALM", MRS_DEFAULT_REALM)
+    let listen_fds = mrs_env_str("LISTEN_FDS").trim() == "1"
+    let default_sock = mrs_default_socket_path()
+    let socket_path = mrs_env_or("INFERNO_SOCKET", default_sock)
+    .Ok(RelayConfig {
+        public_ip,
+        turn_bind_ip,
+        hostname,
+        realm,
+        turn_port,
+        port_min,
+        port_max,
+        auth_secret,
+        nonce_secret,
+        listen_fds,
+        socket_path,
+        http_listen_addr,
+    })
+}

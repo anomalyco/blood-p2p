@@ -6,28 +6,28 @@ Pinned toolchain: Blood `v0.0.12` (`0b543387`).
 
 | Artifact | Target | Size | Notes |
 |---|---|---:|---|
-| `mesh-peer` | macOS arm64 (`--release`) | 732 KB | SDP stdin/stdout WebRTC CLI |
-| `mesh-peer` | Linux x86-64 (`--release`) | 789 KB | SDP stdin/stdout WebRTC CLI |
-| `libblood_mesh.dylib` + `blood_mesh.h` | macOS arm64 (`--cdylib --release`) | 779 KB + 3.5 KB | Batched C ABI (`bm_send_batch` / `bm_poll_batch`) |
-| `blood_mesh.wasm` | `wasm32-unknown-unknown` (`--cdylib --release`) | 767 KB | 0 imports, 25 exports |
-| `libblood_mesh_ios.a` + `blood_mesh_ios.h` | `ios-arm64` (`--staticlib --release --rt-prefix blood_mesh`) | 1.5 MB + 3.5 KB | `LC_BUILD_VERSION` iOS, `minos 17.0` |
-| `libblood_mesh_iossim.a` | `ios-sim-arm64` (`--staticlib --release --rt-prefix blood_mesh`) | 1.5 MB | Ready for `XCFramework` |
-| `libblood_mesh_macos.a` | `macos-arm64` (`--staticlib --release --rt-prefix blood_mesh`) | 1.5 MB | Ready for `XCFramework` |
+| `p2p-peer` | macOS arm64 (`--release`) | 732 KB | SDP stdin/stdout WebRTC CLI |
+| `p2p-peer` | Linux x86-64 (`--release`) | 789 KB | SDP stdin/stdout WebRTC CLI |
+| `libblood_p2p.dylib` + `blood_p2p.h` | macOS arm64 (`--cdylib --release`) | 779 KB + 3.5 KB | Batched C ABI (`bp_send_batch` / `bp_poll_batch`) |
+| `blood_p2p.wasm` | `wasm32-unknown-unknown` (`--cdylib --release`) | 767 KB | 0 imports, 25 exports |
+| `libblood_p2p_ios.a` + `blood_p2p_ios.h` | `ios-arm64` (`--staticlib --release --rt-prefix blood_p2p`) | 1.5 MB + 3.5 KB | `LC_BUILD_VERSION` iOS, `minos 17.0` |
+| `libblood_p2p_iossim.a` | `ios-sim-arm64` (`--staticlib --release --rt-prefix blood_p2p`) | 1.5 MB | Ready for `XCFramework` |
+| `libblood_p2p_macos.a` | `macos-arm64` (`--staticlib --release --rt-prefix blood_p2p`) | 1.5 MB | Ready for `XCFramework` |
 
 ## Live Wire Interop
 
 | Peer | Case / Roles | Payload | Result | Notes |
 |---|---|---|---|---|
 | OpenSSL 3 & 4 | DTLS 1.2 client & server (both) | Mutual-auth handshake | Pass | Self-signed `digitalSignature` leaf cert (`md_cert_generate`) |
-| Rust `str0m 0.26.0` | `mesh` offer ↔ `str0m` answer | 15 B, 18 B, 16,384 B | Pass | `interop/run-interop.py` over real UDP |
-| Rust `str0m 0.26.0` | `str0m` offer ↔ `mesh` answer | 16 B, 18 B, 16,384 B | Pass | RFC 8841 §4.3: DTLS client initiates SCTP `INIT` |
-| Rust `str0m 0.26.0` | `mesh` offer (`--cookie`) ↔ `str0m` answer | 15 B, 18 B, 16,384 B | Pass | Stateless DTLS `HelloVerifyRequest` cookie |
-| `mesh-peer` | `mesh` (`--cookie`) ↔ `mesh` (`--cookie`) | 15 B, 18 B, 16,384 B | Pass | Dual-cookie loopback |
-| Brave (Chromium) headless | Brave offer ↔ `mesh` answer (no-mDNS flag) | 18 B, 20 B, 16,384 B | Pass | `interop/browser-interop.py --mode browser-offer` |
-| Brave (Chromium) headless | `mesh` offer ↔ Brave answer (no-mDNS flag) | 15 B, 18 B, 16,384 B | Pass | `interop/browser-interop.py --mode mesh-offer` |
-| Brave (Chromium) headless | `mesh` offer (`--cookie`) ↔ Brave answer (no-mDNS flag) | 15 B, 18 B, 16,384 B | Pass | Stateless HVR over Chromium's 2-fragment 1,463 B `ClientHello` |
-| Brave (Chromium) headless | Brave offer ↔ `mesh` answer (**default mDNS, no flags**) | 18 B, 20 B, 16,384 B | Pass | `mdns: 2` `.local` candidates; discovered via inbound `prflx` during 5 s grace window |
-| Brave (Chromium) headless | `mesh` offer ↔ Brave answer (**default mDNS, no flags**) | 15 B, 18 B, 16,384 B | Pass | `mdns: 2` `.local` candidates; discovered via inbound `prflx` during 5 s grace window |
+| Rust `str0m 0.26.0` | `p2p` offer ↔ `str0m` answer | 15 B, 18 B, 16,384 B | Pass | `interop/run-interop.py` over real UDP |
+| Rust `str0m 0.26.0` | `str0m` offer ↔ `p2p` answer | 16 B, 18 B, 16,384 B | Pass | RFC 8841 §4.3: DTLS client initiates SCTP `INIT` |
+| Rust `str0m 0.26.0` | `p2p` offer (`--cookie`) ↔ `str0m` answer | 15 B, 18 B, 16,384 B | Pass | Stateless DTLS `HelloVerifyRequest` cookie |
+| `p2p-peer` | `p2p` (`--cookie`) ↔ `p2p` (`--cookie`) | 15 B, 18 B, 16,384 B | Pass | Dual-cookie loopback |
+| Brave (Chromium) headless | Brave offer ↔ `p2p` answer (no-mDNS flag) | 18 B, 20 B, 16,384 B | Pass | `interop/browser-interop.py --mode browser-offer` |
+| Brave (Chromium) headless | `p2p` offer ↔ Brave answer (no-mDNS flag) | 15 B, 18 B, 16,384 B | Pass | `interop/browser-interop.py --mode p2p-offer` |
+| Brave (Chromium) headless | `p2p` offer (`--cookie`) ↔ Brave answer (no-mDNS flag) | 15 B, 18 B, 16,384 B | Pass | Stateless HVR over Chromium's 2-fragment 1,463 B `ClientHello` |
+| Brave (Chromium) headless | Brave offer ↔ `p2p` answer (**default mDNS, no flags**) | 18 B, 20 B, 16,384 B | Pass | `mdns: 2` `.local` candidates; discovered via inbound `prflx` during 5 s grace window |
+| Brave (Chromium) headless | `p2p` offer ↔ Brave answer (**default mDNS, no flags**) | 15 B, 18 B, 16,384 B | Pass | `mdns: 2` `.local` candidates; discovered via inbound `prflx` during 5 s grace window |
 | Safari / WebKit | — | — | Pending | Requires `safaridriver` Remote Automation or CI WebKit host |
 
 ## Linux `ip netns` + `nftables` NAT Matrix (`interop/netns-matrix.sh`)
@@ -36,9 +36,9 @@ Uses `n0-computer/patchbay`'s `nftables` `@fullcone` EIM map (`open` = EIM/EIF, 
 
 | Pairing | Passed | Failed |
 |---|---:|---:|
-| `mesh ↔ mesh` | 18 | 0 |
-| `mesh → str0m` | 18 | 0 |
-| `str0m → mesh` | 18 | 0 |
+| `p2p ↔ p2p` | 18 | 0 |
+| `p2p → str0m` | 18 | 0 |
+| `str0m → p2p` | 18 | 0 |
 | `str0m ↔ str0m` (control) | 18 | 0 |
 
 **Total: 72 / 72 passed.**
@@ -47,7 +47,7 @@ Uses `n0-computer/patchbay`'s `nftables` `@fullcone` EIM map (`open` = EIM/EIF, 
 
 Both offer and answer SDP host candidates are rewritten onto the proxy's two sockets so neither peer can bypass impairment. With `COOKIE-ACK` emitted before `Connected`, DTLS 1.2 flight coalescing + bounded early `CCS`/`Finished` buffering, `mtu - 96` headroom, and `--flush-ms 8000` graceful `mn_close` drain on the answerer (`mtu=0` drops on every rung):
 
-| Rung | Profile | `mesh ↔ mesh` (connect / total) | `mesh → str0m` |
+| Rung | Profile | `p2p ↔ p2p` (connect / total) | `p2p → str0m` |
 |---|---|---|---|
 | 0 | `broadband` (16 ms, 0.1%) | Pass (352 ms / 0.59 s, `mtu=0`) | Pass (0.62 s, `mtu=0`) |
 | 1 | `wifi_4g` (40 ms, 12 ms jit, 1.0%, burst 6) | Pass (243 ms / 0.54 s, `mtu=0`) | Pass (0.88 s, `mtu=0`) |
@@ -59,7 +59,7 @@ Both offer and answer SDP host candidates are rewritten onto the proxy's two soc
 
 ## Real Linux Kernel `n0-computer/patchbay` `0.8.0` Suite (`interop/patchbay-runner`)
 
-Drives `mesh-peer control` (full `mesh_conn` carrier mode: authenticated ephemeral X25519+Ed25519 relay + ChaCha20-Poly1305 AEAD + lossless 14-byte seq-numbered carrier envelope + DTLS 1.2 + SCTP/DCEP) and `mesh-peer doctor` inside unprivileged `patchbay` Linux network namespaces against a real RFC 5389 STUN responder and blind TCP relay (verifying every delivered frame's IEEE CRC-32):
+Drives `p2p-peer control` (full `p2p_conn` carrier mode: authenticated ephemeral X25519+Ed25519 relay + ChaCha20-Poly1305 AEAD + lossless 14-byte seq-numbered carrier envelope + DTLS 1.2 + SCTP/DCEP) and `p2p-peer doctor` inside unprivileged `patchbay` Linux network namespaces against a real RFC 5389 STUN responder and blind TCP relay (verifying every delivered frame's IEEE CRC-32):
 
 | Suite | Cases | Result |
 |---|---:|---|

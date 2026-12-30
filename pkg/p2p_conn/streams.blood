@@ -1,0 +1,441 @@
+/// Per-stream carrier state, bounded stream-table bookkeeping, and 0-RTT
+/// bidirectional stream lifecycle helpers (`mn_open_stream`, `mn_close_stream`,
+/// `mn_reset_stream`).
+namespace p2p_conn
+
+priv const MN_HEADER: u64 = 14
+priv const MN_RTO_MS: u64 = 500
+priv const MN_HALF_ACK: u8 = 1
+priv const MN_RST_ACK: u8 = 2
+priv const MN_CONN_HALF_ACK: u8 = 4
+priv const MN_NO_STREAM_ACK: u8 = 8
+priv const MN_DEFAULT_MAX_STREAMS: u64 = 1024
+priv const MN_DEFAULT_MAX_STREAM_TX: u64 = 524288
+priv const MN_DEFAULT_MAX_STREAM_RX: u64 = 524288
+priv const MN_DEFAULT_MAX_STREAM_MSGS: u64 = 1024
+priv const MN_MAX_FENCE_ENTRIES: u64 = 4096
+
+pub struct CarrierTx {
+    seq: u32
+    bytes: Vec<u8>
+}
+
+pub struct CarrierPending {
+    seq: u32
+    payload: Vec<u8>
+}
+
+pub struct CarrierStream {
+    id: u16
+    next_tx_seq: u32
+    expected_rx_seq: u32
+    unacked: std.VecDeque<CarrierTx>
+    rx_ooo: Vec<CarrierPending>
+    tx_bytes: u64
+    rx_bytes: u64
+    local_fin: bool
+    fin_acked: bool
+    local_reset: bool
+    reset_code: u16
+    reset_acked: bool
+    remote_end: Option<u32>
+    remote_fin: bool
+    remote_reset: bool
+    local_opened: bool
+    rx_announced: bool
+    rto_ms: u64
+    next_rtx_ns: Option<u64>
+    done: bool
+    done_seq: u64
+}
+
+priv fn mn_st_new(id: u16, local: bool) -> CarrierStream {
+    CarrierStream {
+        id, next_tx_seq: 0, expected_rx_seq: 0, unacked: std.VecDeque.new(), rx_ooo: [],
+        tx_bytes: 0, rx_bytes: 0, local_fin: false, fin_acked: false,
+        local_reset: false, reset_code: 0, reset_acked: false,
+        remote_end: .None, remote_fin: false, remote_reset: false,
+        local_opened: local, rx_announced: local, rto_ms: MN_RTO_MS, next_rtx_ns: .None,
+        done: false, done_seq: 0,
+    }
+}
+
+priv fn mn_st_has_pending_tx(st: CarrierStream) -> bool {
+    !st.unacked.is_empty() || (st.local_reset && !st.reset_acked)
+        || (!st.remote_reset && st.local_fin && !st.local_reset && !st.fin_acked)
+}
+
+priv fn mn_car_sync_rtx(mut cs: CarrierState) {
+    let next = cs.conn_rtx_ns
+    for st in cs.streams { next = mn_earlier(next, st.next_rtx_ns) }
+    cs.next_rtx_ns = next
+}
+
+priv fn mn_car_clear_rtx(mut cs: CarrierState) {
+    for st in mut cs.streams { st.next_rtx_ns = .None }
+    cs.conn_rtx_ns = .None
+    cs.next_rtx_ns = .None
+}
+
+priv fn mn_st_arm(mut cs: CarrierState, i: u64, now: u64, delay_ms: u64) {
+    cs.streams[i].rto_ms = delay_ms
+    cs.streams[i].next_rtx_ns = if mn_st_has_pending_tx(cs.streams[i]) { .Some(mn_after_ms(now, delay_ms)) } else { .None }
+    mn_car_sync_rtx(mut cs)
+}
+
+priv fn mn_car_arm_conn(mut cs: CarrierState, now: u64, delay_ms: u64) {
+    cs.conn_rto_ms = delay_ms
+    cs.conn_rtx_ns = if cs.local_half_closed && !cs.half_close_acked { .Some(mn_after_ms(now, delay_ms)) } else { .None }
+    mn_car_sync_rtx(mut cs)
+}
+
+priv fn mn_st_find(cs: CarrierState, sid: u16) -> Option<u64> { cs.stream_index.get_cloned(sid) }
+
+priv fn mn_st_wipe_queues(mut cs: CarrierState, i: u64) {
+    let qn = cs.streams[i].unacked.len()
+    while cs.streams[i].unacked.pop_front() is .Some(tx) { p2p_core.mc_wipe_vec(mut tx.bytes) }
+    cs.tx_bytes -= cs.streams[i].tx_bytes
+    cs.tx_msgs -= qn
+    cs.streams[i].tx_bytes = 0
+    let rn = cs.streams[i].rx_ooo.len()
+    for part in mut cs.streams[i].rx_ooo { p2p_core.mc_wipe_vec(mut part.payload) }
+    cs.streams[i].rx_ooo = []
+    cs.rx_bytes -= cs.streams[i].rx_bytes
+    cs.rx_msgs -= rn
+    cs.streams[i].rx_bytes = 0
+}
+
+priv fn mn_st_in_fence(cs: CarrierState, sid: u16) -> bool {
+    for (fid, _) in cs.remote_fence { if fid == sid { return true } }
+    false
+}
+
+priv fn mn_st_remove(mut cs: CarrierState, i: u64) {
+    let last = cs.streams.len() - 1
+    let sid = cs.streams[i].id
+    let _ = cs.stream_index.remove(sid)
+    if i == last {
+        let _ = cs.streams.pop() catch { std.NotFound => return }
+        return
+    }
+    let moved = cs.streams.pop() catch { std.NotFound => return }
+    let moved_id = moved.id
+    cs.streams[i] = move moved
+    cs.stream_index.insert(moved_id, i)
+}
+
+priv fn mn_st_evict_done(mut cs: CarrierState) -> bool {
+    let best: Option<u64> = .None
+    let best_seq: u64 = std.u64.MAX
+    for i in 0u64..cs.streams.len() {
+        let st = cs.streams[i]
+        if st.done && !mn_st_has_pending_tx(st) && st.rx_ooo.is_empty() && !mn_st_in_fence(cs, st.id) {
+            if best is .None || st.done_seq < best_seq {
+                best = .Some(i)
+                best_seq = st.done_seq
+            }
+        }
+    }
+    let .Some(idx) = best else { return false }
+    mn_st_remove(mut cs, idx)
+    true
+}
+
+priv fn mn_st_ensure_room(mut cs: CarrierState) -> bool {
+    // Allow up to max_streams local + max_streams remote active streams plus a
+    // bounded tombstone floor (at least 64, matching relay_sec's replay window).
+    let tombs = std.num.max(cs.max_streams, 64u64)
+    let cap = cs.max_streams.saturating_mul(2).saturating_add(tombs)
+    while cs.streams.len() >= cap {
+        if !mn_st_evict_done(mut cs) { return false }
+    }
+    true
+}
+
+priv fn mn_st_create(mut cs: CarrierState, sid: u16, local: bool) -> Option<u64> {
+    let used = if local { cs.local_active } else { cs.remote_active }
+    if used >= cs.max_streams || !mn_st_ensure_room(mut cs) { return .None }
+    let idx = cs.streams.len()
+    cs.streams.push(mn_st_new(sid, local))
+    cs.stream_index.insert(sid, idx)
+    if local { cs.local_active += 1 } else { cs.remote_active += 1 }
+    cs.active_streams += 1
+    .Some(idx)
+}
+
+/// Record a completed tombstone for an unsolicited/early reset so a late
+/// reordered DATA frame for the cancelled stream cannot reopen it.
+priv fn mn_st_record_reset_tombstone(mut cs: CarrierState, sid: u16) {
+    if cs.max_streams == 0 || mn_st_find(cs, sid) is .Some(_) { return }
+    if !mn_st_ensure_room(mut cs) { return }
+    let st = mn_st_new(sid, true)
+    st.remote_reset = true
+    st.done = true
+    cs.next_done_seq = cs.next_done_seq.saturating_add(1)
+    st.done_seq = cs.next_done_seq
+    let idx = cs.streams.len()
+    cs.streams.push(move st)
+    cs.stream_index.insert(sid, idx)
+}
+
+priv fn mn_st_maybe_done(mut cs: CarrierState, i: u64) {
+    let local_opened = cs.streams[i].local_opened
+    let finished = {
+        let st = cs.streams[i]
+        if st.done { false }
+        else {
+            let tx_done = st.unacked.is_empty() && if st.local_reset { st.reset_acked }
+                else if st.remote_reset { true }
+                else { st.local_fin && st.fin_acked }
+            tx_done && (st.remote_fin || st.remote_reset)
+        }
+    }
+    if finished {
+        cs.streams[i].done = true
+        cs.next_done_seq = cs.next_done_seq.saturating_add(1)
+        cs.streams[i].done_seq = cs.next_done_seq
+        if local_opened && cs.local_active > 0 { cs.local_active -= 1 }
+        else if !local_opened && cs.remote_active > 0 { cs.remote_active -= 1 }
+        if cs.active_streams > 0 { cs.active_streams -= 1 }
+    }
+}
+
+priv fn mn_car_collect(cs: CarrierState, indices: Vec<u64>, emit_conn_fin: bool) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let active: Vec<u64> = []
+    for idx in indices {
+        let st = cs.streams[idx]
+        if st.local_reset && !st.reset_acked {
+            out.push(mn_car_header(8, st.id, st.reset_code.to_u32(), st.expected_rx_seq, 0).into_vec())
+        } else if mn_st_has_pending_tx(st) {
+            active.push(idx)
+        }
+    }
+    let round: u64 = 0
+    while !active.is_empty() {
+        let next: Vec<u64> = []
+        for idx in active {
+            let st = cs.streams[idx]
+            let qlen = st.unacked.len()
+            let need_fin = !st.remote_reset && st.local_fin && !st.local_reset && !st.fin_acked
+            if round < qlen {
+                if st.unacked.get(round) is .Some(tx) { out.push(tx.bytes.clone()) }
+                if round + 1 < qlen || need_fin { next.push(idx) }
+            } else if round == qlen && need_fin {
+                out.push(mn_car_header(7, st.id, st.next_tx_seq, st.expected_rx_seq, 0).into_vec())
+            }
+        }
+        active = move next
+        round += 1
+    }
+    if emit_conn_fin { out.push(mn_car_encode_conn_fin(cs)) }
+    out
+}
+
+priv fn mn_st_prune_ooo(mut cs: CarrierState, i: u64, limit: Option<u32>) {
+    let keep: Vec<CarrierPending> = []
+    let old = std.mem.take(mut cs.streams[i].rx_ooo)
+    let dropped_bytes: u64 = 0
+    let dropped_msgs: u64 = 0
+    for part in mut old {
+        let ok = if limit is .Some(end) { p2p_core.mc_seq32_lt(part.seq, end) } else { false }
+        if ok {
+            keep.push(std.mem.replace(mut part, CarrierPending { seq: 0, payload: [] }))
+        } else {
+            dropped_bytes += part.payload.len()
+            dropped_msgs += 1
+            p2p_core.mc_wipe_vec(mut part.payload)
+        }
+    }
+    cs.streams[i].rx_ooo = move keep
+    cs.streams[i].rx_bytes -= dropped_bytes
+    cs.rx_bytes -= dropped_bytes
+    cs.rx_msgs -= dropped_msgs
+}
+
+priv fn mn_st_cap(conn_lim: u64, stream_lim: u64) -> u64 {
+    if stream_lim > 0 { std.num.min(conn_lim, stream_lim) } else { conn_lim }
+}
+
+priv fn mn_car_fence_of(cs: CarrierState, sid: u16) -> Option<u32> {
+    for (fid, end) in cs.remote_fence { if fid == sid { return .Some(end) } }
+    .None
+}
+
+priv fn mn_car_check_fence(mut cs: CarrierState) -> bool {
+    if !cs.remote_end_set || cs.remote_half_closed { return false }
+    let keep: Vec<(u16, u32)> = []
+    let old = std.mem.take(mut cs.remote_fence)
+    for (sid, end) in old {
+        let done = match mn_st_find(cs, sid) {
+            .None => end == 0
+            .Some(i) => cs.streams[i].remote_reset || p2p_core.mc_seq32_le(end, cs.streams[i].expected_rx_seq)
+        }
+        if !done { keep.push((sid, end)) }
+    }
+    cs.remote_fence = move keep
+    if cs.remote_fence.is_empty() {
+        cs.remote_half_closed = true
+        return true
+    }
+    false
+}
+
+priv fn mn_car_apply_fence(mut cs: CarrierState, raw: [u8]) {
+    if cs.remote_half_closed { return }
+    let count = (raw.len() - MN_HEADER) / 6
+    let parsed: Vec<(u16, u32)> = []
+    for k in 0u64..count {
+        let off = MN_HEADER + k * 6
+        let sid = std.bytes.load_u16_be(raw, off)
+        let end = std.bytes.load_u32_be(raw, off + 2)
+        for (fid, _) in parsed { if fid == sid { return } }
+        parsed.push((sid, end))
+    }
+    if cs.remote_end_set {
+        // Sender stops emitting new DATA after mn_close, so its unacked fence
+        // can only shrink. Intersecting lets a retried FIN drop a stream the
+        // sender already got ACKed even if the receiver evicted its tombstone.
+        let keep: Vec<(u16, u32)> = []
+        let old = std.mem.take(mut cs.remote_fence)
+        for (fid, fend) in old {
+            let still = false
+            for (psid, pend) in parsed {
+                if psid == fid && pend == fend { still = true; break }
+            }
+            if still { keep.push((fid, fend)) }
+        }
+        cs.remote_fence = move keep
+    } else {
+        let fence: Vec<(u16, u32)> = []
+        for (sid, end) in parsed {
+            let cur: u32 = 0
+            let reset = false
+            let fin = false
+            if mn_st_find(cs, sid) is .Some(i) {
+                cur = cs.streams[i].expected_rx_seq
+                reset = cs.streams[i].remote_reset
+                fin = cs.streams[i].remote_fin
+            }
+            if reset || p2p_core.mc_seq32_le(end, cur) { continue }
+            if fin || !p2p_core.mc_seq32_le(cur, end) { return }
+            fence.push((sid, end))
+        }
+        cs.remote_fence = move fence
+        cs.remote_end_set = true
+    }
+    for i in 0u64..cs.streams.len() {
+        if !cs.streams[i].rx_ooo.is_empty() {
+            let sid = cs.streams[i].id
+            mn_st_prune_ooo(mut cs, i, mn_car_fence_of(cs, sid))
+        }
+    }
+}
+
+pub fn mn_car_next_tx_seq(cs: CarrierState, stream_id: u16) -> u32 {
+    if mn_st_find(cs, stream_id) is .Some(i) { cs.streams[i].next_tx_seq } else { 0 }
+}
+
+pub fn mn_car_expected_rx_seq(cs: CarrierState, stream_id: u16) -> u32 {
+    if mn_st_find(cs, stream_id) is .Some(i) { cs.streams[i].expected_rx_seq } else { 0 }
+}
+
+pub fn mn_car_first_unacked_seq(cs: CarrierState, stream_id: u16) -> Option<u32> {
+    let .Some(i) = mn_st_find(cs, stream_id) else { return .None }
+    if cs.streams[i].unacked.front() is .Some(tx) { .Some(tx.seq) } else { .None }
+}
+
+/// Allocate a fresh 0-RTT bidirectional stream ID using RFC 8832 parity
+/// (even for the initiator, odd for the responder) without collisions.
+pub fn mn_open_stream(mut c: P2pConn) -> Result<u16, p2p_core.P2pErr> {
+    if c.phase == .Closed || c.phase == .Draining || c.carrier.local_half_closed { return .Err(.Closed) }
+    if c.raw { return .Err(.Unsupported) }
+    if c.carrier.local_active >= c.carrier.max_streams { return .Err(.Full) }
+    // Pass 1: prefer IDs absent from the stream table so tombstones stay intact.
+    // Pass 2: only if every ID of this parity is occupied, reclaim a done tombstone.
+    for reuse_done in [false, true] {
+        let cand = c.carrier.next_local_stream
+        for _ in 0u64..32768u64 {
+            if !mn_st_in_fence(c.carrier, cand) {
+                if mn_st_find(c.carrier, cand) is .Some(i) {
+                    if !reuse_done || !c.carrier.streams[i].done {
+                        cand = cand.wrapping_add(2)
+                        continue
+                    }
+                    mn_st_remove(mut c.carrier, i)
+                }
+                if mn_st_create(mut c.carrier, cand, true) is .Some(_) {
+                    c.carrier.next_local_stream = cand.wrapping_add(2)
+                    return .Ok(cand)
+                }
+                return .Err(.Full)
+            }
+            cand = cand.wrapping_add(2)
+        }
+    }
+    .Err(.Full)
+}
+
+/// Half-close the local send side of `stream_id`, fencing all earlier DATA on
+/// that stream. Idempotent; returns empty actions if already closed or unknown.
+pub fn mn_close_stream(mut c: P2pConn, stream_id: u16, now_ns: u64) -> Vec<P2pAction> {
+    let out: Vec<P2pAction> = []
+    if c.phase == .Closed || c.phase == .Draining || c.raw { return out }
+    let .Some(i) = mn_st_find(c.carrier, stream_id) else { return out }
+    if c.carrier.streams[i].local_fin || c.carrier.streams[i].local_reset || c.carrier.streams[i].remote_reset {
+        return out
+    }
+    c.carrier.streams[i].local_fin = true
+    let frame = mn_car_header(7, stream_id, c.carrier.streams[i].next_tx_seq, c.carrier.streams[i].expected_rx_seq, 0).into_vec()
+    if c.path.active != .None {
+        if c.carrier.streams[i].next_rtx_ns is .None { mn_st_arm(mut c.carrier, i, now_ns, MN_RTO_MS) }
+        let _ = mn_write(mut c, c.path.via_channel, move frame, now_ns, mut out)
+    } else {
+        p2p_core.mc_wipe_vec(mut frame)
+    }
+    out
+}
+
+/// Abruptly reset `stream_id` in both directions, immediately wiping queued
+/// unacked TX and out-of-order RX bytes and releasing credit to other streams.
+pub fn mn_reset_stream(mut c: P2pConn, stream_id: u16, code: u16, now_ns: u64) -> Vec<P2pAction> {
+    let out: Vec<P2pAction> = []
+    if c.phase == .Closed || c.raw { return out }
+    let .Some(i) = mn_st_find(c.carrier, stream_id) else { return out }
+    if c.carrier.streams[i].local_reset || c.carrier.streams[i].done { return out }
+    mn_st_wipe_queues(mut c.carrier, i)
+    let already_remote = c.carrier.streams[i].remote_reset
+    let rx_seq = c.carrier.streams[i].expected_rx_seq
+    c.carrier.streams[i].local_reset = true
+    c.carrier.streams[i].local_fin = true
+    c.carrier.streams[i].reset_code = code
+    c.carrier.streams[i].remote_reset = true
+    c.carrier.streams[i].reset_acked = already_remote
+    mn_st_maybe_done(mut c.carrier, i)
+    let conn_half = mn_car_check_fence(mut c.carrier)
+    if !already_remote {
+        let frame = mn_car_header(8, stream_id, code.to_u32(), rx_seq, 0).into_vec()
+        if c.path.active != .None {
+            mn_st_arm(mut c.carrier, i, now_ns, MN_RTO_MS)
+            let _ = mn_write(mut c, c.path.via_channel, move frame, now_ns, mut out)
+        } else {
+            c.carrier.streams[i].next_rtx_ns = .None
+            mn_car_sync_rtx(mut c.carrier)
+            p2p_core.mc_wipe_vec(mut frame)
+        }
+    } else {
+        c.carrier.streams[i].next_rtx_ns = .None
+        mn_car_sync_rtx(mut c.carrier)
+    }
+    if conn_half {
+        mn_event(mut out, .HalfClosed)
+        if c.path.active != .None {
+            let ack = mn_car_encode_ack(c.carrier)
+            let _ = mn_write(mut c, c.path.via_channel, move ack, now_ns, mut out)
+        }
+    }
+    mn_check_drain(mut c, mut out)
+    out
+}
+
+pub fn mn_stream_count(c: P2pConn) -> u64 { c.carrier.active_streams }

@@ -1,0 +1,10 @@
+Package {
+    name: "p2p_sctp"
+    caps: [.Fs]
+    test_caps: []
+    deps: [Dep { name: "p2p_core", caps: [.Fs] }]
+    batches: [
+        Batch { name: "p2p_sctp", include: ["pkg/p2p_sctp/*.blood"], exclude: ["pkg/p2p_sctp/*_tests.blood"] }
+        Batch { name: "p2p_sctp-tests", marks: [.Leaf], include: ["pkg/p2p_sctp/*_tests.blood"] }
+    ]
+}

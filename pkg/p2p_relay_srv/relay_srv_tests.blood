@@ -1,0 +1,231 @@
+/// Unit tests for `p2p_relay_srv` config parsing, HTTP/WebSocket handshake, and RFC 6455 framing.
+namespace p2p_relay_srv
+
+test "ws_accept_key matches RFC 6455 section 1.3 vector" {
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "ws_parse_http_request routes /health, WebSocket upgrade on / and /ws, and 404" {
+    let h = ws_parse_http_request("GET /health HTTP/1.1\r\nHost: relay.dev.inferno.anoma.ly\r\n")
+    assert h == .Health
+
+    let up1 = ws_parse_http_request(
+        "GET /ws?v=1 HTTP/1.1\r\nHost: relay.dev.inferno.anoma.ly\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
+    )
+    assert up1 == (.Upgrade { accept: "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" })
+
+    let up2 = ws_parse_http_request(
+        "GET / HTTP/1.1\r\nHost: relay.dev.inferno.anoma.ly\r\nupgrade: WebSocket\r\nconnection: upgrade\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\n",
+    )
+    assert up2 == (.Upgrade { accept: "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" })
+
+    let nf = ws_parse_http_request("GET /nope HTTP/1.1\r\nHost: relay.dev.inferno.anoma.ly\r\n")
+    assert nf == .NotFound
+}
+
+test "ws_decode_frame unmasks client text frame and rejects unmasked frames" {
+    // Masked "Hello" (mask = 0x37, 0xfa, 0x21, 0x3d) from RFC 6455 §5.7
+    let raw: [u8; 11] = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
+    let res = ws_decode_frame(raw, 1024)
+    assert res == (.Frame { frame: .Text { payload: std.bytes.of_str("Hello"), fin: true }, consumed: 11 })
+
+    // Unmasked client frame must be rejected per RFC 6455 §5.1
+    let unmasked: [u8; 7] = [0x81, 0x05, 'H', 'e', 'l', 'l', 'o']
+    assert ws_decode_frame(unmasked, 1024) == .ProtocolError
+}
+
+test "ws_encode_frame formats small and 16-bit server frames" {
+    let small = ws_encode_frame(WS_OP_TEXT, std.bytes.of_str("ok"))
+    assert small.len() == 4 && small[0] == 0x81 && small[1] == 2 && small[2] == 'o' && small[3] == 'k'
+
+    let big_payload: Vec<u8> = []
+    for _ in 0u64..200 { big_payload.push('a') }
+    let med = ws_encode_frame(WS_OP_TEXT, big_payload)
+    assert med.len() == 204 && med[0] == 0x81 && med[1] == 126 && med[2] == 0 && med[3] == 200
+}
+
+test "config parsing validates hex secrets, IPv4, and unprivileged ports" {
+    let good_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert mrs_parse_hex_32(good_hex) is .Some(_)
+    assert mrs_parse_hex_32("short") is .None
+    assert mrs_parse_hex_32("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz") is .None
+
+    assert mrs_parse_public_ipv4("207.148.21.181") is .Some(_)
+    assert mrs_parse_public_ipv4("") is .None
+    assert mrs_parse_public_ipv4("::1") is .None
+
+    assert mrs_parse_port("", 3478) == .Some(3478)
+    assert mrs_parse_port("49152", 3478) == .Some(49152)
+    assert mrs_parse_port("80", 3478) is .None
+    assert mrs_parse_port("70000", 3478) is .None
+
+    assert mrs_parse_http_addr("127.0.0.1:0") is .Some(_)
+    assert mrs_parse_http_addr("127.0.0.1:8080") is .Some(_)
+    assert mrs_parse_http_addr("[::1]:8080") is .Some(_)
+    assert mrs_parse_http_addr("") is .None
+    assert mrs_parse_http_addr("not-an-addr") is .None
+}
+
+test "turn_io wildcard bind uses IP_PKTINFO for exact source IP, resists hijack, and forgets on Refresh(0)" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, PktInfoSys } {
+        let poller = std.sys.Poll.open() catch { e => { let _ = e; assert false; return } }
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+
+        let ip1 = p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] }
+        let ip2 = p2p_core.IpAddr.V4 { octets: [127, 0, 0, 2] }
+        let cfg = RelayConfig {
+            public_ip: ip1,
+            turn_bind_ip: p2p_core.IpAddr.from_v4_u32(0),
+            hostname: "test-vip",
+            realm: MRS_DEFAULT_REALM.clone(),
+            turn_port: 0,
+            port_min: 49200,
+            port_max: 49220,
+            auth_secret: [0x11; 32],
+            nonce_secret: [0x22; 32],
+            listen_fds: false,
+            socket_path: "",
+            http_listen_addr: .None,
+        }
+        let io = match turn_io_new(cfg, mut poller) {
+            .Ok(t) => t
+            .Err(msg) => { let _ = msg; assert false; return }
+        }
+        defer turn_io_close(move io, mut poller)
+        let port = io.turn_port
+        assert port != 0 && io.pktinfo && io.bind_ip_u32 == 0 && io.main_fd is .Some(_)
+
+        let cli = std.sys.bind_udp(mrs_sys_v4(0x7F00_0001, 0)) catch { e => { let _ = e; assert false; return } }
+        defer std.sys.Net.close_quiet(move cli)
+        let cli_port = std.sys.Net.local_port(cli) catch { e => { let _ = e; assert false; return } }
+        assert cli_port != 0
+        let _ = try { std.sys.Net.set_nonblocking(cli, true)?; true } catch { std.sys.IoError { .. } => false }
+        let client_addr = p2p_core.SocketAddr { ip: ip1, port: cli_port }
+        let rx = std.bytes.Bytes.with_capacity(1500)
+
+        // 1. STUN Binding addressed to 127.0.0.2 must reply with source IP 127.0.0.2.
+        let stun_req = p2p_stun.ms_encode(p2p_stun.ms_make_binding_req([0x51; 12]))
+        let _ = std.sys.Net.send_to(cli, mrs_sys_v4(0x7F00_0002, port), stun_req) catch { e => { let _ = e; assert false; return } }
+        turn_io_on_main_readable(mut io, mut poller)
+        rx.clear()
+        let info = std.sys.Net.recv_from(cli, mut rx, 1500) catch { e => { let _ = e; assert false; return } }
+        assert mrs_from_sys_addr(info.addr) == p2p_core.SocketAddr { ip: ip2, port }
+        let stun_resp = p2p_stun.ms_decode(rx.view_range(0, info.len)) catch { e => { let _ = e; assert false; return } }
+        assert stun_resp.class == p2p_stun.StunClass.Success && stun_resp.method == p2p_stun.StunMethod.Binding
+
+        // 2. Standard 28-byte unauthenticated TURN Allocate to 127.0.0.2 gets 401 challenge from 127.0.0.2.
+        let alloc_req = p2p_stun.ms_encode(p2p_stun.StunMsg {
+            class: p2p_stun.StunClass.Request,
+            method: p2p_stun.StunMethod.Allocate,
+            tx_id: [0x52; 12],
+            attrs: [p2p_stun.StunAttr.RequestedTransport { proto: p2p_stun.TURN_TRANSPORT_UDP }],
+        })
+        assert alloc_req.len() == 28
+        let _ = std.sys.Net.send_to(cli, mrs_sys_v4(0x7F00_0002, port), alloc_req) catch { e => { let _ = e; assert false; return } }
+        turn_io_on_main_readable(mut io, mut poller)
+        rx.clear()
+        let info2 = std.sys.Net.recv_from(cli, mut rx, 1500) catch { e => { let _ = e; assert false; return } }
+        assert mrs_from_sys_addr(info2.addr) == p2p_core.SocketAddr { ip: ip2, port }
+        assert info2.len <= 84
+        let chal = p2p_stun.ms_decode(rx.view_range(0, info2.len)) catch { e => { let _ = e; assert false; return } }
+        assert p2p_stun.ms_find_error(chal) is .Some(p2p_stun.StunError { code: 401, .. })
+        assert p2p_stun.ms_find_realm(chal) == .Some(MRS_DEFAULT_REALM)
+        let .Some(nonce) = p2p_stun.ms_find_nonce(chal) else { assert false; return }
+
+        // 3. Authenticated Allocate to 127.0.0.2 succeeds from 127.0.0.2 and records client local IP 127.0.0.2.
+        let wall_s: u64 = turn_io_now_ns(mut io) / 1_000_000_000
+        let username = "${wall_s + 3600}:vipclient"
+        let mac = p2p_core.mc_hmac_sha1([0x11u8; 32], username)
+        defer p2p_core.mc_wipe(mut mac)
+        let pw = ""
+        std.enc.push_base64(mut pw, mac, 20, .Standard)
+        let key = p2p_stun.ms_long_term_key(username, MRS_DEFAULT_REALM, pw)
+        defer p2p_core.mc_wipe(mut key)
+        let auth_alloc = p2p_stun.ms_encode_signed(p2p_stun.StunMsg {
+            class: p2p_stun.StunClass.Request,
+            method: p2p_stun.StunMethod.Allocate,
+            tx_id: [0x53; 12],
+            attrs: [
+                p2p_stun.StunAttr.RequestedTransport { proto: p2p_stun.TURN_TRANSPORT_UDP },
+                p2p_stun.StunAttr.Username { value: username.clone() },
+                p2p_stun.StunAttr.Realm { value: MRS_DEFAULT_REALM.clone() },
+                p2p_stun.StunAttr.Nonce { value: nonce.clone() },
+            ],
+        }, .Some(key), true)
+        let _ = std.sys.Net.send_to(cli, mrs_sys_v4(0x7F00_0002, port), auth_alloc) catch { e => { let _ = e; assert false; return } }
+        turn_io_on_main_readable(mut io, mut poller)
+        rx.clear()
+        let info3 = std.sys.Net.recv_from(cli, mut rx, 1500) catch { e => { let _ = e; assert false; return } }
+        assert mrs_from_sys_addr(info3.addr) == p2p_core.SocketAddr { ip: ip2, port }
+        let ok_alloc = p2p_stun.ms_decode(rx.view_range(0, info3.len)) catch { e => { let _ = e; assert false; return } }
+        assert ok_alloc.class == p2p_stun.StunClass.Success
+        assert p2p_relay.mr_turn_alloc_count(io.server) == 1
+        assert p2p_relay.mr_turn_alloc_id(io.server, client_addr, turn_io_now_ns(mut io) + 1_000_000_000).is_some()
+        assert io.client_locals.len() == 1 && io.client_locals[0].local_ip_u32 == 0x7F00_0002
+
+        // 4a. Unauthenticated garbage to 127.0.0.1 must not overwrite the recorded local IP.
+        let garbage: [u8; 8] = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]
+        let _ = std.sys.Net.send_to(cli, mrs_sys_v4(0x7F00_0001, port), garbage) catch { e => { let _ = e; assert false; return } }
+        turn_io_on_main_readable(mut io, mut poller)
+        assert io.client_locals.len() == 1 && io.client_locals[0].local_ip_u32 == 0x7F00_0002
+
+        // 4b. A valid STUN Binding to 127.0.0.1 replies from 127.0.0.1 while preserving 127.0.0.2.
+        let bind_req = p2p_stun.ms_encode(p2p_stun.ms_make_binding_req([0x55; 12]))
+        let _ = std.sys.Net.send_to(cli, mrs_sys_v4(0x7F00_0001, port), bind_req) catch { e => { let _ = e; assert false; return } }
+        turn_io_on_main_readable(mut io, mut poller)
+        rx.clear()
+        let info_h = std.sys.Net.recv_from(cli, mut rx, 1500) catch { e => { let _ = e; assert false; return } }
+        assert mrs_from_sys_addr(info_h.addr) == p2p_core.SocketAddr { ip: ip1, port }
+        let bind_resp = p2p_stun.ms_decode(rx.view_range(0, info_h.len)) catch { e => { let _ = e; assert false; return } }
+        assert bind_resp.class == p2p_stun.StunClass.Success && bind_resp.method == p2p_stun.StunMethod.Binding
+        assert io.client_locals.len() == 1 && io.client_locals[0].local_ip_u32 == 0x7F00_0002
+
+        // 5. Refresh(lifetime=0) to 127.0.0.2 replies from 127.0.0.2 and forgets the client immediately.
+        let close_req = p2p_stun.ms_encode_signed(p2p_stun.StunMsg {
+            class: p2p_stun.StunClass.Request,
+            method: p2p_stun.StunMethod.Refresh,
+            tx_id: [0x54; 12],
+            attrs: [
+                p2p_stun.StunAttr.Lifetime { secs: 0 },
+                p2p_stun.StunAttr.Username { value: username },
+                p2p_stun.StunAttr.Realm { value: MRS_DEFAULT_REALM.clone() },
+                p2p_stun.StunAttr.Nonce { value: nonce },
+            ],
+        }, .Some(key), true)
+        let _ = std.sys.Net.send_to(cli, mrs_sys_v4(0x7F00_0002, port), close_req) catch { e => { let _ = e; assert false; return } }
+        turn_io_on_main_readable(mut io, mut poller)
+        rx.clear()
+        let info4 = std.sys.Net.recv_from(cli, mut rx, 1500) catch { e => { let _ = e; assert false; return } }
+        assert mrs_from_sys_addr(info4.addr) == p2p_core.SocketAddr { ip: ip2, port }
+        let close_resp = p2p_stun.ms_decode(rx.view_range(0, info4.len)) catch { e => { let _ = e; assert false; return } }
+        assert close_resp.class == p2p_stun.StunClass.Success
+        assert p2p_stun.ms_find_lifetime(close_resp) == .Some(0)
+        assert p2p_relay.mr_turn_alloc_count(io.server) == 0 && io.client_locals.is_empty()
+    }
+}
+
+test "turn_io_bind_relay_fd widens to 0.0.0.0 only on EADDRNOTAVAIL when wildcard fallback is allowed" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host } {
+        let bad_ip: u32 = 0xC63364FA
+        let strict = turn_io_bind_relay_fd(bad_ip, false, 0)
+        let strict_ok = match move strict {
+            .Ok(f) => { std.sys.Net.close_quiet(move f); true }
+            .Err(msg) => { let _ = msg; false }
+        }
+        assert !strict_ok
+        let relaxed = turn_io_bind_relay_fd(bad_ip, true, 0)
+        let fallback_fd = match relaxed {
+            .Ok(f) => f
+            .Err(msg) => { let _ = msg; assert false; return }
+        }
+        std.sys.Net.close_quiet(move fallback_fd)
+        let wild = turn_io_bind_relay_fd(0, false, 0)
+        let wild_fd = match wild {
+            .Ok(f) => f
+            .Err(msg) => { let _ = msg; assert false; return }
+        }
+        std.sys.Net.close_quiet(move wild_fd)
+    }
+}

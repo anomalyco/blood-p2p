@@ -1,0 +1,513 @@
+namespace p2p_ice
+
+@derive(Copy, Eq, Show)
+pub enum CandKind { Host, Srflx, Prflx, Relay }
+@derive(Copy, Eq, Show)
+pub enum IceRole { Controlling, Controlled }
+@derive(Copy, Eq, Show)
+pub enum IceState { New, Checking, Connected, Completed, Failed, Disconnected, Closed }
+@derive(Copy, Eq, Show)
+pub enum PairState { Frozen, Waiting, InProgress, Succeeded, Failed }
+@derive(Copy, Eq, Show)
+pub enum SetupRole { Actpass, Active, Passive }
+
+@derive(Eq, Show)
+pub struct Candidate {
+    foundation: str
+    component: u16
+    priority: u32
+    addr: p2p_core.SocketAddr
+    kind: CandKind
+    related: Option<p2p_core.SocketAddr>
+    generation: u32
+}
+
+/// Adjacent family preferences leave room for the next interface below both.
+pub fn mi_candidate_priority(kind: CandKind, component: u16, addr: p2p_core.IpAddr) -> u32 {
+    if component == 0 || component > 256 { return 0 }
+    let pref: u32 = match kind {
+        .Host => 126
+        .Prflx => 110
+        .Srflx => 100
+        .Relay => 0
+    }
+    let local_pref: u32 = if addr.is_v6() { 65535 } else { 65534 }
+    (pref << 24) | (local_pref << 8) | (256 - component.to_u32())
+}
+
+/// G is the controlling side. RFC 8445 priorities are at most 2^31 - 1.
+pub fn mi_pair_priority(g: u32, d: u32) -> u64 {
+    let lo = if g < d { g } else { d }
+    let hi = if g > d { g } else { d }
+    let bit: u64 = if g > d { 1 } else { 0 }
+    p2p_core.mc_sat_add(lo.to_u64() << 32, hi.to_u64() * 2 + bit)
+}
+
+pub fn mi_cand_to_path_mode(local: CandKind, remote: CandKind, addr: p2p_core.IpAddr) -> p2p_core.PathMode {
+    if local == CandKind.Relay || remote == CandKind.Relay { return .Relay }
+    if addr.is_private() || addr.is_link_local() || addr.is_loopback() { return .DirectLan }
+    if addr.is_v6() { .DirectV6 } else { .DirectV4 }
+}
+
+pub fn mi_format_ip(ip: p2p_core.IpAddr) -> str {
+    match ip {
+        .V4 { octets } => std.sys.format_ipv4(octets)
+        .V6 { octets } => std.sys.format_ipv6(octets)
+    }
+}
+
+priv fn mi_decimal(s: str, limit: u64) -> Option<u64> {
+    if s.starts_with("+") { return .None }
+    let n = std.text.parse_u64(s) catch { err => { let _ = err; return .None } }
+    if n > limit { .None } else { .Some(n) }
+}
+
+priv fn mi_quad(s: str) -> Option<[u8; 4]> {
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let octets = [0u8; 4]
+    for i in 0u64..4 {
+        if parts[i].len() > 1 && parts[i].starts_with("0") { return .None }
+        let .Some(n) = mi_decimal(parts[i], 255) else { return .None }
+        octets[i] = n.to_u8()
+    }
+    .Some(octets)
+}
+
+/// Parse either side of the (optional) compression marker independently.
+priv fn mi_groups(side: str, tail: bool, mut buf: [u8; 16]) -> Option<u64> {
+    if side.is_empty() { return .Some(0) }
+    let fields = side.split(":")
+    let n: u64 = 0
+    for i in 0u64..fields.len() {
+        if n == 16 { return .None }
+        if fields[i].contains(".") {
+            if !tail || i + 1 != fields.len() || n > 12 { return .None }
+            let .Some(v4) = mi_quad(fields[i]) else { return .None }
+            for j in 0u64..4 { buf[n + j] = v4[j] }
+            return .Some(n + 4)
+        }
+        if fields[i].is_empty() || fields[i].len() > 4 { return .None }
+        let word: u16 = 0
+        for j in 0u64..fields[i].len() {
+            let b = fields[i].byte(j)
+            let digit: u8 = if b >= '0' && b <= '9' { b - '0' }
+                else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+                else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+                else { return .None }
+            word = (word << 4) | digit.to_u16()
+        }
+        buf[n] = (word >> 8).to_u8()
+        buf[n + 1] = (word & 255).to_u8()
+        n += 2
+    }
+    .Some(n)
+}
+
+pub fn mi_parse_ip(s: str) -> Option<p2p_core.IpAddr> {
+    if s.len() > 45 || s.is_empty() { return .None }
+    if !s.contains(":") {
+        let .Some(octets) = mi_quad(s) else { return .None }
+        return .Some(p2p_core.IpAddr.V4 { octets })
+    }
+    let sides = s.split("::")
+    if sides.len() > 2 { return .None }
+    let octets = [0u8; 16]
+    let .Some(left) = mi_groups(sides[0], sides.len() == 1, mut octets) else { return .None }
+    if sides.len() == 1 {
+        if left != 16 { return .None }
+    } else {
+        let temp = [0u8; 16]
+        let .Some(right) = mi_groups(sides[1], true, mut temp) else { return .None }
+        if left + right >= 16 { return .None }
+        for j in 0u64..right { octets[16 - right + j] = temp[j] }
+    }
+    .Some(p2p_core.IpAddr.V6 { octets })
+}
+
+pub struct IceConfig {
+    role: IceRole
+    local_ufrag: str
+    local_pwd: str
+    tie_breaker: u64
+    ta_ms: u64
+    rto_ms: u64
+    max_retransmits: u32
+    consent_interval_ms: u64
+    consent_timeout_ms: u64
+    max_pairs: u64
+    aggressive_nomination: bool
+    enforce_anti_amplification: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct IcePair {
+    id: u32
+    local_idx: u32
+    remote_idx: u32
+    priority: u64
+    state: PairState
+    nominated: bool
+    rtt_ms: u64
+    last_sent_ns: u64
+    last_recv_ns: u64
+    tries: u32
+}
+
+@derive(Eq)
+pub enum IceOut {
+    SendStun { from: p2p_core.SocketAddr, to: p2p_core.SocketAddr, bytes: Vec<u8> }
+    StateChanged { state: IceState }
+    SelectedPair { local: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, mode: p2p_core.PathMode, rtt_ms: u64 }
+    NewCandidate { candidate: Candidate }
+    ConsentLost
+    RoleChanged { role: IceRole }
+}
+
+@derive(Copy)
+priv struct MiTx {
+    id: u32
+    tx_id: [u8; 12]
+    nominate: bool
+    consent: bool
+    sent: u64
+    rto: u64
+    deadline: u64
+}
+
+@derive(Copy, Eq)
+priv struct MiRoute {
+    local: p2p_core.SocketAddr
+    remote: p2p_core.SocketAddr
+}
+
+@derive(Copy)
+priv struct MiBudget {
+    remote: p2p_core.SocketAddr
+    bytes_in: u64
+    bytes_out: u64
+    validated: bool
+    last_ns: u64
+}
+
+/// Stable pair IDs, never checklist offsets, identify transactions across sorting.
+/// Password storage is mutable for volatile wiping on restart and close.
+pub struct IceAgent {
+    role: IceRole
+    state: IceState
+    ice_gen: u64
+    local_ufrag: str
+    remote_ufrag: str
+    local_candidates: Vec<Candidate>
+    remote_candidates: Vec<Candidate>
+    pairs: Vec<IcePair>
+    end_of_candidates: bool
+    priv local_pwd: Vec<u8>
+    priv remote_pwd: Vec<u8>
+    priv tie_breaker: u64
+    priv ta: u64
+    priv rto: u64
+    priv max_retransmits: u32
+    priv interval: u64
+    priv timeout: u64
+    priv max_pairs: u64
+    priv aggressive: bool
+    priv limit: bool
+    priv rng: p2p_core.McPrng
+    priv revoked: Vec<MiRoute>
+    priv budgets: Vec<MiBudget>
+    priv signaled: Vec<p2p_core.SocketAddr>
+    priv pending: Vec<MiTx>
+    priv triggered: Vec<u32>
+    priv nominated_by_peer: Vec<u32>
+    priv selected: Option<u32>
+    priv recovering: bool
+    priv next_id: u32
+    priv pace: u64
+    priv next_consent: u64
+    priv prflx_wait_until: Option<u64>
+    priv events: Vec<IceOut>
+}
+
+priv fn mi_ms(ms: u64, fallback: u64) -> u64 {
+    let value = if ms == 0 { fallback } else { ms }
+    value.saturating_mul(1000000)
+}
+
+pub fn mi_new(cfg: IceConfig, seed: [u8; 32]) -> IceAgent {
+    IceAgent {
+        role: cfg.role, state: .New, ice_gen: 0, local_ufrag: cfg.local_ufrag.clone(), remote_ufrag: "",
+        local_candidates: [], remote_candidates: [], pairs: [], end_of_candidates: false,
+        local_pwd: std.bytes.of_str(cfg.local_pwd), remote_pwd: [], tie_breaker: cfg.tie_breaker,
+        ta: mi_ms(cfg.ta_ms, 50), rto: mi_ms(cfg.rto_ms, 500), max_retransmits: cfg.max_retransmits,
+        interval: mi_ms(cfg.consent_interval_ms, 5000), timeout: mi_ms(cfg.consent_timeout_ms, 30000),
+        max_pairs: if cfg.max_pairs == 0 { 100 } else { cfg.max_pairs },
+        aggressive: cfg.aggressive_nomination, limit: cfg.enforce_anti_amplification,
+        rng: p2p_core.mc_prng(seed), revoked: [], budgets: [], signaled: [], pending: [], triggered: [],
+        nominated_by_peer: [], selected: .None, recovering: false, next_id: 1, pace: 0, next_consent: 0,
+        prflx_wait_until: .None, events: [],
+    }
+}
+
+pub fn mi_state(a: IceAgent) -> IceState { a.state }
+pub fn mi_gen(a: IceAgent) -> u64 { a.ice_gen }
+
+priv fn mi_idx(a: IceAgent, id: u32) -> Option<u64> {
+    for i in 0u64..a.pairs.len() { if a.pairs[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn mi_selected_pair(a: IceAgent) -> Option<IcePair> {
+    if a.selected is .Some(id) && mi_idx(a, id) is .Some(i) { return .Some(a.pairs[i]) }
+    .None
+}
+
+priv fn mi_transition(mut a: IceAgent, state: IceState) {
+    if a.state != state {
+        a.state = state
+        a.events.push(IceOut.StateChanged { state })
+    }
+}
+
+priv fn mi_clear_pairs(mut a: IceAgent) {
+    a.pairs.clear()
+    a.pending.clear()
+    a.triggered.clear()
+    a.nominated_by_peer.clear()
+    a.selected = .None
+    a.recovering = false
+    a.prflx_wait_until = .None
+}
+
+pub fn mi_clear_local_candidates(mut a: IceAgent) {
+    a.local_candidates.clear()
+    mi_clear_pairs(mut a)
+}
+
+pub fn mi_clear_remote_candidates(mut a: IceAgent) {
+    a.remote_candidates.clear()
+    a.signaled.clear()
+    a.end_of_candidates = false
+    mi_clear_pairs(mut a)
+}
+
+pub fn mi_wipe(mut a: IceAgent) {
+    p2p_core.mc_wipe_vec(mut a.local_pwd)
+    p2p_core.mc_wipe_vec(mut a.remote_pwd)
+    a.rng.wipe()
+    a.tie_breaker = 0
+    a.events.clear()
+    a.budgets.clear()
+    a.signaled.clear()
+    a.revoked.clear()
+    mi_clear_pairs(mut a)
+    a.state = .Closed
+}
+
+priv fn mi_priority(role: IceRole, l: Candidate, r: Candidate) -> u64 {
+    if role == IceRole.Controlling { mi_pair_priority(l.priority, r.priority) }
+    else { mi_pair_priority(r.priority, l.priority) }
+}
+
+/// RFC 8445 §6.1.2.6: for a previously unchecked foundation, unfreeze
+/// its first (lowest component, then highest priority) pair. A successful
+/// foundation releases the remaining pairs. Triggered checks bypass freezing.
+priv fn mi_same_foundation(a: IceAgent, p: IcePair, q: IcePair) -> bool {
+    a.local_candidates[p.local_idx.to_u64()].foundation == a.local_candidates[q.local_idx.to_u64()].foundation
+        && a.remote_candidates[p.remote_idx.to_u64()].foundation == a.remote_candidates[q.remote_idx.to_u64()].foundation
+}
+
+priv fn mi_unfreeze(mut a: IceAgent) {
+    for i in 0u64..a.pairs.len() {
+        let p = a.pairs[i]
+        if p.state != PairState.Frozen && p.state != PairState.Waiting { continue }
+        if a.triggered.contains(p.id) { continue }
+        let blocked = false
+        let component = a.local_candidates[p.local_idx.to_u64()].component
+        for j in 0u64..a.pairs.len() {
+            let q = a.pairs[j]
+            if j == i || q.state == PairState.Failed || !mi_same_foundation(a, p, q) { continue }
+            if q.state == PairState.Succeeded { blocked = false; break }
+            let other = a.local_candidates[q.local_idx.to_u64()].component
+            if q.state == PairState.InProgress || other < component || (other == component && j < i) {
+                blocked = true
+            }
+        }
+        a.pairs[i].state = if blocked { PairState.Frozen } else { PairState.Waiting }
+    }
+}
+
+priv fn mi_sort(mut a: IceAgent) {
+    a.pairs.sort_by(|x: IcePair, y: IcePair| -> std.Ordering { std.Ord.cmp(y.priority, x.priority) })
+    mi_unfreeze(mut a)
+}
+
+priv fn mi_forget(mut ids: Vec<u32>, id: u32) {
+    for i in 0u64..ids.len() {
+        if ids[i] == id {
+            let _ = ids.remove(i) ?? id
+            return
+        }
+    }
+}
+
+priv fn mi_cancel(mut a: IceAgent, id: u32) {
+    let n = a.pending.len()
+    while n > 0 {
+        n -= 1
+        if a.pending[n].id == id { let _ = a.pending.swap_remove(n) catch { std.NotFound => return } }
+    }
+    mi_forget(mut a.triggered, id)
+    mi_forget(mut a.nominated_by_peer, id)
+}
+
+priv fn mi_ready(a: IceAgent) -> bool {
+    !a.remote_pwd.is_empty() && !a.local_pwd.is_empty() && !a.remote_ufrag.is_empty() && !a.local_ufrag.is_empty()
+}
+
+priv fn mi_start(mut a: IceAgent, now: u64) {
+    if mi_ready(a) && !a.pairs.is_empty() && (a.state == IceState.New || a.state == IceState.Failed || a.state == IceState.Disconnected) {
+        a.pace = now
+        mi_transition(mut a, .Checking)
+    }
+}
+
+/// For a reflexive address, checks actually leave via the base socket.
+priv fn mi_base(c: Candidate) -> p2p_core.SocketAddr {
+    if (c.kind == CandKind.Srflx || c.kind == CandKind.Prflx) && c.related is .Some(base) && base.port != 0 { return base }
+    c.addr
+}
+
+priv fn mi_form(mut a: IceAgent, li: u64, ri: u64) {
+    let l = a.local_candidates[li].addr
+    let r = a.remote_candidates[ri].addr
+    if l.ip.is_v4() != r.ip.is_v4() || a.local_candidates[li].component != a.remote_candidates[ri].component { return }
+    let priority = mi_priority(a.role, a.local_candidates[li], a.remote_candidates[ri])
+    let base = mi_base(a.local_candidates[li])
+    if a.revoked.contains(MiRoute { local: base, remote: r }) { return }
+    for i in 0u64..a.pairs.len() {
+        let p = a.pairs[i]
+        if p.remote_idx.to_u64() == ri && mi_base(a.local_candidates[p.local_idx.to_u64()]) == base {
+            if priority > p.priority {
+                a.pairs[i].local_idx = li.to_u32()
+                a.pairs[i].priority = priority
+                mi_sort(mut a)
+            }
+            return
+        }
+    }
+    if a.pairs.len() >= a.max_pairs {
+        let last = a.pairs.len() - 1
+        let skip = if a.selected == .Some(a.pairs[last].id) { 1u64 } else { 0u64 }
+        if last < skip || priority <= a.pairs[last - skip].priority { return }
+        let old = a.pairs.remove(last - skip) catch { std.NotFound => return }
+        mi_cancel(mut a, old.id)
+    }
+    if a.next_id == std.u32.MAX { return }
+    a.pairs.push(IcePair {
+        id: a.next_id, local_idx: li.to_u32(), remote_idx: ri.to_u32(), priority,
+        state: .Frozen, nominated: false, rtt_ms: 0, last_sent_ns: 0, last_recv_ns: 0, tries: 0,
+    })
+    a.next_id += 1
+    a.prflx_wait_until = .None
+    mi_sort(mut a)
+}
+
+priv fn mi_lookup(cs: Vec<Candidate>, addr: p2p_core.SocketAddr, component: u16) -> Option<u64> {
+    for i in 0u64..cs.len() {
+        if cs[i].addr == addr && cs[i].component == component { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mi_usable(c: Candidate) -> bool {
+    c.addr.port != 0 && !c.addr.ip.is_unspecified() && !c.addr.ip.is_multicast()
+        && c.component > 0 && c.component <= 256 && c.priority > 0 && c.priority <= 2147483647
+}
+
+pub fn mi_add_local_candidate(mut a: IceAgent, c: Candidate, now_ns: u64) {
+    let i = a.local_candidates.len()
+    if a.state == IceState.Closed || i >= 1024 || !mi_usable(c) || mi_lookup(a.local_candidates, c.addr, c.component) is .Some(_) { return }
+    a.local_candidates.push(c.clone())
+    for j in 0u64..a.remote_candidates.len() { mi_form(mut a, i, j) }
+    mi_start(mut a, now_ns)
+}
+
+priv fn mi_remote(mut a: IceAgent, c: Candidate, now: u64) {
+    let j = a.remote_candidates.len()
+    if a.state == IceState.Closed || j >= 1024 || !mi_usable(c) || mi_lookup(a.remote_candidates, c.addr, c.component) is .Some(_) { return }
+    a.remote_candidates.push(c.clone())
+    for i in 0u64..a.local_candidates.len() { mi_form(mut a, i, j) }
+    mi_start(mut a, now)
+}
+
+pub fn mi_add_remote_candidate(mut a: IceAgent, c: Candidate, now_ns: u64) {
+    if a.state == IceState.Closed || a.end_of_candidates { return }
+    if mi_usable(c) && !a.signaled.contains(c.addr) && a.signaled.len() < 1024
+        && (a.remote_candidates.len() < 1024 || mi_lookup(a.remote_candidates, c.addr, c.component) is .Some(_))
+    {
+        a.signaled.push(c.addr)
+    }
+    mi_remote(mut a, c, now_ns)
+}
+
+pub fn mi_set_remote_end_of_candidates(mut a: IceAgent, now_ns: u64) {
+    if a.state == IceState.Closed { return }
+    a.end_of_candidates = true
+    mi_start(mut a, now_ns)
+}
+
+priv fn mi_prune_signaled(mut a: IceAgent) {
+    let kept: Vec<p2p_core.SocketAddr> = []
+    for addr in a.signaled {
+        for c in a.remote_candidates {
+            if c.addr == addr {
+                kept.push(addr)
+                break
+            }
+        }
+    }
+    a.signaled = kept
+}
+
+priv fn mi_reset(mut a: IceAgent, clear_remote: bool, now: u64) {
+    a.ice_gen = p2p_core.mc_sat_add(a.ice_gen, 1)
+    a.end_of_candidates = false
+    mi_clear_pairs(mut a)
+    a.events.clear()
+    a.budgets.clear()
+    a.revoked.clear()
+    a.local_candidates.retain(|c| { c.kind != CandKind.Prflx })
+    if clear_remote {
+        a.remote_candidates.clear()
+        a.signaled.clear()
+    } else {
+        a.remote_candidates.retain(|c| { c.kind != CandKind.Prflx })
+        mi_prune_signaled(mut a)
+    }
+    a.pace = now
+    for i in 0u64..a.local_candidates.len() {
+        for j in 0u64..a.remote_candidates.len() { mi_form(mut a, i, j) }
+    }
+    mi_transition(mut a, .Checking)
+}
+
+pub fn mi_set_remote_credentials(mut a: IceAgent, ufrag: str, pwd: str, now_ns: u64) {
+    if a.state == IceState.Closed || !mi_ufrag(ufrag) || !mi_pwd(pwd) { return }
+    if a.remote_ufrag == ufrag && p2p_core.mc_ct_eq(a.remote_pwd, pwd) { return }
+    let restart = !a.remote_ufrag.is_empty()
+    let ufrag_changed = restart && a.remote_ufrag != ufrag
+    p2p_core.mc_wipe_vec(mut a.remote_pwd)
+    a.remote_pwd = std.bytes.of_str(pwd)
+    a.remote_ufrag = ufrag.clone()
+    if restart { mi_reset(mut a, ufrag_changed, now_ns) } else { mi_start(mut a, now_ns) }
+}
+
+pub fn mi_restart(mut a: IceAgent, new_ufrag: str, new_pwd: str, new_tie_breaker: u64, now_ns: u64) {
+    if a.state == IceState.Closed || !mi_ufrag(new_ufrag) || !mi_pwd(new_pwd) { return }
+    p2p_core.mc_wipe_vec(mut a.local_pwd)
+    a.local_pwd = std.bytes.of_str(new_pwd)
+    a.local_ufrag = new_ufrag.clone()
+    a.tie_breaker = new_tie_breaker
+    mi_reset(mut a, false, now_ns)
+}

@@ -1,0 +1,124 @@
+namespace p2p_conn
+
+test "AcceptPool enforces unknown PolicyDenied, per-protocol isolation, source cap, and TTL eviction" {
+    let pool = mn_accept_new(AcceptConfig {
+        budgets: [
+            ProtoBudget { protocol: "opencode-pair/1", max_pending: 2 },
+            ProtoBudget { protocol: "opencode-link/1", max_pending: 3 },
+        ],
+        max_total: 4,
+        ttl_ns: 1000,
+        max_per_source: 2,
+    })
+
+    // Unknown protocol rejected permanently as PolicyDenied.
+    assert !mn_accept_allows(pool, "unknown/1")
+    assert mn_accept_admit(mut pool, "unknown/1", 1, 100) == .Rejected { reason: .PolicyDenied }
+
+    // Fill pairing budget; 3rd pairing attempt is rejected as Transient.
+    let .Accepted { token: t1 } = mn_accept_admit(mut pool, "opencode-pair/1", 10, 100) else { assert false; return }
+    let .Accepted { token: t2 } = mn_accept_admit(mut pool, "opencode-pair/1", 11, 200) else { assert false; return }
+    assert mn_accept_admit(mut pool, "opencode-pair/1", 12, 200) == .Rejected { reason: .Transient }
+    assert mn_accept_pending(pool, "opencode-pair/1") == 2
+
+    // Saturated pairing budget does NOT starve opencode-link/1 reconnects.
+    let .Accepted { token: t3 } = mn_accept_admit(mut pool, "opencode-link/1", 20, 200) else { assert false; return }
+    let .Accepted { token: t4 } = mn_accept_admit(mut pool, "opencode-link/1", 20, 200) else { assert false; return }
+    assert mn_accept_total(pool) == 4
+    // Global cap (4) blocks a 3rd link slot even though link max_pending is 3.
+    assert mn_accept_admit(mut pool, "opencode-link/1", 21, 200) == .Rejected { reason: .Transient }
+
+    // Releasing t1 frees pairing and global cap, but source 20 is still capped at max_per_source=2.
+    assert mn_accept_release(mut pool, t1)
+    assert !mn_accept_release(mut pool, t1)
+    assert mn_accept_admit(mut pool, "opencode-link/1", 20, 200) == .Rejected { reason: .Transient }
+    let .Accepted { token: t5 } = mn_accept_admit(mut pool, "opencode-link/1", 21, 200) else { assert false; return }
+    assert mn_accept_pending(pool, "opencode-link/1") == 3
+
+    // Advance past t2/t3/t4/t5 TTL (200 + 1000 = 1200): all 4 expire cleanly.
+    assert mn_accept_evict(mut pool, 1200) == 4
+    assert mn_accept_total(pool) == 0
+    assert mn_accept_pending(pool, "opencode-pair/1") == 0
+    assert mn_accept_pending(pool, "opencode-link/1") == 0
+    assert !mn_accept_release(mut pool, t2) && !mn_accept_release(mut pool, t3)
+    assert !mn_accept_release(mut pool, t4) && !mn_accept_release(mut pool, t5)
+
+    // Defaults cover all 4 OpenCode protocols.
+    let def = mn_accept_new(mn_accept_opencode_defaults())
+    assert mn_accept_allows(def, "opencode-pair/1")
+    assert mn_accept_allows(def, "opencode-link/1")
+    assert mn_accept_allows(def, "opencode-http/1")
+    assert mn_accept_allows(def, "opencode-peer/1")
+}
+
+test "CloseReason retryable flags distinguish Revoked/PolicyDenied from Transient" {
+    let seed = [1u8; 32]
+    let c1 = mn_new(mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, seed, true, "ufrag111", "pwd111111111111111111111", 1), seed, 1700000000, 100)
+    defer mn_wipe(mut c1)
+    let a1 = mn_abort(mut c1, .Revoked)
+    let saw_rev = false
+    for act in a1 {
+        if act is .Event { ev: .Closed { reason, retryable } } {
+            assert reason == .Revoked && !retryable
+            saw_rev = true
+        }
+    }
+    assert saw_rev
+
+    let c2 = mn_new(mn_config(p2p_core.ConnId { slot: 1, gen: 1 }, seed, true, "ufrag222", "pwd222222222222222222222", 2), seed, 1700000000, 100)
+    defer mn_wipe(mut c2)
+    let a2 = mn_abort(mut c2, .PolicyDenied)
+    let saw_pol = false
+    for act in a2 {
+        if act is .Event { ev: .Closed { reason, retryable } } {
+            assert reason == .PolicyDenied && !retryable
+            saw_pol = true
+        }
+    }
+    assert saw_pol
+
+    let c3 = mn_new(mn_config(p2p_core.ConnId { slot: 2, gen: 1 }, seed, true, "ufrag333", "pwd333333333333333333333", 3), seed, 1700000000, 100)
+    defer mn_wipe(mut c3)
+    let a3 = mn_abort(mut c3, .Transient)
+    let saw_tr = false
+    for act in a3 {
+        if act is .Event { ev: .Closed { reason, retryable } } {
+            assert reason == .Transient && retryable
+            saw_tr = true
+        }
+    }
+    assert saw_tr
+}
+
+test "mn_update_relay hot-swaps relay credentials with a fresh ephemeral handshake" {
+    let sa = [11u8; 32]
+    let sb = [22u8; 32]
+    let ca_cfg = mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, sa, true, "ufragAAA", "pwdAAAAAAAAAAAAAAAAAAAAA", 10)
+    ca_cfg.expected_peer_key = .Some(p2p_core.mc_ed25519_public(sb))
+    let cb_cfg = mn_config(p2p_core.ConnId { slot: 1, gen: 1 }, sb, false, "ufragBBB", "pwdBBBBBBBBBBBBBBBBBBBBB", 20)
+    cb_cfg.expected_peer_key = .Some(p2p_core.mc_ed25519_public(sa))
+    let a = mn_new(ca_cfg, sa, 1700000000, 1000)
+    let b = mn_new(cb_cfg, sb, 1700000000, 1000)
+    defer mn_wipe(mut a)
+    defer mn_wipe(mut b)
+
+    let ra1 = mn_set_relay_ready(mut a, true, 1000)
+    let rb1 = mn_set_relay_ready(mut b, true, 1000)
+    let init1: Vec<u8> = []
+    for act in ra1 { if act is .SendRelay { bytes } { init1 = bytes.clone() } }
+    assert init1.len() == 65
+    for act in rb1 { if act is .SendRelay { bytes } { let _ = mn_on_relay_data(mut a, bytes, 1001) } }
+
+    // Hot-swap relay on A while still ready=true: must emit a brand-new 65-byte RelayInit distinct from init1.
+    let ra2 = mn_update_relay(mut a, true, 2000)
+    let init2: Vec<u8> = []
+    for act in ra2 { if act is .SendRelay { bytes } { init2 = bytes.clone() } }
+    assert init2.len() == 65
+    let same = true
+    for i in 0u64..65 { if init1[i] != init2[i] { same = false } }
+    assert !same
+
+    // Detaching via mn_update_relay(false) resets relay state without emitting SendRelay.
+    let ra3 = mn_update_relay(mut a, false, 3000)
+    assert ra3.is_empty()
+}

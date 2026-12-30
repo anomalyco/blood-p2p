@@ -1,0 +1,664 @@
+/// Sans-IO RFC 8656 TURN client allocation state machine (permissions, channels, auth, RTO).
+namespace p2p_stun
+
+pub const TURN_DEFAULT_LIFETIME_S: u32 = 600
+pub const TURN_PERM_TTL_NS: u64 = 300_000_000_000
+pub const TURN_PERM_REFRESH_NS: u64 = 240_000_000_000
+pub const TURN_CHAN_TTL_NS: u64 = 600_000_000_000
+pub const TURN_CHAN_REFRESH_NS: u64 = 480_000_000_000
+pub const TURN_CHAN_HOLDOFF_NS: u64 = 300_000_000_000
+pub const TURN_RTO_INIT_NS: u64 = 500_000_000
+pub const TURN_RTO_MAX_NS: u64 = 16_000_000_000
+pub const TURN_MAX_TRIES: u8 = 7
+
+priv const TURN_NS_PER_SEC: u64 = 1_000_000_000
+priv const TURN_MAX_AUTH_RETRIES: u8 = 3
+priv const TURN_MAX_PERMS: u64 = 64
+priv const TURN_MAX_CHANNELS: u64 = 64
+priv const TURN_MAX_HOLDOFFS: u64 = 128
+priv const TURN_MAX_PENDING: u64 = 32
+
+/// Lifecycle state of a `TurnClient`.
+@derive(Copy, Eq, Show)
+pub enum TurnState { Idle, Allocating, Allocated, Refreshing, Closing, Failed, Closed }
+
+/// Output actions and events emitted by `TurnClient` transitions.
+@derive(Eq)
+pub enum TurnOut {
+    Send { to: p2p_core.SocketAddr, data: Vec<u8> }
+    Allocated { id: p2p_core.AllocId, relayed: p2p_core.SocketAddr, lifetime_s: u32 }
+    Refreshed { lifetime_s: u32 }
+    PermissionReady { peer_ip: p2p_core.IpAddr }
+    ChannelBound { peer: p2p_core.SocketAddr, channel: u16 }
+    PeerData { peer: p2p_core.SocketAddr, data: Vec<u8> }
+    Failed { err: p2p_core.P2pErr }
+    Closed
+}
+
+@derive(Copy, Eq)
+priv enum TurnTxKind {
+    Allocate
+    Refresh
+    CreatePermission { peer_ip: p2p_core.IpAddr }
+    ChannelBind { peer: p2p_core.SocketAddr, channel: u16 }
+    Close
+}
+
+priv struct TurnPending {
+    tx_id: [u8; 12]
+    kind: TurnTxKind
+    packet: Vec<u8>
+    tries: u8
+    rto_ns: u64
+    deadline_ns: u64
+    auth_retries: u8
+    sent_auth: bool
+    sent_realm: Vec<u8>
+}
+
+@derive(Copy, Eq)
+priv struct TurnChanHoldoff {
+    peer: p2p_core.SocketAddr
+    channel: u16
+    until_ns: u64
+}
+
+@derive(Copy, Eq)
+priv struct TurnPerm {
+    ip: p2p_core.IpAddr
+    expires_ns: u64
+    refresh_ns: u64
+    ready: bool
+}
+
+@derive(Copy, Eq)
+priv struct TurnChan {
+    peer: p2p_core.SocketAddr
+    channel: u16
+    expires_ns: u64
+    refresh_ns: u64
+    ready: bool
+}
+
+/// Pure sans-IO TURN client managing one allocation, its permissions, channels, and pending RTOs.
+pub struct TurnClient {
+    state: TurnState
+    server: p2p_core.SocketAddr
+    alloc_id: p2p_core.AllocId
+    relayed: Option<p2p_core.SocketAddr>
+    lifetime_s: u32
+    alloc_expires_ns: u64
+    alloc_refresh_ns: u64
+    priv username: str
+    priv password: Vec<u8>
+    priv realm: Vec<u8>
+    priv nonce: Vec<u8>
+    priv key: [u8; 16]
+    priv has_key: bool
+    priv has_auth: bool
+    priv rng: p2p_core.McPrng
+    priv next_channel: u16
+    priv perms: Vec<TurnPerm>
+    priv channels: Vec<TurnChan>
+    priv holdoffs: Vec<TurnChanHoldoff>
+    priv pending: Vec<TurnPending>
+}
+
+priv fn turn_str_to_vec(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_vec()
+}
+
+priv fn turn_vec_to_str(v: Vec<u8>) -> str { std.text.from_utf8_lossy(v) }
+
+priv fn turn_set_alloc_deadlines(mut c: TurnClient, now_ns: u64, lifetime_s: u32) {
+    c.lifetime_s = lifetime_s
+    let ls: u64 = lifetime_s.to_u64()
+    c.alloc_expires_ns = p2p_core.mc_sat_add(now_ns, ls.saturating_mul(TURN_NS_PER_SEC))
+    c.alloc_refresh_ns = p2p_core.mc_sat_add(now_ns, ls.saturating_mul(750_000_000))
+}
+
+priv fn turn_tx_method(kind: TurnTxKind) -> StunMethod {
+    match kind {
+        TurnTxKind.Allocate => StunMethod.Allocate
+        TurnTxKind.Refresh | TurnTxKind.Close => StunMethod.Refresh
+        TurnTxKind.CreatePermission { .. } => StunMethod.CreatePermission
+        TurnTxKind.ChannelBind { .. } => StunMethod.ChannelBind
+    }
+}
+
+priv fn turn_min_opt(cur: Option<u64>, v: u64) -> Option<u64> {
+    if cur is .Some(prev) && prev < v { .Some(prev) } else { .Some(v) }
+}
+
+priv fn turn_is_active(s: TurnState) -> bool { s == TurnState.Allocated || s == TurnState.Refreshing }
+priv fn turn_is_stopped(s: TurnState) -> bool { s == TurnState.Idle || s == TurnState.Failed || s == TurnState.Closed }
+
+priv fn turn_map_error(code: u16) -> p2p_core.P2pErr {
+    match code {
+        401 | 438 => p2p_core.P2pErr.BadAuth
+        403 | 443 => p2p_core.P2pErr.Forbidden
+        420 => p2p_core.P2pErr.UnknownAttr
+        437 => p2p_core.P2pErr.Expired
+        486 => p2p_core.P2pErr.Full
+        487 => p2p_core.P2pErr.RoleConflict
+        _ => p2p_core.P2pErr.BadState
+    }
+}
+
+priv fn turn_clear_tables(mut c: TurnClient) {
+    c.perms = []
+    c.channels = []
+    c.holdoffs = []
+    c.pending = []
+}
+
+priv fn turn_mark_closed(mut c: TurnClient, mut out: Vec<TurnOut>) {
+    c.state = TurnState.Closed
+    turn_clear_tables(mut c)
+    turn_wipe_secrets(mut c)
+    out.push(TurnOut.Closed)
+}
+
+/// Creates a new idle `TurnClient` seeded for deterministic transaction IDs.
+pub fn turn_new(alloc_id: p2p_core.AllocId, server: p2p_core.SocketAddr, username: str, password: str, seed: [u8; 32]) -> TurnClient {
+    TurnClient {
+        state: TurnState.Idle, server, alloc_id, relayed: .None, lifetime_s: 0,
+        alloc_expires_ns: 0, alloc_refresh_ns: 0, username: username.clone(),
+        password: turn_str_to_vec(password), realm: [], nonce: [], key: [0u8; 16],
+        has_key: false, has_auth: false, rng: p2p_core.mc_prng(seed),
+        next_channel: STUN_CHANNEL_MIN, perms: [], channels: [], holdoffs: [], pending: [],
+    }
+}
+
+/// Returns true iff `c` still retains a password or derived long-term auth key.
+pub fn turn_has_secret(c: TurnClient) -> bool { c.has_key || c.password.len() > 0 }
+
+/// Returns the bound, ready channel number for `peer`, if any.
+pub fn turn_channel_for(c: TurnClient, peer: p2p_core.SocketAddr) -> Option<u16> {
+    for ch in c.channels { if ch.peer == peer && ch.ready { return .Some(ch.channel) } }
+    .None
+}
+
+priv fn turn_wipe_secrets(mut c: TurnClient) {
+    p2p_core.mc_wipe_vec(mut c.password)
+    p2p_core.mc_wipe(mut c.key)
+    c.has_key = false
+}
+
+/// Volatile-zeroes password, derived key, realm, nonce, and PRNG state and clears tables.
+pub fn turn_wipe(mut c: TurnClient) {
+    turn_wipe_secrets(mut c)
+    p2p_core.mc_wipe_vec(mut c.realm)
+    p2p_core.mc_wipe_vec(mut c.nonce)
+    c.has_auth = false
+    c.username = ""
+    c.rng.wipe()
+    turn_clear_tables(mut c)
+}
+
+priv fn turn_next_tx_id(mut c: TurnClient) -> [u8; 12] {
+    let tx: [u8; 12] = [0u8; 12]
+    c.rng.fill(mut tx)
+    tx
+}
+
+priv fn turn_enqueue(mut c: TurnClient, kind: TurnTxKind, now_ns: u64, auth_retries: u8, mut out: Vec<TurnOut>) -> bool {
+    if c.pending.len() >= TURN_MAX_PENDING {
+        out.push(TurnOut.Failed { err: p2p_core.P2pErr.Full })
+        return false
+    }
+    let tx_id: [u8; 12] = turn_next_tx_id(mut c)
+    let attrs: Vec<StunAttr> = []
+    match kind {
+        TurnTxKind.Allocate => attrs.push(StunAttr.RequestedTransport { proto: TURN_TRANSPORT_UDP })
+        TurnTxKind.Refresh => attrs.push(StunAttr.Lifetime { secs: TURN_DEFAULT_LIFETIME_S })
+        TurnTxKind.CreatePermission { peer_ip } => attrs.push(StunAttr.XorPeerAddr { addr: p2p_core.SocketAddr { ip: peer_ip, port: 0 } })
+        TurnTxKind.ChannelBind { peer, channel } => {
+            attrs.push(StunAttr.ChannelNumber { number: channel })
+            attrs.push(StunAttr.XorPeerAddr { addr: peer })
+        }
+        TurnTxKind.Close => attrs.push(StunAttr.Lifetime { secs: 0 })
+    }
+    let sent_auth: bool = c.has_auth && c.has_key
+    let sent_realm: Vec<u8> = if sent_auth { c.realm.clone() } else { [] }
+    if sent_auth {
+        attrs.push(StunAttr.Username { value: c.username.clone() })
+        attrs.push(StunAttr.Realm { value: turn_vec_to_str(c.realm) })
+        attrs.push(StunAttr.Nonce { value: turn_vec_to_str(c.nonce) })
+    }
+    let msg = StunMsg { class: StunClass.Request, method: turn_tx_method(kind), tx_id, attrs }
+    let encoded = if sent_auth { ms_try_encode_signed(msg, .Some(c.key), true) } else { ms_try_encode_signed(msg, .None, true) }
+    let pkt: Vec<u8> = match encoded {
+        .Ok(p) => p
+        .Err(err) => { out.push(TurnOut.Failed { err }); return false }
+    }
+    let send_pkt = pkt.clone()
+    c.pending.push(TurnPending {
+        tx_id, kind, packet: pkt, tries: 1, rto_ns: TURN_RTO_INIT_NS,
+        deadline_ns: p2p_core.mc_sat_add(now_ns, TURN_RTO_INIT_NS), auth_retries, sent_auth, sent_realm,
+    })
+    out.push(TurnOut.Send { to: c.server, data: send_pkt })
+    true
+}
+
+priv fn turn_has_pending(c: TurnClient, kind: TurnTxKind) -> bool {
+    for p in c.pending { if p.kind == kind { return true } }
+    false
+}
+
+priv fn turn_has_pending_chan(c: TurnClient, peer: p2p_core.SocketAddr) -> bool {
+    for p in c.pending { if p.kind is TurnTxKind.ChannelBind { peer: cp, .. } && cp == peer { return true } }
+    false
+}
+
+priv fn turn_upsert_perm(mut c: TurnClient, ip: p2p_core.IpAddr, now_ns: u64, ready: bool) {
+    let exp: u64 = p2p_core.mc_sat_add(now_ns, TURN_PERM_TTL_NS)
+    let ref_ns: u64 = p2p_core.mc_sat_add(now_ns, TURN_PERM_REFRESH_NS)
+    for p in mut c.perms {
+        if p.ip == ip { p.expires_ns = exp; p.refresh_ns = ref_ns; p.ready = ready; return }
+    }
+    if c.perms.len() < TURN_MAX_PERMS { c.perms.push(TurnPerm { ip, expires_ns: exp, refresh_ns: ref_ns, ready }) }
+}
+
+priv fn turn_upsert_chan(mut c: TurnClient, peer: p2p_core.SocketAddr, channel: u16, now_ns: u64, ready: bool) {
+    let exp: u64 = p2p_core.mc_sat_add(now_ns, TURN_CHAN_TTL_NS)
+    let ref_ns: u64 = p2p_core.mc_sat_add(now_ns, TURN_CHAN_REFRESH_NS)
+    for ch in mut c.channels {
+        if ch.peer == peer { ch.channel = channel; ch.expires_ns = exp; ch.refresh_ns = ref_ns; ch.ready = ready; return }
+    }
+    if c.channels.len() < TURN_MAX_CHANNELS { c.channels.push(TurnChan { peer, channel, expires_ns: exp, refresh_ns: ref_ns, ready }) }
+}
+
+priv fn turn_drop_unready(mut c: TurnClient, kind: TurnTxKind) {
+    match kind {
+        TurnTxKind.CreatePermission { peer_ip } => {
+            let kept: Vec<TurnPerm> = []
+            for p in c.perms { if !(p.ip == peer_ip && !p.ready) { kept.push(p) } }
+            c.perms = kept
+        }
+        TurnTxKind.ChannelBind { peer, .. } => {
+            let kept: Vec<TurnChan> = []
+            for ch in c.channels { if !(ch.peer == peer && !ch.ready) { kept.push(ch) } }
+            c.channels = kept
+        }
+        _ => {}
+    }
+}
+
+priv fn turn_record_holdoff(mut c: TurnClient, peer: p2p_core.SocketAddr, channel: u16, until_ns: u64, now_ns: u64) {
+    if now_ns >= until_ns { return }
+    for h in mut c.holdoffs {
+        if h.peer == peer && h.channel == channel {
+            if until_ns > h.until_ns { h.until_ns = until_ns }
+            return
+        }
+    }
+    if c.holdoffs.len() < TURN_MAX_HOLDOFFS {
+        c.holdoffs.push(TurnChanHoldoff { peer, channel, until_ns })
+        return
+    }
+    let min_i: u64 = 0
+    for i in 1u64..c.holdoffs.len() { if c.holdoffs[i].until_ns < c.holdoffs[min_i].until_ns { min_i = i } }
+    if until_ns > c.holdoffs[min_i].until_ns {
+        let _ = c.holdoffs.swap_remove(min_i) catch { std.NotFound { .. } => return }
+        c.holdoffs.push(TurnChanHoldoff { peer, channel, until_ns })
+    }
+}
+
+priv fn turn_expire_channels(mut c: TurnClient, now_ns: u64) -> Vec<TurnChan> {
+    let kept_h: Vec<TurnChanHoldoff> = []
+    for h in c.holdoffs { if now_ns < h.until_ns { kept_h.push(h) } }
+    c.holdoffs = kept_h
+    let ref_chans: Vec<TurnChan> = []
+    let live_chans: Vec<TurnChan> = []
+    for ch in c.channels {
+        if ch.ready && now_ns >= ch.expires_ns {
+            turn_record_holdoff(mut c, ch.peer, ch.channel, p2p_core.mc_sat_add(ch.expires_ns, TURN_CHAN_HOLDOFF_NS), now_ns)
+        } else {
+            if ch.ready && now_ns >= ch.refresh_ns { ref_chans.push(ch) }
+            live_chans.push(ch)
+        }
+    }
+    c.channels = live_chans
+    ref_chans
+}
+
+priv fn turn_alloc_channel(mut c: TurnClient, now_ns: u64) -> Option<u16> {
+    if c.next_channel < STUN_CHANNEL_MIN || c.next_channel > STUN_CHANNEL_MAX { c.next_channel = STUN_CHANNEL_MIN }
+    let span: u64 = (STUN_CHANNEL_MAX - STUN_CHANNEL_MIN + 1).to_u64()
+    for _i in 0u64..span {
+        let cand: u16 = c.next_channel
+        c.next_channel = if cand == STUN_CHANNEL_MAX { STUN_CHANNEL_MIN } else { cand + 1 }
+        let used: bool = false
+        for ch in c.channels { if ch.channel == cand { used = true } }
+        for h in c.holdoffs { if h.channel == cand && now_ns < h.until_ns { used = true } }
+        if !used { return .Some(cand) }
+    }
+    .None
+}
+
+/// Begins a TURN `Allocate` request when `c` is idle.
+pub fn turn_start(mut c: TurnClient, now_ns: u64) -> Vec<TurnOut> {
+    let out: Vec<TurnOut> = []
+    if c.state != TurnState.Idle { return out }
+    if turn_enqueue(mut c, TurnTxKind.Allocate, now_ns, 0, mut out) { c.state = TurnState.Allocating }
+    out
+}
+
+/// Ensures an active TURN permission exists for `peer.ip`, sending `CreatePermission` if needed.
+pub fn turn_ensure_permission(mut c: TurnClient, peer: p2p_core.SocketAddr, now_ns: u64) -> Vec<TurnOut> {
+    let out: Vec<TurnOut> = []
+    if !turn_is_active(c.state) { return out }
+    let exists: bool = false
+    for p in c.perms {
+        if p.ip == peer.ip {
+            exists = true
+            if p.ready && now_ns < p.refresh_ns { return out }
+        }
+    }
+    let kind = TurnTxKind.CreatePermission { peer_ip: peer.ip }
+    if turn_has_pending(c, kind) { return out }
+    if !exists && c.perms.len() >= TURN_MAX_PERMS { out.push(TurnOut.Failed { err: p2p_core.P2pErr.Full }); return out }
+    if turn_enqueue(mut c, kind, now_ns, 0, mut out) && !exists { turn_upsert_perm(mut c, peer.ip, now_ns, false) }
+    out
+}
+
+/// Binds or refreshes a TURN channel number (`0x4000..=0x4FFF`) for `peer`.
+pub fn turn_bind_channel(mut c: TurnClient, peer: p2p_core.SocketAddr, now_ns: u64) -> Vec<TurnOut> {
+    let out: Vec<TurnOut> = []
+    if !turn_is_active(c.state) { return out }
+    let _ = turn_expire_channels(mut c, now_ns)
+    let existing: Option<u16> = .None
+    for ch in c.channels {
+        if ch.peer == peer {
+            if ch.ready && now_ns < ch.refresh_ns { return out }
+            existing = .Some(ch.channel)
+        }
+    }
+    if turn_has_pending_chan(c, peer) { return out }
+    let saved_next: u16 = c.next_channel
+    let ch_num: u16 = match existing {
+        .Some(n) => n
+        .None => {
+            for h in c.holdoffs {
+                if h.peer == peer && now_ns < h.until_ns { out.push(TurnOut.Failed { err: p2p_core.P2pErr.BadState }); return out }
+            }
+            if c.channels.len() >= TURN_MAX_CHANNELS { out.push(TurnOut.Failed { err: p2p_core.P2pErr.Full }); return out }
+            let .Some(n) = turn_alloc_channel(mut c, now_ns) else { out.push(TurnOut.Failed { err: p2p_core.P2pErr.Full }); return out }
+            n
+        }
+    }
+    if turn_enqueue(mut c, TurnTxKind.ChannelBind { peer, channel: ch_num }, now_ns, 0, mut out) {
+        if existing is .None { turn_upsert_chan(mut c, peer, ch_num, now_ns, false) }
+    } else {
+        c.next_channel = saved_next
+    }
+    out
+}
+
+/// Sends `data` to `peer` via `ChannelData` when a live channel is bound, else a `Send` indication.
+pub fn turn_send_to_peer(mut c: TurnClient, peer: p2p_core.SocketAddr, data: [u8], now_ns: u64) -> Vec<TurnOut> {
+    let out: Vec<TurnOut> = []
+    if !turn_is_active(c.state) { return out }
+    for ch in c.channels {
+        if ch.peer == peer && ch.ready && now_ns < ch.expires_ns {
+            match ms_try_encode_channel_data(ch.channel, data) {
+                .Ok(pkt) => out.push(TurnOut.Send { to: c.server, data: pkt })
+                .Err(err) => out.push(TurnOut.Failed { err })
+            }
+            return out
+        }
+    }
+    if data.len() > STUN_MAX_BODY_LEN { out.push(TurnOut.Failed { err: p2p_core.P2pErr.TooLarge }); return out }
+    let payload = std.bytes.Bytes.with_capacity(data.len())
+    payload.push_bytes(data)
+    let tx_id: [u8; 12] = turn_next_tx_id(mut c)
+    let msg = StunMsg {
+        class: StunClass.Indication, method: StunMethod.Send, tx_id,
+        attrs: [StunAttr.XorPeerAddr { addr: peer }, StunAttr.Data { bytes: payload.into_vec() }],
+    }
+    match ms_try_encode(msg) {
+        .Ok(pkt) => out.push(TurnOut.Send { to: c.server, data: pkt })
+        .Err(err) => out.push(TurnOut.Failed { err })
+    }
+    out
+}
+
+priv fn turn_find_pending_idx(c: TurnClient, tx_id: [u8; 12]) -> Option<u64> {
+    for i in 0u64..c.pending.len() { if p2p_core.mc_ct_eq(c.pending[i].tx_id, tx_id) { return .Some(i) } }
+    .None
+}
+
+priv fn turn_abort_tx(mut c: TurnClient, kind: TurnTxKind) {
+    match kind {
+        TurnTxKind.Allocate | TurnTxKind.Refresh => { c.state = TurnState.Failed; c.pending = []; c.holdoffs = [] }
+        TurnTxKind.Close => { c.state = TurnState.Failed; turn_clear_tables(mut c); turn_wipe_secrets(mut c) }
+        _ => turn_drop_unready(mut c, kind)
+    }
+}
+
+priv fn turn_fail_tx(mut c: TurnClient, kind: TurnTxKind, err: p2p_core.P2pErr, mut out: Vec<TurnOut>) {
+    turn_abort_tx(mut c, kind)
+    out.push(TurnOut.Failed { err })
+}
+
+priv fn turn_handle_auth(mut c: TurnClient, msg: StunMsg, code: u16, pend: TurnPending, now_ns: u64, mut out: Vec<TurnOut>) {
+    if pend.auth_retries >= TURN_MAX_AUTH_RETRIES {
+        turn_fail_tx(mut c, pend.kind, p2p_core.P2pErr.BadAuth, mut out); return
+    }
+    let .Some(nonce) = ms_find_nonce(msg) else { turn_fail_tx(mut c, pend.kind, p2p_core.P2pErr.BadAuth, mut out); return }
+    let next_realm: Option<Vec<u8>> = .None
+    if ms_find_realm(msg) is .Some(realm) {
+        let rb = turn_str_to_vec(realm)
+        if code == 401 && pend.sent_auth && p2p_core.mc_ct_eq(pend.sent_realm.view_of(), rb.view_of()) {
+            turn_fail_tx(mut c, pend.kind, p2p_core.P2pErr.BadAuth, mut out); return
+        }
+        if !p2p_core.mc_ct_eq(c.realm.view_of(), rb.view_of()) { next_realm = .Some(rb) }
+    } else if code == 401 || c.realm.len() == 0 {
+        turn_fail_tx(mut c, pend.kind, p2p_core.P2pErr.BadAuth, mut out); return
+    }
+    let need_key: bool = (next_realm is .Some(_)) || !c.has_key || code == 401
+    if need_key && c.password.len() == 0 { turn_fail_tx(mut c, pend.kind, p2p_core.P2pErr.BadAuth, mut out); return }
+    if next_realm is .Some(rb) { p2p_core.mc_wipe_vec(mut c.realm); c.realm = rb }
+    if need_key {
+        p2p_core.mc_wipe(mut c.key)
+        c.key = ms_long_term_key_bytes(c.username, c.realm.view_of(), c.password.view_of())
+        c.has_key = true
+    }
+    p2p_core.mc_wipe_vec(mut c.nonce)
+    c.nonce = turn_str_to_vec(nonce)
+    c.has_auth = true
+    if !turn_enqueue(mut c, pend.kind, now_ns, pend.auth_retries + 1, mut out) { turn_abort_tx(mut c, pend.kind) }
+}
+
+priv fn turn_handle_success(mut c: TurnClient, msg: StunMsg, kind: TurnTxKind, now_ns: u64, mut out: Vec<TurnOut>) {
+    match kind {
+        TurnTxKind.Allocate => {
+            let .Some(relayed) = ms_find_xor_relayed(msg) else {
+                turn_fail_tx(mut c, kind, p2p_core.P2pErr.InvalidFormat, mut out)
+                return
+            }
+            let lt: u32 = ms_find_lifetime(msg) ?? TURN_DEFAULT_LIFETIME_S
+            c.relayed = .Some(relayed)
+            turn_set_alloc_deadlines(mut c, now_ns, lt)
+            c.state = TurnState.Allocated
+            out.push(TurnOut.Allocated { id: c.alloc_id, relayed, lifetime_s: lt })
+        }
+        TurnTxKind.Refresh => {
+            let lt: u32 = ms_find_lifetime(msg) ?? c.lifetime_s
+            if lt == 0 {
+                turn_mark_closed(mut c, mut out)
+            } else {
+                turn_set_alloc_deadlines(mut c, now_ns, lt)
+                c.state = TurnState.Allocated
+                out.push(TurnOut.Refreshed { lifetime_s: lt })
+            }
+        }
+        TurnTxKind.CreatePermission { peer_ip } => {
+            turn_upsert_perm(mut c, peer_ip, now_ns, true)
+            out.push(TurnOut.PermissionReady { peer_ip })
+        }
+        TurnTxKind.ChannelBind { peer, channel } => {
+            turn_upsert_chan(mut c, peer, channel, now_ns, true)
+            turn_upsert_perm(mut c, peer.ip, now_ns, true)
+            out.push(TurnOut.ChannelBound { peer, channel })
+        }
+        TurnTxKind.Close => turn_mark_closed(mut c, mut out)
+    }
+}
+
+/// Processes an inbound datagram from the TURN server (STUN response, `Data` indication, or `ChannelData`).
+pub fn turn_on_packet(mut c: TurnClient, raw: [u8], now_ns: u64) -> Vec<TurnOut> {
+    let out: Vec<TurnOut> = []
+    if turn_is_stopped(c.state) { return out }
+    let dm = p2p_core.mc_demux(raw)
+    if dm == p2p_core.DemuxKind.ChannelData {
+        if !turn_is_active(c.state) { return out }
+        let cd: ChannelData = ms_decode_channel_data(raw, false) catch { err => { let _ = err; return out } }
+        for ch in c.channels {
+            if ch.channel == cd.channel && ch.ready && now_ns < ch.expires_ns {
+                out.push(TurnOut.PeerData { peer: ch.peer, data: cd.data })
+                return out
+            }
+        }
+        return out
+    }
+    if dm != p2p_core.DemuxKind.Stun { return out }
+    let msg: StunMsg = ms_decode(raw) catch { err => { let _ = err; return out } }
+    if msg.class == StunClass.Indication && msg.method == StunMethod.Data {
+        if ms_unknown_comprehension_required(msg).len() > 0 { return out }
+        if turn_is_active(c.state) && ms_find_xor_peer(msg) is .Some(peer) && ms_find_data(msg) is .Some(data) {
+            out.push(TurnOut.PeerData { peer, data })
+        }
+        return out
+    }
+    if msg.class != StunClass.Success && msg.class != StunClass.Error { return out }
+    let .Some(idx) = turn_find_pending_idx(c, msg.tx_id) else { return out }
+    if turn_tx_method(c.pending[idx].kind) != msg.method { return out }
+    if msg.class == StunClass.Success && c.has_key && !ms_verify_integrity(raw, c.key) { return out }
+    let pend: TurnPending = c.pending.swap_remove(idx) catch { std.NotFound { .. } => return out }
+    if ms_unknown_comprehension_required(msg).len() > 0 {
+        turn_fail_tx(mut c, pend.kind, p2p_core.P2pErr.UnknownAttr, mut out)
+        return out
+    }
+    if msg.class == StunClass.Error {
+        let code: u16 = if ms_find_error(msg) is .Some(e) { e.code } else { 500 }
+        if code == 401 || code == 438 {
+            turn_handle_auth(mut c, msg, code, pend, now_ns, mut out)
+        } else {
+            turn_fail_tx(mut c, pend.kind, turn_map_error(code), mut out)
+        }
+    } else {
+        turn_handle_success(mut c, msg, pend.kind, now_ns, mut out)
+    }
+    out
+}
+
+priv fn turn_tick_pending(mut c: TurnClient, now_ns: u64, mut out: Vec<TurnOut>) {
+    let expired: Vec<TurnTxKind> = []
+    let kept: Vec<TurnPending> = []
+    let old_pending: Vec<TurnPending> = std.mem.take(mut c.pending)
+    while old_pending.len() > 0 {
+        let p: TurnPending = old_pending.pop() catch { std.NotFound { .. } => break }
+        if now_ns >= p.deadline_ns {
+            if p.tries < TURN_MAX_TRIES {
+                p.tries += 1
+                let wait_ns: u64 = if p.tries == TURN_MAX_TRIES {
+                    TURN_RTO_INIT_NS * 16
+                } else {
+                    let doubled: u64 = p.rto_ns.saturating_mul(2)
+                    p.rto_ns = if doubled > TURN_RTO_MAX_NS { TURN_RTO_MAX_NS } else { doubled }
+                    p.rto_ns
+                }
+                p.deadline_ns = p2p_core.mc_sat_add(now_ns, wait_ns)
+                out.push(TurnOut.Send { to: c.server, data: p.packet.clone() })
+                kept.push(move p)
+            } else {
+                expired.push(p.kind)
+            }
+        } else {
+            kept.push(move p)
+        }
+    }
+    c.pending = kept
+    for kind in expired { turn_fail_tx(mut c, kind, p2p_core.P2pErr.Expired, mut out) }
+}
+
+/// Advances retransmission timers, allocation refresh (`lifetime * 3 / 4`), and permission/channel refreshes.
+pub fn turn_on_timer(mut c: TurnClient, now_ns: u64) -> Vec<TurnOut> {
+    let out: Vec<TurnOut> = []
+    if turn_is_stopped(c.state) { return out }
+    turn_tick_pending(mut c, now_ns, mut out)
+    if !turn_is_active(c.state) { return out }
+    if now_ns >= c.alloc_expires_ns {
+        turn_fail_tx(mut c, TurnTxKind.Refresh, p2p_core.P2pErr.Expired, mut out)
+        return out
+    }
+    if c.state == TurnState.Allocated && now_ns >= c.alloc_refresh_ns && !turn_has_pending(c, TurnTxKind.Refresh) {
+        if turn_enqueue(mut c, TurnTxKind.Refresh, now_ns, 0, mut out) { c.state = TurnState.Refreshing }
+    }
+    let ref_ips: Vec<p2p_core.IpAddr> = []
+    let live_perms: Vec<TurnPerm> = []
+    for p in c.perms {
+        if !(p.ready && now_ns >= p.expires_ns) {
+            if p.ready && now_ns >= p.refresh_ns { ref_ips.push(p.ip) }
+            live_perms.push(p)
+        }
+    }
+    c.perms = live_perms
+    for ip in ref_ips {
+        let k = TurnTxKind.CreatePermission { peer_ip: ip }
+        if !turn_has_pending(c, k) { let _ = turn_enqueue(mut c, k, now_ns, 0, mut out) }
+    }
+    let ref_chans: Vec<TurnChan> = turn_expire_channels(mut c, now_ns)
+    for ch in ref_chans {
+        if !turn_has_pending_chan(c, ch.peer) {
+            let _ = turn_enqueue(mut c, TurnTxKind.ChannelBind { peer: ch.peer, channel: ch.channel }, now_ns, 0, mut out)
+        }
+    }
+    out
+}
+
+/// Closes the allocation via `Refresh(lifetime = 0)`, keeping secrets until close completes for 438 retries.
+pub fn turn_close(mut c: TurnClient, now_ns: u64) -> Vec<TurnOut> {
+    let out: Vec<TurnOut> = []
+    if turn_is_active(c.state) {
+        c.pending = []
+        if turn_enqueue(mut c, TurnTxKind.Close, now_ns, 0, mut out) {
+            c.state = TurnState.Closing
+        } else {
+            turn_abort_tx(mut c, TurnTxKind.Close)
+        }
+    } else if c.state == TurnState.Idle || c.state == TurnState.Allocating {
+        turn_mark_closed(mut c, mut out)
+    } else if c.state != TurnState.Closing {
+        turn_wipe_secrets(mut c)
+    }
+    out
+}
+
+/// Returns the earliest monotonic deadline (in nanoseconds) at which `turn_on_timer` should be called.
+pub fn turn_next_deadline_ns(c: TurnClient) -> Option<u64> {
+    if turn_is_stopped(c.state) { return .None }
+    let best: Option<u64> = .None
+    for p in c.pending { best = turn_min_opt(best, p.deadline_ns) }
+    if c.state == TurnState.Allocated { best = turn_min_opt(best, c.alloc_refresh_ns) }
+    if turn_is_active(c.state) {
+        best = turn_min_opt(best, c.alloc_expires_ns)
+        for p in c.perms {
+            if p.ready {
+                let pend: bool = turn_has_pending(c, TurnTxKind.CreatePermission { peer_ip: p.ip })
+                best = turn_min_opt(best, if pend { p.expires_ns } else { p.refresh_ns })
+            }
+        }
+        for ch in c.channels {
+            if ch.ready {
+                let pend: bool = turn_has_pending_chan(c, ch.peer)
+                best = turn_min_opt(best, if pend { ch.expires_ns } else { ch.refresh_ns })
+            }
+        }
+    }
+    best
+}

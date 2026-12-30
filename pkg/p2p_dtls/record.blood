@@ -1,0 +1,113 @@
+namespace p2p_dtls
+
+pub const MD_AES: u16 = 0xc02b
+pub const MD_CHACHA: u16 = 0xcca9
+pub const MD_X25519: u16 = 29
+pub const MD_P256: u16 = 23
+priv const MD_VERSION: u16 = 0xfefd
+
+@derive(Copy)
+struct DtlsTraffic {
+    aes: [u8; 16]
+    chacha: [u8; 32]
+    iv: [u8; 12]
+}
+
+priv fn md_empty_keys() -> DtlsTraffic {
+    DtlsTraffic { aes: [0u8; 16], chacha: [0u8; 32], iv: [0u8; 12] }
+}
+
+priv fn md_clear_keys(mut k: DtlsTraffic) {
+    p2p_core.mc_wipe(mut k.aes)
+    p2p_core.mc_wipe(mut k.chacha)
+    p2p_core.mc_wipe(mut k.iv)
+}
+
+priv fn md_install(mut k: DtlsTraffic, block: [u8], server: bool, suite: u16) {
+    let side: u64 = if server { 1 } else { 0 }
+    if suite == MD_AES {
+        let _ = std.slice.copy_bytes(mut k.aes, block[side * 16..side * 16 + 16])
+        let _ = std.slice.copy_bytes(mut k.iv, block[32 + side * 4..36 + side * 4])
+    } else {
+        let _ = std.slice.copy_bytes(mut k.chacha, block[side * 32..side * 32 + 32])
+        let _ = std.slice.copy_bytes(mut k.iv, block[64 + side * 12..76 + side * 12])
+    }
+}
+
+priv fn md_number(epoch: u16, seq: u64) -> u64 { (epoch.to_u64() << 48) | seq }
+
+priv fn md_aad(number: u64, kind: u8, n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(13)
+    b.push_u64_be(number)
+    b.push_byte(kind)
+    b.push_u16_be(MD_VERSION)
+    b.push_u16_be(n.to_u16())
+    b
+}
+
+priv fn md_nonce(k: DtlsTraffic, suite: u16, explicit: [u8]) -> [u8; 12] {
+    let nonce = k.iv
+    for i in 0u64..8 {
+        nonce[4 + i] = if suite == MD_AES { explicit[i] } else { nonce[4 + i] ^ explicit[i] }
+    }
+    nonce
+}
+
+priv fn md_encode(k: DtlsTraffic, suite: u16, epoch: u16, seq: u64, kind: u8, plain: [u8]) -> Vec<u8> fails { p2p_core.P2pErr } {
+    if seq > MD_MAX_SEQ { fail .Replay }
+    if plain.len() > 16384 { fail .TooLarge }
+    let number = md_number(epoch, seq)
+    let out = std.bytes.Bytes.with_capacity(37 + plain.len())
+    out.push_byte(kind)
+    out.push_u16_be(MD_VERSION)
+    out.push_u64_be(number)
+    if epoch == 0 {
+        out.push_u16_be(plain.len().to_u16())
+        out.push_bytes(plain)
+    } else {
+        let aad = md_aad(number, kind, plain.len())
+        defer aad.zeroize()
+        let nonce = md_nonce(k, suite, aad.view_of()[..8])
+        defer p2p_core.mc_wipe(mut nonce)
+        if suite == MD_AES {
+            out.push_u16_be((plain.len() + 24).to_u16())
+            out.push_bytes(aad.view_of()[..8])
+            p2p_core.mc_aes128_gcm_seal(k.aes, nonce, aad, plain, mut out)?
+        } else if suite == MD_CHACHA {
+            out.push_u16_be((plain.len() + 16).to_u16())
+            p2p_core.mc_chacha20_poly1305_seal(k.chacha, nonce, aad, plain, mut out)?
+        } else {
+            fail .BadState
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn md_decrypt(k: DtlsTraffic, suite: u16, seq: u64, kind: u8, data: [u8]) -> Vec<u8> fails { p2p_core.P2pErr } {
+    let extra: u64 = if suite == MD_AES { 24 } else { 16 }
+    if data.len() < extra || data.len() > 16384 + extra { fail .InvalidFormat }
+    let aad = md_aad(md_number(1, seq), kind, data.len() - extra)
+    defer aad.zeroize()
+    let plain = std.bytes.Bytes.with_capacity(data.len() - extra)
+    errdefer plain.zeroize()
+    if suite == MD_AES {
+        // RFC 5288 permits the sender to choose its own explicit nonce.
+        let nonce = md_nonce(k, suite, data[..8])
+        defer p2p_core.mc_wipe(mut nonce)
+        p2p_core.mc_aes128_gcm_open(k.aes, nonce, aad, data[8..], mut plain)?
+    } else if suite == MD_CHACHA {
+        let nonce = md_nonce(k, suite, aad.view_of()[..8])
+        defer p2p_core.mc_wipe(mut nonce)
+        p2p_core.mc_chacha20_poly1305_open(k.chacha, nonce, aad, data, mut plain)?
+    } else {
+        fail .BadState
+    }
+    std.bytes.Bytes.into_vec(move plain)
+}
+
+priv fn md_emit(k: DtlsTraffic, suite: u16, mut seq: [u64; 2], epoch: u16, kind: u8, data: [u8]) -> Vec<u8> fails { p2p_core.P2pErr } {
+    let i = epoch.to_u64()
+    let wire = md_encode(k, suite, epoch, seq[i], kind, data)?
+    seq[i] += 1
+    wire
+}

@@ -111,7 +111,7 @@ pub struct SpawnOpts {
 const MAX_STDOUT_CHAN: usize = 1024;
 const MAX_BUFFERED_LINES: usize = 2048;
 
-pub struct MeshPeer {
+pub struct P2pPeer {
     pub name: String,
     child: Child,
     stdin: ChildStdin,
@@ -119,7 +119,7 @@ pub struct MeshPeer {
     buffered: Vec<String>,
 }
 
-impl MeshPeer {
+impl P2pPeer {
     pub async fn spawn(dev: &Device, bin: &Path, name: &str, opts: SpawnOpts) -> Result<Self> {
         let mut cmd = Command::new(bin);
         cmd.arg("control")
@@ -155,7 +155,7 @@ impl MeshPeer {
 
         let mut child = dev
             .spawn_command(cmd)
-            .with_context(|| format!("spawn mesh-peer {name}"))?;
+            .with_context(|| format!("spawn p2p-peer {name}"))?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
         let (tx, rx) = mpsc::channel(MAX_STDOUT_CHAN);
@@ -311,7 +311,7 @@ pub fn decode_sdp(sdp_line: &str) -> Result<String> {
     Ok(String::from_utf8(B64.decode(b64)?)?)
 }
 
-pub async fn exchange_sdp(offerer: &mut MeshPeer, answerer: &mut MeshPeer, strip_host: bool) -> Result<()> {
+pub async fn exchange_sdp(offerer: &mut P2pPeer, answerer: &mut P2pPeer, strip_host: bool) -> Result<()> {
     let mut off = offerer.wait_prefix("SDP ", Duration::from_secs(6)).await?;
     if strip_host {
         off = strip_host_cands(&off)?;
@@ -329,8 +329,8 @@ pub async fn exchange_sdp(offerer: &mut MeshPeer, answerer: &mut MeshPeer, strip
 
 /// Triggers `RESTART` on `switcher`, forwards the offer SDP -> answer SDP, then trickles `CAND`s.
 pub async fn restart_and_signal(
-    switcher: &mut MeshPeer,
-    other: &mut MeshPeer,
+    switcher: &mut P2pPeer,
+    other: &mut P2pPeer,
     new_bind: Ipv4Addr,
     stun_arg: &str,
 ) -> Result<(String, Vec<String>)> {

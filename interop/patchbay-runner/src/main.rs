@@ -16,7 +16,7 @@ use patchbay::{
 use tokio::process::Command;
 
 use harness::{
-    default_opts, exchange_sdp, restart_and_signal, MeshPeer, PUB_A, PUB_B, SEED_A, SEED_B,
+    default_opts, exchange_sdp, restart_and_signal, P2pPeer, PUB_A, PUB_B, SEED_A, SEED_B,
 };
 use servers::{spawn_relay, spawn_stun, RelayGuard, StunGuard};
 
@@ -73,8 +73,8 @@ async fn run_nat_cell(bin: &Path, na: Nat, nb: Nat) -> Result<String> {
     oa.stun = Some(dc.stun1.addr());
     oa.relay = Some(relay.addr());
 
-    let mut pb = MeshPeer::spawn(&db, bin, "b", ob).await?;
-    let mut pa = MeshPeer::spawn(&da, bin, "a", oa).await?;
+    let mut pb = P2pPeer::spawn(&db, bin, "b", ob).await?;
+    let mut pa = P2pPeer::spawn(&da, bin, "a", oa).await?;
     exchange_sdp(&mut pa, &mut pb, false).await?;
 
     let expect_direct = !matches!(
@@ -114,8 +114,8 @@ async fn run_cgnat(bin: &Path) -> Result<String> {
     let mut oa = default_opts(true);
     oa.stun = Some(dc.stun1.addr());
     oa.relay = Some(relay.addr());
-    let mut pb = MeshPeer::spawn(&db, bin, "b", ob).await?;
-    let mut pa = MeshPeer::spawn(&da, bin, "a", oa).await?;
+    let mut pb = P2pPeer::spawn(&db, bin, "b", ob).await?;
+    let mut pa = P2pPeer::spawn(&da, bin, "a", oa).await?;
     exchange_sdp(&mut pa, &mut pb, false).await?;
     let st = pa.wait_direct(Duration::from_secs(12)).await?;
     pa.send("SEND 1 4096").await?;
@@ -141,8 +141,8 @@ async fn run_hairpin(bin: &Path) -> Result<String> {
     ob.stun = Some(dc.stun1.addr());
     let mut oa = default_opts(true);
     oa.stun = Some(dc.stun1.addr());
-    let mut pb = MeshPeer::spawn(&db, bin, "b", ob).await?;
-    let mut pa = MeshPeer::spawn(&da, bin, "a", oa).await?;
+    let mut pb = P2pPeer::spawn(&db, bin, "b", ob).await?;
+    let mut pa = P2pPeer::spawn(&da, bin, "a", oa).await?;
     // Strip host candidates so traffic MUST hairpin through the router's WAN IP
     exchange_sdp(&mut pa, &mut pb, true).await?;
     let st = pa.wait_direct(Duration::from_secs(12)).await?;
@@ -174,8 +174,8 @@ async fn run_degrade_rung(bin: &Path, cond: LinkCondition, require_direct: bool)
     oa.stun = Some(dc.stun1.addr());
     oa.relay = Some(relay.addr());
     oa.timeout_secs = 90;
-    let mut pb = MeshPeer::spawn(&db, bin, "b", ob).await?;
-    let mut pa = MeshPeer::spawn(&da, bin, "a", oa).await?;
+    let mut pb = P2pPeer::spawn(&db, bin, "b", ob).await?;
+    let mut pa = P2pPeer::spawn(&da, bin, "a", oa).await?;
     exchange_sdp(&mut pa, &mut pb, false).await?;
 
     let t0 = Instant::now();
@@ -233,8 +233,8 @@ async fn run_relay_udp_blocked(bin: &Path, block_a: bool, block_b: bool) -> Resu
     ob.relay = Some(relay.addr());
     let mut oa = default_opts(true);
     oa.relay = Some(relay.addr());
-    let mut pb = MeshPeer::spawn(&db, bin, "b", ob).await?;
-    let mut pa = MeshPeer::spawn(&da, bin, "a", oa).await?;
+    let mut pb = P2pPeer::spawn(&db, bin, "b", ob).await?;
+    let mut pa = P2pPeer::spawn(&da, bin, "a", oa).await?;
     let st = pa.wait_relay_mode(Duration::from_secs(10)).await?;
     pa.send("SEND 1 4096").await?;
     pb.wait_recv_verified(1, 4096, Duration::from_secs(6)).await?;
@@ -258,8 +258,8 @@ async fn run_relay_outage(bin: &Path, drop_client: bool) -> Result<String> {
     ob.relay = Some(relay.addr());
     let mut oa = default_opts(true);
     oa.relay = Some(relay.addr());
-    let mut pb = MeshPeer::spawn(&db, bin, "b", ob).await?;
-    let mut pa = MeshPeer::spawn(&da, bin, "a", oa).await?;
+    let mut pb = P2pPeer::spawn(&db, bin, "b", ob).await?;
+    let mut pa = P2pPeer::spawn(&da, bin, "a", oa).await?;
     pa.wait_relay_mode(Duration::from_secs(10)).await?;
     pa.send("SEND 1 1024").await?;
     pb.wait_recv_verified(1, 1024, Duration::from_secs(6)).await?;
@@ -294,8 +294,8 @@ async fn run_relay_restart(bin: &Path) -> Result<String> {
     ob.relay = Some(raddr);
     let mut oa = default_opts(true);
     oa.relay = Some(raddr);
-    let mut pb = MeshPeer::spawn(&db, bin, "b", ob).await?;
-    let mut pa = MeshPeer::spawn(&da, bin, "a", oa).await?;
+    let mut pb = P2pPeer::spawn(&db, bin, "b", ob).await?;
+    let mut pa = P2pPeer::spawn(&da, bin, "a", oa).await?;
     pa.wait_relay_mode(Duration::from_secs(10)).await?;
     pa.send("SEND 1 512").await?;
     pb.wait_recv_verified(1, 512, Duration::from_secs(5)).await?;
@@ -327,8 +327,8 @@ async fn run_relay_swap(bin: &Path) -> Result<String> {
     ob.relay = Some(r1.addr());
     let mut oa = default_opts(true);
     oa.relay = Some(r1.addr());
-    let mut pb = MeshPeer::spawn(&db, bin, "b", ob).await?;
-    let mut pa = MeshPeer::spawn(&da, bin, "a", oa).await?;
+    let mut pb = P2pPeer::spawn(&db, bin, "b", ob).await?;
+    let mut pa = P2pPeer::spawn(&da, bin, "a", oa).await?;
     pa.wait_relay_mode(Duration::from_secs(10)).await?;
     pa.send("SEND 1 512").await?;
     pb.wait_recv_verified(1, 512, Duration::from_secs(5)).await?;
@@ -362,8 +362,8 @@ async fn run_switch_uplink(bin: &Path, switch_client: bool) -> Result<String> {
     let mut oa = default_opts(true);
     oa.stun = Some(dc.stun1.addr());
     oa.relay = Some(relay.addr());
-    let mut pb = MeshPeer::spawn(&db, bin, "b", ob).await?;
-    let mut pa = MeshPeer::spawn(&da, bin, "a", oa).await?;
+    let mut pb = P2pPeer::spawn(&db, bin, "b", ob).await?;
+    let mut pa = P2pPeer::spawn(&da, bin, "a", oa).await?;
     exchange_sdp(&mut pa, &mut pb, false).await?;
     pa.wait_direct(Duration::from_secs(12)).await?;
     pa.send("SEND 1 1024").await?;
@@ -406,8 +406,8 @@ async fn run_nowan_double_switch(bin: &Path) -> Result<String> {
     let da = lab.add_device("a").iface("eth0", lan_a.id()).build().await?;
     let db = lab.add_device("b").iface("eth0", lan_a.id()).build().await?;
 
-    let mut pb = MeshPeer::spawn(&db, bin, "b", default_opts(false)).await?;
-    let mut pa = MeshPeer::spawn(&da, bin, "a", default_opts(true)).await?;
+    let mut pb = P2pPeer::spawn(&db, bin, "b", default_opts(false)).await?;
+    let mut pa = P2pPeer::spawn(&da, bin, "a", default_opts(true)).await?;
     exchange_sdp(&mut pa, &mut pb, false).await?;
     pa.wait_direct(Duration::from_secs(8)).await?;
     pa.send("SEND 1 512").await?;
@@ -480,8 +480,8 @@ async fn run_stream_affinity(bin: &Path) -> Result<String> {
     oa.bind = Some(SocketAddr::new(IpAddr::V4(lan_a), 0));
     oa.relay = Some(relay.addr());
     oa.timeout_secs = 90;
-    let mut pb = MeshPeer::spawn(&db, bin, "b", ob).await?;
-    let mut pa = MeshPeer::spawn(&da, bin, "a", oa).await?;
+    let mut pb = P2pPeer::spawn(&db, bin, "b", ob).await?;
+    let mut pa = P2pPeer::spawn(&da, bin, "a", oa).await?;
     exchange_sdp(&mut pa, &mut pb, false).await?;
     pa.wait_direct(Duration::from_secs(10)).await?;
     pa.send("SEND 1 1024").await?;
@@ -521,8 +521,8 @@ async fn run_bench(bin: &Path) -> Result<String> {
     let mut oa = default_opts(true);
     oa.quiet_rx = true;
     oa.relay = Some(relay.addr());
-    let mut pb = MeshPeer::spawn(&db, bin, "b", ob).await?;
-    let mut pa = MeshPeer::spawn(&da, bin, "a", oa).await?;
+    let mut pb = P2pPeer::spawn(&db, bin, "b", ob).await?;
+    let mut pa = P2pPeer::spawn(&da, bin, "a", oa).await?;
     exchange_sdp(&mut pa, &mut pb, false).await?;
     pa.wait_direct(Duration::from_secs(10)).await?;
     pa.send("BENCH 128 16384").await?;

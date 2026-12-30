@@ -1,0 +1,19 @@
+Package {
+    name: "p2p_verify"
+    caps: [.Fs]
+    test_caps: []
+    deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+        Dep { name: "p2p_core", caps: [.Fs] }
+        Dep { name: "p2p_stun", caps: [.Fs] }
+        Dep { name: "p2p_dtls", caps: [.Fs] }
+        Dep { name: "p2p_sctp", caps: [.Fs] }
+        Dep { name: "p2p_ice", caps: [.Fs] }
+        Dep { name: "p2p_relay", caps: [.Fs] }
+        Dep { name: "p2p_conn", caps: [.Fs] }
+    ]
+    batches: [
+        Batch { name: "p2p_verify", include: ["pkg/p2p_verify/*.blood"], exclude: ["pkg/p2p_verify/*_tests.blood"] }
+        Batch { name: "p2p_verify-tests", marks: [.Leaf], include: ["pkg/p2p_verify/*_tests.blood"] }
+    ]
+}

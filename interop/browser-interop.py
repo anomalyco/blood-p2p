@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal local HTTP signaling bridge to test a real browser RTCPeerConnection against blood-mesh."""
+"""Minimal local HTTP signaling bridge to test a real browser RTCPeerConnection against blood-p2p."""
 import argparse, base64, http.server, json, subprocess, sys, threading
 
 def make_html(mode):
@@ -11,7 +11,7 @@ def make_html(mode):
 const log = (m) => { document.getElementById('log').textContent += '\n' + m; console.log(m); };
 async function run() {
   const pc = new RTCPeerConnection({ iceServers: [] });
-  const dc = pc.createDataChannel('mesh', { ordered: true });
+  const dc = pc.createDataChannel('p2p', { ordered: true });
   dc.binaryType = 'arraybuffer';
   const received = [];
   dc.onopen = () => {
@@ -53,7 +53,7 @@ run().catch(async (e) => {
     else:
         return r"""<!doctype html>
 <html><body style="background:#0b0b0b;color:#f2f2f2;font-family:monospace">
-<pre id="log">starting mesh-offer...</pre>
+<pre id="log">starting p2p-offer...</pre>
 <script>
 const log = (m) => { document.getElementById('log').textContent += '\n' + m; console.log(m); };
 async function run() {
@@ -70,7 +70,7 @@ async function run() {
       dc.send(buf);
       if (received.length >= 3) {
         setTimeout(async () => {
-          await fetch('/done', { method: 'POST', body: JSON.stringify({ ok: true, mode: 'mesh-offer', label: dc.label, received }) });
+          await fetch('/done', { method: 'POST', body: JSON.stringify({ ok: true, mode: 'p2p-offer', label: dc.label, received }) });
         }, 300);
       }
     };
@@ -94,21 +94,21 @@ async function run() {
 }
 run().catch(async (e) => {
   log('ERR: ' + e);
-  await fetch('/done', { method: 'POST', body: JSON.stringify({ ok: false, mode: 'mesh-offer', err: String(e) }) });
+  await fetch('/done', { method: 'POST', body: JSON.stringify({ ok: false, mode: 'p2p-offer', err: String(e) }) });
 });
 </script></body></html>
 """
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mesh-bin", "--answer-bin", dest="mesh_bin", required=True)
-    ap.add_argument("--mode", choices=["browser-offer", "mesh-offer"], default="browser-offer")
+    ap.add_argument("--p2p-bin", "--answer-bin", dest="p2p_bin", required=True)
+    ap.add_argument("--mode", choices=["browser-offer", "p2p-offer"], default="browser-offer")
     ap.add_argument("--bind", default="127.0.0.1:0")
     ap.add_argument("--cookie", action="store_true")
     ap.add_argument("--port", type=int, default=18765)
     ap.add_argument("--timeout", type=float, default=20.0)
     args = ap.parse_args()
-    state = {"done": threading.Event(), "result": None, "mesh_ok": False, "cands_info": None}
+    state = {"done": threading.Event(), "result": None, "p2p_ok": False, "cands_info": None}
     html = make_html(args.mode).encode()
     cookie_flag = " --cookie" if args.cookie else ""
 
@@ -117,20 +117,20 @@ def main():
         def do_GET(self):
             if self.path == "/get-offer":
                 po = subprocess.Popen(
-                    f"{args.mesh_bin} --role offer --bind {args.bind} --expect 3{cookie_flag}",
+                    f"{args.p2p_bin} --role offer --bind {args.bind} --expect 3{cookie_flag}",
                     shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
                 )
                 state["proc"] = po
-                threading.Thread(target=lambda: [print("[mesh:err]", l.rstrip(), flush=True) for l in po.stderr], daemon=True).start()
+                threading.Thread(target=lambda: [print("[p2p:err]", l.rstrip(), flush=True) for l in po.stderr], daemon=True).start()
                 line = po.stdout.readline().strip()
                 off_sdp = base64.b64decode(line.removeprefix("SDP:")).decode()
                 self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
                 self.wfile.write(json.dumps({"sdp": off_sdp}).encode())
                 def watch_out():
                     for l in po.stdout:
-                        print("[mesh:out]", l.strip(), flush=True)
+                        print("[p2p:out]", l.strip(), flush=True)
                         if "INTEROP_OK" in l:
-                            state["mesh_ok"] = True
+                            state["p2p_ok"] = True
                 threading.Thread(target=watch_out, daemon=True).start()
                 return
             self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
@@ -145,19 +145,19 @@ def main():
                 print("[bridge] browser offer cands:", state["cands_info"], flush=True)
                 b64 = base64.b64encode(body["sdp"].encode()).decode()
                 pa = subprocess.Popen(
-                    f"{args.mesh_bin} --role answer --bind {args.bind} --expect 3{cookie_flag}",
+                    f"{args.p2p_bin} --role answer --bind {args.bind} --expect 3{cookie_flag}",
                     shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
                 )
                 state["proc"] = pa
-                threading.Thread(target=lambda: [print("[mesh:err]", l.rstrip(), flush=True) for l in pa.stderr], daemon=True).start()
+                threading.Thread(target=lambda: [print("[p2p:err]", l.rstrip(), flush=True) for l in pa.stderr], daemon=True).start()
                 pa.stdin.write("SDP:" + b64 + "\n"); pa.stdin.flush()
                 line = pa.stdout.readline().strip()
                 ans_sdp = base64.b64decode(line.removeprefix("SDP:")).decode()
                 def watch_out():
                     for l in pa.stdout:
-                        print("[mesh:out]", l.strip(), flush=True)
+                        print("[p2p:out]", l.strip(), flush=True)
                         if "INTEROP_OK" in l:
-                            state["mesh_ok"] = True
+                            state["p2p_ok"] = True
                 threading.Thread(target=watch_out, daemon=True).start()
                 self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
                 self.wfile.write(json.dumps({"sdp": ans_sdp}).encode())
@@ -181,8 +181,8 @@ def main():
     if "proc" in state and state["proc"].poll() is None:
         try: state["proc"].wait(timeout=4)
         except subprocess.TimeoutExpired: state["proc"].kill()
-    print("RESULT:", json.dumps(state["result"]), "mesh_ok=", state["mesh_ok"], "cands=", state["cands_info"], flush=True)
-    sys.exit(0 if ok and state["result"] and state["result"].get("ok") and state["mesh_ok"] else 1)
+    print("RESULT:", json.dumps(state["result"]), "p2p_ok=", state["p2p_ok"], "cands=", state["cands_info"], flush=True)
+    sys.exit(0 if ok and state["result"] and state["result"].get("ok") and state["p2p_ok"] else 1)
 
 if __name__ == "__main__":
     main()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wire two SDP stdin/stdout WebRTC peers (blood-mesh or str0m-peer) together over live UDP."""
+"""Wire two SDP stdin/stdout WebRTC peers (blood-p2p or str0m-peer) together over live UDP."""
 import argparse, subprocess, sys, threading, time
 
 def read_sdp(proc, label, timeout=12.0):

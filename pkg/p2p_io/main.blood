@@ -1,0 +1,582 @@
+/// Live WebRTC interop CLI (`p2p-peer`) speaking the `SDP:<base64>` / `INTEROP_OK` protocol.
+namespace p2p_io
+
+priv const MIO_MAX_SDP_LINE: u64 = 1048576
+priv const MIO_POLL_CAP_MS: u64 = 50
+priv const MIO_RETRY_WAIT_MS: u64 = 5
+priv const MIO_OFFER_FLUSH_MS: u64 = 100
+priv const MIO_ANSWER_FLUSH_MS: u64 = 500
+priv const MIO_RAMP_LEN: u64 = 16384
+priv const MIO_SOCK_TOKEN: u64 = 1
+priv const MIO_STDIN_TOKEN: u64 = 2
+priv const MIO_STDIN_POLL_SLICE_NS: u64 = 1000000000
+
+@derive(Eq, Show)
+pub struct PeerArgs {
+    is_offer: bool
+    bind: p2p_core.SocketAddr
+    srflx: Option<p2p_core.SocketAddr>
+    expect: u64
+    timeout_secs: u64
+    flush_ms: u64
+    cookie: bool
+}
+
+priv struct PeerState {
+    is_offer: bool
+    expect: u64
+    ready: bool
+    sent_count: u64
+    received: u64
+    echo_accepted: u64
+    done: bool
+    closed: bool
+    close_sent: bool
+    flush_ms: u64
+    flush_until_ns: u64
+    echo_queue: std.VecDeque<Vec<u8>>
+    pending_events: Vec<p2p_conn.ConnEvent>
+}
+
+priv fn mio_state_clear(mut st: PeerState) {
+    while st.echo_queue.pop_front() is .Some(frame) {
+        p2p_core.mc_wipe_vec(mut frame)
+    }
+}
+
+priv fn mio_default_bind() -> p2p_core.SocketAddr {
+    p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: 0 }
+}
+
+priv fn mio_next_arg(args: [str], mut i: u64) -> str fails { p2p_core.P2pErr } {
+    if i + 1 >= args.len() { fail .InvalidFormat }
+    i += 1
+    args[i].clone()
+}
+
+/// Parses `p2p-peer` CLI arguments (excluding `argv[0]`).
+pub fn mio_parse_args(args: [str]) -> PeerArgs fails { p2p_core.P2pErr } {
+    let out = PeerArgs {
+        is_offer: false,
+        bind: mio_default_bind(),
+        srflx: .None,
+        expect: 3,
+        timeout_secs: 15,
+        flush_ms: 0,
+        cookie: false,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--role" {
+            let v = mio_next_arg(args, mut i)?
+            if v == "offer" { out.is_offer = true }
+            else if v == "answer" { out.is_offer = false }
+            else { fail .InvalidFormat }
+        } else if flag == "--bind" {
+            let v = mio_next_arg(args, mut i)?
+            let .Some(sa) = mio_parse_sockaddr(v) else { fail .InvalidFormat }
+            out.bind = sa
+        } else if flag == "--srflx" {
+            let v = mio_next_arg(args, mut i)?
+            let .Some(sa) = mio_parse_sockaddr(v) else { fail .InvalidFormat }
+            out.srflx = .Some(sa)
+        } else if flag == "--expect" {
+            let v = mio_next_arg(args, mut i)?
+            out.expect = std.text.parse_u64(v) catch {
+                std.Malformed { .. } => fail .InvalidFormat
+                std.Overflow => fail .InvalidFormat
+            }
+        } else if flag == "--timeout" {
+            let v = mio_next_arg(args, mut i)?
+            out.timeout_secs = std.text.parse_u64(v) catch {
+                std.Malformed { .. } => fail .InvalidFormat
+                std.Overflow => fail .InvalidFormat
+            }
+        } else if flag == "--flush-ms" {
+            let v = mio_next_arg(args, mut i)?
+            out.flush_ms = std.text.parse_u64(v) catch {
+                std.Malformed { .. } => fail .InvalidFormat
+                std.Overflow => fail .InvalidFormat
+            }
+        } else if flag == "--cookie" {
+            out.cookie = true
+        } else {
+            fail .InvalidFormat
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn mio_usage() -> str {
+    "usage: p2p-peer --role offer|answer [--bind IP:PORT] [--srflx IP:PORT] [--expect N] [--timeout SECS] [--flush-ms MS] [--cookie]"
+}
+
+priv fn mio_write_line(line: str) needs { std.sys.Stdio } fails { p2p_core.P2pErr } {
+    let out = "$line\n"
+    std.sys.Stdio.write_out(out) catch { e => fail mio_map_io_err(e) }
+}
+
+priv fn mio_scan_line(buf: std.bytes.Bytes, from: u64, max_len: u64) -> Option<str> fails { p2p_core.P2pErr } {
+    for i in from..buf.len() {
+        if buf.byte(i) == '\n' {
+            if i > max_len { fail .TooLarge }
+            return .Some(buf.to_str_range(0, i) catch { std.Malformed { .. } => fail .InvalidFormat })
+        }
+    }
+    if buf.len() > max_len { fail .TooLarge }
+    .None
+}
+
+priv fn mio_finish_line(buf: std.bytes.Bytes, max_len: u64) -> str fails { p2p_core.P2pErr } {
+    if buf.is_empty() { fail .Closed }
+    if buf.len() > max_len { fail .TooLarge }
+    buf.to_str() catch { std.Malformed { .. } => fail .InvalidFormat }
+}
+
+priv fn mio_wait_stdin(
+    mut poller: std.sys.Poller,
+    mut pevs: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+) needs { std.sys.Clock, std.sys.Poll } fails { p2p_core.P2pErr } {
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { fail .Expired }
+        let wait_ns = std.num.min(deadline_ns - now, MIO_STDIN_POLL_SLICE_NS)
+        let ready = mio_poll_wait(mut poller, mut pevs, wait_ns)?
+        if ready == 0 { continue }
+        for ev in pevs {
+            if ev.readable || ev.hangup { return }
+            if ev.error { fail .Closed }
+        }
+    }
+}
+
+priv fn mio_read_line(max_len: u64, deadline_ns: u64) -> str needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, StdinProbe } fails { p2p_core.P2pErr } {
+    if std.sys.Clock.now() >= deadline_ns { fail .Expired }
+    let poller = std.sys.Poll.open() catch { e => fail mio_map_io_err(e) }
+    defer mio_close_poller(mut poller)
+    let tok = std.sys.Token { raw: MIO_STDIN_TOKEN }
+    let use_poll = if std.os.target() is .Windows {
+        false
+    } else {
+        try {
+            std.sys.Poll.register(mut poller, 0, tok, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            e => if e.kind == .Denied || e.kind == .Invalid { false } else { fail mio_map_io_err(e) }
+        }
+    }
+    let pevs: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    while buf.len() <= max_len {
+        if std.os.target() is .Windows {
+            mio_wait_stdin_probe(mut poller, mut pevs, deadline_ns)?
+        } else if use_poll {
+            mio_wait_stdin(mut poller, mut pevs, deadline_ns)?
+        } else if std.sys.Clock.now() >= deadline_ns {
+            fail .Expired
+        }
+        let before = buf.len()
+        let n = std.sys.Stdio.read_in(mut buf) catch { e => fail mio_map_io_err(e) }
+        if n == 0 { break }
+        if mio_scan_line(buf, before, max_len)? is .Some(line) { return line }
+    }
+    mio_finish_line(buf, max_len)?
+}
+
+priv fn mio_now_secs() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0 { return 0 }
+    (ts.ns / 1000000000).to_u64()
+}
+
+priv fn mio_random_fill_32(src: [u8], off: u64) -> [u8; 32] {
+    let out = [0u8; 32]
+    for i in 0u64..32 { out[i] = src[off + i] }
+    out
+}
+
+priv fn mio_random_u64(src: [u8], off: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0u64..8 { v = (v << 8) | src[off + i].to_u64() }
+    v
+}
+
+priv fn mio_init_conn(args: PeerArgs, now_ns: u64) -> p2p_conn.P2pConn needs { std.sys.Clock, std.sys.Random } fails { p2p_core.P2pErr } {
+    let entropy = std.sys.Random.bytes(96) catch { std.os.Errno { .. } => fail .Crypto }
+    defer p2p_core.mc_wipe_vec(mut entropy)
+    if entropy.len() < 96 { fail .Crypto }
+    let conn_seed = mio_random_fill_32(entropy, 0)
+    let ed_seed = mio_random_fill_32(entropy, 32)
+    defer p2p_core.mc_wipe(mut conn_seed)
+    defer p2p_core.mc_wipe(mut ed_seed)
+    // 6 bytes -> 8 RFC 4648 chars (ufrag); 18 bytes -> 24 RFC 4648 chars (pwd), no '=' padding.
+    let ufrag = mio_b64_encode(entropy[64..70])
+    let pwd = mio_b64_encode(entropy[70..88])
+    let tie = mio_random_u64(entropy, 88)
+    let cfg = p2p_conn.mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, ed_seed, args.is_offer, ufrag, pwd, tie)
+    cfg.raw_datachannel_mode = true
+    cfg.data_channel_label = "p2p"
+    cfg.require_dtls_cookie = args.cookie
+    cfg.dtls_mtu = 1200
+    let now_secs = mio_now_secs()
+    p2p_conn.mn_new(cfg, conn_seed, now_secs, now_ns)
+}
+
+priv fn mio_add_candidates(mut conn: p2p_conn.P2pConn, local: p2p_core.SocketAddr, srflx: Option<p2p_core.SocketAddr>, now_ns: u64) {
+    let host = p2p_ice.Candidate {
+        foundation: "1",
+        component: 1,
+        priority: p2p_ice.mi_candidate_priority(.Host, 1, local.ip),
+        addr: local,
+        kind: .Host,
+        related: .None,
+        generation: 0,
+    }
+    p2p_conn.mn_add_local_candidate(mut conn, host, now_ns)
+    if srflx is .Some(sa) {
+        let refl = p2p_ice.Candidate {
+            foundation: "2",
+            component: 1,
+            priority: p2p_ice.mi_candidate_priority(.Srflx, 1, sa.ip),
+            addr: sa,
+            kind: .Srflx,
+            related: .Some(local),
+            generation: 0,
+        }
+        p2p_conn.mn_add_local_candidate(mut conn, refl, now_ns)
+    }
+}
+
+priv fn mio_exchange_sdp(
+    mut conn: p2p_conn.P2pConn,
+    sock: UdpSocket,
+    mut out_q: UdpOutQueue,
+    is_offer: bool,
+    deadline_ns: u64,
+    mut events: Vec<p2p_conn.ConnEvent>,
+) needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, StdinProbe } fails { p2p_core.P2pErr } {
+    if is_offer {
+        let t0 = std.sys.Clock.now()
+        let (offer_sdp, offer_acts) = p2p_conn.mn_create_offer(mut conn, t0)
+        mio_dispatch_actions(sock, mut out_q, move offer_acts, mut events)?
+        mio_write_line(mio_sdp_encode_line(offer_sdp))?
+        let line = mio_read_line(MIO_MAX_SDP_LINE, deadline_ns)?
+        let ans_sdp = mio_sdp_decode_line(line)?
+        let t1 = std.sys.Clock.now()
+        match p2p_conn.mn_on_answer(mut conn, ans_sdp, t1) {
+            .Ok(acts) => mio_dispatch_actions(sock, mut out_q, move acts, mut events)?
+            .Err(e) => fail e
+        }
+        let eoc = p2p_conn.mn_on_remote_candidate(mut conn, "a=end-of-candidates", t1)
+        mio_dispatch_actions(sock, mut out_q, move eoc, mut events)?
+    } else {
+        let line = mio_read_line(MIO_MAX_SDP_LINE, deadline_ns)?
+        let off_sdp = mio_sdp_decode_line(line)?
+        let t1 = std.sys.Clock.now()
+        let (ans_sdp, acts) = match p2p_conn.mn_on_offer(mut conn, off_sdp, t1) {
+            .Ok(pair) => pair
+            .Err(e) => fail e
+        }
+        mio_dispatch_actions(sock, mut out_q, move acts, mut events)?
+        mio_write_line(mio_sdp_encode_line(ans_sdp))?
+        let eoc = p2p_conn.mn_on_remote_candidate(mut conn, "a=end-of-candidates", t1)
+        mio_dispatch_actions(sock, mut out_q, move eoc, mut events)?
+    }
+}
+
+priv fn mio_burst_payload(index: u64) -> Vec<u8> {
+    if index == 0 { return std.bytes.of_str("hello-from-p2p") }
+    if index == 1 { return std.bytes.of_str("second-frame-12345") }
+    let buf = std.bytes.Bytes.with_capacity(MIO_RAMP_LEN)
+    for i in 0u64..MIO_RAMP_LEN { buf.push_byte((i & 0xff).to_u8()) }
+    buf.into_vec()
+}
+
+priv fn mio_can_mark_done(st: PeerState) -> bool {
+    if st.done || st.closed { return false }
+    if st.expect == 0 {
+        if !st.ready { return false }
+    } else if st.received < st.expect {
+        return false
+    }
+    if !st.is_offer && (!st.echo_queue.is_empty() || st.echo_accepted < st.received) {
+        return false
+    }
+    true
+}
+
+priv fn mio_mark_done(mut st: PeerState, now_ns: u64) needs { std.sys.Stdio } fails { p2p_core.P2pErr } {
+    if !mio_can_mark_done(st) { return }
+    st.done = true
+    mio_write_line("INTEROP_OK received=${st.received}")?
+    let flush_ms = if st.flush_ms > 0 { st.flush_ms } else if st.is_offer { MIO_OFFER_FLUSH_MS } else { MIO_ANSWER_FLUSH_MS }
+    st.flush_until_ns = p2p_core.mc_sat_add(now_ns, flush_ms * 1000000)
+}
+
+priv fn mio_drain_echoes(
+    mut conn: p2p_conn.P2pConn,
+    sock: UdpSocket,
+    mut out_q: UdpOutQueue,
+    mut st: PeerState,
+    now_ns: u64,
+) needs { std.sys.Net } fails { p2p_core.P2pErr } {
+    while st.echo_queue.pop_front() is .Some(frame) {
+        let (res, acts) = p2p_conn.mn_send(mut conn, 0, frame, now_ns)
+        mio_dispatch_actions(sock, mut out_q, move acts, mut st.pending_events)?
+        if res == .Sent {
+            p2p_core.mc_wipe_vec(mut frame)
+            st.echo_accepted += 1
+        } else if res == .Closed {
+            st.echo_queue.push_front(move frame)
+            st.closed = true
+            break
+        } else {
+            st.echo_queue.push_front(move frame)
+            break
+        }
+    }
+}
+
+priv fn mio_try_send_burst(
+    mut conn: p2p_conn.P2pConn,
+    sock: UdpSocket,
+    mut out_q: UdpOutQueue,
+    mut st: PeerState,
+    now_ns: u64,
+) needs { std.sys.Net } fails { p2p_core.P2pErr } {
+    if !st.is_offer || st.done || !st.ready { return }
+    while st.sent_count < 3 {
+        let payload = mio_burst_payload(st.sent_count)
+        let (res, acts) = p2p_conn.mn_send(mut conn, 0, payload, now_ns)
+        mio_dispatch_actions(sock, mut out_q, move acts, mut st.pending_events)?
+        if res == .Sent { st.sent_count += 1 }
+        else if res == .Closed { st.closed = true; break }
+        else { break }
+    }
+}
+
+priv fn mio_handle_events(
+    mut conn: p2p_conn.P2pConn,
+    sock: UdpSocket,
+    mut out_q: UdpOutQueue,
+    move batch: Vec<p2p_conn.ConnEvent>,
+    mut st: PeerState,
+    now_ns: u64,
+) needs { std.sys.Stdio, std.sys.Net } fails { p2p_core.P2pErr } {
+    for item in mut batch {
+        let ev = std.mem.replace(mut item, p2p_conn.ConnEvent.HalfClosed)
+        match move ev {
+            .Connected { mode, .. } => {
+                st.ready = true
+                std.sys.Stdio.eprintln("[p2p-peer] CONNECTED mode=$mode")
+            }
+            .PathChanged { mode, rtt_ms } => {
+                if mode != .None { st.ready = true }
+                std.sys.Stdio.eprintln("[p2p-peer] path=$mode rtt_ms=$rtt_ms")
+            }
+            .Frame { bytes, .. } => {
+                st.received += 1
+                std.sys.Stdio.eprintln("[p2p-peer] rx #${st.received} len=${bytes.len()}")
+                if !st.is_offer {
+                    if st.echo_queue.is_empty() {
+                        let (res, acts) = p2p_conn.mn_send(mut conn, 0, bytes, now_ns)
+                        mio_dispatch_actions(sock, mut out_q, move acts, mut st.pending_events)?
+                        if res == .Sent {
+                            p2p_core.mc_wipe_vec(mut bytes)
+                            st.echo_accepted += 1
+                        } else if res == .Closed {
+                            st.echo_queue.push_back(move bytes)
+                            st.closed = true
+                        } else {
+                            st.echo_queue.push_back(move bytes)
+                        }
+                    } else {
+                        st.echo_queue.push_back(move bytes)
+                    }
+                }
+                mio_mark_done(mut st, now_ns)?
+            }
+            .Closed { reason, .. } => {
+                st.closed = true
+                std.sys.Stdio.eprintln("[p2p-peer] CLOSED reason=$reason")
+            }
+            .HalfClosed | .NeedIceRestart | .StreamOpened { .. } | .StreamHalfClosed { .. } | .StreamReset { .. } => ()
+        }
+    }
+}
+
+priv fn mio_close_poller(mut poller: std.sys.Poller) needs { std.sys.Stdio, std.sys.Poll } {
+    std.sys.Poll.close(mut poller) catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = std.sys.IoKind.message(kind)
+            std.sys.Stdio.eprintln("[p2p-peer] poller close failed: $msg")
+        }
+    }
+}
+
+priv fn mio_run_loop(
+    mut conn: p2p_conn.P2pConn,
+    sock: UdpSocket,
+    mut out_q: UdpOutQueue,
+    mut st: PeerState,
+    deadline_ns: u64,
+) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { p2p_core.P2pErr } {
+    let poller = std.sys.Poll.open() catch { e => fail mio_map_io_err(e) }
+    defer mio_close_poller(mut poller)
+    let tok = std.sys.Token { raw: MIO_SOCK_TOKEN }
+    std.sys.Poll.register(mut poller, mio_raw_fd(sock), tok, std.sys.Interest.of(.Readable)) catch {
+        e => fail mio_map_io_err(e)
+    }
+    let want_writable = false
+    let rx_buf = std.bytes.Bytes.with_capacity(MIO_MAX_UDP_BYTES)
+    let poll_events: Vec<std.sys.PollEvent> = []
+    while true {
+        let now = std.sys.Clock.now()
+        mio_flush_udp(sock, mut out_q)?
+        if st.done && now >= st.flush_until_ns { return 0 }
+        if !st.done && now >= deadline_ns {
+            if !st.echo_queue.is_empty() {
+                std.sys.Stdio.eprintln("[p2p-peer] ERROR TIMEOUT received=${st.received}/${st.expect} pending_echoes=${st.echo_queue.len()}")
+            } else {
+                std.sys.Stdio.eprintln("[p2p-peer] TIMEOUT received=${st.received}/${st.expect}")
+            }
+            return 1
+        }
+        let stepped = mio_step_udp(mut conn, sock, mut out_q, now, mut rx_buf)?
+        let pending = std.mem.take(mut st.pending_events)
+        mio_handle_events(mut conn, sock, mut out_q, move pending, mut st, now)?
+        mio_handle_events(mut conn, sock, mut out_q, move stepped, mut st, now)?
+        mio_drain_echoes(mut conn, sock, mut out_q, mut st, now)?
+        mio_mark_done(mut st, now)?
+        mio_try_send_burst(mut conn, sock, mut out_q, mut st, now)?
+        let extra = std.mem.take(mut st.pending_events)
+        mio_handle_events(mut conn, sock, mut out_q, move extra, mut st, now)?
+        mio_mark_done(mut st, now)?
+        if st.done && !st.is_offer && !st.close_sent {
+            st.close_sent = true
+            let close_acts = p2p_conn.mn_close(mut conn, now)
+            mio_dispatch_actions(sock, mut out_q, move close_acts, mut st.pending_events)?
+            let cev = std.mem.take(mut st.pending_events)
+            mio_handle_events(mut conn, sock, mut out_q, move cev, mut st, now)?
+        }
+        if st.closed {
+            if st.done {
+                mio_flush_udp(sock, mut out_q)?
+                return 0
+            }
+            if !st.echo_queue.is_empty() {
+                std.sys.Stdio.eprintln("[p2p-peer] ERROR CLOSED received=${st.received}/${st.expect} pending_echoes=${st.echo_queue.len()}")
+            } else {
+                std.sys.Stdio.eprintln("[p2p-peer] TIMEOUT received=${st.received}/${st.expect}")
+            }
+            return 1
+        }
+        let after = std.sys.Clock.now()
+        let limit_ns = if st.done { st.flush_until_ns } else { deadline_ns }
+        if after >= limit_ns { continue }
+        let need_writable = !mio_out_queue_is_empty(out_q)
+        if need_writable != want_writable {
+            let interest = if need_writable { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+            std.sys.Poll.modify(mut poller, mio_raw_fd(sock), tok, interest) catch {
+                e => fail mio_map_io_err(e)
+            }
+            want_writable = need_writable
+        }
+        let rem_ms = p2p_core.mc_sat_add(limit_ns - after, 999999) / 1000000
+        let want_fast = !st.echo_queue.is_empty()
+            || need_writable
+            || (st.is_offer && st.ready && st.sent_count < 3 && !st.done)
+        let cap_ms = if want_fast { std.num.min(rem_ms, MIO_RETRY_WAIT_MS) } else { std.num.min(rem_ms, MIO_POLL_CAP_MS) }
+        let wait_ms = mio_next_wait_ms(conn, after, cap_ms)
+        if wait_ms > 0 {
+            let _ = mio_poll_wait(mut poller, mut poll_events, wait_ms * 1000000)?
+        }
+    }
+    0
+}
+
+priv fn mio_run_peer(args: PeerArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, StdinProbe } fails { p2p_core.P2pErr } {
+    let sock = mio_bind_udp(args.bind)?
+    defer mio_close(move sock)
+    let role_str = if args.is_offer { "offer" } else { "answer" }
+    std.sys.Stdio.eprintln("[p2p-peer] role=$role_str local=${mio_format_sockaddr(sock.local)}")
+    let now_ns = std.sys.Clock.now()
+    let deadline_ns = p2p_core.mc_sat_add(now_ns, args.timeout_secs.saturating_mul(1000000000))
+    let conn = mio_init_conn(args, now_ns)?
+    defer p2p_conn.mn_wipe(mut conn)
+    mio_add_candidates(mut conn, sock.local, args.srflx, now_ns)
+    let out_q = mio_out_queue_new(MIO_MAX_OUT_QUEUE)
+    defer mio_out_queue_clear(mut out_q)
+    let st = PeerState {
+        is_offer: args.is_offer,
+        expect: args.expect,
+        ready: false,
+        sent_count: 0,
+        received: 0,
+        echo_accepted: 0,
+        done: false,
+        closed: false,
+        close_sent: false,
+        flush_ms: args.flush_ms,
+        flush_until_ns: 0,
+        echo_queue: std.VecDeque.new(),
+        pending_events: [],
+    }
+    defer mio_state_clear(mut st)
+    mio_exchange_sdp(mut conn, sock, mut out_q, args.is_offer, deadline_ns, mut st.pending_events) catch {
+        e => {
+            if e == .Expired {
+                std.sys.Stdio.eprintln("[p2p-peer] TIMEOUT received=0/${st.expect} during SDP exchange")
+                return 1
+            }
+            fail e
+        }
+    }
+    if std.sys.Clock.now() >= deadline_ns {
+        std.sys.Stdio.eprintln("[p2p-peer] TIMEOUT received=0/${st.expect} during SDP exchange")
+        return 1
+    }
+    mio_run_loop(mut conn, sock, mut out_q, mut st, deadline_ns)?
+}
+
+priv fn mio_dispatch_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, StdinProbe } {
+    let raw_args = std.os.args()
+    if raw_args.len() > 0 && raw_args[0] == "control" { return ctl_entry(raw_args) }
+    if raw_args.len() > 0 && raw_args[0] == "doctor" { return doc_entry(raw_args) }
+    let args = mio_parse_args(raw_args) catch {
+        e => {
+            std.sys.Stdio.eprintln("[p2p-peer] bad arguments: $e")
+            std.sys.Stdio.eprintln(mio_usage())
+            return 2
+        }
+    }
+    mio_run_peer(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("[p2p-peer] error: $e")
+            1
+        }
+    }
+}
+
+/// Entry point for the `p2p-peer` live WebRTC interop CLI binary.
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemStdio,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+    } {
+        if std.os.target() is .Windows {
+            provide { WinStdinSys } {
+                provide { WinStdinProbe } { mio_dispatch_main() }
+            }
+        } else {
+            provide { StdinProbe.PollOnly } { mio_dispatch_main() }
+        }
+    }
+}

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Deploy mesh-relay to an Inferno stage: builds the Blood release binary and registers it in the stage's Inferno bucket.
+# Deploy p2p-relay to an Inferno stage: builds the Blood release binary and registers it in the stage's Inferno bucket.
 #   ./deploy.sh dev
 #   ./deploy.sh production
-# Runs strictly under the per-app least-privilege IAM role (inferno-<stage>-deploy-mesh-relay):
+# Runs strictly under the per-app least-privilege IAM role (inferno-<stage>-deploy-p2p-relay):
 #   - CI: GitHub OIDC (aws-actions/configure-aws-credentials sets AWS_SESSION_TOKEN).
 #   - Local: assumes the role via AWS_PROFILE=anomaly-<stage> and unsets AWS_PROFILE.
 set -euo pipefail
@@ -12,13 +12,13 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 case "$STAGE" in
   dev)
     PROFILE="anomaly-dev"
-    ROLE_ARN="arn:aws:iam::438095551154:role/inferno-dev-deploy-mesh-relay"
-    export THERMITE_BACKEND="s3://anomaly-thermite-dev/mesh-relay?region=us-east-1&kms=alias/thermite/inferno"
+    ROLE_ARN="arn:aws:iam::438095551154:role/inferno-dev-deploy-p2p-relay"
+    export THERMITE_BACKEND="s3://anomaly-thermite-dev/p2p-relay?region=us-east-1&kms=alias/thermite/inferno"
     ;;
   production)
     PROFILE="anomaly-production"
-    ROLE_ARN="arn:aws:iam::161170470658:role/inferno-production-deploy-mesh-relay"
-    export THERMITE_BACKEND="s3://anomaly-thermite-production/mesh-relay?region=us-east-1&kms=alias/thermite/inferno"
+    ROLE_ARN="arn:aws:iam::161170470658:role/inferno-production-deploy-p2p-relay"
+    export THERMITE_BACKEND="s3://anomaly-thermite-production/p2p-relay?region=us-east-1&kms=alias/thermite/inferno"
     ;;
   *) echo "unknown stage: $STAGE (expected dev or production)" >&2; exit 2 ;;
 esac

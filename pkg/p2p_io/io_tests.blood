@@ -1,0 +1,426 @@
+/// Unit and loopback socket tests for `pkg/p2p_io`.
+namespace p2p_io
+
+priv fn mio_test_close_poller(mut poller: std.sys.Poller) needs { std.sys.Stdio, std.sys.Poll } {
+    std.sys.Poll.close(mut poller) catch {
+        std.sys.IoError { kind, .. } => {
+            let msg = std.sys.IoKind.message(kind)
+            std.sys.Stdio.eprintln("[p2p-io-test] poller close failed: $msg")
+        }
+    }
+}
+
+test "mio_parse_sockaddr handles IPv4, ephemeral port, bracketed IPv6, and rejects bad inputs" {
+    let .Some(v4) = mio_parse_sockaddr("127.0.0.1:40001") else { assert false; return }
+    assert v4.ip == p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] }
+    assert v4.port == 40001
+    assert mio_format_sockaddr(v4) == "127.0.0.1:40001"
+
+    let .Some(eph) = mio_parse_sockaddr("0.0.0.0:0") else { assert false; return }
+    assert eph.port == 0
+    assert mio_format_sockaddr(eph) == "0.0.0.0:0"
+
+    let .Some(v6) = mio_parse_sockaddr("[::1]:8443") else { assert false; return }
+    assert v6.ip.is_v6() && v6.ip.is_loopback() && v6.port == 8443
+    assert mio_format_sockaddr(v6) == "[::1]:8443"
+
+    assert mio_parse_sockaddr("") is .None
+    assert mio_parse_sockaddr("127.0.0.1") is .None
+    assert mio_parse_sockaddr("127.0.0.1:") is .None
+    assert mio_parse_sockaddr(":80") is .None
+    assert mio_parse_sockaddr("127.0.0.1:65536") is .None
+    assert mio_parse_sockaddr("127.0.0.1:080") is .None
+    assert mio_parse_sockaddr("127.0.0.1:+80") is .None
+    assert mio_parse_sockaddr("::1:8080") is .None
+    assert mio_parse_sockaddr("[::1]") is .None
+    assert mio_parse_sockaddr("[::1]8080") is .None
+    assert mio_parse_sockaddr("[127.0.0.1]:8080") is .None
+}
+
+test "base64 and SDP signaling line round-trip across padding lengths" {
+    assert mio_b64_encode([]) == ""
+    let empty = mio_b64_decode("")?
+    assert empty.is_empty()
+
+    let s1 = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:abcd1234\r\n"
+    let line1 = mio_sdp_encode_line(s1)
+    assert line1.starts_with("SDP:")
+    let dec1 = mio_sdp_decode_line("  $line1\r\n")?
+    assert dec1 == s1
+
+    assert mio_sdp_decode_line(mio_b64_encode("a"))? == "a"
+    assert mio_sdp_decode_line(mio_b64_encode("ab"))? == "ab"
+    assert mio_sdp_decode_line(mio_b64_encode("abc"))? == "abc"
+
+    let bad: Option<p2p_core.P2pErr> = try {
+        let _ = mio_sdp_decode_line("SDP:!!!not-base64!!!")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad == .Some(p2p_core.P2pErr.InvalidFormat)
+}
+
+test "mio_parse_args parses defaults, flags, and rejects invalid arguments" {
+    let def = mio_parse_args([])?
+    assert !def.is_offer && def.bind.port == 0 && def.srflx is .None && def.expect == 3 && def.timeout_secs == 15 && !def.cookie
+
+    let full = mio_parse_args([
+        "--role", "offer",
+        "--bind", "127.0.0.1:41234",
+        "--srflx", "198.51.100.1:41234",
+        "--expect", "5",
+        "--timeout", "30",
+        "--cookie",
+    ])?
+    assert full.is_offer && full.bind.port == 41234 && full.srflx is .Some(_) && full.expect == 5 && full.timeout_secs == 30 && full.cookie
+
+    let e_role: Option<p2p_core.P2pErr> = try { let _ = mio_parse_args(["--role", "both"])?; .None } catch { e => .Some(e) }
+    let e_flag: Option<p2p_core.P2pErr> = try { let _ = mio_parse_args(["--nope"])?; .None } catch { e => .Some(e) }
+    let e_miss: Option<p2p_core.P2pErr> = try { let _ = mio_parse_args(["--bind"])?; .None } catch { e => .Some(e) }
+    let want: Option<p2p_core.P2pErr> = .Some(p2p_core.P2pErr.InvalidFormat)
+    assert e_role == want && e_flag == want && e_miss == want
+}
+
+test "mio_bind_udp returns Unsupported cleanly for IPv6" {
+    provide { std.sys.Net.Live } {
+        let .Some(v6) = mio_parse_sockaddr("[::1]:0") else { assert false; return }
+        let err: Option<p2p_core.P2pErr> = try {
+            let s = mio_bind_udp(v6)?
+            mio_close(move s)
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert err == .Some(p2p_core.P2pErr.Unsupported)
+    }
+}
+
+test "loopback UDP bind, ephemeral port, WouldBlock, send, recv, and close" {
+    provide { std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live } {
+        let lo = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: 0 }
+        let a = mio_bind_udp(lo)?
+        defer mio_close(move a)
+        let b = mio_bind_udp(lo)?
+        defer mio_close(move b)
+
+        assert a.local.port != 0 && b.local.port != 0 && a.local.port != b.local.port
+        assert mio_raw_fd(a) >= 0 && mio_fd(b).raw_fd() >= 0
+
+        let poller = std.sys.Poll.open()?
+        defer mio_test_close_poller(mut poller)
+        let r = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register(mut poller, mio_raw_fd(a), std.sys.Token { raw: 1 }, r)?
+        std.sys.Poll.register(mut poller, mio_raw_fd(b), std.sys.Token { raw: 2 }, r)?
+        let pevs: Vec<std.sys.PollEvent> = []
+
+        let rx = std.bytes.Bytes.with_capacity(2048)
+        assert mio_recv_from(b, mut rx)? is .None
+
+        assert mio_send_to(a, b.local, "ping-p2p") == .Sent
+        let _ = mio_poll_wait(mut poller, mut pevs, 200000000)?
+        let .Some((src, n)) = mio_recv_from(b, mut rx)? else { assert false; return }
+        assert src == a.local && n == 8
+        assert rx.to_str_range(0, n)? == "ping-p2p"
+
+        assert mio_send_to(b, a.local, "pong") == .Sent
+        let _ = mio_poll_wait(mut poller, mut pevs, 200000000)?
+        let .Some((rsrc, rn)) = mio_recv_from(a, mut rx)? else { assert false; return }
+        assert rsrc == b.local && rn == 4
+        assert rx.to_str_range(0, rn)? == "pong"
+    }
+}
+
+test "mio_next_wait_ms clamps deadlines and mio_step_udp drives loopback handshake" {
+    provide { std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let lo = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: 0 }
+        let sa = mio_bind_udp(lo)?
+        defer mio_close(move sa)
+        let sb = mio_bind_udp(lo)?
+        defer mio_close(move sb)
+
+        let poller = std.sys.Poll.open()?
+        defer mio_test_close_poller(mut poller)
+        let r = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register(mut poller, mio_raw_fd(sa), std.sys.Token { raw: 1 }, r)?
+        std.sys.Poll.register(mut poller, mio_raw_fd(sb), std.sys.Token { raw: 2 }, r)?
+        let pevs: Vec<std.sys.PollEvent> = []
+
+        let t0 = std.sys.Clock.now()
+        let ca_cfg = p2p_conn.mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, [11u8; 32], true, "ufragAAA", "passwordPasswordPassAAAA", 101)
+        ca_cfg.raw_datachannel_mode = true
+        ca_cfg.data_channel_label = "p2p"
+        ca_cfg.require_dtls_cookie = false
+        let cb_cfg = p2p_conn.mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, [22u8; 32], false, "ufragBBB", "passwordPasswordPassBBBB", 202)
+        cb_cfg.raw_datachannel_mode = true
+        cb_cfg.data_channel_label = "p2p"
+        cb_cfg.require_dtls_cookie = false
+
+        let ca = p2p_conn.mn_new(ca_cfg, [33u8; 32], 1797700000, t0)
+        defer p2p_conn.mn_wipe(mut ca)
+        let cb = p2p_conn.mn_new(cb_cfg, [44u8; 32], 1797700000, t0)
+        defer p2p_conn.mn_wipe(mut cb)
+
+        mio_add_candidates(mut ca, sa.local, .None, t0)
+        mio_add_candidates(mut cb, sb.local, .None, t0)
+        assert mio_next_wait_ms(ca, t0, 25) <= 25
+
+        let qa = mio_out_queue_new(MIO_MAX_OUT_QUEUE)
+        defer mio_out_queue_clear(mut qa)
+        let qb = mio_out_queue_new(MIO_MAX_OUT_QUEUE)
+        defer mio_out_queue_clear(mut qb)
+        let ev_a: Vec<p2p_conn.ConnEvent> = []
+        let ev_b: Vec<p2p_conn.ConnEvent> = []
+        let (offer, oa) = p2p_conn.mn_create_offer(mut ca, t0)
+        mio_dispatch_actions(sa, mut qa, move oa, mut ev_a)?
+        let .Ok((answer, aa)) = p2p_conn.mn_on_offer(mut cb, offer, t0) else { assert false; return }
+        mio_dispatch_actions(sb, mut qb, move aa, mut ev_b)?
+        let .Ok(ana) = p2p_conn.mn_on_answer(mut ca, answer, t0) else { assert false; return }
+        mio_dispatch_actions(sa, mut qa, move ana, mut ev_a)?
+
+        let rx = std.bytes.Bytes.with_capacity(MIO_MAX_UDP_BYTES)
+        let a_up = false
+        let b_got = false
+        let sent = false
+        let deadline = p2p_core.mc_sat_add(t0, 5000000000)
+        while std.sys.Clock.now() < deadline {
+            let now = std.sys.Clock.now()
+            for ev in mio_step_udp(mut ca, sa, mut qa, now, mut rx)? {
+                if ev is .Connected { .. } { a_up = true }
+            }
+            if a_up && !sent {
+                let (res, acts) = p2p_conn.mn_send(mut ca, 0, "loopback-ok", now)
+                if res == .Sent {
+                    sent = true
+                    mio_dispatch_actions(sa, mut qa, move acts, mut ev_a)?
+                }
+            }
+            for ev in mio_step_udp(mut cb, sb, mut qb, now, mut rx)? {
+                if ev is .Frame { bytes, .. } {
+                    let s = std.bytes.to_str(bytes)?
+                    if s == "loopback-ok" { b_got = true }
+                }
+            }
+            if b_got { break }
+            let wa = mio_next_wait_ms(ca, now, 20)
+            let wb = mio_next_wait_ms(cb, now, 20)
+            let w = std.num.min(wa, wb)
+            if w > 0 { let _ = mio_poll_wait(mut poller, mut pevs, w * 1000000)? }
+        }
+        assert a_up && b_got
+    }
+}
+
+priv fn mio_test_read_chunks(chunks: [Vec<u8>], max_len: u64) -> str fails { p2p_core.P2pErr } {
+    let buf = std.bytes.Bytes.new()
+    for c in chunks {
+        if c.is_empty() { break }
+        let before = buf.len()
+        buf.push_bytes(c)
+        if mio_scan_line(buf, before, max_len)? is .Some(line) { return line }
+    }
+    mio_finish_line(buf, max_len)?
+}
+
+priv fn mio_test_err_of_chunks(chunks: [Vec<u8>], max_len: u64) -> Option<p2p_core.P2pErr> {
+    try {
+        let _ = mio_test_read_chunks(chunks, max_len)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+test "mio_scan_line and mio_finish_line enforce max_len on chunk and newline boundaries" {
+    assert mio_test_read_chunks([std.bytes.of_str("abcd\n")], 4)? == "abcd"
+    assert mio_test_read_chunks([std.bytes.of_str("abcd"), std.bytes.of_str("\n")], 4)? == "abcd"
+    assert mio_test_read_chunks([std.bytes.of_str("ab"), std.bytes.of_str("cd\n")], 4)? == "abcd"
+    assert mio_test_read_chunks([std.bytes.of_str("ab\nextra-bytes")], 4)? == "ab"
+    assert mio_test_read_chunks([std.bytes.of_str("abcd")], 4)? == "abcd"
+    assert mio_test_read_chunks([std.bytes.of_str("\n")], 0)? == ""
+
+    let too_large: Option<p2p_core.P2pErr> = .Some(.TooLarge)
+    assert mio_test_err_of_chunks([std.bytes.of_str("abcde\n")], 4) == too_large
+    assert mio_test_err_of_chunks([std.bytes.of_str("abc"), std.bytes.of_str("de\n")], 4) == too_large
+    assert mio_test_err_of_chunks([std.bytes.of_str("abcd"), std.bytes.of_str("e")], 4) == too_large
+    assert mio_test_err_of_chunks([std.bytes.of_str("abcde")], 4) == too_large
+    assert mio_test_err_of_chunks([std.bytes.of_str("a\n")], 0) == too_large
+    assert mio_test_err_of_chunks([], 4) == .Some(.Closed)
+    assert mio_test_err_of_chunks([[0xffu8, 0xfeu8, 0x0au8]], 4) == .Some(.InvalidFormat)
+
+    // Expired deadline rejects immediately before reading stdin.
+    provide { std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Poll.Live, StdinProbe.PollOnly } {
+        let now = std.sys.Clock.now()
+        let exp: Option<p2p_core.P2pErr> = try {
+            let _ = mio_read_line(64, now)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert exp == .Some(.Expired)
+    }
+}
+
+test "UdpOutQueue preserves FIFO order, caps capacity, retries WouldBlock, and fails on Closed" {
+    let dst = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: 9999 }
+    let q = mio_out_queue_new(2)
+    defer mio_out_queue_clear(mut q)
+    assert mio_out_queue_is_empty(q) && mio_out_queue_len(q) == 0
+
+    // Direct send Sent leaves queue empty; WouldBlock enqueues.
+    assert mio_out_queue_record_send(mut q, dst, std.bytes.of_str("now"), .Sent)?
+    assert mio_out_queue_is_empty(q)
+    assert mio_out_queue_record_send(mut q, dst, std.bytes.of_str("p1"), .WouldBlock)?
+    assert mio_out_queue_push(mut q, dst, std.bytes.of_str("p2"))
+    // Third datagram exceeds max_len=2 and is dropped cleanly.
+    assert !mio_out_queue_push(mut q, dst, std.bytes.of_str("p3"))
+    assert mio_out_queue_len(q) == 2 && q.dropped == 1
+
+    // WouldBlock on flush restores front datagram in place.
+    let .Some(f1) = q.items.pop_front() else { assert false; return }
+    assert std.bytes.to_str(f1.bytes)? == "p1"
+    assert !mio_out_queue_apply_front(mut q, move f1, .WouldBlock)?
+    assert mio_out_queue_len(q) == 2
+
+    // Sent pops p1 and leaves p2 at the front.
+    let .Some(f2) = q.items.pop_front() else { assert false; return }
+    assert std.bytes.to_str(f2.bytes)? == "p1"
+    assert mio_out_queue_apply_front(mut q, move f2, .Sent)?
+    assert mio_out_queue_len(q) == 1
+
+    // Terminal Closed on flush drops the failed datagram and returns .Closed.
+    let .Some(f3) = q.items.pop_front() else { assert false; return }
+    assert std.bytes.to_str(f3.bytes)? == "p2"
+    let closed_flush: Option<p2p_core.P2pErr> = try {
+        let _ = mio_out_queue_apply_front(mut q, move f3, .Closed)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert closed_flush == .Some(.Closed) && mio_out_queue_is_empty(q)
+
+    // Terminal Closed on direct send also fails .Closed.
+    let closed_direct: Option<p2p_core.P2pErr> = try {
+        let _ = mio_out_queue_record_send(mut q, dst, std.bytes.of_str("p4"), .Closed)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert closed_direct == .Some(.Closed)
+}
+
+priv fn mio_test_io_err(kind: std.sys.IoKind) -> std.sys.IoError {
+    std.sys.IoError { kind, path: "<udp>" }
+}
+
+test "mio_check_recv_err and mio_check_poll_err propagate terminal I/O errors" {
+    mio_check_recv_err(mio_test_io_err(.WouldBlock))?
+    mio_check_poll_err(mio_test_io_err(.WouldBlock))?
+    mio_check_poll_err(mio_test_io_err(.TimedOut))?
+
+    let r_inv: Option<p2p_core.P2pErr> = try { mio_check_recv_err(mio_test_io_err(.Invalid))?; .None } catch { e => .Some(e) }
+    let r_den: Option<p2p_core.P2pErr> = try { mio_check_recv_err(mio_test_io_err(.Denied))?; .None } catch { e => .Some(e) }
+    let r_pipe: Option<p2p_core.P2pErr> = try { mio_check_recv_err(mio_test_io_err(.BrokenPipe))?; .None } catch { e => .Some(e) }
+    let r_to: Option<p2p_core.P2pErr> = try { mio_check_recv_err(mio_test_io_err(.TimedOut))?; .None } catch { e => .Some(e) }
+    let r_other: Option<p2p_core.P2pErr> = try { mio_check_recv_err(mio_test_io_err(.Other { code: 9 }))?; .None } catch { e => .Some(e) }
+    assert r_inv == .Some(.InvalidFormat)
+    assert r_den == .Some(.Forbidden)
+    assert r_pipe == .Some(.Closed)
+    assert r_to == .Some(.Expired)
+    assert r_other == .Some(.Closed)
+
+    let p_inv: Option<p2p_core.P2pErr> = try { mio_check_poll_err(mio_test_io_err(.Invalid))?; .None } catch { e => .Some(e) }
+    let p_pipe: Option<p2p_core.P2pErr> = try { mio_check_poll_err(mio_test_io_err(.BrokenPipe))?; .None } catch { e => .Some(e) }
+    assert p_inv == .Some(.InvalidFormat)
+    assert p_pipe == .Some(.Closed)
+}
+
+test "mio_can_mark_done gates answerer completion on echo acceptance" {
+    let st = PeerState {
+        is_offer: false,
+        expect: 2,
+        ready: true,
+        sent_count: 0,
+        received: 2,
+        echo_accepted: 1,
+        done: false,
+        closed: false,
+        close_sent: false,
+        flush_ms: 0,
+        flush_until_ns: 0,
+        echo_queue: std.VecDeque.new(),
+        pending_events: [],
+    }
+    st.echo_queue.push_back(std.bytes.of_str("pending"))
+    assert !mio_can_mark_done(st)
+
+    // Still gated if echo_accepted < received even when queue is emptied prematurely.
+    let _ = st.echo_queue.pop_front()
+    assert !mio_can_mark_done(st)
+
+    // Still gated if closed before completion.
+    st.echo_accepted = 2
+    st.closed = true
+    assert !mio_can_mark_done(st)
+
+    // Ready once open, all received, queue empty, and all echoes accepted.
+    st.closed = false
+    assert mio_can_mark_done(st)
+}
+
+test "ctl_relay_retry_params escalates timeout without active path and caps backoff" {
+    assert ctl_relay_retry_params(0, false) == (250, 250)
+    assert ctl_relay_retry_params(1, false) == (800, 500)
+    assert ctl_relay_retry_params(2, false) == (1500, 1000)
+    assert ctl_relay_retry_params(3, false) == (1500, 2000)
+    assert ctl_relay_retry_params(4, false) == (1500, 4000)
+    assert ctl_relay_retry_params(99, false) == (1500, 4000)
+    assert ctl_relay_retry_params(0, true) == (200, 250)
+    assert ctl_relay_retry_params(2, true) == (200, 1000)
+    assert ctl_relay_retry_params(10, true) == (200, 4000)
+}
+
+test "loopback UDP send to closed port does not poison subsequent recv_from" {
+    provide { std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live } {
+        let lo = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: 0 }
+        let a = mio_bind_udp(lo)?
+        defer mio_close(move a)
+        let b = mio_bind_udp(lo)?
+        defer mio_close(move b)
+        let dead = mio_bind_udp(lo)?
+        let dead_addr = dead.local
+        mio_close(move dead)
+
+        let poller = std.sys.Poll.open()?
+        defer mio_test_close_poller(mut poller)
+        std.sys.Poll.register(mut poller, mio_raw_fd(a), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let pevs: Vec<std.sys.PollEvent> = []
+
+        // Sending to a closed loopback port triggers ICMP Port Unreachable (WSAECONNRESET on
+        // Windows unless SIO_UDP_CONNRESET is disabled and ECONNRESET is treated as transient).
+        let _ = mio_send_to(a, dead_addr, "unreachable")
+        let _ = mio_poll_wait(mut poller, mut pevs, 20000000)?
+        assert mio_send_to(b, a.local, "still-alive") == .Sent
+        let rx = std.bytes.Bytes.with_capacity(2048)
+        let got = false
+        for _ in 0u64..10 {
+            let _ = mio_poll_wait(mut poller, mut pevs, 50000000)?
+            if mio_recv_from(a, mut rx)? is .Some((src, n)) {
+                assert src == b.local && rx.to_str_range(0, n)? == "still-alive"
+                got = true
+                break
+            }
+        }
+        assert got
+    }
+}
+
+test "mio_check_recv_err handles Windows ECONNRESET and preserves POSIX behavior" {
+    let rst = mio_test_io_err(.Other { code: std.os.ECONNRESET })
+    let res: Option<p2p_core.P2pErr> = try { mio_check_recv_err(rst)?; .None } catch { e => .Some(e) }
+    if std.os.target() is .Windows {
+        assert res is .None
+    } else {
+        assert res == .Some(.Closed)
+    }
+}

@@ -1,0 +1,21 @@
+/// `p2p_relay_srv`: deployable STUN/TURN + WebSocket signaling relay server wrapping `p2p_relay`.
+Package {
+    name: "p2p_relay_srv"
+    entry: "p2p_relay_srv.main"
+    caps: [.Stdio, .Env, .Fs, .Random, .Clock, .Net]
+    test_caps: [.Stdio, .Env, .Fs, .Random, .Clock, .Net]
+    ffi: Ffi {
+        symbols: ["mrs_enable_pktinfo", "mrs_recvfrom_pktinfo", "mrs_sendto_pktinfo"]
+        linux: Link { c_sources: ["pktinfo_linux.c"] }
+    }
+    deps: [
+        Dep { name: "p2p_core", caps: [.Fs] }
+        Dep { name: "p2p_stun", caps: [.Fs] }
+        Dep { name: "p2p_ice", caps: [.Fs] }
+        Dep { name: "p2p_relay", caps: [.Fs] }
+    ]
+    batches: [
+        Batch { name: "p2p_relay_srv", include: ["pkg/p2p_relay_srv/*.blood"], exclude: ["pkg/p2p_relay_srv/*_tests.blood"] }
+        Batch { name: "p2p_relay_srv-tests", marks: [.Leaf], include: ["pkg/p2p_relay_srv/*_tests.blood"] }
+    ]
+}

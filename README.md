@@ -1,22 +1,22 @@
-# mesh
+# p2p
 
 Standalone, pure-Blood P2P transport replacing `iroh` for OpenCode (`Link.Carrier`) and Deadbolt, built on WebRTC standards so browsers are first-class direct peers from day one.
 
 ## Architecture
 
 - **Pure sans-IO core (`test_caps: []`, zero `unsafe`, zero `@intrinsic`, zero `std.rt.*`, zero C FFI; carries `caps: [.Fs]` solely because Blood `v0.0.23`'s `pkg/tls` maps `std.sys.TlsRoots` under `.Fs`, with zero `std.sys.Fs` / `TlsRoots` calls in core):**
-  - `pkg/mesh_core` — dual-stack IPv4/IPv6 + SSRF checks, generation-stamped IDs (`ConnId`, `PeerId`, `AllocId`), saturating deadlines, RFC 1982 wrap-safe sequence helpers, RFC 7983 demux, Ed25519 identity binding, and RFC crypto/hash helpers (MD5, HMAC-SHA1, CRC-32C + bit oracle, TLS 1.2 PRF-SHA256; MD5/HMAC-SHA1/CRC-32C will switch to stdlib once Blood `v0.0.12` ships).
-  - `pkg/mesh_stun` — RFC 5389/8489 STUN + RFC 8656 TURN client allocation FSM (`ChannelData`, 401/438 retry, all 4 RFC 5769 test vectors).
-  - `pkg/mesh_dtls` — RFC 6347 DTLS 1.2 client and server (`0xC02B` AES-128-GCM, `0xCCA9` ChaCha20-Poly1305, X25519/P-256, stateless HVR cookie, EMS RFC 7627, handshake fragmentation/reassembly, flight backoff, 64-bit replay window, self-signed `digitalSignature` leaf cert).
-  - `pkg/mesh_sctp` — RFC 9260 SCTP + RFC 8832 DCEP + 60 KiB Safari-safe chunker (LE CRC-32C, simultaneous open, TSN/SSN wrap, 3-dup fast retransmit, `T3-rtx`, delayed SACK, `RE-CONFIG`, `SHUTDOWN` drain).
-  - `pkg/mesh_ice` — RFC 8445/8838 dual-stack ICE + trickle + 487 role conflict + `prflx` discovery + RFC 7675 consent freshness + ICE restart + RFC 4566/8841 WebRTC DataChannel SDP codec.
-  - `pkg/mesh_relay` — Ed25519 challenge-auth signaling server (`@derive(std.Json)`) + RFC 8656 TURN server (stateless expiring nonces, private-IP/`::ffff:` SSRF blocking, 3x anti-amplification).
-  - `pkg/mesh_conn` — unified `Link.Carrier` layer (ephemeral X25519+Ed25519 forward-secret relay handshake + AEAD-encrypted relay carrier frames, zero-loss/dup/reorder upgrade to direct via sequence-numbered envelope, `raw_datachannel_mode` for plain `RTCDataChannel`, immediate failover back to relay, ICE restart, clock-jump detection, acknowledged half-close/SHUTDOWN TX drain + hard `mn_abort`, Ed25519 identity pinning, path telemetry `mn_stats`, generation-stamped `ConnTable`).
+  - `pkg/p2p_core` — dual-stack IPv4/IPv6 + SSRF checks, generation-stamped IDs (`ConnId`, `PeerId`, `AllocId`), saturating deadlines, RFC 1982 wrap-safe sequence helpers, RFC 7983 demux, Ed25519 identity binding, and RFC crypto/hash helpers (MD5, HMAC-SHA1, CRC-32C + bit oracle, TLS 1.2 PRF-SHA256; MD5/HMAC-SHA1/CRC-32C will switch to stdlib once Blood `v0.0.12` ships).
+  - `pkg/p2p_stun` — RFC 5389/8489 STUN + RFC 8656 TURN client allocation FSM (`ChannelData`, 401/438 retry, all 4 RFC 5769 test vectors).
+  - `pkg/p2p_dtls` — RFC 6347 DTLS 1.2 client and server (`0xC02B` AES-128-GCM, `0xCCA9` ChaCha20-Poly1305, X25519/P-256, stateless HVR cookie, EMS RFC 7627, handshake fragmentation/reassembly, flight backoff, 64-bit replay window, self-signed `digitalSignature` leaf cert).
+  - `pkg/p2p_sctp` — RFC 9260 SCTP + RFC 8832 DCEP + 60 KiB Safari-safe chunker (LE CRC-32C, simultaneous open, TSN/SSN wrap, 3-dup fast retransmit, `T3-rtx`, delayed SACK, `RE-CONFIG`, `SHUTDOWN` drain).
+  - `pkg/p2p_ice` — RFC 8445/8838 dual-stack ICE + trickle + 487 role conflict + `prflx` discovery + RFC 7675 consent freshness + ICE restart + RFC 4566/8841 WebRTC DataChannel SDP codec.
+  - `pkg/p2p_relay` — Ed25519 challenge-auth signaling server (`@derive(std.Json)`) + RFC 8656 TURN server (stateless expiring nonces, private-IP/`::ffff:` SSRF blocking, 3x anti-amplification).
+  - `pkg/p2p_conn` — unified `Link.Carrier` layer (ephemeral X25519+Ed25519 forward-secret relay handshake + AEAD-encrypted relay carrier frames, zero-loss/dup/reorder upgrade to direct via sequence-numbered envelope, `raw_datachannel_mode` for plain `RTCDataChannel`, immediate failover back to relay, ICE restart, clock-jump detection, acknowledged half-close/SHUTDOWN TX drain + hard `mn_abort`, Ed25519 identity pinning, path telemetry `mn_stats`, generation-stamped `ConnTable`).
 - **Verification & host adapters:**
-  - `pkg/mesh_verify` — exhaustive BFS model checking, Tarjan temporal liveness, real-code conformance, deterministic 16-cell NAT + 6 extended NAT + 9-rung degradation simulator, differential codec/tamper + structure-aware fuzzing, and 33-mutant `break_gate` suite (using Blood's `pkg/verify`).
-  - `pkg/mesh_io` — thin single-poll OS UDP/Clock/Random adapter (`mesh_io.main` builds the `mesh-peer` live WebRTC interop CLI).
-  - `pkg/mesh_ffi` - batched zero-hop C ABI (`--emit cdylib --emit-header`) and `wasm32-unknown-unknown` (`--emit cdylib`, 0 imports) wrapper around `mesh_conn`.
-  - `pkg/mesh_relay_srv` - deployable STUN/TURN + HTTP `/health` + WebSocket signaling relay server (`mesh-relay`).
+  - `pkg/p2p_verify` — exhaustive BFS model checking, Tarjan temporal liveness, real-code conformance, deterministic 16-cell NAT + 6 extended NAT + 9-rung degradation simulator, differential codec/tamper + structure-aware fuzzing, and 33-mutant `break_gate` suite (using Blood's `pkg/verify`).
+  - `pkg/p2p_io` — thin single-poll OS UDP/Clock/Random adapter (`p2p_io.main` builds the `p2p-peer` live WebRTC interop CLI).
+  - `pkg/p2p_ffi` - batched zero-hop C ABI (`--emit cdylib --emit-header`) and `wasm32-unknown-unknown` (`--emit cdylib`, 0 imports) wrapper around `p2p_conn`.
+  - `pkg/p2p_relay_srv` - deployable STUN/TURN + HTTP `/health` + WebSocket signaling relay server (`p2p-relay`).
 
 ## Quickstart
 
@@ -34,14 +34,14 @@ blood pkg fetch
 # Run workspace check, lint (all 11 packages), scrubbed native tests, and hygiene checks
 bash scripts/check-all.sh
 
-# Sweep randomized chaos seeds in mesh_verify
-BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --engine native --seeds 0:100 'mesh_verify.mv_tape_swarm_chaos'
+# Sweep randomized chaos seeds in p2p_verify
+BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --engine native --seeds 0:100 'p2p_verify.mv_tape_swarm_chaos'
 
 # Build artifacts
-blood build mesh_io.main --release -o .build/mesh-peer
-blood build mesh_relay_srv.main --release -o .build/mesh-relay
-blood build mesh_ffi.main --emit cdylib --release --emit-header .build/blood_mesh.h -o .build/libblood_mesh.dylib
-blood build mesh_ffi.main --target wasm32-unknown-unknown --emit cdylib --release -o .build/blood_mesh.wasm
+blood build p2p_io.main --release -o .build/p2p-peer
+blood build p2p_relay_srv.main --release -o .build/p2p-relay
+blood build p2p_ffi.main --emit cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.dylib
+blood build p2p_ffi.main --target wasm32-unknown-unknown --emit cdylib --release -o .build/blood_p2p.wasm
 ```
 
 ### Windows x64
@@ -50,7 +50,7 @@ Requires Windows 10/11 x64, PowerShell 5.1 or 7, LLVM/Clang 16+ (with `lld-link`
 
 ```powershell
 # Download and SHA-256-verify Blood v0.0.23, fetch package.lock deps, check, lint,
-# run scrubbed native tests, and build mesh-peer.exe, mesh-relay.exe, and blood_mesh.dll
+# run scrubbed native tests, and build p2p-peer.exe, p2p-relay.exe, and blood_p2p.dll
 pwsh -NoProfile -File scripts/build-windows.ps1
 
 # Reuse a pre-installed blood.exe or pre-downloaded zip, and write outputs elsewhere
@@ -59,13 +59,13 @@ pwsh -NoProfile -File scripts/build-windows.ps1 -BloodBin C:\path\to\blood.exe -
 
 Notes on Windows:
 - `scripts/build-windows.ps1` keeps `BLOOD_CACHE_DIR` and the Blood store outside the checkout (under `$env:RUNNER_TEMP` or `$env:TEMP` by default) and makes no global `PATH` or registry changes.
-- `mesh-peer.exe` and `mesh-peer.exe control` probe `stdin` without blocking via Win32 `PeekNamedPipe` / `WaitForSingleObject` because `std.sys.Poll` wraps `WSAPoll` (sockets only).
-- `mesh-relay.exe` requires `HTTP_LISTEN_ADDR` (for example `127.0.0.1:8080` or `127.0.0.1:0`) on Windows because Unix domain sockets and `LISTEN_FDS` are POSIX-only. Set `TURN_BIND_IP=127.0.0.1` to bind STUN/TURN UDP sockets to loopback instead of the default `0.0.0.0`.
-- `blood_mesh.dll` is built alongside `blood_mesh.lib` and `blood_mesh.h`; release binaries dynamically link `VCRUNTIME140.dll` (MSVC `/MD`).
+- `p2p-peer.exe` and `p2p-peer.exe control` probe `stdin` without blocking via Win32 `PeekNamedPipe` / `WaitForSingleObject` because `std.sys.Poll` wraps `WSAPoll` (sockets only).
+- `p2p-relay.exe` requires `HTTP_LISTEN_ADDR` (for example `127.0.0.1:8080` or `127.0.0.1:0`) on Windows because Unix domain sockets and `LISTEN_FDS` are POSIX-only. Set `TURN_BIND_IP=127.0.0.1` to bind STUN/TURN UDP sockets to loopback instead of the default `0.0.0.0`.
+- `blood_p2p.dll` is built alongside `blood_p2p.lib` and `blood_p2p.h`; release binaries dynamically link `VCRUNTIME140.dll` (MSVC `/MD`).
 
 ## Docs
 
-- `docs/INTERFACE.md` — locked `v0.1` contract for `mesh_core` and sans-IO conventions.
+- `docs/INTERFACE.md` — locked `v0.1` contract for `p2p_core` and sans-IO conventions.
 - `docs/SOUNDNESS.md` — safety invariants (I1–I16) and verification ledger.
 - `docs/PATCHBAY_SCENARIOS.md` — `iroh/tests/patchbay/` scenarios and extended NAT/WAN cells.
 - `docs/INTEROP.md` — live interop and Linux `netns` receipts and harnesses.

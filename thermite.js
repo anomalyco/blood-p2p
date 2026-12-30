@@ -1,14 +1,14 @@
-// mesh-relay: STUN/TURN + WebSocket signaling relay deployed to Inferno.
+// p2p-relay: STUN/TURN + WebSocket signaling relay deployed to Inferno.
 //
-//   ./deploy.sh dev        build mesh-relay (--release) and register it in the dev Inferno bucket
+//   ./deploy.sh dev        build p2p-relay (--release) and register it in the dev Inferno bucket
 
 const build = thermite.plugin("thermite:build", {})
 const random = thermite.plugin("thermite:random", {})
 const inferno = thermite.plugin("github.com/anomalyco/inferno/thermite")
 
-const binary = build.Build("mesh-relay", {
+const binary = build.Build("p2p-relay", {
   cwd: ".",
-  command: ["bash", "scripts/build-relay.sh", "./out/mesh-relay"],
+  command: ["bash", "scripts/build-relay.sh", "./out/p2p-relay"],
   inherit: ["HOME"],
   // Watch only source directories and workspace.blood (never .blood/ or .build/ caches).
   inputs: [
@@ -16,13 +16,13 @@ const binary = build.Build("mesh-relay", {
     thermite.asset("./package.lock"),
     thermite.asset("./scripts/blood-rev"),
     thermite.asset("./scripts/build-relay.sh"),
-    thermite.asset("./pkg/mesh_core"),
-    thermite.asset("./pkg/mesh_stun"),
-    thermite.asset("./pkg/mesh_ice"),
-    thermite.asset("./pkg/mesh_relay"),
-    thermite.asset("./pkg/mesh_relay_srv"),
+    thermite.asset("./pkg/p2p_core"),
+    thermite.asset("./pkg/p2p_stun"),
+    thermite.asset("./pkg/p2p_ice"),
+    thermite.asset("./pkg/p2p_relay"),
+    thermite.asset("./pkg/p2p_relay_srv"),
   ],
-  output: "./out/mesh-relay",
+  output: "./out/p2p-relay",
   timeoutMs: 600000,
 })
 
@@ -37,9 +37,9 @@ const hexSecret = {
 const turnAuthSecret = random.Password("turn-auth-secret", hexSecret)
 const turnNonceSecret = random.Password("turn-nonce-secret", hexSecret)
 
-const host = thermite.stage === "production" ? "mesh.anoma.ly" : "dev.mesh.anoma.ly"
+const host = thermite.stage === "production" ? "p2p.anoma.ly" : "dev.p2p.anoma.ly"
 
-const relay = inferno.App("mesh-relay", {
+const relay = inferno.App("p2p-relay", {
   artifact: { path: binary.path, hash: binary.hash },
   routes: [{ host }],
   udp: [{ port: 3478 }, { ports: "49152-65535" }],

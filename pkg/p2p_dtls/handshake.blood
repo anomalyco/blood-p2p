@@ -1,0 +1,601 @@
+namespace p2p_dtls
+
+priv fn md_take8(mut r: p2p_core.McReader, src: [u8]) -> std.bytes.Span fails { p2p_core.P2pErr } {
+    let n = p2p_core.mc_u8(mut r, src)?
+    p2p_core.mc_take(mut r, n.to_u64())?
+}
+
+priv fn md_take16(mut r: p2p_core.McReader, src: [u8]) -> std.bytes.Span fails { p2p_core.P2pErr } {
+    let n = p2p_core.mc_u16_be(mut r, src)?
+    p2p_core.mc_take(mut r, n.to_u64())?
+}
+
+priv fn md_take24(mut r: p2p_core.McReader, src: [u8]) -> std.bytes.Span fails { p2p_core.P2pErr } {
+    let n = p2p_core.mc_u24_be(mut r, src)?
+    p2p_core.mc_take(mut r, n.to_u64())?
+}
+
+priv fn md_vec16(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_u16_be(data.len().to_u16())
+    b.push_bytes(data)
+}
+
+priv fn md_ext(mut b: std.bytes.Bytes, id: u16, data: [u8]) {
+    b.push_u16_be(id)
+    md_vec16(mut b, data)
+}
+
+priv fn md_offer(mut b: std.bytes.Bytes, pref: u16, first: u16, second: u16) {
+    if pref == 0 {
+        b.push_u16_be(4)
+        b.push_u16_be(first)
+        b.push_u16_be(second)
+    } else {
+        b.push_u16_be(2)
+        b.push_u16_be(pref)
+    }
+}
+
+priv fn md_client_hello(mut s: DtlsSession, cookie: [u8]) fails { p2p_core.P2pErr } {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(MD_VERSION)
+    b.push_bytes(s.client_random)
+    b.push_byte(0)
+    b.push_byte(cookie.len().to_u8())
+    b.push_bytes(cookie)
+    md_offer(mut b, s.suite_pref, MD_AES, MD_CHACHA)
+    b.push_bytes([1u8, 0])
+    let ext = std.bytes.Bytes.new()
+    if s.allow_ems { md_ext(mut ext, 23, "") }
+    md_ext(mut ext, 0xff01, [0u8])
+    let groups = std.bytes.Bytes.new()
+    md_offer(mut groups, s.group_pref, MD_X25519, MD_P256)
+    md_ext(mut ext, 10, groups)
+    md_ext(mut ext, 11, [1u8, 0])
+    md_ext(mut ext, 13, [0u8, 2, 4, 3])
+    md_vec16(mut b, ext)
+    md_queue(mut s, 1, b)?
+}
+
+priv fn md_server_hello(mut s: DtlsSession) fails { p2p_core.P2pErr } {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(MD_VERSION)
+    b.push_bytes(s.server_random)
+    b.push_byte(0)
+    b.push_u16_be(s.suite)
+    b.push_byte(0)
+    let ext = std.bytes.Bytes.new()
+    if s.ems { md_ext(mut ext, 23, "") }
+    if s.secure_reneg { md_ext(mut ext, 0xff01, [0u8]) }
+    if s.formats { md_ext(mut ext, 11, [1u8, 0]) }
+    if ext.len() != 0 { md_vec16(mut b, ext) }
+    md_queue(mut s, 2, b)?
+}
+
+priv fn md_has(list: [u8], value: u16) -> bool fails { p2p_core.P2pErr } {
+    if list.len() == 0 || list.len() % 2 != 0 { fail .InvalidFormat }
+    let r = p2p_core.mc_reader(list)
+    while p2p_core.mc_rem(r) > 0 {
+        if p2p_core.mc_u16_be(mut r, list)? == value { return true }
+    }
+    false
+}
+
+priv fn md_select(list: [u8], pref: u16, a: u16, b: u16) -> u16 fails { p2p_core.P2pErr } {
+    if (pref == 0 || pref == a) && md_has(list, a)? { return a }
+    if (pref == 0 || pref == b) && md_has(list, b)? { return b }
+    fail .Unsupported
+}
+
+priv fn md_byte_in(list: [u8], value: u8) -> bool {
+    for x in list { if x == value { return true } }
+    false
+}
+
+@derive(Copy)
+struct DtlsHello {
+    random: [u8; 32]
+    suite: u16
+    group: u16
+    ems: bool
+    secure_reneg: bool
+    formats: bool
+}
+
+priv fn md_extensions(s: DtlsSession, mut h: DtlsHello, src: [u8]) fails { p2p_core.P2pErr } {
+    let r = p2p_core.mc_reader(src)
+    let seen: [u8; 8192] = [0u8; 8192]
+    while p2p_core.mc_rem(r) > 0 {
+        let id = p2p_core.mc_u16_be(mut r, src)?
+        let index = id.to_u64() / 8
+        let bit: u8 = 1u8 << (id % 8).to_u8()
+        if (seen[index] & bit) != 0 { fail .InvalidFormat }
+        seen[index] = seen[index] | bit
+        let data = p2p_core.mc_span(src, md_take16(mut r, src)?)
+        let item = p2p_core.mc_reader(data)
+        if id == 23 {
+            if data.len() != 0 || (!s.server && !s.allow_ems) { fail .InvalidFormat }
+            h.ems = s.allow_ems
+        } else if id == 0xff01 {
+            if data.len() != 1 || data[0] != 0 { fail .InvalidFormat }
+            h.secure_reneg = true
+        } else if id == 11 {
+            let formats = p2p_core.mc_span(data, md_take8(mut item, data)?)
+            if p2p_core.mc_rem(item) != 0 || !md_byte_in(formats, 0) { fail .Unsupported }
+            h.formats = true
+        } else if s.server && (id == 10 || id == 13) {
+            let offered = p2p_core.mc_span(data, md_take16(mut item, data)?)
+            if p2p_core.mc_rem(item) != 0 { fail .InvalidFormat }
+            if id == 10 {
+                h.group = md_select(offered, s.group_pref, MD_X25519, MD_P256)?
+            } else if !md_has(offered, 0x0403)? {
+                fail .Unsupported
+            }
+        }
+    }
+}
+
+priv fn md_parse_hello(mut s: DtlsSession, src: [u8]) fails { p2p_core.P2pErr } {
+    let r = p2p_core.mc_reader(src)
+    if p2p_core.mc_u16_be(mut r, src)? != MD_VERSION { fail .Unsupported }
+    let random = p2p_core.mc_span(src, p2p_core.mc_take(mut r, 32)?)
+    if md_take8(mut r, src)?.len > 32 { fail .InvalidFormat }
+    let h = DtlsHello {
+        random: [0u8; 32], suite: 0, group: s.group,
+        ems: false, secure_reneg: false, formats: false,
+    }
+    let _ = std.slice.copy_bytes(mut h.random, random)
+    if s.server {
+        let _ = md_take8(mut r, src)?
+        let suites = p2p_core.mc_span(src, md_take16(mut r, src)?)
+        h.suite = md_select(suites, s.suite_pref, MD_AES, MD_CHACHA)?
+        h.secure_reneg = md_has(suites, 0x00ff)?
+        if !md_byte_in(p2p_core.mc_span(src, md_take8(mut r, src)?), 0) { fail .Unsupported }
+        h.group = if s.group_pref == 0 { MD_P256 } else { s.group_pref }
+    } else {
+        let suite = p2p_core.mc_u16_be(mut r, src)?
+        if (suite != MD_AES && suite != MD_CHACHA) || (s.suite_pref != 0 && suite != s.suite_pref) {
+            fail .Unsupported
+        }
+        h.suite = suite
+        if p2p_core.mc_u8(mut r, src)? != 0 { fail .Unsupported }
+    }
+    if p2p_core.mc_rem(r) > 0 {
+        let ext = p2p_core.mc_span(src, md_take16(mut r, src)?)
+        if p2p_core.mc_rem(r) != 0 { fail .InvalidFormat }
+        md_extensions(s, mut h, ext)?
+    }
+    if s.require_ems && !h.ems { fail .Unsupported }
+    if s.server {
+        let _ = std.slice.copy_bytes(mut s.client_random, h.random)
+        s.group = h.group
+    } else {
+        let _ = std.slice.copy_bytes(mut s.server_random, h.random)
+    }
+    s.suite = h.suite
+    s.ems = h.ems
+    s.secure_reneg = h.secure_reneg
+    s.formats = h.formats
+}
+
+priv fn md_cookie_mac(secret: [u8; 32], tag: [u8], bucket: u64, body_size: u32, head: [u8], tail: [u8]) -> [u8; 32] {
+    let meta = std.bytes.Bytes.with_capacity(11)
+    meta.push_u64_be(bucket)
+    p2p_core.mc_put_u24_be(mut meta, body_size)
+    let mac = std.crypto.HmacSha256.new(secret)
+    mac.update(p2p_core.mc_sha256(tag))
+    mac.update(meta)
+    mac.update(head)
+    mac.update(tail)
+    let out: [u8; 32] = [0u8; 32]
+    mac.finish_into_wipe(mut out)
+    out
+}
+
+@derive(Copy)
+struct DtlsCookieSlice {
+    prefix: u64
+    cookie: std.bytes.Span
+    suffix: u64
+    end: u64
+}
+
+priv fn md_cookie_slice(src: [u8]) -> Option<DtlsCookieSlice> fails { p2p_core.P2pErr } {
+    let r = p2p_core.mc_reader(src)
+    if p2p_core.mc_u16_be(mut r, src)? != MD_VERSION { return .None }
+    p2p_core.mc_skip(mut r, 32)?
+    if md_take8(mut r, src)?.len > 32 { return .None }
+    let prefix = r.pos
+    let cookie = md_take8(mut r, src)?
+    let suffix = r.pos
+    let _ = md_take16(mut r, src)?
+    let _ = md_take8(mut r, src)?
+    .Some(DtlsCookieSlice { prefix, cookie, suffix, end: r.pos })
+}
+
+// Unverified ClientHellos bypass the reassembly pool and flight cache.
+// Fragment 0 may carry a truncated extension tail; only header fields through
+// compression_methods and the cookie-stripped total body size are hashed (§4.2.1).
+priv fn md_cookie_check(mut s: DtlsSession, tag: [u8], seq: u64, f: DtlsFragment, src: [u8], now: u64, mut out: Vec<DtlsOut>) -> bool fails { p2p_core.P2pErr } {
+    if f.kind != 1 || f.number > 1 || f.offset != 0 { return false }
+    let parsed = try { md_cookie_slice(src)? } catch {
+        p2p_core.P2pErr.Truncated | p2p_core.P2pErr.InvalidFormat => return false
+        e => fail e
+    }
+    let .Some(cs) = parsed else { return false }
+    let cookie = p2p_core.mc_span(src, cs.cookie)
+    if f.size < cookie.len() { return false }
+    let body_size = (f.size - cookie.len()).to_u32()
+    let bucket = now / 30000000000
+    let expected = md_cookie_mac(s.cookie_secret, tag, bucket, body_size, src[..cs.prefix], src[cs.suffix..cs.end])
+    defer p2p_core.mc_wipe(mut expected)
+    if f.number == 1 && cookie.len() == 32 {
+        let matched = p2p_core.mc_ct_eq(cookie, expected)
+        if !matched && bucket > 0 {
+            let prev = md_cookie_mac(s.cookie_secret, tag, bucket - 1, body_size, src[..cs.prefix], src[cs.suffix..cs.end])
+            defer p2p_core.mc_wipe(mut prev)
+            matched = p2p_core.mc_ct_eq(cookie, prev)
+        }
+        if matched {
+            s.cookie_verified = true
+            s.recv_number = 1
+            s.send_number = 1
+            s.seq[0] = 1
+            return true
+        }
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(0xfeff)
+    body.push_byte(32)
+    body.push_bytes(expected)
+    let msg = std.bytes.Bytes.new()
+    md_fragment(mut msg, 3, 0, body.len(), 0, body)
+    let bytes = md_encode(s.tx, 0, 0, seq, 22, msg)?
+    out.push(.SendDatagram { bytes })
+    false
+}
+
+priv fn md_hvr_cookie(src: [u8]) -> Option<std.bytes.Span> fails { p2p_core.P2pErr } {
+    let r = p2p_core.mc_reader(src)
+    let ver = p2p_core.mc_u16_be(mut r, src)?
+    if ver != MD_VERSION && ver != 0xfeff { return .None }
+    let span = md_take8(mut r, src)?
+    if span.len == 0 || p2p_core.mc_rem(r) != 0 { return .None }
+    .Some(span)
+}
+
+priv fn md_handle_hvr(mut s: DtlsSession, src: [u8], now: u64, mut out: Vec<DtlsOut>) -> bool fails { p2p_core.P2pErr } {
+    let parsed = try { md_hvr_cookie(src)? } catch {
+        p2p_core.P2pErr.Truncated | p2p_core.P2pErr.InvalidFormat => return false
+        e => fail e
+    }
+    let .Some(span) = parsed else { return false }
+    let cookie = p2p_core.mc_span(src, span)
+    s.hvr_count += 1
+    s.recv_number = 1
+    s.send_number = 1
+    s.transcript.clear()
+    md_forget_flight(mut s)
+    md_client_hello(mut s, cookie)?
+    md_send_flight(mut s, now, mut out)?
+    true
+}
+
+priv fn md_send_cert(mut s: DtlsSession) fails { p2p_core.P2pErr } {
+    if s.cert.len() == 0 || s.cert.len() > 32762 { fail .InvalidFormat }
+    let b = std.bytes.Bytes.new()
+    p2p_core.mc_put_u24_be(mut b, s.cert.len().to_u32() + 3)
+    p2p_core.mc_put_u24_be(mut b, s.cert.len().to_u32())
+    b.push_bytes(s.cert)
+    md_queue(mut s, 11, b)?
+}
+
+priv fn md_parse_cert(mut s: DtlsSession, src: [u8]) fails { p2p_core.P2pErr } {
+    let r = p2p_core.mc_reader(src)
+    if p2p_core.mc_u24_be(mut r, src)?.to_u64() != p2p_core.mc_rem(r) { fail .InvalidFormat }
+    let leaf = p2p_core.mc_span(src, md_take24(mut r, src)?)
+    while p2p_core.mc_rem(r) > 0 {
+        if md_take24(mut r, src)?.len == 0 { fail .InvalidFormat }
+    }
+    let fp = p2p_core.mc_cert_fingerprint(leaf)
+    if s.expected is .Some(pin) {
+        if !p2p_core.mc_ct_eq(pin, fp) { fail .BadAuth }
+    }
+    s.peer_key = p2p_core.mc_cert_extract_p256_pubkey(leaf)?
+    s.fingerprint = fp
+}
+
+priv fn md_public(s: DtlsSession, mut b: std.bytes.Bytes) fails { p2p_core.P2pErr } {
+    if s.group == MD_X25519 {
+        b.push_byte(32)
+        b.push_bytes(p2p_core.mc_x25519_public(s.ephemeral))
+    } else {
+        b.push_byte(65)
+        b.push_bytes(p2p_core.mc_p256_public(s.ephemeral)?)
+    }
+}
+
+priv fn md_params_hash(s: DtlsSession, params: [u8]) -> [u8; 32] {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(s.client_random)
+    b.push_bytes(s.server_random)
+    b.push_bytes(params)
+    p2p_core.mc_sha256(b)
+}
+
+priv fn md_sign(s: DtlsSession, digest: [u8; 32], mut b: std.bytes.Bytes) fails { p2p_core.P2pErr } {
+    let sig = p2p_core.mc_p256_sign(s.signing, digest)?
+    b.push_u16_be(0x0403)
+    md_vec16(mut b, sig)
+}
+
+priv fn md_verify(s: DtlsSession, digest: [u8; 32], src: [u8]) fails { p2p_core.P2pErr } {
+    let r = p2p_core.mc_reader(src)
+    if p2p_core.mc_u16_be(mut r, src)? != 0x0403 { fail .Unsupported }
+    let sig = p2p_core.mc_span(src, md_take16(mut r, src)?)
+    if p2p_core.mc_rem(r) != 0 || !p2p_core.mc_p256_verify(s.peer_key, digest, sig) { fail .BadAuth }
+}
+
+priv fn md_parse_key(mut s: DtlsSession, src: [u8]) fails { p2p_core.P2pErr } {
+    let r = p2p_core.mc_reader(src)
+    let group = s.group
+    if !s.server {
+        if p2p_core.mc_u8(mut r, src)? != 3 { fail .Unsupported }
+        let offered = p2p_core.mc_u16_be(mut r, src)?
+        if (offered != MD_X25519 && offered != MD_P256) || (s.group_pref != 0 && offered != s.group_pref) {
+            fail .Unsupported
+        }
+        group = offered
+    }
+    let key = p2p_core.mc_span(src, md_take8(mut r, src)?)
+    if (group == MD_X25519 && key.len() != 32) || (group == MD_P256 && key.len() != 65) {
+        fail .InvalidFormat
+    }
+    if !s.server {
+        md_verify(s, md_params_hash(s, src[..r.pos]), src[r.pos..])?
+    } else if p2p_core.mc_rem(r) != 0 {
+        fail .InvalidFormat
+    }
+    s.group = group
+    let share = std.bytes.Bytes.new()
+    share.push_bytes(key)
+    s.peer_share = share.into_vec()
+}
+
+priv fn md_request(src: [u8]) fails { p2p_core.P2pErr } {
+    let r = p2p_core.mc_reader(src)
+    if !md_byte_in(p2p_core.mc_span(src, md_take8(mut r, src)?), 64) { fail .Unsupported }
+    if !md_has(p2p_core.mc_span(src, md_take16(mut r, src)?), 0x0403)? { fail .Unsupported }
+    let names = p2p_core.mc_span(src, md_take16(mut r, src)?)
+    if p2p_core.mc_rem(r) != 0 { fail .InvalidFormat }
+    let nr = p2p_core.mc_reader(names)
+    while p2p_core.mc_rem(nr) > 0 { let _ = md_take16(mut nr, names)? }
+}
+
+priv fn md_shared(s: DtlsSession) -> [u8; 32] fails { p2p_core.P2pErr } {
+    if s.group == MD_X25519 {
+        let point: [u8; 32] = [0u8; 32]
+        let _ = std.slice.copy_bytes(mut point, s.peer_share)
+        return p2p_core.mc_x25519_shared(s.ephemeral, point)?
+    }
+    p2p_core.mc_p256_shared(s.ephemeral, s.peer_share)?
+}
+
+// Both roles arrive here with the normalized transcript through CKE, before
+// CertificateVerify. Only the legacy master secret uses client-first randoms.
+priv fn md_derive(mut s: DtlsSession) fails { p2p_core.P2pErr } {
+    let pms = md_shared(s)?
+    defer p2p_core.mc_wipe(mut pms)
+    p2p_core.mc_wipe(mut s.ephemeral)
+    let seed = std.bytes.Bytes.with_capacity(64)
+    defer seed.zeroize()
+    if s.ems {
+        s.master = p2p_core.mc_tls12_prf_sha256(pms, "extended master secret", p2p_core.mc_sha256(s.transcript), 48)
+    } else {
+        seed.push_bytes(s.client_random)
+        seed.push_bytes(s.server_random)
+        s.master = p2p_core.mc_tls12_prf_sha256(pms, "master secret", seed, 48)
+        seed.clear()
+    }
+    seed.push_bytes(s.server_random)
+    seed.push_bytes(s.client_random)
+    let size: u64 = if s.suite == MD_AES { 40 } else { 88 }
+    let block = p2p_core.mc_tls12_prf_sha256(s.master, "key expansion", seed, size)
+    defer p2p_core.mc_wipe_vec(mut block)
+    md_install(mut s.tx, block, s.server, s.suite)
+    md_install(mut s.rx, block, !s.server, s.suite)
+}
+
+priv fn md_finished(s: DtlsSession, server: bool) -> Vec<u8> {
+    let label = if server { "server finished" } else { "client finished" }
+    p2p_core.mc_tls12_prf_sha256(s.master, label, p2p_core.mc_sha256(s.transcript), 12)
+}
+
+priv fn md_finish_flight(mut s: DtlsSession) fails { p2p_core.P2pErr } {
+    s.flight.push(DtlsFlightRecord { epoch: 0, kind: 20, data: [1u8] })
+    let verify = md_finished(s, s.server)
+    defer p2p_core.mc_wipe_vec(mut verify)
+    md_queue(mut s, 20, verify)?
+}
+
+priv fn md_server_flight(mut s: DtlsSession) fails { p2p_core.P2pErr } {
+    md_forget_flight(mut s)
+    md_server_hello(mut s)?
+    md_send_cert(mut s)?
+    let b = std.bytes.Bytes.new()
+    b.push_byte(3)
+    b.push_u16_be(s.group)
+    md_public(s, mut b)?
+    let digest = md_params_hash(s, b)
+    md_sign(s, digest, mut b)?
+    md_queue(mut s, 12, b)?
+    if s.client_cert {
+        md_queue(mut s, 13, [1u8, 64, 0, 2, 4, 3, 0, 0])?
+    }
+    md_queue(mut s, 14, "")?
+    s.phase = if s.client_cert { .ClientCert } else { .ClientKey }
+}
+
+priv fn md_client_flight(mut s: DtlsSession) fails { p2p_core.P2pErr } {
+    md_forget_flight(mut s)
+    if s.client_cert { md_send_cert(mut s)? }
+    let key = std.bytes.Bytes.new()
+    md_public(s, mut key)?
+    md_queue(mut s, 16, key)?
+    md_derive(mut s)?
+    if s.client_cert {
+        let sig = std.bytes.Bytes.new()
+        md_sign(s, p2p_core.mc_sha256(s.transcript), mut sig)?
+        md_queue(mut s, 15, sig)?
+    }
+    md_finish_flight(mut s)?
+    s.phase = .Change
+}
+
+priv fn md_connected(mut s: DtlsSession, body: [u8], now: u64, mut out: Vec<DtlsOut>) fails { p2p_core.P2pErr } {
+    md_forget_flight(mut s)
+    if s.server {
+        let _ = std.slice.copy_bytes(mut s.last_finished, body)
+        md_finish_flight(mut s)?
+        md_flush(mut s, mut out)?
+        s.deadline = .Some(p2p_core.mc_sat_add(now, 120000000000))
+    }
+    s.phase = .Complete
+    s.state = .Established
+    md_end_handshake(mut s)
+    out.push(.Connected {
+        peer_fingerprint: s.fingerprint, cipher_suite: s.suite, extended_master_secret: s.ems,
+    })
+}
+
+// Only complete, in-order messages reach this transition. Signatures and
+// verify_data see the preceding transcript; replies include the new message.
+priv fn md_step(mut s: DtlsSession, p: DtlsPartial, now: u64, mut out: Vec<DtlsOut>) fails { p2p_core.P2pErr } {
+    let kind = p.kind
+    let body = p.data.view_of()
+    match s.phase {
+        .ClientHello => {
+            if kind != 1 { fail .BadState }
+            md_parse_hello(mut s, body)?
+        }
+        .ServerHello => {
+            if kind != 2 { fail .BadState }
+            md_parse_hello(mut s, body)?
+            s.phase = .ServerCert
+        }
+        .ClientCert | .ServerCert => {
+            if kind != 11 { fail .BadState }
+            md_parse_cert(mut s, body)?
+            s.phase = if s.server { .ClientKey } else { .ServerKey }
+        }
+        .ServerKey => {
+            if kind != 12 { fail .BadState }
+            md_parse_key(mut s, body)?
+            s.phase = .RequestOrDone
+        }
+        .RequestOrDone | .Done => {
+            if s.phase == DtlsPhase.RequestOrDone && kind == 13 {
+                md_request(body)?
+                s.client_cert = true
+                s.phase = .Done
+            } else if kind != 14 || body.len() != 0 {
+                fail .BadState
+            }
+        }
+        .ClientKey => {
+            if kind != 16 { fail .BadState }
+            md_parse_key(mut s, body)?
+            s.phase = if s.client_cert { .Verify } else { .Change }
+        }
+        .Verify => {
+            if kind != 15 { fail .BadState }
+            md_verify(s, p2p_core.mc_sha256(s.transcript), body)?
+            s.phase = .Change
+        }
+        .Finished => {
+            if kind != 20 || s.epoch != 1 { fail .BadState }
+            if body.len() != 12 { fail .BadAuth }
+            let expected = md_finished(s, !s.server)
+            defer p2p_core.mc_wipe_vec(mut expected)
+            if !p2p_core.mc_ct_eq(body, expected) { fail .BadAuth }
+        }
+        .Change | .Complete => fail .BadState
+    }
+    md_fragment(mut s.transcript, kind, p.number, body.len(), 0, body)
+    if kind == 1 {
+        md_server_flight(mut s)?
+        md_send_flight(mut s, now, mut out)?
+    } else if kind == 14 {
+        md_client_flight(mut s)?
+        md_send_flight(mut s, now, mut out)?
+    } else if kind == 16 {
+        md_derive(mut s)?
+    } else if kind == 20 {
+        md_connected(mut s, body, now, mut out)?
+    }
+}
+
+// The core issuer currently emits a CA with keyCertSign. For DTLS we need
+// digitalSignature, so keep the generated name, validity, serial and SPKI,
+// attach a critical signing KeyUsage, and sign the resulting leaf. This
+// walker only sees locally generated DER, never peer certificates.
+priv fn md_der_field(mut r: p2p_core.McReader, src: [u8], tag: u8) -> std.bytes.Span fails { p2p_core.P2pErr } {
+    if p2p_core.mc_u8(mut r, src)? != tag { fail .InvalidFormat }
+    let n = p2p_core.mc_u8(mut r, src)?
+    if n == 0x82 { return md_take16(mut r, src)? }
+    if n == 0x81 { return md_take8(mut r, src)? }
+    if n >= 128 { fail .InvalidFormat }
+    p2p_core.mc_take(mut r, n.to_u64())?
+}
+
+priv fn md_der_sequence(data: [u8]) -> std.bytes.Bytes fails { p2p_core.P2pErr } {
+    if data.len() > 65535 { fail .TooLarge }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x30)
+    if data.len() >= 256 {
+        out.push_byte(0x82)
+        out.push_u16_be(data.len().to_u16())
+    } else {
+        if data.len() >= 128 { out.push_byte(0x81) }
+        out.push_byte(data.len().to_u8())
+    }
+    out.push_bytes(data)
+    out
+}
+
+priv fn md_signing_leaf(issuer: p2p_core.McDtlsCert) -> Vec<u8> fails { p2p_core.P2pErr } {
+    let src = issuer.cert_der.view_of()
+    let top = p2p_core.mc_reader(src)
+    let outer = p2p_core.mc_span(src, md_der_field(mut top, src, 0x30)?)
+    let fields = p2p_core.mc_reader(outer)
+    let tbs = p2p_core.mc_span(outer, md_der_field(mut fields, outer, 0x30)?)
+    let r = p2p_core.mc_reader(tbs)
+    let tags: [u8; 7] = [0xa0, 2, 0x30, 0x30, 0x30, 0x30, 0x30]
+    for tag in tags { let _ = md_der_field(mut r, tbs, tag)? }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(tbs[..r.pos])
+    body.push_bytes([0xa3u8, 18, 0x30, 16, 0x30, 14, 6, 3, 0x55, 0x1d, 15, 1, 1, 255, 4, 4, 3, 2, 7, 0x80])
+    let signed = md_der_sequence(body)?
+    let signature = p2p_core.mc_p256_sign(issuer.key_p256, p2p_core.mc_sha256(signed))?
+    let cert = std.bytes.Bytes.new()
+    cert.push_bytes(signed)
+    let start = fields.pos
+    let _ = md_der_field(mut fields, outer, 0x30)?
+    cert.push_bytes(outer[start..fields.pos])
+    cert.push_byte(3)
+    cert.push_byte((signature.len() + 1).to_u8())
+    cert.push_byte(0)
+    cert.push_bytes(signature)
+    let der = md_der_sequence(cert)?
+    der.into_vec()
+}
+
+/// Generates a self-signed WebRTC signing certificate. Advertise the returned
+/// fingerprint, and wipe the caller's certificate after use with p2p_core.mc_wipe_cert.
+pub fn md_cert_generate(key: [u8; 32], serial: [u8; 16], now_secs: u64) -> p2p_core.McDtlsCert fails { p2p_core.P2pErr } {
+    let issuer = p2p_core.mc_dtls_cert_generate(key, serial, now_secs)?
+    defer p2p_core.mc_wipe_cert(mut issuer)
+    let cert_der = md_signing_leaf(issuer)?
+    let fingerprint = p2p_core.mc_cert_fingerprint(cert_der)
+    p2p_core.McDtlsCert { key_p256: key, cert_der, fingerprint }
+}

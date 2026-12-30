@@ -1,0 +1,357 @@
+/// Single-poll non-blocking OS UDP socket adapter, address parsing, and SDP base64 framing.
+namespace p2p_io
+
+/// Maximum IPv4 UDP datagram payload read in a single `recv_from`.
+pub const MIO_MAX_UDP_BYTES: u64 = 65535
+
+/// Upper bound on datagrams drained per `mio_step_udp` call so timers cannot be starved.
+priv const MIO_MAX_DRAIN_PER_STEP: u64 = 256
+
+/// Maximum outbound UDP datagrams retained when `send_to` returns `WouldBlock`.
+pub const MIO_MAX_OUT_QUEUE: u64 = 64
+
+/// Single outbound UDP datagram awaiting socket writability.
+pub struct QueuedDatagram {
+    to: p2p_core.SocketAddr
+    bytes: Vec<u8>
+}
+
+/// Bounded FIFO retry queue for outbound UDP datagrams blocked by `WouldBlock`.
+pub struct UdpOutQueue {
+    items: std.VecDeque<QueuedDatagram>
+    max_len: u64
+    dropped: u64
+}
+
+/// Single-owner non-blocking UDP socket bound to a concrete local address.
+pub linear struct UdpSocket {
+    fd: std.os.Fd
+    local: p2p_core.SocketAddr
+}
+
+priv fn mio_map_io_err(err: std.sys.IoError) -> p2p_core.P2pErr {
+    match err.kind {
+        .Invalid => .InvalidFormat
+        .Denied => .Forbidden
+        .NotFound => .NotFound
+        .TimedOut => .Expired
+        .WouldBlock => .RateLimited
+        .BrokenPipe | .UnexpectedEof | .Exists | .NotDir | .IsDir | .NotEmpty | .Other { .. } => .Closed
+    }
+}
+
+priv fn mio_to_sys_v4(ip_u32: u32, port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip_u32), port)
+}
+
+priv fn mio_from_sys_addr(addr: std.sys.SocketAddr) -> p2p_core.SocketAddr {
+    match addr {
+        .V4 { ip, port } => p2p_core.SocketAddr { ip: p2p_core.IpAddr.from_v4_u32(ip.bits()), port }
+        .V6 { ip, port, .. } => p2p_core.SocketAddr { ip: p2p_core.IpAddr.V6 { octets: ip.octets() }, port }
+    }
+}
+
+/// Binds a non-blocking IPv4 UDP socket and resolves ephemeral port `0` via `Net.local_port`.
+/// Returns `.Unsupported` for IPv6 (IPv4-only adapter contract).
+pub fn mio_bind_udp(addr: p2p_core.SocketAddr) -> UdpSocket needs { std.sys.Net } fails { p2p_core.P2pErr } {
+    let .Some(ip_u32) = addr.ip.to_v4_u32() else { fail .Unsupported }
+    let fd = std.sys.bind_udp(mio_to_sys_v4(ip_u32, addr.port)) catch { e => fail mio_map_io_err(e) }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail mio_map_io_err(e) }
+    let port = std.sys.Net.local_port(fd) catch { e => fail mio_map_io_err(e) }
+    UdpSocket { fd: move fd, local: p2p_core.SocketAddr { ip: addr.ip, port } }
+}
+
+/// Sends one complete UDP datagram without blocking.
+/// Maps success to `.Sent`, `WouldBlock` to `.WouldBlock`, and all other failures to `.Closed`.
+pub fn mio_send_to(sock: UdpSocket, to: p2p_core.SocketAddr, bytes: [u8]) -> p2p_core.SendResult needs { std.sys.Net } {
+    let .Some(ip_u32) = to.ip.to_v4_u32() else { return .Closed }
+    try {
+        let _ = std.sys.Net.send_to(sock.fd, mio_to_sys_v4(ip_u32, to.port), bytes)?
+        .Sent
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == .WouldBlock { .WouldBlock } else { .Closed }
+    }
+}
+
+priv fn mio_is_udp_connreset(err: std.sys.IoError) -> bool {
+    if std.os.target() is .Windows {
+        if err.kind is .Other { code } && code == std.os.ECONNRESET { return true }
+    }
+    false
+}
+
+priv fn mio_check_recv_err(err: std.sys.IoError) fails { p2p_core.P2pErr } {
+    if err.kind == .WouldBlock || mio_is_udp_connreset(err) { return }
+    fail mio_map_io_err(err)
+}
+
+priv fn mio_check_poll_err(err: std.sys.IoError) fails { p2p_core.P2pErr } {
+    if err.kind == .WouldBlock || err.kind == .TimedOut { return }
+    fail mio_map_io_err(err)
+}
+
+/// Waits on `poller` up to `timeout_ns`, returning `0` on `WouldBlock`/`TimedOut`
+/// and propagating all terminal poll errors.
+pub fn mio_poll_wait(
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    timeout_ns: u64,
+) -> u64 needs { std.sys.Poll } fails { p2p_core.P2pErr } {
+    std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch {
+        e => {
+            mio_check_poll_err(e)?
+            0u64
+        }
+    }
+}
+
+/// Receives one UDP datagram into `buf` (cleared first) without blocking.
+/// Returns `.None` when nothing is ready (`WouldBlock`); retries past transient Windows
+/// `WSAECONNRESET` notifications from ICMP Port Unreachable and fails on terminal errors.
+pub fn mio_recv_from(sock: UdpSocket, mut buf: std.bytes.Bytes) -> Option<(p2p_core.SocketAddr, u64)> needs { std.sys.Net } fails { p2p_core.P2pErr } {
+    for _ in 0u64..MIO_MAX_DRAIN_PER_STEP {
+        buf.clear()
+        let info = std.sys.Net.recv_from(sock.fd, mut buf, MIO_MAX_UDP_BYTES) catch {
+            e => {
+                if mio_is_udp_connreset(e) { continue }
+                mio_check_recv_err(e)?
+                return .None
+            }
+        }
+        return .Some((mio_from_sys_addr(info.addr), info.len))
+    }
+    .None
+}
+
+/// Creates a bounded outbound UDP retry queue retaining at most `max_len` datagrams.
+pub fn mio_out_queue_new(max_len: u64) -> UdpOutQueue {
+    UdpOutQueue { items: std.VecDeque.new(), max_len, dropped: 0 }
+}
+
+/// Returns the number of queued outbound datagrams awaiting retry.
+pub fn mio_out_queue_len(q: UdpOutQueue) -> u64 { q.items.len() }
+
+/// Returns `true` when no outbound datagrams are queued for retry.
+pub fn mio_out_queue_is_empty(q: UdpOutQueue) -> bool { q.items.is_empty() }
+
+/// Appends a datagram when below `max_len`; otherwise wipes it, increments `dropped`, and returns `false`.
+pub fn mio_out_queue_push(mut q: UdpOutQueue, to: p2p_core.SocketAddr, move bytes: Vec<u8>) -> bool {
+    if q.items.len() >= q.max_len {
+        p2p_core.mc_wipe_vec(mut bytes)
+        q.dropped = p2p_core.mc_sat_add(q.dropped, 1)
+        return false
+    }
+    q.items.push_back(QueuedDatagram { to, bytes: move bytes })
+    true
+}
+
+/// Applies the result of attempting to send the popped front datagram `pkt`.
+/// Returns `true` to continue flushing, `false` to stop after restoring `pkt` to the front,
+/// or fails `.Closed` on a terminal send error.
+pub fn mio_out_queue_apply_front(
+    mut q: UdpOutQueue,
+    move pkt: QueuedDatagram,
+    res: p2p_core.SendResult,
+) -> bool fails { p2p_core.P2pErr } {
+    match res {
+        .Sent => {
+            p2p_core.mc_wipe_vec(mut pkt.bytes)
+            true
+        }
+        .WouldBlock | .Full => {
+            q.items.push_front(move pkt)
+            false
+        }
+        .Closed => {
+            p2p_core.mc_wipe_vec(mut pkt.bytes)
+            fail .Closed
+        }
+    }
+}
+
+/// Applies the result of a direct send attempt when `q` was empty.
+/// Queues on `WouldBlock`/`Full`, wipes on `Sent`, and fails `.Closed` on terminal error.
+pub fn mio_out_queue_record_send(
+    mut q: UdpOutQueue,
+    to: p2p_core.SocketAddr,
+    move bytes: Vec<u8>,
+    res: p2p_core.SendResult,
+) -> bool fails { p2p_core.P2pErr } {
+    match res {
+        .Sent => {
+            p2p_core.mc_wipe_vec(mut bytes)
+            true
+        }
+        .WouldBlock | .Full => mio_out_queue_push(mut q, to, move bytes)
+        .Closed => {
+            p2p_core.mc_wipe_vec(mut bytes)
+            fail .Closed
+        }
+    }
+}
+
+/// Wipes and removes all queued outbound datagrams.
+pub fn mio_out_queue_clear(mut q: UdpOutQueue) {
+    while q.items.pop_front() is .Some(pkt) {
+        p2p_core.mc_wipe_vec(mut pkt.bytes)
+    }
+}
+
+/// Flushes queued outbound datagrams on `sock` in FIFO order, stopping on `WouldBlock`/`Full`
+/// and failing cleanly on terminal `.Closed`.
+pub fn mio_flush_udp(sock: UdpSocket, mut q: UdpOutQueue) needs { std.sys.Net } fails { p2p_core.P2pErr } {
+    while q.items.pop_front() is .Some(pkt) {
+        let res = mio_send_to(sock, pkt.to, pkt.bytes)
+        if !mio_out_queue_apply_front(mut q, move pkt, res)? { break }
+    }
+}
+
+/// Sends a datagram immediately if `q` is empty, otherwise appends to preserve FIFO order.
+/// Queues blocked writes up to `q.max_len` and fails cleanly on terminal `.Closed`.
+pub fn mio_send_or_queue(
+    sock: UdpSocket,
+    mut q: UdpOutQueue,
+    to: p2p_core.SocketAddr,
+    move bytes: Vec<u8>,
+) needs { std.sys.Net } fails { p2p_core.P2pErr } {
+    if !q.items.is_empty() {
+        let _ = mio_out_queue_push(mut q, to, move bytes)
+        return
+    }
+    let res = mio_send_to(sock, to, bytes)
+    let _ = mio_out_queue_record_send(mut q, to, move bytes, res)?
+}
+
+/// Closes `sock`, consuming its owned OS descriptor.
+pub fn mio_close(move sock: UdpSocket) needs { std.sys.Net } {
+    let UdpSocket { fd, .. } = move sock
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Returns a non-owning borrowed view of `sock`'s descriptor for `std.sys.Poll.register_fd`.
+pub fn mio_fd(sock: UdpSocket) -> std.os.BorrowedFd { sock.fd.borrow() }
+
+/// Returns the raw OS file descriptor for `std.sys.Poll.register`.
+pub fn mio_raw_fd(sock: UdpSocket) -> i32 { sock.fd.borrow().raw_fd() }
+
+/// Sends or queues every `SendUdp` action on `sock` and appends every `Event` to `events`.
+pub fn mio_dispatch_actions(
+    sock: UdpSocket,
+    mut out_q: UdpOutQueue,
+    move actions: Vec<p2p_conn.P2pAction>,
+    mut events: Vec<p2p_conn.ConnEvent>,
+) needs { std.sys.Net } fails { p2p_core.P2pErr } {
+    for item in mut actions {
+        let act = std.mem.replace(mut item, p2p_conn.P2pAction.SendRelay { bytes: [] })
+        match move act {
+            .SendUdp { to, bytes, .. } => {
+                mio_send_or_queue(sock, mut out_q, to, move bytes)?
+            }
+            .Event { ev } => events.push(move ev)
+            .SendRelay { bytes } => p2p_core.mc_wipe_vec(mut bytes)
+            .SendSignal { .. } => ()
+        }
+    }
+}
+
+/// Flushes queued outbound datagrams, drains pending inbound UDP datagrams into `conn`,
+/// advances `mn_on_timer`, sends/queues outbound datagrams, and returns emitted events.
+pub fn mio_step_udp(
+    mut conn: p2p_conn.P2pConn,
+    sock: UdpSocket,
+    mut out_q: UdpOutQueue,
+    now_ns: u64,
+    mut rx_buf: std.bytes.Bytes,
+) -> Vec<p2p_conn.ConnEvent> needs { std.sys.Net } fails { p2p_core.P2pErr } {
+    mio_flush_udp(sock, mut out_q)?
+    let events: Vec<p2p_conn.ConnEvent> = []
+    for _ in 0u64..MIO_MAX_DRAIN_PER_STEP {
+        let .Some((remote, n)) = mio_recv_from(sock, mut rx_buf)? else { break }
+        let actions = p2p_conn.mn_on_udp(mut conn, sock.local, remote, rx_buf.view_range(0, n), now_ns)
+        mio_dispatch_actions(sock, mut out_q, move actions, mut events)?
+    }
+    let timer_actions = p2p_conn.mn_on_timer(mut conn, now_ns)
+    mio_dispatch_actions(sock, mut out_q, move timer_actions, mut events)?
+    events
+}
+
+/// Computes the next wait interval in milliseconds, rounded up to avoid sub-millisecond spins
+/// and clamped to `cap_ms`.
+pub fn mio_next_wait_ms(conn: p2p_conn.P2pConn, now_ns: u64, cap_ms: u64) -> u64 {
+    let .Some(deadline) = p2p_conn.mn_next_deadline_ns(conn) else { return cap_ms }
+    if deadline <= now_ns { return 0 }
+    let rem_ms = p2p_core.mc_sat_add(deadline - now_ns, 999999) / 1000000
+    std.num.min(rem_ms, cap_ms)
+}
+
+priv fn mio_parse_port(s: str) -> Option<u16> {
+    if s.is_empty() || s.starts_with("+") { return .None }
+    if s.len() > 1 && s.starts_with("0") { return .None }
+    let n = std.text.parse_u64(s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow => return .None
+    }
+    if n > 65535 { .None } else { .Some(n.to_u16()) }
+}
+
+/// Parses `a.b.c.d:port` or bracketed `[ipv6]:port` (port `0` is allowed for ephemeral binds).
+pub fn mio_parse_sockaddr(s: str) -> Option<p2p_core.SocketAddr> {
+    if s.is_empty() { return .None }
+    if s.starts_with("[") {
+        let close = s.find("]") catch { std.NotFound => return .None }
+        if close + 2 >= s.len() || s.byte(close + 1) != ':' { return .None }
+        let .Some(ip) = p2p_ice.mi_parse_ip(s[1..close]) else { return .None }
+        if !ip.is_v6() { return .None }
+        let .Some(port) = mio_parse_port(s[close + 2..]) else { return .None }
+        return .Some(p2p_core.SocketAddr { ip, port })
+    }
+    let colon = s.find(":") catch { std.NotFound => return .None }
+    if colon == 0 || colon + 1 >= s.len() { return .None }
+    let port_part = s[colon + 1..]
+    if port_part.contains(":") { return .None }
+    let .Some(ip) = p2p_ice.mi_parse_ip(s[0..colon]) else { return .None }
+    if !ip.is_v4() { return .None }
+    let .Some(port) = mio_parse_port(port_part) else { return .None }
+    .Some(p2p_core.SocketAddr { ip, port })
+}
+
+/// Formats a socket address as `a.b.c.d:port` or `[ipv6]:port`.
+pub fn mio_format_sockaddr(addr: p2p_core.SocketAddr) -> str {
+    let host = p2p_ice.mi_format_ip(addr.ip)
+    if addr.ip.is_v6() { "[$host]:${addr.port}" } else { "$host:${addr.port}" }
+}
+
+/// Encodes `bytes` as standard padded RFC 4648 base64 via `std.enc`.
+pub fn mio_b64_encode(bytes: [u8]) -> str {
+    let out = ""
+    std.enc.push_base64(mut out, bytes, bytes.len(), .Standard)
+    out
+}
+
+/// Decodes standard padded RFC 4648 base64 via `std.enc`, trimming outer ASCII whitespace.
+pub fn mio_b64_decode(s: str) -> Vec<u8> fails { p2p_core.P2pErr } {
+    let t = s.trim_view()
+    if t.is_empty() { return [] }
+    let out = std.bytes.Bytes.zeroed(t.len())
+    let dst = out.slice_mut(0, t.len())
+    let n = std.enc.base64_decode_into(t, .Standard, mut dst) catch {
+        std.Malformed { .. } => fail .InvalidFormat
+    }
+    out.truncate(n)
+    out.into_vec()
+}
+
+/// Formats an SDP payload as a single `SDP:<base64>` signaling line (without trailing newline).
+pub fn mio_sdp_encode_line(sdp: str) -> str {
+    let out = "SDP:"
+    std.enc.push_base64(mut out, sdp, sdp.len(), .Standard)
+    out
+}
+
+/// Decodes a `SDP:<base64>` (or bare `<base64>`) signaling line into a UTF-8 SDP string.
+pub fn mio_sdp_decode_line(line: str) -> str fails { p2p_core.P2pErr } {
+    let t = line.trim_view()
+    let raw = if t.starts_with("SDP:") { mio_b64_decode(t[4..])? } else { mio_b64_decode(t)? }
+    std.bytes.to_str(raw) catch { std.Malformed { .. } => fail .InvalidFormat }
+}

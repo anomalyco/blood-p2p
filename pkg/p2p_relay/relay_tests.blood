@@ -1,0 +1,1124 @@
+/// Pure sans-IO unit and integration tests for `p2p_relay` (signaling + RFC 8656 TURN server).
+namespace p2p_relay
+
+priv const T_SEC: u64 = 1_000_000_000
+priv const T_MS: u64 = 1_000_000
+
+priv fn mrt_v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> p2p_core.SocketAddr {
+    p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [a, b, c, d] }, port }
+}
+
+priv fn mrt_v6(octets: [u8; 16], port: u16) -> p2p_core.SocketAddr {
+    p2p_core.SocketAddr { ip: p2p_core.IpAddr.V6 { octets }, port }
+}
+
+priv fn mrt_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn mrt_sig_cfg() -> SigConfig {
+    SigConfig {
+        max_peers: 8,
+        max_queue_per_peer: 16,
+        rate_burst: 20,
+        rate_per_sec: 10,
+        auth_timeout_ms: 5_000,
+        idle_timeout_ms: 30_000,
+    }
+}
+
+priv fn mrt_turn_cfg() -> TurnSrvConfig {
+    TurnSrvConfig {
+        realm: "turn.example",
+        auth_secret: [0x11; 32],
+        nonce_secret: [0x22; 32],
+        relay_ip: p2p_core.IpAddr.V4 { octets: [198, 51, 100, 1] },
+        port_min: 49152,
+        port_max: 49155,
+        max_allocs: 4,
+        max_lifetime_secs: 600,
+        default_lifetime_secs: 300,
+        nonce_ttl_secs: 60,
+        perm_ttl_secs: 300,
+        chan_ttl_secs: 600,
+        block_private_peers: true,
+        enforce_anti_amplification: true,
+    }
+}
+
+priv fn mrt_turn_users() -> Vec<TurnUser> {
+    [TurnUser { username: "alice", key: p2p_stun.ms_long_term_key("alice", "turn.example", "s3cr3t") }]
+}
+
+priv fn mrt_decode_sig(json: str) -> SigMsg fails { std.json.Bad } {
+    std.json.decode<SigMsg>(json)?
+}
+
+priv fn mrt_expect_json(outs: Vec<SigOut>, idx: u64, want_peer: p2p_core.PeerId) -> SigMsg fails { std.json.Bad } {
+    assert idx < outs.len()
+    match outs[idx] {
+        SigOut.SendJson { peer, json } => {
+            assert peer == want_peer
+            mrt_decode_sig(json)?
+        }
+        SigOut.Disconnect { .. } => {
+            assert false
+            mr_sig_msg("")
+        }
+    }
+}
+
+priv fn mrt_auth_peer(mut s: SigServer, seed: [u8; 32], now_ns: u64) -> (p2p_core.PeerId, str) fails { std.json.Bad, p2p_core.P2pErr } {
+    let acc = mr_sig_accept(mut s, now_ns)
+    let .Ok(pair) = acc else { assert false; return (p2p_core.PeerId { slot: 0, gen: 0 }, "") }
+    let (peer, outs) = pair
+    assert outs.len() == 1
+    let ch = mrt_expect_json(outs, 0, peer)?
+    assert ch.kind == "challenge"
+    let .Some(nhex) = ch.nonce_hex else { assert false; return (peer, "") }
+    let nvec = p2p_core.mc_hex_decode(nhex)?
+    assert nvec.len() == 32
+    let nonce: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut nonce, nvec)
+    let sig = mr_sig_sign_challenge(seed, nonce)
+    let pk = p2p_core.mc_ed25519_public(seed)
+    let pk_hex = p2p_core.mc_hex_encode(pk)
+    let req = mr_sig_msg("auth")
+    req.peer_key_hex = .Some(pk_hex.clone())
+    req.sig_hex = .Some(p2p_core.mc_hex_encode(sig))
+    let aout = mr_sig_on_text(mut s, peer, std.json.encode(req), now_ns + T_MS)
+    assert aout.len() == 1
+    let resp = mrt_expect_json(aout, 0, peer)?
+    assert resp.kind == "authed" && resp.peer_key_hex == .Some(pk_hex.clone())
+    (peer, pk_hex)
+}
+
+priv fn mrt_client_send_pkt(outs: Vec<p2p_stun.TurnOut>) -> Vec<u8> {
+    for o in outs {
+        if o is p2p_stun.TurnOut.Send { data, .. } { return data.clone() }
+    }
+    assert false
+    []
+}
+
+priv fn mrt_srv_client_pkt(outs: Vec<TurnSrvOut>) -> Vec<u8> {
+    assert outs.len() == 1
+    match outs[0] {
+        TurnSrvOut.SendClient { bytes, .. } => bytes.clone()
+        TurnSrvOut.SendPeer { .. } => { assert false; [] }
+    }
+}
+
+priv fn mrt_raw_signed_req(
+    method: p2p_stun.StunMethod,
+    tx_id: [u8; 12],
+    move attrs: Vec<p2p_stun.StunAttr>,
+    user: str,
+    realm: str,
+    nonce: str,
+    key: [u8; 16],
+) -> Vec<u8> {
+    attrs.push(p2p_stun.StunAttr.Username { value: user.clone() })
+    attrs.push(p2p_stun.StunAttr.Realm { value: realm.clone() })
+    attrs.push(p2p_stun.StunAttr.Nonce { value: nonce.clone() })
+    let msg = p2p_stun.StunMsg { class: p2p_stun.StunClass.Request, method, tx_id, attrs }
+    p2p_stun.ms_encode_signed(msg, .Some(key), true)
+}
+
+priv fn mrt_alloc_via_raw(
+    mut srv: TurnServer,
+    client: p2p_core.SocketAddr,
+    now_ns: u64,
+    tx_seed: u8,
+) -> (p2p_core.SocketAddr, str, [u8; 16]) fails { p2p_core.P2pErr } {
+    let key = p2p_stun.ms_long_term_key("alice", "turn.example", "s3cr3t")
+    let req1 = p2p_stun.StunMsg {
+        class: p2p_stun.StunClass.Request,
+        method: p2p_stun.StunMethod.Allocate,
+        tx_id: [tx_seed; 12],
+        attrs: [p2p_stun.StunAttr.RequestedTransport { proto: p2p_stun.TURN_TRANSPORT_UDP }],
+    }
+    let o1 = mr_turn_on_client_packet(mut srv, client, p2p_stun.ms_encode_signed(req1, .None, true), now_ns)
+    let r1 = p2p_stun.ms_decode(mrt_srv_client_pkt(o1))?
+    let .Some(e1) = p2p_stun.ms_find_error(r1) else { assert false; return (client, "", key) }
+    assert e1.code == 401
+    let .Some(nonce) = p2p_stun.ms_find_nonce(r1) else { assert false; return (client, "", key) }
+    let .Some(realm) = p2p_stun.ms_find_realm(r1) else { assert false; return (client, "", key) }
+    assert realm == "turn.example"
+    let raw2 = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate,
+        [tx_seed + 1; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: p2p_stun.TURN_TRANSPORT_UDP }],
+        "alice",
+        realm,
+        nonce,
+        key,
+    )
+    let o2 = mr_turn_on_client_packet(mut srv, client, raw2, now_ns + T_MS)
+    let r2 = p2p_stun.ms_decode(mrt_srv_client_pkt(o2))?
+    assert r2.class == p2p_stun.StunClass.Success
+    let .Some(relayed) = p2p_stun.ms_find_xor_relayed(r2) else { assert false; return (client, "", key) }
+    (relayed, nonce, key)
+}
+
+test "signaling challenge-auth happy path and anti-spoof from overwrite" {
+    let s = mr_sig_new(mrt_sig_cfg(), [0x01; 32])
+    let (pa, ka) = mrt_auth_peer(mut s, [0x10; 32], 100 * T_MS)?
+    let (pb, kb) = mrt_auth_peer(mut s, [0x20; 32], 200 * T_MS)?
+    assert mr_sig_authed_count(s) == 2
+
+    // Offer with spoofed `from` must be overwritten with Alice's verified key.
+    let offer = mr_sig_msg("offer")
+    offer.from_peer = .Some(kb.clone())
+    offer.to = .Some(kb.clone())
+    offer.sdp = .Some("v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\n")
+    let o1 = mr_sig_on_text(mut s, pa, std.json.encode(offer), 300 * T_MS)
+    assert o1.len() == 1
+    let fwd_offer = mrt_expect_json(o1, 0, pb)?
+    assert fwd_offer.kind == "offer" && fwd_offer.from_peer == .Some(ka.clone())
+    assert fwd_offer.to == .Some(kb.clone())
+    assert fwd_offer.sdp == .Some("v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\n")
+
+    // Answer back from Bob to Alice.
+    let ans = mr_sig_msg("answer")
+    ans.from_peer = .Some("deadbeef")
+    ans.to = .Some(ka.clone())
+    ans.sdp = .Some("v=0\r\n")
+    let o2 = mr_sig_on_text(mut s, pb, std.json.encode(ans), 310 * T_MS)
+    let fwd_ans = mrt_expect_json(o2, 0, pa)?
+    assert fwd_ans.kind == "answer" && fwd_ans.from_peer == .Some(kb.clone())
+
+    // Candidate with sdp_mid.
+    let cand = mr_sig_msg("candidate")
+    cand.to = .Some(kb.clone())
+    cand.candidate = .Some("candidate:1 1 UDP 2122252543 192.0.2.1 5000 typ host")
+    cand.sdp_mid = .Some("0")
+    let o3 = mr_sig_on_text(mut s, pa, std.json.encode(cand), 320 * T_MS)
+    let fwd_cand = mrt_expect_json(o3, 0, pb)?
+    assert fwd_cand.kind == "candidate" && fwd_cand.sdp_mid == .Some("0")
+    assert fwd_cand.from_peer == .Some(ka.clone())
+
+    // relay_data valid and oversized (> 65536 decoded bytes).
+    let rd = mr_sig_msg("relay_data")
+    rd.to = .Some(kb.clone())
+    rd.payload_hex = .Some("deadbeef")
+    let o4 = mr_sig_on_text(mut s, pa, std.json.encode(rd), 330 * T_MS)
+    let fwd_rd = mrt_expect_json(o4, 0, pb)?
+    assert fwd_rd.kind == "relay_data" && fwd_rd.payload_hex == .Some("deadbeef")
+    assert fwd_rd.from_peer == .Some(ka.clone())
+
+    let big_hex = std.bytes.Bytes.with_capacity((MR_SIG_MAX_RELAY_DATA + 1) * 2)
+    for _i in 0u64..(MR_SIG_MAX_RELAY_DATA + 1) { big_hex.push_str("aa") }
+    let big_str = std.bytes.to_str(big_hex.view_of())?
+    let rd_big = mr_sig_msg("relay_data")
+    rd_big.to = .Some(kb.clone())
+    rd_big.payload_hex = .Some(big_str)
+    let o5 = mr_sig_on_text(mut s, pa, std.json.encode(rd_big), 340 * T_MS)
+    let e5 = mrt_expect_json(o5, 0, pa)?
+    assert e5.kind == "error" && e5.code == .Some("too_large")
+
+    // ice_restart forwarding with spoofed from.
+    let rst = mr_sig_msg("ice_restart")
+    rst.from_peer = .Some("00")
+    rst.to = .Some(kb.clone())
+    rst.sdp = .Some("v=0\r\na=ice-ufrag:new\r\n")
+    let o_rst = mr_sig_on_text(mut s, pa, std.json.encode(rst), 345 * T_MS)
+    let fwd_rst = mrt_expect_json(o_rst, 0, pb)?
+    assert fwd_rst.kind == "ice_restart" && fwd_rst.from_peer == .Some(ka.clone())
+
+    // Ping/pong and omit_empty check (absent optional fields omitted on wire).
+    let op = mr_sig_on_text(mut s, pa, "{\"type\":\"ping\"}", 350 * T_MS)
+    assert op.len() == 1
+    assert op[0] is SigOut.SendJson { json: pj, .. } && pj == "{\"type\":\"pong\"}"
+    let pong = mrt_expect_json(op, 0, pa)?
+    assert pong.kind == "pong"
+
+    // Raw JSON > 192 KiB rejected with too_large + Disconnect.
+    let huge = std.bytes.Bytes.with_capacity(MR_SIG_MAX_JSON_BYTES + 16)
+    huge.push_str("{\"type\":\"")
+    for _i in 0u64..MR_SIG_MAX_JSON_BYTES { huge.push_byte('x') }
+    huge.push_str("\"}")
+    let huge_str = std.bytes.to_str(huge.view_of())?
+    let oh = mr_sig_on_text(mut s, pa, huge_str, 360 * T_MS)
+    assert oh.len() == 2 && mrt_expect_json(oh, 0, pa)?.code == .Some("too_large")
+    assert oh[1] is SigOut.Disconnect { .. }
+    assert mr_sig_authed_count(s) == 1
+    mr_sig_wipe(mut s)
+    assert mr_sig_authed_count(s) == 0
+}
+
+test "signaling bad sig unauthed stale PeerId duplicate kick rate limit and timeouts" {
+    let cfg = SigConfig {
+        max_peers: 4,
+        max_queue_per_peer: 8,
+        rate_burst: 3,
+        rate_per_sec: 1,
+        auth_timeout_ms: 1_000,
+        idle_timeout_ms: 5_000,
+    }
+    let s = mr_sig_new(cfg, [0x02; 32])
+
+    // Unauthenticated offer gets error + Disconnect.
+    let .Ok(a1) = mr_sig_accept(mut s, 0) else { assert false; return }
+    let (p1, _) = a1
+    let bad_unauth = mr_sig_msg("offer")
+    bad_unauth.to = .Some("00")
+    bad_unauth.sdp = .Some("x")
+    let uo = mr_sig_on_text(mut s, p1, std.json.encode(bad_unauth), 10 * T_MS)
+    assert uo.len() == 2
+    let ue = mrt_expect_json(uo, 0, p1)?
+    assert ue.kind == "error" && ue.code == .Some("unauthenticated")
+    assert uo[1] is SigOut.Disconnect { peer: dp, .. } && dp == p1
+
+    // Reusing slot bumps gen; stale p1 is silently ignored.
+    let .Ok(a2) = mr_sig_accept(mut s, 20 * T_MS) else { assert false; return }
+    let (p2, _) = a2
+    assert p2.slot == p1.slot && p2.gen > p1.gen
+    assert mr_sig_on_text(mut s, p1, "{\"type\":\"ping\"}", 25 * T_MS).len() == 0
+
+    // Bad signature gets error + Disconnect.
+    let pk = p2p_core.mc_ed25519_public([0x33; 32])
+    let bad_auth = mr_sig_msg("auth")
+    bad_auth.peer_key_hex = .Some(p2p_core.mc_hex_encode(pk))
+    bad_auth.sig_hex = .Some(p2p_core.mc_hex_encode([0u8; 64]))
+    let bo = mr_sig_on_text(mut s, p2, std.json.encode(bad_auth), 30 * T_MS)
+    assert bo.len() == 2
+    let be = mrt_expect_json(bo, 0, p2)?
+    assert be.code == .Some("auth_failed")
+    assert bo[1] is SigOut.Disconnect { .. }
+
+    // Duplicate login kicks old peer.
+    let (pa1, ka) = mrt_auth_peer(mut s, [0x44; 32], 100 * T_MS)?
+    let .Ok(dup_acc) = mr_sig_accept(mut s, 110 * T_MS) else { assert false; return }
+    let (pa2, dup_outs) = dup_acc
+    let dup_ch = mrt_expect_json(dup_outs, 0, pa2)?
+    let .Some(dnhex) = dup_ch.nonce_hex else { assert false; return }
+    let dnvec = p2p_core.mc_hex_decode(dnhex)?
+    let dnonce: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut dnonce, dnvec)
+    let dreq = mr_sig_msg("auth")
+    dreq.peer_key_hex = .Some(ka.clone())
+    dreq.sig_hex = .Some(p2p_core.mc_hex_encode(mr_sig_sign_challenge([0x44; 32], dnonce)))
+    let do1 = mr_sig_on_text(mut s, pa2, std.json.encode(dreq), 115 * T_MS)
+    assert do1.len() == 2
+    assert do1[0] is SigOut.Disconnect { peer: kicked, .. } && kicked == pa1
+    let dok = mrt_expect_json(do1, 1, pa2)?
+    assert dok.kind == "authed"
+    assert mr_sig_authed_count(s) == 1
+    assert mr_sig_on_text(mut s, pa1, "{\"type\":\"ping\"}", 120 * T_MS).len() == 0
+
+    // Rate limit: burst=3, 1 token spent on auth -> 2 pings succeed, 3rd is rate_limited.
+    let r1 = mr_sig_on_text(mut s, pa2, "{\"type\":\"ping\"}", 115 * T_MS)
+    assert mrt_expect_json(r1, 0, pa2)?.kind == "pong"
+    let r2 = mr_sig_on_text(mut s, pa2, "{\"type\":\"ping\"}", 115 * T_MS)
+    assert mrt_expect_json(r2, 0, pa2)?.kind == "pong"
+    let r3 = mr_sig_on_text(mut s, pa2, "{\"type\":\"ping\"}", 115 * T_MS)
+    assert mrt_expect_json(r3, 0, pa2)?.code == .Some("rate_limited")
+    // After 1s, 1 token refills.
+    let r4 = mr_sig_on_text(mut s, pa2, "{\"type\":\"ping\"}", 1_115 * T_MS)
+    assert mrt_expect_json(r4, 0, pa2)?.kind == "pong"
+
+    // Auth timeout & idle timeout.
+    let .Ok(idle_acc) = mr_sig_accept(mut s, 1_200 * T_MS) else { assert false; return }
+    let (pu, _) = idle_acc
+    assert mr_sig_next_deadline_ns(s) == .Some(2_200 * T_MS)
+    let t1 = mr_sig_on_timer(mut s, 2_200 * T_MS)
+    assert t1.len() == 2 && (t1[1] is SigOut.Disconnect { peer: dp1, .. } && dp1 == pu)
+    assert mr_sig_next_deadline_ns(s) == .Some(6_115 * T_MS)
+    let t2 = mr_sig_on_timer(mut s, 6_115 * T_MS)
+    assert t2.len() == 2 && (t2[1] is SigOut.Disconnect { peer: dp2, .. } && dp2 == pa2)
+    assert mr_sig_authed_count(s) == 0
+    assert mr_sig_next_deadline_ns(s) == .None
+    mr_sig_disconnect(mut s, pa2)
+
+    // max_peers capacity enforcement.
+    for i in 0u64..4 {
+        assert mr_sig_accept(mut s, 7_000 * T_MS + i) is .Ok(_)
+    }
+    assert mr_sig_accept(mut s, 7_010 * T_MS) is .Err(p2p_core.P2pErr.Full)
+}
+
+test "end-to-end TurnClient and TurnServer full lifecycle with stale nonce recovery" {
+    let srv_addr = mrt_v4(203, 0, 113, 10, 3478)
+    let cli_addr = mrt_v4(192, 0, 2, 10, 51000)
+    let peer = mrt_v4(192, 0, 2, 99, 6000)
+    let srv = mr_turn_new(mrt_turn_cfg(), mrt_turn_users())
+    let cli = p2p_stun.turn_new(p2p_core.AllocId { slot: 0, gen: 1 }, srv_addr, "alice", "s3cr3t", [0x55; 32])
+    let t: u64 = 10 * T_SEC
+
+    // Allocate -> 401 -> retry -> Allocated.
+    let c1 = p2p_stun.turn_start(mut cli, t)
+    let s1 = mr_turn_on_client_packet(mut srv, cli_addr, mrt_client_send_pkt(c1), t + T_MS)
+    let p401 = mrt_srv_client_pkt(s1)
+    assert p2p_stun.ms_find_error(p2p_stun.ms_decode(p401)?).is_some()
+    let c2 = p2p_stun.turn_on_packet(mut cli, p401, t + 2 * T_MS)
+    let s2 = mr_turn_on_client_packet(mut srv, cli_addr, mrt_client_send_pkt(c2), t + 3 * T_MS)
+    let c3 = p2p_stun.turn_on_packet(mut cli, mrt_srv_client_pkt(s2), t + 4 * T_MS)
+    assert cli.state == p2p_stun.TurnState.Allocated
+    let .Some(relayed) = cli.relayed else { assert false; return }
+    assert c3.len() == 1 && (c3[0] is p2p_stun.TurnOut.Allocated { .. })
+    assert mr_turn_alloc_count(srv) == 1
+
+    // CreatePermission.
+    let cp1 = p2p_stun.turn_ensure_permission(mut cli, peer, t + 10 * T_MS)
+    let sp1 = mr_turn_on_client_packet(mut srv, cli_addr, mrt_client_send_pkt(cp1), t + 11 * T_MS)
+    let cp2 = p2p_stun.turn_on_packet(mut cli, mrt_srv_client_pkt(sp1), t + 12 * T_MS)
+    assert cp2.len() == 1 && cp2[0] == p2p_stun.TurnOut.PermissionReady { peer_ip: peer.ip }
+
+    // Send indication -> peer receives -> peer replies -> Data indication.
+    let cs1 = p2p_stun.turn_send_to_peer(mut cli, peer, "hello", t + 20 * T_MS)
+    let ss1 = mr_turn_on_client_packet(mut srv, cli_addr, mrt_client_send_pkt(cs1), t + 21 * T_MS)
+    assert ss1.len() == 1
+    match ss1[0] {
+        TurnSrvOut.SendPeer { from_relay, to, bytes, .. } => {
+            assert from_relay == relayed && to == peer && mrt_bytes_eq(bytes, "hello")
+        }
+        TurnSrvOut.SendClient { .. } => assert false
+    }
+    let pr1 = mr_turn_on_peer_packet(mut srv, relayed, peer, "world", t + 22 * T_MS)
+    let cd_in = p2p_stun.turn_on_packet(mut cli, mrt_srv_client_pkt(pr1), t + 23 * T_MS)
+    assert cd_in.len() == 1 && cd_in[0] == p2p_stun.TurnOut.PeerData { peer, data: [0x77, 0x6f, 0x72, 0x6c, 0x64] }
+
+    // ChannelBind -> ChannelData both ways.
+    let cb1 = p2p_stun.turn_bind_channel(mut cli, peer, t + 30 * T_MS)
+    let sb1 = mr_turn_on_client_packet(mut srv, cli_addr, mrt_client_send_pkt(cb1), t + 31 * T_MS)
+    let cb2 = p2p_stun.turn_on_packet(mut cli, mrt_srv_client_pkt(sb1), t + 32 * T_MS)
+    assert cb2.len() == 1 && cb2[0] == p2p_stun.TurnOut.ChannelBound { peer, channel: 0x4000 }
+
+    let cf1 = p2p_stun.turn_send_to_peer(mut cli, peer, "fast", t + 40 * T_MS)
+    let cf_pkt = mrt_client_send_pkt(cf1)
+    assert p2p_core.mc_demux(cf_pkt) == p2p_core.DemuxKind.ChannelData
+    let sf1 = mr_turn_on_client_packet(mut srv, cli_addr, cf_pkt, t + 41 * T_MS)
+    assert sf1.len() == 1 && (sf1[0] is TurnSrvOut.SendPeer { to: pt, bytes: pb, .. } && pt == peer && mrt_bytes_eq(pb, "fast"))
+
+    let pr2 = mr_turn_on_peer_packet(mut srv, relayed, peer, "back", t + 42 * T_MS)
+    let pr2_pkt = mrt_srv_client_pkt(pr2)
+    assert p2p_core.mc_demux(pr2_pkt) == p2p_core.DemuxKind.ChannelData
+    let cf_in = p2p_stun.turn_on_packet(mut cli, pr2_pkt, t + 43 * T_MS)
+    assert cf_in.len() == 1 && cf_in[0] == p2p_stun.TurnOut.PeerData { peer, data: [0x62, 0x61, 0x63, 0x6b] }
+
+    // Advance past nonce TTL (60s) to allocation refresh (225s) -> 438 Stale Nonce -> retry -> Refreshed.
+    let .Some(dl) = p2p_stun.turn_next_deadline_ns(cli) else { assert false; return }
+    let t_ref: u64 = dl
+    let cr1 = p2p_stun.turn_on_timer(mut cli, t_ref)
+    assert cli.state == p2p_stun.TurnState.Refreshing
+    let sr1 = mr_turn_on_client_packet(mut srv, cli_addr, mrt_client_send_pkt(cr1), t_ref + T_MS)
+    let p438 = mrt_srv_client_pkt(sr1)
+    let .Some(e438) = p2p_stun.ms_find_error(p2p_stun.ms_decode(p438)?) else { assert false; return }
+    assert e438.code == 438
+    let cr2 = p2p_stun.turn_on_packet(mut cli, p438, t_ref + 2 * T_MS)
+    let sr2 = mr_turn_on_client_packet(mut srv, cli_addr, mrt_client_send_pkt(cr2), t_ref + 3 * T_MS)
+    let cr3 = p2p_stun.turn_on_packet(mut cli, mrt_srv_client_pkt(sr2), t_ref + 4 * T_MS)
+    assert cli.state == p2p_stun.TurnState.Allocated
+    assert cr3.len() == 1 && cr3[0] == p2p_stun.TurnOut.Refreshed { lifetime_s: 600 }
+
+    // Close (lifetime=0) -> Closed & allocation freed.
+    let cl1 = p2p_stun.turn_close(mut cli, t_ref + 10 * T_MS)
+    let sl1 = mr_turn_on_client_packet(mut srv, cli_addr, mrt_client_send_pkt(cl1), t_ref + 11 * T_MS)
+    let cl2 = p2p_stun.turn_on_packet(mut cli, mrt_srv_client_pkt(sl1), t_ref + 12 * T_MS)
+    assert cli.state == p2p_stun.TurnState.Closed
+    assert cl2.len() == 1 && cl2[0] == p2p_stun.TurnOut.Closed
+    assert mr_turn_alloc_count(srv) == 0
+    mr_turn_wipe(mut srv)
+    p2p_stun.turn_wipe(mut cli)
+}
+
+test "TURN SSRF and private IP blocking on CreatePermission and ChannelBind" {
+    let srv = mr_turn_new(mrt_turn_cfg(), mrt_turn_users())
+    let cli = mrt_v4(192, 0, 2, 11, 52000)
+    let (_, nonce, key) = mrt_alloc_via_raw(mut srv, cli, 0, 0x10)?
+
+    let v6_lo: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let v6_mapped_lo: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]
+    let blocked_ips: [p2p_core.SocketAddr; 6] = [
+        mrt_v4(127, 0, 0, 1, 5000),
+        mrt_v4(10, 0, 0, 1, 5000),
+        mrt_v4(192, 168, 1, 1, 5000),
+        mrt_v4(169, 254, 1, 1, 5000),
+        mrt_v6(v6_lo, 5000),
+        mrt_v6(v6_mapped_lo, 5000),
+    ]
+    let tx: u8 = 0x20
+    for addr in blocked_ips {
+        assert mr_turn_is_blocked_peer(addr.ip, addr.port)
+        let cp = mrt_raw_signed_req(
+            p2p_stun.StunMethod.CreatePermission,
+            [tx; 12],
+            move [p2p_stun.StunAttr.XorPeerAddr { addr }],
+            "alice", "turn.example", nonce, key,
+        )
+        let rcp = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, cp, T_MS)))?
+        assert p2p_stun.ms_find_error(rcp).is_some()
+        let .Some(ecp) = p2p_stun.ms_find_error(rcp) else { assert false; return }
+        assert ecp.code == 403
+
+        let cb = mrt_raw_signed_req(
+            p2p_stun.StunMethod.ChannelBind,
+            [tx + 1; 12],
+            move [p2p_stun.StunAttr.ChannelNumber { number: 0x4000 }, p2p_stun.StunAttr.XorPeerAddr { addr }],
+            "alice", "turn.example", nonce, key,
+        )
+        let rcb = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, cb, T_MS)))?
+        let .Some(ecb) = p2p_stun.ms_find_error(rcb) else { assert false; return }
+        assert ecb.code == 403
+        tx += 2
+    }
+
+    // Port 0 blocked in mr_turn_is_blocked_peer and ChannelBind (and silently dropped on Send).
+    let pub_p0 = mrt_v4(192, 0, 2, 55, 0)
+    assert mr_turn_is_blocked_peer(pub_p0.ip, 0)
+    assert !mr_turn_is_blocked_peer(pub_p0.ip, 5000)
+    let cb0 = mrt_raw_signed_req(
+        p2p_stun.StunMethod.ChannelBind,
+        [0x80; 12],
+        move [p2p_stun.StunAttr.ChannelNumber { number: 0x4000 }, p2p_stun.StunAttr.XorPeerAddr { addr: pub_p0 }],
+        "alice", "turn.example", nonce, key,
+    )
+    let rcb0 = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, cb0, T_MS)))?
+    let .Some(ecb0) = p2p_stun.ms_find_error(rcb0) else { assert false; return }
+    assert ecb0.code == 403
+
+    // Also confirm CreatePermission allows IP then Send to port 0 is silently dropped.
+    let cp_ok = mrt_raw_signed_req(
+        p2p_stun.StunMethod.CreatePermission,
+        [0x81; 12],
+        move [p2p_stun.StunAttr.XorPeerAddr { addr: pub_p0 }],
+        "alice", "turn.example", nonce, key,
+    )
+    let rcp_ok = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, cp_ok, T_MS)))?
+    assert rcp_ok.class == p2p_stun.StunClass.Success
+    let send0 = p2p_stun.ms_encode(p2p_stun.StunMsg {
+        class: p2p_stun.StunClass.Indication,
+        method: p2p_stun.StunMethod.Send,
+        tx_id: [0x82; 12],
+        attrs: [p2p_stun.StunAttr.XorPeerAddr { addr: pub_p0 }, p2p_stun.StunAttr.Data { bytes: [1u8, 2] }],
+    })
+    assert mr_turn_on_client_packet(mut srv, cli, send0, T_MS).len() == 0
+}
+
+test "TURN unpermitted drop and permission or allocation expiry reclaims port" {
+    let cfg = mrt_turn_cfg()
+    cfg.port_min = 50000
+    cfg.port_max = 50000
+    cfg.default_lifetime_secs = 20
+    cfg.perm_ttl_secs = 10
+    let srv = mr_turn_new(cfg, mrt_turn_users())
+    let cli = mrt_v4(192, 0, 2, 12, 53000)
+    let peer = mrt_v4(192, 0, 2, 77, 7000)
+    let (relayed, nonce, key) = mrt_alloc_via_raw(mut srv, cli, 0, 0x01)?
+    assert relayed.port == 50000
+
+    // Unpermitted peer packet silently dropped.
+    assert mr_turn_on_peer_packet(mut srv, relayed, peer, "hi", T_MS).len() == 0
+
+    // Install permission, verify delivery, then expire permission at t=11s.
+    let cp = mrt_raw_signed_req(
+        p2p_stun.StunMethod.CreatePermission,
+        [0x03; 12],
+        move [p2p_stun.StunAttr.XorPeerAddr { addr: peer }],
+        "alice", "turn.example", nonce, key,
+    )
+    let _ = mr_turn_on_client_packet(mut srv, cli, cp, T_SEC)
+    assert mr_turn_on_peer_packet(mut srv, relayed, peer, "hi", 2 * T_SEC).len() == 1
+    assert mr_turn_on_peer_packet(mut srv, relayed, peer, "hi", 11 * T_SEC).len() == 0
+
+    // Expire allocation at t=21s, verify port 50000 is reclaimed for a new client.
+    mr_turn_on_timer(mut srv, 21 * T_SEC)
+    assert mr_turn_alloc_count(srv) == 0
+    let cli2 = mrt_v4(192, 0, 2, 13, 53001)
+    let (relayed2, _, _) = mrt_alloc_via_raw(mut srv, cli2, 22 * T_SEC, 0x04)?
+    assert relayed2.port == 50000
+}
+
+test "TURN capacity 508 wrong transport 442 duplicate 437 binding and malformed packets" {
+    let cfg = mrt_turn_cfg()
+    cfg.max_allocs = 1
+    cfg.port_min = 50010
+    cfg.port_max = 50011
+    let srv = mr_turn_new(cfg, mrt_turn_users())
+    let cli1 = mrt_v4(192, 0, 2, 21, 54000)
+    let cli2 = mrt_v4(192, 0, 2, 22, 54001)
+    let (_, nonce1, key) = mrt_alloc_via_raw(mut srv, cli1, 0, 0x10)?
+
+    // Duplicate allocation -> 437.
+    let dup = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate,
+        [0x15; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: 17 }],
+        "alice", "turn.example", nonce1, key,
+    )
+    let rdup = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, dup, T_MS)))?
+    let .Some(edup) = p2p_stun.ms_find_error(rdup) else { assert false; return }
+    assert edup.code == 437
+
+    // Wrong transport (TCP=6) -> 442.
+    let tcp = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate,
+        [0x16; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: 6 }],
+        "alice", "turn.example", nonce1, key,
+    )
+    let rtcp = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, tcp, T_MS)))?
+    let .Some(etcp) = p2p_stun.ms_find_error(rtcp) else { assert false; return }
+    assert etcp.code == 442
+
+    // Capacity cap (max_allocs=1) -> 508 for cli2.
+    let req2 = p2p_stun.ms_encode_signed(p2p_stun.StunMsg {
+        class: p2p_stun.StunClass.Request,
+        method: p2p_stun.StunMethod.Allocate,
+        tx_id: [0x20; 12],
+        attrs: [p2p_stun.StunAttr.RequestedTransport { proto: 17 }],
+    }, .None, true)
+    let c401 = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli2, req2, T_MS)))?
+    let .Some(nonce2) = p2p_stun.ms_find_nonce(c401) else { assert false; return }
+    let cap = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate,
+        [0x21; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: 17 }],
+        "alice", "turn.example", nonce2, key,
+    )
+    let rcap = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli2, cap, 2 * T_MS)))?
+    let .Some(ecap) = p2p_stun.ms_find_error(rcap) else { assert false; return }
+    assert ecap.code == 508
+
+    // Plain STUN Binding on TURN port returns XOR-MAPPED-ADDRESS + valid FINGERPRINT.
+    let bcli = mrt_v4(192, 0, 2, 30, 55555)
+    let breq = p2p_stun.ms_encode(p2p_stun.ms_make_binding_req([0x99; 12]))
+    let bresp_raw = mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, bcli, breq, 3 * T_MS))
+    assert p2p_stun.ms_verify_fingerprint(bresp_raw)
+    assert bresp_raw.len() <= breq.len() * 3
+    let bresp = p2p_stun.ms_decode(bresp_raw)?
+    assert p2p_stun.ms_find_xor_mapped(bresp) == .Some(bcli)
+
+    // Anti-amplification drops unauthed tiny 20-byte Allocate (401 > 60 bytes).
+    let tiny_cli = mrt_v4(192, 0, 2, 31, 55556)
+    let tiny_req = p2p_stun.ms_encode(p2p_stun.StunMsg {
+        class: p2p_stun.StunClass.Request,
+        method: p2p_stun.StunMethod.Allocate,
+        tx_id: [0x9a; 12],
+        attrs: [],
+    })
+    assert mr_turn_on_client_packet(mut srv, tiny_cli, tiny_req, 4 * T_MS).len() == 0
+
+    // Conflicting ChannelBind returns 400.
+    let peer_a = mrt_v4(192, 0, 2, 80, 8000)
+    let peer_b = mrt_v4(192, 0, 2, 81, 8001)
+    let cb_a = mrt_raw_signed_req(
+        p2p_stun.StunMethod.ChannelBind,
+        [0x30; 12],
+        move [p2p_stun.StunAttr.ChannelNumber { number: 0x4001 }, p2p_stun.StunAttr.XorPeerAddr { addr: peer_a }],
+        "alice", "turn.example", nonce1, key,
+    )
+    assert p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, cb_a, 5 * T_MS)))?.class == p2p_stun.StunClass.Success
+    let cb_b = mrt_raw_signed_req(
+        p2p_stun.StunMethod.ChannelBind,
+        [0x31; 12],
+        move [p2p_stun.StunAttr.ChannelNumber { number: 0x4001 }, p2p_stun.StunAttr.XorPeerAddr { addr: peer_b }],
+        "alice", "turn.example", nonce1, key,
+    )
+    let rcb_b = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, cb_b, 5 * T_MS)))?
+    let .Some(ecb_b) = p2p_stun.ms_find_error(rcb_b) else { assert false; return }
+    assert ecb_b.code == 400
+
+    // Same peer on a different channel also returns 400.
+    let cb_c = mrt_raw_signed_req(
+        p2p_stun.StunMethod.ChannelBind,
+        [0x32; 12],
+        move [p2p_stun.StunAttr.ChannelNumber { number: 0x4002 }, p2p_stun.StunAttr.XorPeerAddr { addr: peer_a }],
+        "alice", "turn.example", nonce1, key,
+    )
+    let rcb_c = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, cb_c, 5 * T_MS)))?
+    let .Some(ecb_c) = p2p_stun.ms_find_error(rcb_c) else { assert false; return }
+    assert ecb_c.code == 400
+
+    // Send with DONT-FRAGMENT propagates flag; Refresh with > max_lifetime clamps to max_lifetime.
+    let send_df = p2p_stun.ms_encode(p2p_stun.StunMsg {
+        class: p2p_stun.StunClass.Indication,
+        method: p2p_stun.StunMethod.Send,
+        tx_id: [0x33; 12],
+        attrs: [
+            p2p_stun.StunAttr.XorPeerAddr { addr: peer_a },
+            p2p_stun.StunAttr.DontFragment,
+            p2p_stun.StunAttr.Data { bytes: [0x2au8] },
+        ],
+    })
+    let sdf_out = mr_turn_on_client_packet(mut srv, cli1, send_df, 5 * T_MS)
+    assert sdf_out.len() == 1 && (sdf_out[0] is TurnSrvOut.SendPeer { dont_fragment: true, .. })
+
+    let ref_big = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Refresh,
+        [0x34; 12],
+        move [p2p_stun.StunAttr.Lifetime { secs: 9999 }],
+        "alice", "turn.example", nonce1, key,
+    )
+    let rref = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, ref_big, 5 * T_MS)))?
+    assert p2p_stun.ms_find_lifetime(rref) == .Some(600)
+
+    // Bad HMAC and unknown user -> 401; tampered nonce -> 438.
+    let bad_key: [u8; 16] = [0x99u8; 16]
+    let bad_hmac = mrt_raw_signed_req(p2p_stun.StunMethod.Refresh, [0x35; 12], move [], "alice", "turn.example", nonce1, bad_key)
+    let rbh = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, bad_hmac, 5 * T_MS)))?
+    assert p2p_stun.ms_find_error(rbh) is .Some(p2p_stun.StunError { code: 401, .. })
+
+    let unk_u = mrt_raw_signed_req(p2p_stun.StunMethod.Refresh, [0x36; 12], move [], "mallory", "turn.example", nonce1, key)
+    let ruu = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, unk_u, 5 * T_MS)))?
+    assert p2p_stun.ms_find_error(ruu) is .Some(p2p_stun.StunError { code: 401, .. })
+
+    let bad_nonce = mrt_raw_signed_req(p2p_stun.StunMethod.Refresh, [0x37; 12], move [], "alice", "turn.example", "0:00000000000000000000000000000000", key)
+    let rbn = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, bad_nonce, 5 * T_MS)))?
+    assert p2p_stun.ms_find_error(rbn) is .Some(p2p_stun.StunError { code: 438, .. })
+
+    // Malformed packets never panic and emit nothing.
+    assert mr_turn_on_client_packet(mut srv, cli1, [], 6 * T_MS).len() == 0
+    assert mr_turn_on_client_packet(mut srv, cli1, [0x00, 0x01, 0x00], 6 * T_MS).len() == 0
+    assert mr_turn_on_client_packet(mut srv, cli1, [0x40, 0x01, 0x00, 0x0a, 0x01], 6 * T_MS).len() == 0
+    assert mr_turn_on_client_packet(mut srv, cli1, [0xffu8; 32], 6 * T_MS).len() == 0
+    assert mr_turn_on_client_packet(mut srv, cli1, [0x00u8; 20], 6 * T_MS).len() == 0
+
+    // Wipe zeroes all secrets.
+    mr_turn_wipe(mut srv)
+    assert srv.cfg.auth_secret == [0u8; 32] && srv.cfg.nonce_secret == [0u8; 32]
+    assert mr_turn_alloc_count(srv) == 0
+}
+priv fn mrt_get_nonce(
+    mut srv: TurnServer,
+    client: p2p_core.SocketAddr,
+    now_ns: u64,
+    tx_seed: u8,
+) -> (str, [u8; 16]) fails { p2p_core.P2pErr } {
+    let key = p2p_stun.ms_long_term_key("alice", "turn.example", "s3cr3t")
+    let req = p2p_stun.StunMsg {
+        class: p2p_stun.StunClass.Request,
+        method: p2p_stun.StunMethod.Allocate,
+        tx_id: [tx_seed; 12],
+        attrs: [p2p_stun.StunAttr.RequestedTransport { proto: p2p_stun.TURN_TRANSPORT_UDP }],
+    }
+    let o1 = mr_turn_on_client_packet(mut srv, client, p2p_stun.ms_encode_signed(req, .None, true), now_ns)
+    let r1 = p2p_stun.ms_decode(mrt_srv_client_pkt(o1))?
+    let .Some(nonce) = p2p_stun.ms_find_nonce(r1) else { assert false; return ("", key) }
+    (nonce, key)
+}
+
+priv fn mrt_expect_err(outs: Vec<TurnSrvOut>, want_code: u16) fails { p2p_core.P2pErr } {
+    let r = p2p_stun.ms_decode(mrt_srv_client_pkt(outs))?
+    let .Some(e) = p2p_stun.ms_find_error(r) else { assert false; return }
+    assert e.code == want_code
+}
+
+test "TURN idempotent Allocate retransmit replays cached response and new tx_id returns 437" {
+    let srv = mr_turn_new(mrt_turn_cfg(), mrt_turn_users())
+    let cli = mrt_v4(192, 0, 2, 41, 51100)
+    let (nonce, key) = mrt_get_nonce(mut srv, cli, 0, 0x01)?
+    let raw = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate,
+        [0x02; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: p2p_stun.TURN_TRANSPORT_UDP }],
+        "alice", "turn.example", nonce, key,
+    )
+    let first = mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, raw, T_MS))
+    let r1 = p2p_stun.ms_decode(first)?
+    assert r1.class == p2p_stun.StunClass.Success
+    assert mr_turn_alloc_count(srv) == 1
+
+    // Exact same tx_id replays cached signed success response.
+    let replay = mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, raw, 2 * T_SEC))
+    assert mrt_bytes_eq(first, replay)
+    assert mr_turn_alloc_count(srv) == 1
+
+    // Different tx_id from same 5-tuple still returns 437.
+    let other = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate,
+        [0x03; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: p2p_stun.TURN_TRANSPORT_UDP }],
+        "alice", "turn.example", nonce, key,
+    )
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, other, 3 * T_SEC), 437)?
+}
+
+test "TURN Allocate address-family 440, EVEN-PORT/RESERVATION-TOKEN, and missing transport 400" {
+    let srv = mr_turn_new(mrt_turn_cfg(), mrt_turn_users())
+    let cli = mrt_v4(192, 0, 2, 42, 51200)
+    let (nonce, key) = mrt_get_nonce(mut srv, cli, 0, 0x10)?
+
+    // Missing REQUESTED-TRANSPORT -> 400 (TCP -> 442).
+    let no_tr = mrt_raw_signed_req(p2p_stun.StunMethod.Allocate, [0x11; 12], move [], "alice", "turn.example", nonce, key)
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, no_tr, T_MS), 400)?
+
+    // EVEN-PORT -> 508, RESERVATION-TOKEN -> 400, both -> 400.
+    let ev = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate, [0x12; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: 17 }, p2p_stun.StunAttr.EvenPort { reserve_next: false }],
+        "alice", "turn.example", nonce, key,
+    )
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, ev, T_MS), 508)?
+
+    let tok = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate, [0x13; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: 17 }, p2p_stun.StunAttr.ReservationToken { token: [7u8; 8] }],
+        "alice", "turn.example", nonce, key,
+    )
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, tok, T_MS), 400)?
+
+    let both = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate, [0x14; 12],
+        move [
+            p2p_stun.StunAttr.RequestedTransport { proto: 17 },
+            p2p_stun.StunAttr.EvenPort { reserve_next: true },
+            p2p_stun.StunAttr.ReservationToken { token: [7u8; 8] },
+        ],
+        "alice", "turn.example", nonce, key,
+    )
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, both, T_MS), 400)?
+
+    // REQUESTED-ADDRESS-FAMILY IPv6 on IPv4 relay -> 440; malformed length -> 400; IPv4 -> Success.
+    let raf_v6 = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate, [0x15; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: 17 }, p2p_stun.StunAttr.Raw { kind: 0x0017, value: [2u8, 0, 0, 0] }],
+        "alice", "turn.example", nonce, key,
+    )
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, raf_v6, T_MS), 440)?
+
+    let raf_bad = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate, [0x16; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: 17 }, p2p_stun.StunAttr.Raw { kind: 0x0017, value: [1u8, 0] }],
+        "alice", "turn.example", nonce, key,
+    )
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, raf_bad, T_MS), 400)?
+
+    let raf_v4 = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate, [0x17; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: 17 }, p2p_stun.StunAttr.Raw { kind: 0x0017, value: [1u8, 0, 0, 0] }],
+        "alice", "turn.example", nonce, key,
+    )
+    assert p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, raf_v4, T_MS)))?.class == p2p_stun.StunClass.Success
+
+    // Peer address-family mismatch (allowed IPv6 2001:db8::1 on IPv4 relay) -> 443.
+    let v6_pub = mrt_v6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 5000)
+    let cp_v6 = mrt_raw_signed_req(p2p_stun.StunMethod.CreatePermission, [0x18; 12], move [p2p_stun.StunAttr.XorPeerAddr { addr: v6_pub }], "alice", "turn.example", nonce, key)
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, cp_v6, T_MS), 443)?
+    let cb_v6 = mrt_raw_signed_req(
+        p2p_stun.StunMethod.ChannelBind, [0x19; 12],
+        move [p2p_stun.StunAttr.ChannelNumber { number: 0x4000 }, p2p_stun.StunAttr.XorPeerAddr { addr: v6_pub }],
+        "alice", "turn.example", nonce, key,
+    )
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, cb_v6, T_MS), 443)?
+
+    // IPv6 relay rejects omitted REQUESTED-ADDRESS-FAMILY (defaults IPv4) with 440, accepts 0x02, rejects IPv4 peer with 443.
+    let cfg6 = mrt_turn_cfg()
+    cfg6.relay_ip = p2p_core.IpAddr.V6 { octets: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9] }
+    let srv6 = mr_turn_new(cfg6, mrt_turn_users())
+    let (n6, k6) = mrt_get_nonce(mut srv6, cli, 0, 0x20)?
+    let def_v4 = mrt_raw_signed_req(p2p_stun.StunMethod.Allocate, [0x21; 12], move [p2p_stun.StunAttr.RequestedTransport { proto: 17 }], "alice", "turn.example", n6, k6)
+    mrt_expect_err(mr_turn_on_client_packet(mut srv6, cli, def_v4, T_MS), 440)?
+    let req6 = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate, [0x22; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: 17 }, p2p_stun.StunAttr.Raw { kind: 0x0017, value: [2u8, 0, 0, 0] }],
+        "alice", "turn.example", n6, k6,
+    )
+    assert p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv6, cli, req6, T_MS)))?.class == p2p_stun.StunClass.Success
+    let v4_pub = mrt_v4(198, 51, 100, 9, 5000)
+    let cp_v4 = mrt_raw_signed_req(p2p_stun.StunMethod.CreatePermission, [0x23; 12], move [p2p_stun.StunAttr.XorPeerAddr { addr: v4_pub }], "alice", "turn.example", n6, k6)
+    mrt_expect_err(mr_turn_on_client_packet(mut srv6, cli, cp_v4, T_MS), 443)?
+    let cp_v6_ok = mrt_raw_signed_req(p2p_stun.StunMethod.CreatePermission, [0x24; 12], move [p2p_stun.StunAttr.XorPeerAddr { addr: v6_pub }], "alice", "turn.example", n6, k6)
+    assert p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv6, cli, cp_v6_ok, T_MS)))?.class == p2p_stun.StunClass.Success
+}
+
+test "TURN lifetime floor preserves Refresh 0 delete, expired port reuse delivers first datagram" {
+    let cfg = mrt_turn_cfg()
+    cfg.port_min = 50000
+    cfg.port_max = 50000
+    cfg.max_allocs = 4
+    cfg.default_lifetime_secs = 20
+    cfg.max_lifetime_secs = 600
+    let srv = mr_turn_new(cfg, mrt_turn_users())
+    let cli1 = mrt_v4(192, 0, 2, 51, 51300)
+    let cli2 = mrt_v4(192, 0, 2, 52, 51301)
+    let peer1 = mrt_v4(198, 51, 100, 11, 7001)
+    let peer2 = mrt_v4(198, 51, 100, 12, 7002)
+
+    // Nonzero Allocate lifetime below default (5s) clamps up to default (20s).
+    let (n1, key) = mrt_get_nonce(mut srv, cli1, 0, 0x30)?
+    let a1 = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate, [0x31; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: 17 }, p2p_stun.StunAttr.Lifetime { secs: 5 }],
+        "alice", "turn.example", n1, key,
+    )
+    let ra1 = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, a1, 0)))?
+    assert p2p_stun.ms_find_lifetime(ra1) == .Some(20)
+    let .Some(rel1) = p2p_stun.ms_find_xor_relayed(ra1) else { assert false; return }
+    assert rel1.port == 50000
+
+    // Nonzero Refresh lifetime below default (3s) clamps up to 20s.
+    let r_low = mrt_raw_signed_req(p2p_stun.StunMethod.Refresh, [0x32; 12], move [p2p_stun.StunAttr.Lifetime { secs: 3 }], "alice", "turn.example", n1, key)
+    let rr_low = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, r_low, 0)))?
+    assert p2p_stun.ms_find_lifetime(rr_low) == .Some(20)
+
+    let cp1 = mrt_raw_signed_req(p2p_stun.StunMethod.CreatePermission, [0x33; 12], move [p2p_stun.StunAttr.XorPeerAddr { addr: peer1 }], "alice", "turn.example", n1, key)
+    assert p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli1, cp1, T_MS)))?.class == p2p_stun.StunClass.Success
+
+    // Expire cli1 at t=21s WITHOUT calling mr_turn_on_timer (max_allocs=4 so capacity reap skipped).
+    let (rel2, n2, _) = mrt_alloc_via_raw(mut srv, cli2, 21 * T_SEC, 0x34)?
+    assert rel2.port == 50000 && mr_turn_alloc_count(srv) == 1
+    let cp2 = mrt_raw_signed_req(p2p_stun.StunMethod.CreatePermission, [0x36; 12], move [p2p_stun.StunAttr.XorPeerAddr { addr: peer2 }], "alice", "turn.example", n2, key)
+    assert p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli2, cp2, 21 * T_SEC + T_MS)))?.class == p2p_stun.StunClass.Success
+
+    // First datagram from peer2 delivers to cli2; stale peer1 is dropped.
+    let d1 = mr_turn_on_peer_packet(mut srv, rel2, peer2, "first", 21 * T_SEC + 2 * T_MS)
+    assert d1.len() == 1 && (d1[0] is TurnSrvOut.SendClient { to, .. } && to == cli2)
+    assert mr_turn_on_peer_packet(mut srv, rel2, peer1, "stale", 21 * T_SEC + 3 * T_MS).len() == 0
+
+    // Refresh with lifetime=0 still deletes the allocation.
+    let r_zero = mrt_raw_signed_req(p2p_stun.StunMethod.Refresh, [0x37; 12], move [p2p_stun.StunAttr.Lifetime { secs: 0 }], "alice", "turn.example", n2, key)
+    let rr_zero = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli2, r_zero, 22 * T_SEC)))?
+    assert p2p_stun.ms_find_lifetime(rr_zero) == .Some(0)
+    assert mr_turn_alloc_count(srv) == 0
+}
+
+test "TURN CreatePermission dedup, Send unknown attr, channel/size guards, IP hardening, and signal ns" {
+    let srv = mr_turn_new(mrt_turn_cfg(), mrt_turn_users())
+    let cli = mrt_v4(192, 0, 2, 61, 51400)
+    let (relayed, nonce, key) = mrt_alloc_via_raw(mut srv, cli, 0, 0x40)?
+
+    // Fill 63 distinct permissions (198.51.100.1..63).
+    for i in 1u8..64 {
+        let p = mrt_v4(198, 51, 100, i, 0)
+        let cp = mrt_raw_signed_req(p2p_stun.StunMethod.CreatePermission, [0x50, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], move [p2p_stun.StunAttr.XorPeerAddr { addr: p }], "alice", "turn.example", nonce, key)
+        assert p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, cp, T_MS)))?.class == p2p_stun.StunClass.Success
+    }
+    // Single request with 4 duplicate copies of 198.51.100.64 counts as 1 (63 + 1 == 64 -> Success).
+    let p64 = mrt_v4(198, 51, 100, 64, 0)
+    let cp_dup = mrt_raw_signed_req(
+        p2p_stun.StunMethod.CreatePermission, [0x60; 12],
+        move [
+            p2p_stun.StunAttr.XorPeerAddr { addr: p64 },
+            p2p_stun.StunAttr.XorPeerAddr { addr: p64 },
+            p2p_stun.StunAttr.XorPeerAddr { addr: p64 },
+            p2p_stun.StunAttr.XorPeerAddr { addr: p64 },
+        ],
+        "alice", "turn.example", nonce, key,
+    )
+    assert p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, cp_dup, T_MS)))?.class == p2p_stun.StunClass.Success
+    // 65th distinct IP fails with 508.
+    let p65 = mrt_v4(198, 51, 100, 65, 0)
+    let cp_over = mrt_raw_signed_req(p2p_stun.StunMethod.CreatePermission, [0x61; 12], move [p2p_stun.StunAttr.XorPeerAddr { addr: p65 }], "alice", "turn.example", nonce, key)
+    mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, cp_over, T_MS), 508)?
+
+    // Send indication with unknown comprehension-required attr (< 0x8000) discarded; optional (>= 0x8000) forwarded.
+    let p1 = mrt_v4(198, 51, 100, 1, 8000)
+    let send_req_unk = p2p_stun.ms_encode(p2p_stun.StunMsg {
+        class: p2p_stun.StunClass.Indication, method: p2p_stun.StunMethod.Send, tx_id: [0x62; 12],
+        attrs: [
+            p2p_stun.StunAttr.XorPeerAddr { addr: p1 },
+            p2p_stun.StunAttr.Data { bytes: [1u8, 2] },
+            p2p_stun.StunAttr.Raw { kind: 0x0050, value: [0u8, 0, 0, 0] },
+        ],
+    })
+    assert mr_turn_on_client_packet(mut srv, cli, send_req_unk, T_MS).len() == 0
+    let send_opt_unk = p2p_stun.ms_encode(p2p_stun.StunMsg {
+        class: p2p_stun.StunClass.Indication, method: p2p_stun.StunMethod.Send, tx_id: [0x63; 12],
+        attrs: [
+            p2p_stun.StunAttr.XorPeerAddr { addr: p1 },
+            p2p_stun.StunAttr.Data { bytes: [1u8, 2] },
+            p2p_stun.StunAttr.Raw { kind: 0x8050, value: [0u8, 0, 0, 0] },
+        ],
+    })
+    assert mr_turn_on_client_packet(mut srv, cli, send_opt_unk, T_MS).len() == 1
+
+    // ChannelBind range 0x4000..=0x4FFF: 0x5000 rejected at STUN codec, 0x4FFF accepted; oversized Data/ChannelData dropped.
+    assert p2p_stun.ms_try_encode_channel_data(0x5000, [1u8]) == .Err(p2p_core.P2pErr.InvalidFormat)
+    let cb_hi = mrt_raw_signed_req(
+        p2p_stun.StunMethod.ChannelBind, [0x64; 12],
+        move [p2p_stun.StunAttr.Raw { kind: 0x000C, value: [0x50, 0x00, 0x00, 0x00] }, p2p_stun.StunAttr.XorPeerAddr { addr: p1 }],
+        "alice", "turn.example", nonce, key,
+    )
+    assert cb_hi.len() > 20 && mr_turn_on_client_packet(mut srv, cli, cb_hi, T_MS).len() == 0
+    let cb_ok = mrt_raw_signed_req(
+        p2p_stun.StunMethod.ChannelBind, [0x65; 12],
+        move [p2p_stun.StunAttr.ChannelNumber { number: 0x4FFF }, p2p_stun.StunAttr.XorPeerAddr { addr: p1 }],
+        "alice", "turn.example", nonce, key,
+    )
+    assert p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, cb_ok, T_MS)))?.class == p2p_stun.StunClass.Success
+    let big_ind = std.bytes.Bytes.with_capacity(65_001)
+    for _i in 0u64..65_001 { big_ind.push_byte(0xAA) }
+    let p2 = mrt_v4(198, 51, 100, 2, 8001)
+    assert mr_turn_on_peer_packet(mut srv, relayed, p2, big_ind.view_of(), T_MS).len() == 0
+    let big_send = p2p_stun.ms_encode(p2p_stun.StunMsg {
+        class: p2p_stun.StunClass.Indication, method: p2p_stun.StunMethod.Send, tx_id: [0x66; 12],
+        attrs: [p2p_stun.StunAttr.XorPeerAddr { addr: p2 }, p2p_stun.StunAttr.Data { bytes: big_ind.into_vec() }],
+    })
+    assert mr_turn_on_client_packet(mut srv, cli, big_send, T_MS).len() == 0
+    let big_cd = std.bytes.Bytes.with_capacity(65_536)
+    for _i in 0u64..65_536 { big_cd.push_byte(0xBB) }
+    assert mr_turn_on_peer_packet(mut srv, relayed, p1, big_cd.view_of(), T_MS).len() == 0
+
+    // Hardened IP filter: CGNAT, 0/8, 192.0.0/24, 198.18/15, 240/4, NAT64, and mapped v4 blocked; RFC 5737 & 2001:db8 allowed.
+    let blocked: [p2p_core.IpAddr; 15] = [
+        p2p_core.IpAddr.V6 { octets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 1, 2, 3] },
+        p2p_core.IpAddr.V6 { octets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 192, 0, 0, 1] },
+        p2p_core.IpAddr.V6 { octets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 198, 18, 0, 1] },
+        p2p_core.IpAddr.V6 { octets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 240, 0, 0, 1] },
+        p2p_core.IpAddr.V4 { octets: [0, 1, 2, 3] },
+        p2p_core.IpAddr.V4 { octets: [100, 64, 0, 1] },
+        p2p_core.IpAddr.V4 { octets: [100, 127, 255, 255] },
+        p2p_core.IpAddr.V4 { octets: [192, 0, 0, 1] },
+        p2p_core.IpAddr.V4 { octets: [198, 18, 0, 1] },
+        p2p_core.IpAddr.V4 { octets: [198, 19, 255, 255] },
+        p2p_core.IpAddr.V4 { octets: [240, 0, 0, 1] },
+        p2p_core.IpAddr.V4 { octets: [255, 255, 255, 255] },
+        p2p_core.IpAddr.V6 { octets: [0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] },
+        p2p_core.IpAddr.V6 { octets: [0x00, 0x64, 0xFF, 0x9B, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] },
+        p2p_core.IpAddr.V6 { octets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 100, 64, 0, 1] },
+    ]
+    for ip in blocked { assert mr_turn_is_blocked_peer(ip, 443) }
+    let allowed: [p2p_core.IpAddr; 6] = [
+        p2p_core.IpAddr.V4 { octets: [192, 0, 2, 1] },
+        p2p_core.IpAddr.V4 { octets: [198, 51, 100, 1] },
+        p2p_core.IpAddr.V4 { octets: [203, 0, 113, 1] },
+        p2p_core.IpAddr.V4 { octets: [100, 128, 0, 1] },
+        p2p_core.IpAddr.V6 { octets: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] },
+        p2p_core.IpAddr.V6 { octets: [0x00, 0x64, 0xFF, 0x9B, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] },
+    ]
+    for ip in allowed { assert !mr_turn_is_blocked_peer(ip, 443) }
+
+    // signal.blood ms/secs conversion exact boundary (no premature saturation).
+    let max_ms: u64 = std.u64.MAX / MR_NS_PER_MS
+    assert mr_ms_to_ns(max_ms) == max_ms * MR_NS_PER_MS && mr_ms_to_ns(max_ms + 1) == std.u64.MAX
+    let max_s: u64 = std.u64.MAX / MR_NS_PER_SEC
+    assert mr_secs_to_ns(max_s) == max_s * MR_NS_PER_SEC && mr_secs_to_ns(max_s + 1) == std.u64.MAX
+}
+
+test "TURN server authenticates ephemeral REST credentials via auth_secret and reports active ports" {
+    let cfg = mrt_turn_cfg()
+    let srv = mr_turn_new(cfg, [])
+    defer mr_turn_wipe(mut srv)
+    let client = mrt_v4(203, 0, 113, 42, 50000)
+    let now: u64 = 1_700_000_000 * T_SEC
+    let username = "1700003600:testpeer"
+    let mac = p2p_core.mc_hmac_sha1(cfg.auth_secret, username)
+    defer p2p_core.mc_wipe(mut mac)
+    let pw = ""
+    std.enc.push_base64(mut pw, mac, 20, .Standard)
+
+    let cli = p2p_stun.turn_new(p2p_core.AllocId { slot: 0, gen: 1 }, mrt_v4(198, 51, 100, 1, 3478), username, pw, [0x77; 32])
+    let req1 = mrt_client_send_pkt(p2p_stun.turn_start(mut cli, now))
+    let chal_outs = mr_turn_on_client_packet(mut srv, client, req1, now)
+    assert chal_outs.len() == 1
+    let chal_pkt = mrt_srv_client_pkt(chal_outs)
+    let req2 = mrt_client_send_pkt(p2p_stun.turn_on_packet(mut cli, chal_pkt, now + T_MS))
+    let ok_outs = mr_turn_on_client_packet(mut srv, client, req2, now + 2 * T_MS)
+    assert ok_outs.len() == 1
+    let ok_pkt = mrt_srv_client_pkt(ok_outs)
+    let _ = p2p_stun.turn_on_packet(mut cli, ok_pkt, now + 3 * T_MS)
+    assert mr_turn_alloc_count(srv) == 1
+    let ports = mr_turn_active_ports(srv)
+    assert ports.len() == 1 && ports[0] >= cfg.port_min && ports[0] <= cfg.port_max
+
+    // Expired username is rejected with 401
+    let exp_user = "1699999999:oldpeer"
+    let exp_mac = p2p_core.mc_hmac_sha1(cfg.auth_secret, exp_user)
+    defer p2p_core.mc_wipe(mut exp_mac)
+    let exp_pw = ""
+    std.enc.push_base64(mut exp_pw, exp_mac, 20, .Standard)
+    let cli2 = p2p_stun.turn_new(p2p_core.AllocId { slot: 1, gen: 1 }, mrt_v4(198, 51, 100, 1, 3478), exp_user, exp_pw, [0x88; 32])
+    let client2 = mrt_v4(203, 0, 113, 43, 50001)
+    let r1 = mrt_client_send_pkt(p2p_stun.turn_start(mut cli2, now))
+    let c1 = mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, client2, r1, now))
+    let r2 = mrt_client_send_pkt(p2p_stun.turn_on_packet(mut cli2, c1, now + T_MS))
+    let resp2 = mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, client2, r2, now + 2 * T_MS))
+    let dec2 = p2p_stun.ms_decode(resp2) catch { e => { let _ = e; assert false; return } }
+    assert p2p_stun.ms_find_error(dec2).is_some()
+    assert mr_turn_alloc_count(srv) == 1
+}
+test "TURN 401 challenge fits 3x anti-amplification for standard 28-byte RFC 8656 Allocate on prod realm" {
+    let cfg = TurnSrvConfig {
+        realm: "relay.inferno.anoma.ly",
+        auth_secret: [0x11; 32],
+        nonce_secret: [0x22; 32],
+        relay_ip: mrt_v4(198, 51, 100, 1, 0).ip,
+        port_min: 49152,
+        port_max: 49160,
+        max_allocs: 4,
+        max_lifetime_secs: 600,
+        default_lifetime_secs: 300,
+        nonce_ttl_secs: 300,
+        perm_ttl_secs: 300,
+        chan_ttl_secs: 600,
+        block_private_peers: true,
+        enforce_anti_amplification: true,
+    }
+    let srv = mr_turn_new(cfg, [])
+    defer mr_turn_wipe(mut srv)
+    let client = mrt_v4(203, 0, 113, 55, 51234)
+    let now: u64 = 1_798_500_000 * T_SEC
+
+    // Standard RFC 8656 initial Allocate: 20B header + 8B REQUESTED-TRANSPORT(UDP=17) = 28 bytes.
+    let req1 = p2p_stun.ms_encode(p2p_stun.StunMsg {
+        class: p2p_stun.StunClass.Request,
+        method: p2p_stun.StunMethod.Allocate,
+        tx_id: [0xab; 12],
+        attrs: [p2p_stun.StunAttr.RequestedTransport { proto: p2p_stun.TURN_TRANSPORT_UDP }],
+    })
+    assert req1.len() == 28
+
+    let outs = mr_turn_on_client_packet(mut srv, client, req1, now)
+    assert outs.len() == 1
+    let chal_raw = mrt_srv_client_pkt(outs)
+    assert chal_raw.len() <= req1.len() * 3
+    let chal = p2p_stun.ms_decode(chal_raw) catch { e => { let _ = e; assert false; return } }
+    assert p2p_stun.ms_find_error(chal) is .Some(p2p_stun.StunError { code: 401, .. })
+    assert p2p_stun.ms_find_realm(chal) == .Some("relay.inferno.anoma.ly")
+    let .Some(nonce) = p2p_stun.ms_find_nonce(chal) else { assert false; return }
+    assert nonce.len() == 20
+
+    // Complete authenticated Allocate using that exact compact nonce on the prod realm.
+    let username = "1798503600:prodpeer"
+    let mac = p2p_core.mc_hmac_sha1(cfg.auth_secret, username)
+    defer p2p_core.mc_wipe(mut mac)
+    let pw = ""
+    std.enc.push_base64(mut pw, mac, 20, .Standard)
+    let key = p2p_stun.ms_long_term_key(username, "relay.inferno.anoma.ly", pw)
+    defer p2p_core.mc_wipe(mut key)
+    let req2 = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate,
+        [0xac; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: p2p_stun.TURN_TRANSPORT_UDP }],
+        username,
+        "relay.inferno.anoma.ly",
+        nonce,
+        key,
+    )
+    let ok_outs = mr_turn_on_client_packet(mut srv, client, req2, now + T_MS)
+    assert ok_outs.len() == 1
+    let ok_msg = p2p_stun.ms_decode(mrt_srv_client_pkt(ok_outs)) catch { e => { let _ = e; assert false; return } }
+    assert ok_msg.class == p2p_stun.StunClass.Success
+    assert mr_turn_alloc_id(srv, client, now + T_MS).is_some()
+    assert mr_turn_alloc_id(srv, client, now + 700 * T_SEC).is_none()
+
+    // Still drops a malformed/bare 20B unauthed Allocate (budget = 60B < 84B challenge).
+    let tiny_cli = mrt_v4(203, 0, 113, 56, 51235)
+    let tiny_req = p2p_stun.ms_encode(p2p_stun.StunMsg {
+        class: p2p_stun.StunClass.Request,
+        method: p2p_stun.StunMethod.Allocate,
+        tx_id: [0xad; 12],
+        attrs: [],
+    })
+    assert tiny_req.len() == 20
+    assert mr_turn_on_client_packet(mut srv, tiny_cli, tiny_req, now + 2 * T_MS).len() == 0
+
+    // Nonce bound to client IP: another IP reusing the same nonce gets 438 Stale Nonce.
+    let other_cli = mrt_v4(203, 0, 113, 57, 51236)
+    let stolen = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate,
+        [0xae; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: p2p_stun.TURN_TRANSPORT_UDP }],
+        username,
+        "relay.inferno.anoma.ly",
+        nonce,
+        key,
+    )
+    let stolen_outs = mr_turn_on_client_packet(mut srv, other_cli, stolen, now + 3 * T_MS)
+    let stolen_msg = p2p_stun.ms_decode(mrt_srv_client_pkt(stolen_outs)) catch { e => { let _ = e; assert false; return } }
+    assert p2p_stun.ms_find_error(stolen_msg) is .Some(p2p_stun.StunError { code: 438, .. })
+}

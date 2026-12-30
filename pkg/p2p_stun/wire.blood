@@ -1,0 +1,651 @@
+/// RFC 5389/8489 STUN and RFC 8656 TURN wire codec and ChannelData framing (pure, sans-IO).
+namespace p2p_stun
+
+/// RFC 5389 §6 fixed magic cookie.
+pub const STUN_MAGIC: u32 = 0x2112_A442
+/// Fixed STUN message header length in bytes.
+pub const STUN_HDR_LEN: u64 = 20
+/// Maximum number of attributes accepted in one STUN message.
+pub const STUN_MAX_ATTRS: u64 = 64
+/// Maximum STUN payload byte length encodable in the 16-bit header field.
+pub const STUN_MAX_BODY_LEN: u64 = 65532
+/// XOR mask applied to IEEE CRC-32 for the STUN `FINGERPRINT` attribute (RFC 5389 §15.5).
+pub const STUN_FINGERPRINT_XOR: u32 = 0x5354_554E
+/// Lowest valid TURN ChannelData channel number (RFC 8656 §12).
+pub const STUN_CHANNEL_MIN: u16 = 0x4000
+/// Highest valid TURN ChannelData channel number (RFC 8656 §12 / RFC 7983).
+pub const STUN_CHANNEL_MAX: u16 = 0x4FFF
+/// RFC 8656 `REQUESTED-TRANSPORT` protocol number for UDP.
+pub const TURN_TRANSPORT_UDP: u8 = 17
+
+pub const ATTR_MAPPED_ADDR: u16 = 0x0001
+pub const ATTR_USERNAME: u16 = 0x0006
+pub const ATTR_MESSAGE_INTEGRITY: u16 = 0x0008
+pub const ATTR_ERROR_CODE: u16 = 0x0009
+pub const ATTR_UNKNOWN_ATTRS: u16 = 0x000A
+pub const ATTR_CHANNEL_NUMBER: u16 = 0x000C
+pub const ATTR_LIFETIME: u16 = 0x000D
+pub const ATTR_XOR_PEER_ADDR: u16 = 0x0012
+pub const ATTR_DATA: u16 = 0x0013
+pub const ATTR_REALM: u16 = 0x0014
+pub const ATTR_NONCE: u16 = 0x0015
+pub const ATTR_XOR_RELAYED_ADDR: u16 = 0x0016
+pub const ATTR_EVEN_PORT: u16 = 0x0018
+pub const ATTR_REQUESTED_TRANSPORT: u16 = 0x0019
+pub const ATTR_DONT_FRAGMENT: u16 = 0x001A
+pub const ATTR_XOR_MAPPED_ADDR: u16 = 0x0020
+pub const ATTR_RESERVATION_TOKEN: u16 = 0x0022
+pub const ATTR_PRIORITY: u16 = 0x0024
+pub const ATTR_USE_CANDIDATE: u16 = 0x0025
+pub const ATTR_SOFTWARE: u16 = 0x8022
+pub const ATTR_ALTERNATE_SERVER: u16 = 0x8023
+pub const ATTR_FINGERPRINT: u16 = 0x8028
+pub const ATTR_ICE_CONTROLLED: u16 = 0x8029
+pub const ATTR_ICE_CONTROLLING: u16 = 0x802A
+
+/// STUN message class encoded in bits C1 (bit 8) and C0 (bit 4) of the type field.
+@derive(Copy, Eq, Show)
+pub enum StunClass {
+    Request
+    Indication
+    Success
+    Error
+}
+
+/// STUN and TURN 12-bit message methods.
+@derive(Copy, Eq, Show)
+pub enum StunMethod {
+    Binding
+    Allocate
+    Refresh
+    Send
+    Data
+    CreatePermission
+    ChannelBind
+    Unknown { code: u16 }
+}
+
+/// Decoded STUN/TURN TLV attribute.
+@derive(Eq)
+pub enum StunAttr {
+    MappedAddr { addr: p2p_core.SocketAddr }
+    Username { value: str }
+    MessageIntegrity { hmac: [u8; 20] }
+    ErrorCode { code: u16, reason: str }
+    UnknownAttrs { types: Vec<u16> }
+    ChannelNumber { number: u16 }
+    Lifetime { secs: u32 }
+    XorPeerAddr { addr: p2p_core.SocketAddr }
+    Data { bytes: Vec<u8> }
+    Realm { value: str }
+    Nonce { value: str }
+    XorRelayedAddr { addr: p2p_core.SocketAddr }
+    EvenPort { reserve_next: bool }
+    RequestedTransport { proto: u8 }
+    DontFragment
+    XorMappedAddr { addr: p2p_core.SocketAddr }
+    ReservationToken { token: [u8; 8] }
+    Priority { value: u32 }
+    UseCandidate
+    Software { value: str }
+    AlternateServer { addr: p2p_core.SocketAddr }
+    Fingerprint { crc: u32 }
+    IceControlled { tie_breaker: u64 }
+    IceControlling { tie_breaker: u64 }
+    Raw { kind: u16, value: Vec<u8> }
+}
+
+/// Complete decoded STUN/TURN message.
+@derive(Eq)
+pub struct StunMsg {
+    class: StunClass
+    method: StunMethod
+    tx_id: [u8; 12]
+    attrs: Vec<StunAttr>
+}
+
+/// RFC 8656 §12 TURN ChannelData frame.
+@derive(Eq)
+pub struct ChannelData {
+    channel: u16
+    data: Vec<u8>
+}
+
+/// Decoded `ERROR-CODE` attribute payload.
+@derive(Eq)
+pub struct StunError {
+    code: u16
+    reason: str
+}
+
+/// Decoded RFC 5389 §6 STUN message type split into class and method.
+@derive(Copy, Eq, Show)
+pub struct StunMsgType {
+    class: StunClass
+    method: StunMethod
+}
+
+@inline
+pub fn ms_pad4(n: u64) -> u64 { ((n + 3) / 4) * 4 }
+
+@inline
+priv fn ms_class_bits(c: StunClass) -> u16 {
+    match c {
+        StunClass.Request => 0
+        StunClass.Indication => 1
+        StunClass.Success => 2
+        StunClass.Error => 3
+    }
+}
+
+@inline
+priv fn ms_method_bits(m: StunMethod) -> u16 {
+    match m {
+        StunMethod.Binding => 0x001
+        StunMethod.Allocate => 0x003
+        StunMethod.Refresh => 0x004
+        StunMethod.Send => 0x006
+        StunMethod.Data => 0x007
+        StunMethod.CreatePermission => 0x008
+        StunMethod.ChannelBind => 0x009
+        StunMethod.Unknown { code } => code & 0x0FFF
+    }
+}
+
+/// Encodes `(class, method)` into the RFC 5389 §6 bit-interleaved 16-bit STUN message type.
+pub fn ms_encode_msg_type(class: StunClass, method: StunMethod) -> u16 {
+    let c: u16 = ms_class_bits(class)
+    let m: u16 = ms_method_bits(method)
+    (m & 0x000F) | ((c & 0x0001) << 4) | ((m & 0x0070) << 1) | ((c & 0x0002) << 7) | ((m & 0x0F80) << 2)
+}
+
+/// Decodes a 16-bit RFC 5389 §6 message type, failing `.InvalidFormat` if top 2 bits are non-zero.
+pub fn ms_decode_msg_type(raw: u16) -> StunMsgType fails { p2p_core.P2pErr } {
+    if (raw & 0xC000) != 0 { fail .InvalidFormat }
+    let c: u16 = ((raw >> 4) & 0x0001) | ((raw >> 7) & 0x0002)
+    let m: u16 = (raw & 0x000F) | ((raw & 0x00E0) >> 1) | ((raw & 0x3E00) >> 2)
+    let class: StunClass = match c {
+        0 => StunClass.Request
+        1 => StunClass.Indication
+        2 => StunClass.Success
+        _ => StunClass.Error
+    }
+    let method: StunMethod = match m {
+        0x001 => StunMethod.Binding
+        0x003 => StunMethod.Allocate
+        0x004 => StunMethod.Refresh
+        0x006 => StunMethod.Send
+        0x007 => StunMethod.Data
+        0x008 => StunMethod.CreatePermission
+        0x009 => StunMethod.ChannelBind
+        _ => StunMethod.Unknown { code: m }
+    }
+    StunMsgType { class, method }
+}
+
+priv fn ms_xor_mask_byte(tx_id: [u8; 12], i: u64) -> u8 {
+    if i == 0 { 0x21 } else if i == 1 { 0x12 } else if i == 2 { 0xA4 } else if i == 3 { 0x42 } else { tx_id[i - 4] }
+}
+
+@inline
+priv fn ms_put_tlv_hdr(mut out: std.bytes.Bytes, kind: u16, len: u64) {
+    out.push_u16_be(kind)
+    out.push_u16_be(len.to_u16())
+}
+
+@inline
+priv fn ms_put_pad(mut out: std.bytes.Bytes, len: u64) {
+    let rem: u64 = len % 4
+    if rem != 0 { for _i in 0u64..(4 - rem) { out.push_byte(0) } }
+}
+
+priv fn ms_put_u32_attr(mut out: std.bytes.Bytes, kind: u16, v: u32) {
+    ms_put_tlv_hdr(mut out, kind, 4)
+    out.push_u32_be(v)
+}
+
+priv fn ms_put_u64_attr(mut out: std.bytes.Bytes, kind: u16, v: u64) {
+    ms_put_tlv_hdr(mut out, kind, 8)
+    out.push_u64_be(v)
+}
+
+priv fn ms_put_addr(mut out: std.bytes.Bytes, kind: u16, addr: p2p_core.SocketAddr, xor: bool, tx_id: [u8; 12]) {
+    let port: u16 = if xor { addr.port ^ 0x2112 } else { addr.port }
+    match addr.ip {
+        p2p_core.IpAddr.V4 { octets } => {
+            ms_put_tlv_hdr(mut out, kind, 8)
+            out.push_byte(0)
+            out.push_byte(0x01)
+            out.push_u16_be(port)
+            for i in 0u64..4 { out.push_byte(if xor { octets[i] ^ ms_xor_mask_byte(tx_id, i) } else { octets[i] }) }
+        }
+        p2p_core.IpAddr.V6 { octets } => {
+            ms_put_tlv_hdr(mut out, kind, 20)
+            out.push_byte(0)
+            out.push_byte(0x02)
+            out.push_u16_be(port)
+            for i in 0u64..16 { out.push_byte(if xor { octets[i] ^ ms_xor_mask_byte(tx_id, i) } else { octets[i] }) }
+        }
+    }
+}
+
+priv fn ms_put_bytes_attr(mut out: std.bytes.Bytes, kind: u16, data: [u8]) {
+    ms_put_tlv_hdr(mut out, kind, data.len())
+    out.push_bytes(data)
+    ms_put_pad(mut out, data.len())
+}
+
+priv fn ms_attr_value_len(attr: StunAttr) -> u64 {
+    match attr {
+        StunAttr.MappedAddr { addr } | StunAttr.XorMappedAddr { addr } | StunAttr.XorPeerAddr { addr }
+            | StunAttr.XorRelayedAddr { addr } | StunAttr.AlternateServer { addr } => if addr.ip.is_v4() { 8 } else { 20 }
+        StunAttr.Username { value } | StunAttr.Realm { value } | StunAttr.Nonce { value }
+            | StunAttr.Software { value } => value.len()
+        StunAttr.MessageIntegrity { .. } => 20
+        StunAttr.ErrorCode { reason, .. } => reason.len().saturating_add(4)
+        StunAttr.UnknownAttrs { types } => types.len().saturating_mul(2)
+        StunAttr.ChannelNumber { .. } | StunAttr.Lifetime { .. } | StunAttr.RequestedTransport { .. }
+            | StunAttr.Priority { .. } | StunAttr.Fingerprint { .. } => 4
+        StunAttr.Data { bytes } => bytes.len()
+        StunAttr.EvenPort { .. } => 1
+        StunAttr.DontFragment | StunAttr.UseCandidate => 0
+        StunAttr.ReservationToken { .. } | StunAttr.IceControlled { .. } | StunAttr.IceControlling { .. } => 8
+        StunAttr.Raw { value, .. } => value.len()
+    }
+}
+
+priv fn ms_encode_attr(mut out: std.bytes.Bytes, attr: StunAttr, tx_id: [u8; 12]) {
+    match attr {
+        StunAttr.MappedAddr { addr } => ms_put_addr(mut out, ATTR_MAPPED_ADDR, addr, false, tx_id)
+        StunAttr.Username { value } => ms_put_bytes_attr(mut out, ATTR_USERNAME, value)
+        StunAttr.MessageIntegrity { hmac } => ms_put_bytes_attr(mut out, ATTR_MESSAGE_INTEGRITY, hmac)
+        StunAttr.ErrorCode { code, reason } => {
+            let n: u64 = 4 + reason.len()
+            ms_put_tlv_hdr(mut out, ATTR_ERROR_CODE, n)
+            out.push_u16_be(0)
+            out.push_byte((code / 100).to_u8() & 0x07)
+            out.push_byte((code % 100).to_u8())
+            out.push_str(reason)
+            ms_put_pad(mut out, n)
+        }
+        StunAttr.UnknownAttrs { types } => {
+            let n: u64 = types.len() * 2
+            ms_put_tlv_hdr(mut out, ATTR_UNKNOWN_ATTRS, n)
+            for t in types { out.push_u16_be(t) }
+            ms_put_pad(mut out, n)
+        }
+        StunAttr.ChannelNumber { number } => ms_put_u32_attr(mut out, ATTR_CHANNEL_NUMBER, number.to_u32() << 16)
+        StunAttr.Lifetime { secs } => ms_put_u32_attr(mut out, ATTR_LIFETIME, secs)
+        StunAttr.XorPeerAddr { addr } => ms_put_addr(mut out, ATTR_XOR_PEER_ADDR, addr, true, tx_id)
+        StunAttr.Data { bytes } => ms_put_bytes_attr(mut out, ATTR_DATA, bytes.view_of())
+        StunAttr.Realm { value } => ms_put_bytes_attr(mut out, ATTR_REALM, value)
+        StunAttr.Nonce { value } => ms_put_bytes_attr(mut out, ATTR_NONCE, value)
+        StunAttr.XorRelayedAddr { addr } => ms_put_addr(mut out, ATTR_XOR_RELAYED_ADDR, addr, true, tx_id)
+        StunAttr.EvenPort { reserve_next } => {
+            ms_put_tlv_hdr(mut out, ATTR_EVEN_PORT, 1)
+            out.push_byte(if reserve_next { 0x80 } else { 0 })
+            ms_put_pad(mut out, 1)
+        }
+        StunAttr.RequestedTransport { proto } => ms_put_u32_attr(mut out, ATTR_REQUESTED_TRANSPORT, proto.to_u32() << 24)
+        StunAttr.DontFragment => ms_put_tlv_hdr(mut out, ATTR_DONT_FRAGMENT, 0)
+        StunAttr.XorMappedAddr { addr } => ms_put_addr(mut out, ATTR_XOR_MAPPED_ADDR, addr, true, tx_id)
+        StunAttr.ReservationToken { token } => ms_put_bytes_attr(mut out, ATTR_RESERVATION_TOKEN, token)
+        StunAttr.Priority { value } => ms_put_u32_attr(mut out, ATTR_PRIORITY, value)
+        StunAttr.UseCandidate => ms_put_tlv_hdr(mut out, ATTR_USE_CANDIDATE, 0)
+        StunAttr.Software { value } => ms_put_bytes_attr(mut out, ATTR_SOFTWARE, value)
+        StunAttr.AlternateServer { addr } => ms_put_addr(mut out, ATTR_ALTERNATE_SERVER, addr, false, tx_id)
+        StunAttr.Fingerprint { crc } => ms_put_u32_attr(mut out, ATTR_FINGERPRINT, crc)
+        StunAttr.IceControlled { tie_breaker } => ms_put_u64_attr(mut out, ATTR_ICE_CONTROLLED, tie_breaker)
+        StunAttr.IceControlling { tie_breaker } => ms_put_u64_attr(mut out, ATTR_ICE_CONTROLLING, tie_breaker)
+        StunAttr.Raw { kind, value } => ms_put_bytes_attr(mut out, kind, value.view_of())
+    }
+}
+
+/// Overwrites two bytes at `off` in `buf` with big-endian `v`.
+@inline
+pub fn ms_patch_u16_be(mut buf: std.bytes.Bytes, off: u64, v: u16) {
+    buf.set(off, ((v >> 8) & 0xFF).to_u8())
+    buf.set(off + 1, (v & 0xFF).to_u8())
+}
+
+/// Trailer attributes reserved (and deduplicated) by `ms_encode_into`.
+@derive(Copy, Eq)
+pub enum MsEncodeTail { Plain, Integrity, Fingerprint, Both }
+
+priv fn ms_skip_tail_attr(attr: StunAttr, tail: MsEncodeTail) -> bool {
+    let skip_mi: bool = tail == MsEncodeTail.Integrity || tail == MsEncodeTail.Both
+    let skip_fp: bool = tail == MsEncodeTail.Fingerprint || tail == MsEncodeTail.Both
+    (skip_mi && (attr is StunAttr.MessageIntegrity { .. }))
+        || (skip_fp && (attr is StunAttr.Fingerprint { .. }))
+}
+
+/// Validates wire limits atomically (u16 attr values, `<= 65532`-byte body incl. trailers,
+/// valid `CHANNEL-NUMBER`, and `<= 64` total attributes) and writes `msg` into a fresh buffer.
+pub fn ms_try_encode_into(msg: StunMsg, tail: MsEncodeTail) -> Result<std.bytes.Bytes, p2p_core.P2pErr> {
+    let reserve: u64 = match tail {
+        MsEncodeTail.Plain => 0
+        MsEncodeTail.Fingerprint => 8
+        MsEncodeTail.Integrity => 24
+        MsEncodeTail.Both => 32
+    }
+    let count: u64 = match tail {
+        MsEncodeTail.Plain => 0
+        MsEncodeTail.Both => 2
+        _ => 1
+    }
+    let cap_body: u64 = STUN_MAX_BODY_LEN - reserve
+    let body_len: u64 = 0
+    for attr in msg.attrs {
+        if !ms_skip_tail_attr(attr, tail) {
+            if attr is StunAttr.ChannelNumber { number } && (number < STUN_CHANNEL_MIN || number > STUN_CHANNEL_MAX) {
+                return .Err(.InvalidFormat)
+            }
+            let vlen: u64 = ms_attr_value_len(attr)
+            if vlen > 65535 || count >= STUN_MAX_ATTRS { return .Err(.TooLarge) }
+            let need: u64 = 4 + ms_pad4(vlen)
+            if need > cap_body || body_len > cap_body - need { return .Err(.TooLarge) }
+            body_len += need
+            count += 1
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(STUN_HDR_LEN + body_len + reserve)
+    out.push_u16_be(ms_encode_msg_type(msg.class, msg.method))
+    out.push_u16_be(body_len.to_u16())
+    out.push_u32_be(STUN_MAGIC)
+    out.push_bytes(msg.tx_id)
+    for attr in msg.attrs {
+        if !ms_skip_tail_attr(attr, tail) { ms_encode_attr(mut out, attr, msg.tx_id) }
+    }
+    .Ok(out)
+}
+
+/// Compatibility wrapper over `ms_try_encode_into`; returns an empty buffer if limits are exceeded.
+pub fn ms_encode_into(msg: StunMsg, tail: MsEncodeTail) -> std.bytes.Bytes {
+    match ms_try_encode_into(msg, tail) {
+        .Ok(buf) => buf
+        .Err(_) => std.bytes.Bytes.with_capacity(0)
+    }
+}
+
+/// Fallibly encodes `msg` into RFC 5389/8656 wire bytes with strict atomic limit checks.
+pub fn ms_try_encode(msg: StunMsg) -> Result<Vec<u8>, p2p_core.P2pErr> {
+    match ms_try_encode_into(msg, MsEncodeTail.Plain) {
+        .Ok(buf) => .Ok(buf.into_vec())
+        .Err(err) => .Err(err)
+    }
+}
+
+/// Encodes `msg` into RFC 5389/8656 wire bytes; returns empty `Vec` if strict limits are exceeded.
+pub fn ms_encode(msg: StunMsg) -> Vec<u8> {
+    match ms_try_encode(msg) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+}
+
+priv fn ms_vec_copy(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    out.into_vec()
+}
+
+priv fn ms_exact(val: [u8], n: u64) fails { p2p_core.P2pErr } {
+    if val.len() != n { fail .InvalidFormat }
+}
+
+priv fn ms_decode_u32(val: [u8]) -> u32 fails { p2p_core.P2pErr } {
+    ms_exact(val, 4)?
+    std.bytes.load_u32_be(val, 0)
+}
+
+priv fn ms_decode_u64(val: [u8]) -> u64 fails { p2p_core.P2pErr } {
+    ms_exact(val, 8)?
+    std.bytes.load_u64_be(val, 0)
+}
+
+priv fn ms_decode_str(val: [u8]) -> str fails { p2p_core.P2pErr } {
+    std.bytes.to_str(val) catch { std.Malformed { .. } => fail .InvalidFormat }
+}
+
+priv fn ms_decode_addr(val: [u8], xor: bool, tx_id: [u8; 12]) -> p2p_core.SocketAddr fails { p2p_core.P2pErr } {
+    if val.len() < 4 { fail .InvalidFormat }
+    let fam: u8 = val[1]
+    let raw_port: u16 = std.bytes.load_u16_be(val, 2)
+    let port: u16 = if xor { raw_port ^ 0x2112 } else { raw_port }
+    if fam == 0x01 {
+        ms_exact(val, 8)?
+        let oct: [u8; 4] = [0u8; 4]
+        for i in 0u64..4 { oct[i] = if xor { val[4 + i] ^ ms_xor_mask_byte(tx_id, i) } else { val[4 + i] } }
+        p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: oct }, port }
+    } else if fam == 0x02 {
+        ms_exact(val, 20)?
+        let oct: [u8; 16] = [0u8; 16]
+        for i in 0u64..16 { oct[i] = if xor { val[4 + i] ^ ms_xor_mask_byte(tx_id, i) } else { val[4 + i] } }
+        p2p_core.SocketAddr { ip: p2p_core.IpAddr.V6 { octets: oct }, port }
+    } else {
+        fail .InvalidFormat
+    }
+}
+
+priv fn ms_decode_attr(kind: u16, val: [u8], tx_id: [u8; 12]) -> StunAttr fails { p2p_core.P2pErr } {
+    match kind {
+        ATTR_MAPPED_ADDR => StunAttr.MappedAddr { addr: ms_decode_addr(val, false, tx_id)? }
+        ATTR_USERNAME => StunAttr.Username { value: ms_decode_str(val)? }
+        ATTR_MESSAGE_INTEGRITY => {
+            ms_exact(val, 20)?
+            let hmac: [u8; 20] = [0u8; 20]
+            let _ = std.slice.copy_bytes(mut hmac, val)
+            StunAttr.MessageIntegrity { hmac }
+        }
+        ATTR_ERROR_CODE => {
+            if val.len() < 4 { fail .InvalidFormat }
+            let cls: u8 = val[2] & 0x07
+            let num: u8 = val[3]
+            if cls < 3 || cls > 6 || num > 99 { fail .InvalidFormat }
+            StunAttr.ErrorCode { code: cls.to_u16() * 100 + num.to_u16(), reason: ms_decode_str(val[4..])? }
+        }
+        ATTR_UNKNOWN_ATTRS => {
+            if (val.len() % 2) != 0 { fail .InvalidFormat }
+            let types: Vec<u16> = []
+            for i in 0u64..(val.len() / 2) { types.push(std.bytes.load_u16_be(val, i * 2)) }
+            StunAttr.UnknownAttrs { types }
+        }
+        ATTR_CHANNEL_NUMBER => {
+            ms_exact(val, 4)?
+            let number: u16 = std.bytes.load_u16_be(val, 0)
+            if number < STUN_CHANNEL_MIN || number > STUN_CHANNEL_MAX { fail .InvalidFormat }
+            StunAttr.ChannelNumber { number }
+        }
+        ATTR_LIFETIME => StunAttr.Lifetime { secs: ms_decode_u32(val)? }
+        ATTR_XOR_PEER_ADDR => StunAttr.XorPeerAddr { addr: ms_decode_addr(val, true, tx_id)? }
+        ATTR_DATA => StunAttr.Data { bytes: ms_vec_copy(val) }
+        ATTR_REALM => StunAttr.Realm { value: ms_decode_str(val)? }
+        ATTR_NONCE => StunAttr.Nonce { value: ms_decode_str(val)? }
+        ATTR_XOR_RELAYED_ADDR => StunAttr.XorRelayedAddr { addr: ms_decode_addr(val, true, tx_id)? }
+        ATTR_EVEN_PORT => {
+            ms_exact(val, 1)?
+            StunAttr.EvenPort { reserve_next: (val[0] & 0x80) != 0 }
+        }
+        ATTR_REQUESTED_TRANSPORT => {
+            ms_exact(val, 4)?
+            StunAttr.RequestedTransport { proto: val[0] }
+        }
+        ATTR_DONT_FRAGMENT => {
+            ms_exact(val, 0)?
+            StunAttr.DontFragment
+        }
+        ATTR_XOR_MAPPED_ADDR => StunAttr.XorMappedAddr { addr: ms_decode_addr(val, true, tx_id)? }
+        ATTR_RESERVATION_TOKEN => {
+            ms_exact(val, 8)?
+            let token: [u8; 8] = [0u8; 8]
+            let _ = std.slice.copy_bytes(mut token, val)
+            StunAttr.ReservationToken { token }
+        }
+        ATTR_PRIORITY => StunAttr.Priority { value: ms_decode_u32(val)? }
+        ATTR_USE_CANDIDATE => {
+            ms_exact(val, 0)?
+            StunAttr.UseCandidate
+        }
+        ATTR_SOFTWARE => StunAttr.Software { value: ms_decode_str(val)? }
+        ATTR_ALTERNATE_SERVER => StunAttr.AlternateServer { addr: ms_decode_addr(val, false, tx_id)? }
+        ATTR_FINGERPRINT => StunAttr.Fingerprint { crc: ms_decode_u32(val)? }
+        ATTR_ICE_CONTROLLED => StunAttr.IceControlled { tie_breaker: ms_decode_u64(val)? }
+        ATTR_ICE_CONTROLLING => StunAttr.IceControlling { tie_breaker: ms_decode_u64(val)? }
+        _ => StunAttr.Raw { kind, value: ms_vec_copy(val) }
+    }
+}
+
+/// Decodes a single STUN/TURN message strictly enforcing header framing, cookie, alignment, and lengths.
+pub fn ms_decode(raw: [u8]) -> StunMsg fails { p2p_core.P2pErr } {
+    if raw.len() < STUN_HDR_LEN { fail .Truncated }
+    let r = p2p_core.mc_reader(raw)
+    let raw_type: u16 = p2p_core.mc_u16_be(mut r, raw)?
+    let msg_len: u64 = p2p_core.mc_u16_be(mut r, raw)?.to_u64()
+    if p2p_core.mc_u32_be(mut r, raw)? != STUN_MAGIC { fail .InvalidFormat }
+    if (msg_len % 4) != 0 { fail .InvalidFormat }
+    if raw.len() < STUN_HDR_LEN + msg_len { fail .Truncated }
+    if raw.len() != STUN_HDR_LEN + msg_len { fail .InvalidFormat }
+    let mt: StunMsgType = ms_decode_msg_type(raw_type)?
+    let tx_span = p2p_core.mc_take(mut r, 12)?
+    let tx_id: [u8; 12] = [0u8; 12]
+    let _ = std.slice.copy_bytes(mut tx_id, p2p_core.mc_span(raw, tx_span))
+    let attrs: Vec<StunAttr> = []
+    while p2p_core.mc_rem(r) > 0 {
+        if attrs.len() >= STUN_MAX_ATTRS { fail .TooLarge }
+        let kind: u16 = p2p_core.mc_u16_be(mut r, raw)?
+        let vlen: u64 = p2p_core.mc_u16_be(mut r, raw)?.to_u64()
+        let vspan = p2p_core.mc_take(mut r, vlen)?
+        let pad: u64 = (4 - (vlen % 4)) % 4
+        if pad > 0 { p2p_core.mc_skip(mut r, pad)? }
+        attrs.push(ms_decode_attr(kind, p2p_core.mc_span(raw, vspan), tx_id)?)
+    }
+    StunMsg { class: mt.class, method: mt.method, tx_id, attrs }
+}
+
+/// Returns the attribute types of all unrecognized comprehension-required attributes (`kind <= 0x7FFF`).
+pub fn ms_unknown_comprehension_required(msg: StunMsg) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for attr in msg.attrs {
+        if attr is StunAttr.Raw { kind, .. } && kind <= 0x7FFF { out.push(kind) }
+    }
+    out
+}
+
+/// Fallibly encodes a TURN ChannelData frame (RFC 8656 §12) without stream padding (UDP wire format).
+pub fn ms_try_encode_channel_data(channel: u16, data: [u8]) -> Result<Vec<u8>, p2p_core.P2pErr> {
+    ms_try_encode_channel_data_framed(channel, data, false)
+}
+
+/// Fallibly encodes a TURN ChannelData frame, validating `0x4000..=0x4FFF` and `data.len() <= 65535`.
+pub fn ms_try_encode_channel_data_framed(channel: u16, data: [u8], is_stream_framed: bool) -> Result<Vec<u8>, p2p_core.P2pErr> {
+    if channel < STUN_CHANNEL_MIN || channel > STUN_CHANNEL_MAX { return .Err(.InvalidFormat) }
+    if data.len() > 65535 { return .Err(.TooLarge) }
+    let pad: u64 = if is_stream_framed { (4 - (data.len() % 4)) % 4 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(4 + data.len() + pad)
+    out.push_u16_be(channel)
+    out.push_u16_be(data.len().to_u16())
+    out.push_bytes(data)
+    for _i in 0u64..pad { out.push_byte(0) }
+    .Ok(out.into_vec())
+}
+
+/// Encodes a TURN ChannelData frame (RFC 8656 §12) without stream padding; returns empty `Vec` on error.
+pub fn ms_encode_channel_data(channel: u16, data: [u8]) -> Vec<u8> {
+    ms_encode_channel_data_framed(channel, data, false)
+}
+
+/// Encodes a TURN ChannelData frame, optionally zero-padding to 4 bytes; returns empty `Vec` on error.
+pub fn ms_encode_channel_data_framed(channel: u16, data: [u8], is_stream_framed: bool) -> Vec<u8> {
+    match ms_try_encode_channel_data_framed(channel, data, is_stream_framed) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+}
+
+/// Decodes a TURN ChannelData frame, validating channel range `0x4000..=0x4FFF` and framing bounds.
+pub fn ms_decode_channel_data(raw: [u8], is_stream_framed: bool) -> ChannelData fails { p2p_core.P2pErr } {
+    if raw.len() < 4 { fail .Truncated }
+    let r = p2p_core.mc_reader(raw)
+    let channel: u16 = p2p_core.mc_u16_be(mut r, raw)?
+    if channel < STUN_CHANNEL_MIN || channel > STUN_CHANNEL_MAX { fail .InvalidFormat }
+    let dlen: u64 = p2p_core.mc_u16_be(mut r, raw)?.to_u64()
+    if raw.len() < 4 + dlen { fail .Truncated }
+    let padded: u64 = ms_pad4(dlen)
+    if is_stream_framed {
+        if raw.len() < 4 + padded { fail .Truncated }
+        if raw.len() != 4 + padded { fail .InvalidFormat }
+    } else if raw.len() != 4 + dlen && raw.len() != 4 + padded {
+        fail .InvalidFormat
+    }
+    let span = p2p_core.mc_take(mut r, dlen)?
+    ChannelData { channel, data: ms_vec_copy(p2p_core.mc_span(raw, span)) }
+}
+
+pub fn ms_find_xor_mapped(msg: StunMsg) -> Option<p2p_core.SocketAddr> {
+    for a in msg.attrs { if a is StunAttr.XorMappedAddr { addr } { return .Some(addr) } }
+    .None
+}
+pub fn ms_find_xor_relayed(msg: StunMsg) -> Option<p2p_core.SocketAddr> {
+    for a in msg.attrs { if a is StunAttr.XorRelayedAddr { addr } { return .Some(addr) } }
+    .None
+}
+pub fn ms_find_xor_peer(msg: StunMsg) -> Option<p2p_core.SocketAddr> {
+    for a in msg.attrs { if a is StunAttr.XorPeerAddr { addr } { return .Some(addr) } }
+    .None
+}
+pub fn ms_find_username(msg: StunMsg) -> Option<str> {
+    for a in msg.attrs { if a is StunAttr.Username { value } { return .Some(value.clone()) } }
+    .None
+}
+pub fn ms_find_error(msg: StunMsg) -> Option<StunError> {
+    for a in msg.attrs { if a is StunAttr.ErrorCode { code, reason } { return .Some(StunError { code, reason: reason.clone() }) } }
+    .None
+}
+pub fn ms_find_realm(msg: StunMsg) -> Option<str> {
+    for a in msg.attrs { if a is StunAttr.Realm { value } { return .Some(value.clone()) } }
+    .None
+}
+pub fn ms_find_nonce(msg: StunMsg) -> Option<str> {
+    for a in msg.attrs { if a is StunAttr.Nonce { value } { return .Some(value.clone()) } }
+    .None
+}
+pub fn ms_find_lifetime(msg: StunMsg) -> Option<u32> {
+    for a in msg.attrs { if a is StunAttr.Lifetime { secs } { return .Some(secs) } }
+    .None
+}
+pub fn ms_find_priority(msg: StunMsg) -> Option<u32> {
+    for a in msg.attrs { if a is StunAttr.Priority { value } { return .Some(value) } }
+    .None
+}
+pub fn ms_has_use_candidate(msg: StunMsg) -> bool {
+    for a in msg.attrs { if a is StunAttr.UseCandidate { return true } }
+    false
+}
+pub fn ms_find_ice_controlling(msg: StunMsg) -> Option<u64> {
+    for a in msg.attrs { if a is StunAttr.IceControlling { tie_breaker } { return .Some(tie_breaker) } }
+    .None
+}
+pub fn ms_find_ice_controlled(msg: StunMsg) -> Option<u64> {
+    for a in msg.attrs { if a is StunAttr.IceControlled { tie_breaker } { return .Some(tie_breaker) } }
+    .None
+}
+pub fn ms_find_data(msg: StunMsg) -> Option<Vec<u8>> {
+    for a in msg.attrs { if a is StunAttr.Data { bytes } { return .Some(bytes.clone()) } }
+    .None
+}
+pub fn ms_find_channel_number(msg: StunMsg) -> Option<u16> {
+    for a in msg.attrs { if a is StunAttr.ChannelNumber { number } { return .Some(number) } }
+    .None
+}
+pub fn ms_find_unknown_attrs(msg: StunMsg) -> Option<Vec<u16>> {
+    for a in msg.attrs { if a is StunAttr.UnknownAttrs { types } { return .Some(types.clone()) } }
+    .None
+}
+pub fn ms_find_dont_fragment(msg: StunMsg) -> bool {
+    for a in msg.attrs { if a is StunAttr.DontFragment { return true } }
+    false
+}
+pub fn ms_find_requested_transport(msg: StunMsg) -> Option<u8> {
+    for a in msg.attrs { if a is StunAttr.RequestedTransport { proto } { return .Some(proto) } }
+    .None
+}

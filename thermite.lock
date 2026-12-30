@@ -1,8 +1,8 @@
 {
   "id": "prj_700ca1a4",
-  "name": "mesh-relay",
+  "name": "p2p-relay",
   "thermite": "0.0.6",
-  "backend": "s3://anomaly-thermite-dev/mesh-relay?region=us-east-1&kms=alias/thermite/inferno",
+  "backend": "s3://anomaly-thermite-dev/p2p-relay?region=us-east-1&kms=alias/thermite/inferno",
   "plugins": {
     "github.com/anomalyco/inferno/thermite": {
       "name": "inferno",

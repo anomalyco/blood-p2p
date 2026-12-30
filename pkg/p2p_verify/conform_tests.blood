@@ -1,0 +1,543 @@
+namespace p2p_verify
+
+priv fn mv_path_cfg(left: bool) -> p2p_conn.P2pConfig {
+    let cfg = mv_cfg(left)
+    cfg.idle_timeout_ms = 0
+    cfg.drain_timeout_ms = 60000
+    cfg.path.probe_interval_ms = 0
+    cfg.path.min_switch_dwell_ms = 2000
+    cfg.path.clock_jump_threshold_ms = 15000
+    cfg
+}
+
+priv struct MVPathSut {
+    tpl_a: p2p_conn.P2pConn
+    tpl_b: p2p_conn.P2pConn
+    a: p2p_conn.P2pConn
+    b: p2p_conn.P2pConn
+    now: u64 = 1
+    close_at: u64 = 0
+    wire: Vec<Vec<u8>>
+    fin_wire: Option<Vec<u8>> = .None
+    pending: bool = false
+    closed_reason: Option<p2p_conn.CloseReason> = .None
+    close_unacked: bool = false
+    flap: bool = false
+}
+
+priv fn mv_path_start() -> MVPathSut {
+    let ca = mv_path_cfg(true)
+    let cb = mv_path_cfg(false)
+    defer p2p_core.mc_wipe(mut ca.ed25519_seed)
+    defer p2p_core.mc_wipe(mut cb.ed25519_seed)
+    let ta = p2p_conn.mn_new(ca, [7u8; 32], 1797700000, 1)
+    let tb = p2p_conn.mn_new(cb, [13u8; 32], 1797700000, 1)
+    MVPathSut {
+        tpl_a: ta.clone(), tpl_b: tb.clone(), a: move ta, b: move tb,
+        wire: [[], []],
+    }
+}
+
+priv fn mv_path_wipe(mut t: MVPathSut) {
+    p2p_conn.mn_wipe(mut t.a)
+    p2p_conn.mn_wipe(mut t.b)
+    p2p_conn.mn_wipe(mut t.tpl_a)
+    p2p_conn.mn_wipe(mut t.tpl_b)
+}
+
+priv fn mv_active_of(m: p2p_core.PathMode) -> MVActive {
+    match m {
+        .None => .None
+        .Relay => .Relay
+        .DirectV4 | .DirectV6 | .DirectLan => .Direct
+    }
+}
+
+priv fn mv_capture_a(mut t: MVPathSut, actions: Vec<p2p_conn.P2pAction>, is_send: bool) {
+    let base_seq: u32 = if is_send {
+        p2p_conn.mn_car_next_tx_seq(t.a.carrier, 1).wrapping_sub(1)
+    } else if p2p_conn.mn_car_first_unacked_seq(t.a.carrier, 1) is .Some(seq) {
+        seq
+    } else {
+        0
+    }
+    let data_idx: u32 = 0
+    for act in actions {
+        match act {
+            .SendRelay { bytes } => {
+                if !bytes.is_empty() && bytes[0] == 3 {
+                    if bytes.len() == MV_RELAY_OVERHEAD + MV_CARRIER_HEADER + 1 {
+                        let seq = base_seq.wrapping_add(data_idx).to_u64()
+                        if seq < 2 { t.wire[seq] = bytes.clone() }
+                        data_idx += 1
+                    } else if t.a.phase == .Draining && (bytes.len() == MV_RELAY_OVERHEAD + MV_CARRIER_HEADER || bytes.len() == MV_RELAY_OVERHEAD + MV_CARRIER_HEADER + 6) {
+                        t.fin_wire = .Some(bytes.clone())
+                    }
+                }
+            }
+            .Event { ev: .Closed { reason, .. } } => { t.closed_reason = .Some(reason) }
+            _ => ()
+        }
+    }
+}
+
+priv fn mv_first_ack(actions: Vec<p2p_conn.P2pAction>) -> Option<Vec<u8>> {
+    for act in actions {
+        if act is .SendRelay { bytes } && bytes.len() == MV_RELAY_OVERHEAD + MV_CARRIER_HEADER && bytes[0] == 3 {
+            return .Some(bytes.clone())
+        }
+    }
+    .None
+}
+
+impl verify.Sut<MVPath, MVPathAct> for MVPathSut {
+    fn reset(mut t: Self) {
+        p2p_conn.mn_wipe(mut t.a)
+        p2p_conn.mn_wipe(mut t.b)
+        t.a = t.tpl_a.clone()
+        t.b = t.tpl_b.clone()
+        t.now = 1
+        t.close_at = 0
+        t.wire = [[], []]
+        t.fin_wire = .None
+        t.pending = false
+        t.closed_reason = .None
+        t.close_unacked = false
+        t.flap = false
+    }
+    fn observe(t: Self) -> MVPath {
+        if t.a.phase == .Closed {
+            return mv_closed_state(
+                t.closed_reason == .Some(.DrainTimeout),
+                t.closed_reason != .Some(.IdentityMismatch),
+                t.closed_reason == .Some(.Aborted),
+                t.close_unacked,
+            )
+        }
+        let phase: MVPhase = match t.a.phase {
+            .Init | .Connecting => .Init
+            .RelayOnly => .RelayOnly
+            .Connected => .Connected
+            .Draining => .Draining
+            .Closed => .Closed
+        }
+        MVPath {
+            phase,
+            active: mv_active_of(t.a.path.active),
+            relay_up: t.a.path.relay_up,
+            direct_up: t.a.path.direct_up && t.a.path.direct_misses < 3,
+            misses: t.a.path.direct_misses,
+            has_unacked: p2p_conn.mn_car_has_unacked(t.a.carrier),
+            dwell_ok: t.now - t.a.path.last_switch_ns >= 2000 * MV_MS,
+            drain_expired: false,
+            id_ok: true,
+            aborted: false,
+            close_unacked: false,
+            pending: t.pending,
+            sent: p2p_conn.mn_car_next_tx_seq(t.a.carrier, 1),
+            delivered: p2p_conn.mn_car_expected_rx_seq(t.b.carrier, 1),
+            buffered: t.b.carrier.rx_bytes != 0,
+            flap: t.flap,
+        }
+    }
+    fn apply(mut t: Self, a: MVPathAct) fails { verify.Refused } {
+        match a {
+            .Wait => ()
+            .RelayToggle => {
+                let up = !t.a.path.relay_up
+                let guarded = t.a.path.active == .Relay && up && t.now - t.a.path.last_switch_ns < 2000 * MV_MS
+                if up {
+                    t.wire = [[], []]
+                    t.fin_wire = .None
+                    let extra = mv_relay_pair_up(mut t.a, mut t.b, t.now)
+                    if !t.a.path.relay_up { fail verify.Refused {} }
+                    mv_capture_a(mut t, extra, false)
+                } else {
+                    let oa = p2p_conn.mn_set_relay_ready(mut t.a, false, t.now)
+                    let _ = p2p_conn.mn_set_relay_ready(mut t.b, false, t.now)
+                    mv_capture_a(mut t, oa, false)
+                    t.wire = [[], []]
+                    t.fin_wire = .None
+                }
+                t.flap = guarded && t.a.path.active != .Relay
+            }
+            .DirectToggle => {
+                let up = !t.a.path.direct_up
+                p2p_conn.mn_path_set_direct(mut t.a.path, up, .DirectV4, 10)
+                t.pending = true
+            }
+            .DirectMiss => {
+                p2p_conn.mn_path_on_direct_miss(mut t.a.path)
+                t.pending = true
+            }
+            .TickDwell => {
+                t.now = p2p_core.mc_sat_add(t.now, 2000 * MV_MS)
+                t.pending = true
+            }
+            .Select => {
+                let guarded = t.a.path.active == .Relay && t.a.path.relay_up
+                    && t.now - t.a.path.last_switch_ns < 2000 * MV_MS
+                let out = p2p_conn.mn_on_timer(mut t.a, t.now)
+                mv_capture_a(mut t, out, false)
+                t.flap = guarded && t.a.path.active != .Relay
+                t.pending = false
+            }
+            .ClockJump => {
+                t.now = p2p_core.mc_sat_add(t.now, 120000 * MV_MS)
+                let out = p2p_conn.mn_on_timer(mut t.a, t.now)
+                let saw_restart = false
+                for act in out {
+                    if act is .Event { ev: .NeedIceRestart } { saw_restart = true }
+                }
+                if !saw_restart { fail verify.Refused {} }
+                mv_capture_a(mut t, out, false)
+            }
+            .Send => {
+                let payload = [p2p_conn.mn_car_next_tx_seq(t.a.carrier, 1).to_u8()]
+                let (status, out) = p2p_conn.mn_send(mut t.a, 1, payload, t.now)
+                if status != .Sent || out.is_empty() { fail verify.Refused {} }
+                mv_capture_a(mut t, out, true)
+            }
+            .ReceiveLater => {
+                if t.wire[1].is_empty() { fail verify.Refused {} }
+                let out = p2p_conn.mn_on_relay_data(mut t.b, t.wire[1], t.now)
+                for act in out {
+                    if act is .Event { ev: .Frame { .. } } { fail verify.Refused {} }
+                }
+            }
+            .Ack => {
+                if p2p_conn.mn_car_has_unacked(t.a.carrier) {
+                    let i = p2p_conn.mn_car_expected_rx_seq(t.b.carrier, 1).to_u64()
+                    if i >= 2 || t.wire[i].is_empty() { fail verify.Refused {} }
+                    let rb = p2p_conn.mn_on_relay_data(mut t.b, t.wire[i], t.now)
+                    let j: u64 = 0
+                    for act in rb {
+                        if act is .Event { ev: .Frame { stream_id, bytes } } {
+                            if stream_id != 1 || bytes.len() != 1 || bytes[0].to_u64() != i + j {
+                                fail verify.Refused {}
+                            }
+                            j += 1
+                        }
+                    }
+                    let dup = p2p_conn.mn_on_relay_data(mut t.b, t.wire[i], t.now)
+                    if !dup.is_empty() { fail verify.Refused {} }
+                    let .Some(ack) = mv_first_ack(rb) else { fail verify.Refused {} }
+                    let had = p2p_conn.mn_car_has_unacked(t.a.carrier)
+                    let ra = p2p_conn.mn_on_relay_data(mut t.a, ack, t.now)
+                    mv_capture_a(mut t, ra, false)
+                    if t.a.phase == .Closed { t.close_unacked = had }
+                } else if t.a.phase == .Draining {
+                    let .Some(fin) = t.fin_wire else { fail verify.Refused {} }
+                    let rb = p2p_conn.mn_on_relay_data(mut t.b, fin, t.now)
+                    let .Some(ack) = mv_first_ack(rb) else { fail verify.Refused {} }
+                    let ra = p2p_conn.mn_on_relay_data(mut t.a, ack, t.now)
+                    mv_capture_a(mut t, ra, false)
+                    if t.a.phase != .Closed { fail verify.Refused {} }
+                } else { fail verify.Refused {} }
+            }
+            .Close => {
+                t.close_at = t.now
+                let out = p2p_conn.mn_close(mut t.a, t.now)
+                if t.a.phase != .Draining { fail verify.Refused {} }
+                mv_capture_a(mut t, out, false)
+            }
+            .Abort => {
+                let out = p2p_conn.mn_abort(mut t.a, .Aborted)
+                mv_capture_a(mut t, out, false)
+                if t.a.phase != .Closed || t.closed_reason != .Some(.Aborted) { fail verify.Refused {} }
+                t.pending = false
+            }
+            .DrainTick => {
+                t.now = p2p_core.mc_sat_add(t.close_at, 60000 * MV_MS)
+                let out = p2p_conn.mn_on_timer(mut t.a, t.now)
+                mv_capture_a(mut t, out, false)
+                if t.a.phase != .Closed || t.closed_reason != .Some(.DrainTimeout) { fail verify.Refused {} }
+                t.pending = false
+            }
+            .IdMismatch => {
+                if !t.a.path.relay_up {
+                    let _ = p2p_conn.mn_set_relay_ready(mut t.a, true, t.now)
+                    let init = [0u8; 65]
+                    init[0] = 1
+                    let pk = p2p_core.mc_x25519_public([99u8; 32])
+                    for i in 0u64..32 { init[1 + i] = pk[i]; init[33 + i] = (i + 3).to_u8() }
+                    let _ = p2p_conn.mn_on_relay_data(mut t.a, init, t.now)
+                }
+                let forged = [0u8; 113]
+                forged[0] = 2
+                forged[17] = 0xa5
+                let out = p2p_conn.mn_on_relay_data(mut t.a, forged, t.now)
+                mv_capture_a(mut t, out, false)
+                if t.a.phase != .Closed || t.closed_reason != .Some(.IdentityMismatch) { fail verify.Refused {} }
+                t.pending = false
+            }
+        }
+    }
+}
+
+priv struct MVSlotSut {
+    table: p2p_conn.ConnTable
+    template: p2p_conn.P2pConn
+    stale_ok: bool = false
+    ignore_gen: bool = false
+}
+
+priv fn mv_live(t: p2p_conn.ConnTable, slot: u32) -> u64 {
+    for gen in 1u64..4 {
+        if p2p_conn.mn_table_contains(t, p2p_core.ConnId { slot, gen }) { return gen }
+    }
+    0
+}
+
+priv fn mv_ready_template() -> p2p_conn.P2pConn {
+    let a = mv_conn(true)
+    let b = mv_conn(false)
+    defer p2p_conn.mn_wipe(mut b)
+    let _ = mv_relay_pair_up(mut a, mut b, 1)
+    a
+}
+
+impl verify.Sut<MVSlots, MVSlotAct> for MVSlotSut {
+    fn reset(mut t: Self) {
+        p2p_conn.mn_table_wipe(mut t.table)
+        t.table = p2p_conn.mn_table_new(2)
+        t.stale_ok = false
+    }
+    fn observe(t: Self) -> MVSlots {
+        MVSlots { a: mv_live(t.table, 0), b: mv_live(t.table, 1), issued: t.table.next_gen - 1, stale_ok: t.stale_ok }
+    }
+    fn apply(mut t: Self, a: MVSlotAct) fails { verify.Refused } {
+        match a {
+            .Insert => {
+                let c = t.template.clone()
+                let _ = p2p_conn.mn_table_insert(mut t.table, move c)
+            }
+            .Remove { slot, gen } => {
+                let current = mv_live(t.table, slot)
+                let target = if t.ignore_gen && current != 0 { current } else { gen }
+                let ok = p2p_conn.mn_table_remove(mut t.table, p2p_core.ConnId { slot, gen: target })
+                t.stale_ok = ok != (gen != 0 && current == gen)
+            }
+            .Send { slot, gen } => {
+                let current = mv_live(t.table, slot)
+                let target = if t.ignore_gen && current != 0 { current } else { gen }
+                let (status, out) = p2p_conn.mn_table_send(mut t.table, p2p_core.ConnId { slot, gen: target }, 1, "X", 2)
+                if current != gen || gen == 0 { t.stale_ok = status != .Closed || !out.is_empty() }
+                else if status != .Sent || out.len() != 1 || !(out[0] is .SendRelay { bytes } && bytes[0] == 3) {
+                    fail verify.Refused {}
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct MVReplaySut {
+    window: p2p_dtls.DtlsReplay
+    epoch: u8 = 0
+    invalid: bool = false
+    advance_before_auth: bool = false
+}
+
+impl verify.Sut<MVReplay, MVRecord> for MVReplaySut {
+    fn reset(mut t: Self) { t = MVReplaySut { window: p2p_dtls.md_replay_new(), advance_before_auth: t.advance_before_auth } }
+    fn observe(t: Self) -> MVReplay {
+        MVReplay { epoch: t.epoch, top: t.window.top, mask: t.window.bits, invalid: t.invalid }
+    }
+    fn apply(mut t: Self, a: MVRecord) fails { verify.Refused } {
+        let .Packet { epoch, seq, forged } = a else {
+            t.epoch = 1
+            t.window = p2p_dtls.md_replay_new()
+            return
+        }
+        let s = MVReplay { epoch: t.epoch, top: t.window.top, mask: t.window.bits }
+        let ok = p2p_dtls.md_replay_check(t.window, seq)
+        t.invalid = ok != mv_eligible(s, seq)
+        if t.advance_before_auth && epoch == t.epoch {
+            let _ = p2p_dtls.md_replay_accept(mut t.window, seq)
+        } else if !forged && epoch == t.epoch {
+            let accepted = p2p_dtls.md_replay_accept(mut t.window, seq)
+            if accepted != ok { fail verify.Refused {} }
+        }
+    }
+}
+
+priv fn mv_assoc_of(st: p2p_sctp.SctpState) -> MVAssoc {
+    match st {
+        .Closed => .Closed
+        .CookieWait => .CookieWait
+        .CookieEchoed => .CookieEchoed
+        .Established => .Established
+        .ShutdownPending => .ShutdownPending
+        .ShutdownSent => .ShutdownSent
+        .ShutdownReceived => .ShutdownReceived
+        .ShutdownAckSent => .ShutdownAckSent
+    }
+}
+
+priv struct MVSctpSut {
+    a: p2p_sctp.ScAssoc
+    b: p2p_sctp.ScAssoc
+    init_a: Vec<u8> = []
+    cookie_echo_from_b: Vec<u8> = []
+    has_cookie: bool = false
+    now: u64 = 10
+}
+
+priv fn mv_sctp_start() -> MVSctpSut {
+    MVSctpSut {
+        a: p2p_sctp.sc_new(true, [11u8; 32]),
+        b: p2p_sctp.sc_new(false, [22u8; 32]),
+    }
+}
+
+priv fn mv_sctp_wipe(mut t: MVSctpSut) {
+    p2p_sctp.sc_wipe(mut t.a)
+    p2p_sctp.sc_wipe(mut t.b)
+}
+
+priv fn mv_sctp_ctrl(a: p2p_sctp.ScAssoc, chunk: p2p_sctp.ScChunk) -> Vec<u8> fails { verify.Refused } {
+    let h = p2p_sctp.ScHeader { src_port: a.remote_port, dst_port: a.local_port, vtag: a.local.init_tag }
+    p2p_sctp.sc_encode(h, [chunk.clone()]) catch { e => { let _ = e; fail verify.Refused {} } }
+}
+
+priv fn mv_first_sctp(out: Vec<p2p_sctp.SctpOut>) -> Vec<u8> fails { verify.Refused } {
+    for ev in out { if ev is .SendPacket { bytes } { return bytes.clone() } }
+    fail verify.Refused {}
+}
+
+impl verify.Sut<MVLife, MVLifeAct> for MVSctpSut {
+    fn reset(mut t: Self) {
+        mv_sctp_wipe(mut t)
+        t = mv_sctp_start()
+    }
+    fn observe(t: Self) -> MVLife {
+        MVLife {
+            phase: mv_assoc_of(p2p_sctp.sc_state(t.a)),
+            tx: !t.a.tx.queue.is_empty(),
+            has_cookie: t.has_cookie,
+            finished: t.a.finished,
+        }
+    }
+    fn apply(mut t: Self, act: MVLifeAct) fails { verify.Refused } {
+        t.now += 1
+        match act {
+            .Wait => ()
+            .Open => {
+                let pkts = p2p_sctp.sc_connect(mut t.a, t.now)
+                if pkts.is_empty() { fail verify.Refused {} }
+                t.init_a = pkts[0].clone()
+            }
+            .Init => {
+                p2p_sctp.sc_wipe(mut t.b)
+                t.b = p2p_sctp.sc_new(true, [22u8; 32])
+                let pkts = p2p_sctp.sc_connect(mut t.b, t.now)
+                if pkts.is_empty() { fail verify.Refused {} }
+                let out = p2p_sctp.sc_on_packet(mut t.a, pkts[0], t.now)
+                let init_ack = mv_first_sctp(out)?
+                let b_out = p2p_sctp.sc_on_packet(mut t.b, init_ack, t.now)
+                t.cookie_echo_from_b = mv_first_sctp(b_out)?
+                t.has_cookie = true
+            }
+            .InitAck => {
+                let peer = p2p_sctp.sc_new(false, [33u8; 32])
+                defer p2p_sctp.sc_wipe(mut peer)
+                let init_ack = mv_first_sctp(p2p_sctp.sc_on_packet(mut peer, t.init_a, t.now))?
+                let out = p2p_sctp.sc_on_packet(mut t.a, init_ack, t.now)
+                if out.is_empty() { fail verify.Refused {} }
+            }
+            .CookieEcho => {
+                if t.cookie_echo_from_b.is_empty() { fail verify.Refused {} }
+                let _ = p2p_sctp.sc_on_packet(mut t.a, t.cookie_echo_from_b, t.now)
+                t.has_cookie = false
+            }
+            .CookieAck => {
+                let pkt = mv_sctp_ctrl(t.a, .CookieAck)?
+                let _ = p2p_sctp.sc_on_packet(mut t.a, pkt, t.now)
+                t.has_cookie = false
+            }
+            .Send => {
+                let (st, _) = p2p_sctp.sc_send(mut t.a, 0, p2p_sctp.PPID_BINARY, "x", false, t.now)
+                if st != .Sent { fail verify.Refused {} }
+            }
+            .Close => { let _ = p2p_sctp.sc_close(mut t.a, t.now) }
+            .Shutdown => {
+                let pkt = mv_sctp_ctrl(t.a, .Shutdown(t.a.tx.cum_ack))?
+                let _ = p2p_sctp.sc_on_packet(mut t.a, pkt, t.now)
+            }
+            .Drain => {
+                let sack = p2p_sctp.ScSack {
+                    cum_tsn_ack: t.a.tx.highest_sent, a_rwnd: 262144, gap_blocks: [], dup_tsns: [],
+                }
+                let pkt = mv_sctp_ctrl(t.a, .Sack(move sack))?
+                let _ = p2p_sctp.sc_on_packet(mut t.a, pkt, t.now)
+            }
+            .Finish => {
+                let chunk: p2p_sctp.ScChunk = if t.a.state == .ShutdownSent { .ShutdownAck }
+                    else { .ShutdownComplete { reflected: false } }
+                let pkt = mv_sctp_ctrl(t.a, chunk)?
+                let _ = p2p_sctp.sc_on_packet(mut t.a, pkt, t.now)
+            }
+            .Abort => {
+                let pkt = mv_sctp_ctrl(t.a, .Abort { reflected: false, causes: [] })?
+                let _ = p2p_sctp.sc_on_packet(mut t.a, pkt, t.now)
+                t.has_cookie = false
+            }
+            .LocalAbort => {
+                let _ = p2p_sctp.sc_abort(mut t.a, t.now)
+                t.has_cookie = false
+            }
+        }
+    }
+}
+
+test "mv_conform_path_and_carrier" {
+    let spec = PathConnModel {}
+    let g = verify.spec<PathConnModel, MVPath, MVPathAct>(spec).try_explore(verify.ExploreOptions { name: "path" })
+    let t = mv_path_start()
+    defer mv_path_wipe(mut t)
+    let proof = verify.spec<PathConnModel, MVPath, MVPathAct>(spec).try_conform(
+        g.space, mut t, verify.ConformOptions { name: "path", mode: .FirstFailure })
+    assert proof is .Proved { .. }
+    mv_counts(proof, g.space.states_len(), g.space.generated_edges())
+}
+
+test "mv_conform_conn_table" {
+    let spec = SlotAbaModel {}
+    let g = verify.spec<SlotAbaModel, MVSlots, MVSlotAct>(spec).try_explore(verify.ExploreOptions { name: "slots" })
+    let t = MVSlotSut { table: p2p_conn.mn_table_new(2), template: mv_ready_template() }
+    defer p2p_conn.mn_table_wipe(mut t.table)
+    defer p2p_conn.mn_wipe(mut t.template)
+    let proof = verify.spec<SlotAbaModel, MVSlots, MVSlotAct>(spec).try_conform(
+        g.space, mut t, verify.ConformOptions { name: "slots", mode: .FirstFailure })
+    assert proof is .Proved { .. }
+    mv_counts(proof, g.space.states_len(), g.space.generated_edges())
+    // Pre-auth send returns .Sent with zero emitted actions until RelayAuth completes.
+    let pre = mv_conn(true)
+    defer p2p_conn.mn_wipe(mut pre)
+    let _ = p2p_conn.mn_set_relay_ready(mut pre, true, 1)
+    let (st, actions) = p2p_conn.mn_send(mut pre, 1, "queued", 2)
+    assert st == .Sent && actions.is_empty() && pre.carrier.tx_bytes == 6
+}
+
+test "mv_conform_replay_window" {
+    let spec = DtlsReplayModel {}
+    let g = verify.spec<DtlsReplayModel, MVReplay, MVRecord>(spec).try_explore(verify.ExploreOptions { name: "replay" })
+    let t = MVReplaySut { window: p2p_dtls.md_replay_new() }
+    let proof = verify.spec<DtlsReplayModel, MVReplay, MVRecord>(spec).try_conform(
+        g.space, mut t, verify.ConformOptions { name: "replay", mode: .FirstFailure })
+    assert proof is .Proved { .. }
+    mv_counts(proof, g.space.states_len(), g.space.generated_edges())
+}
+
+test "mv_conform_sctp_lifecycle" {
+    let spec = SctpLifecycleModel {}
+    let g = verify.spec<SctpLifecycleModel, MVLife, MVLifeAct>(spec).try_explore(verify.ExploreOptions { name: "sctp" })
+    let t = mv_sctp_start()
+    defer mv_sctp_wipe(mut t)
+    let proof = verify.spec<SctpLifecycleModel, MVLife, MVLifeAct>(spec).try_conform(
+        g.space, mut t, verify.ConformOptions { name: "sctp", mode: .FirstFailure })
+    assert proof is .Proved { .. }
+    mv_counts(proof, g.space.states_len(), g.space.generated_edges())
+}
+

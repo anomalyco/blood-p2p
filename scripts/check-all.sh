@@ -4,20 +4,20 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BLOOD="${BLOOD:-blood}"
 cd "$ROOT"
 
-CORE_PKGS=(pkg/mesh_core pkg/mesh_stun pkg/mesh_dtls pkg/mesh_sctp pkg/mesh_ice pkg/mesh_relay pkg/mesh_conn)
+CORE_PKGS=(pkg/p2p_core pkg/p2p_stun pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_relay pkg/p2p_conn)
 
 echo "==> check --all-errors"
 "$BLOOD" --no-color check --all-errors
 
 echo "==> lint (core + verify/io/ffi/relay_srv)"
-for p in "${CORE_PKGS[@]}" pkg/mesh_verify pkg/mesh_io pkg/mesh_ffi pkg/mesh_relay_srv; do
+for p in "${CORE_PKGS[@]}" pkg/p2p_verify pkg/p2p_io pkg/p2p_ffi pkg/p2p_relay_srv; do
   if [[ -f "$p/package.blood" ]]; then
     "$BLOOD" --no-color lint "$p"
   fi
 done
 
 echo "==> test (native, scrubbed, uncached)"
-for p in "${CORE_PKGS[@]}" pkg/mesh_verify pkg/mesh_io pkg/mesh_ffi pkg/mesh_relay_srv; do
+for p in "${CORE_PKGS[@]}" pkg/p2p_verify pkg/p2p_io pkg/p2p_ffi pkg/p2p_relay_srv; do
   if [[ -f "$p/package.blood" ]]; then
     echo "--- $p ---"
     BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 "$BLOOD" --no-color test --engine native --timeout 120 "$p"

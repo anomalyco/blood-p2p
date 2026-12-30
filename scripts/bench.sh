@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Emits one `blood.app-bench/1` JSONL row for anomalyco/mesh covering cold check,
+# Emits one `blood.app-bench/1` JSONL row for anomalyco/blood-p2p covering cold check,
 # cold lint, release build, peak RSS, artifact sizes, deterministic 100-seed chaos
-# runtime, and live 8 MiB encrypted direct loopback throughput (mesh-peer control).
+# runtime, and live 8 MiB encrypted direct loopback throughput (p2p-peer control).
 #
 # Usage: bash scripts/bench.sh [--out path/to/out.jsonl] [--wasm-opt 2|3]
 set -euo pipefail
@@ -23,7 +23,7 @@ cd "$ROOT"
 # shellcheck disable=SC1091
 source scripts/blood-rev
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/mesh-bench.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/p2p-bench.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
@@ -38,7 +38,7 @@ BIMAGE="$(printf '%s' "$BVER_RAW" | grep -oE '#[0-9a-f]{6,16}' | head -n 1 || ec
 BVER="${BLOOD_VERSION_OVERRIDE:-$BLOOD_TAG}"
 LOAD1="$(python3 -c 'import os; print(f"{os.getloadavg()[0]:.2f}")' 2>/dev/null || echo "")"
 
-PKGS="pkg/mesh_core pkg/mesh_stun pkg/mesh_dtls pkg/mesh_sctp pkg/mesh_ice pkg/mesh_relay pkg/mesh_conn pkg/mesh_verify pkg/mesh_io pkg/mesh_ffi"
+PKGS="pkg/p2p_core pkg/p2p_stun pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_relay pkg/p2p_conn pkg/p2p_verify pkg/p2p_io pkg/p2p_ffi"
 
 time_ms() {
   python3 -c 'import subprocess, sys, time
@@ -58,44 +58,44 @@ rm -rf "$WORK/db-chk"
 LINT_MS="$(time_ms "$BLOOD" --db "$WORK/db-lnt" --no-color lint $PKGS)"
 rm -rf "$WORK/db-lnt"
 
-# 3. Release build mesh-peer (with peak RSS via /usr/bin/time when available)
-BUILD_MS="$(time_ms "$BLOOD" --db "$WORK/db-bld" --no-color build mesh_io.main --release -o "$WORK/mesh-peer")"
+# 3. Release build p2p-peer (with peak RSS via /usr/bin/time when available)
+BUILD_MS="$(time_ms "$BLOOD" --db "$WORK/db-bld" --no-color build p2p_io.main --release -o "$WORK/p2p-peer")"
 PEAK_RSS="null"
 if [[ -x /usr/bin/time ]]; then
   if [[ "$OS" == "darwin" ]]; then
-    RSS_VAL="$(/usr/bin/time -l "$BLOOD" --db "$WORK/db-rss" --no-color build mesh_io.main --release -o "$WORK/mesh-peer-rss" 2>&1 | awk '/maximum resident set size/{print $1}' | tail -n 1 || true)"
+    RSS_VAL="$(/usr/bin/time -l "$BLOOD" --db "$WORK/db-rss" --no-color build p2p_io.main --release -o "$WORK/p2p-peer-rss" 2>&1 | awk '/maximum resident set size/{print $1}' | tail -n 1 || true)"
   else
-    RSS_KB="$(/usr/bin/time -v "$BLOOD" --db "$WORK/db-rss" --no-color build mesh_io.main --release -o "$WORK/mesh-peer-rss" 2>&1 | awk '/Maximum resident set size/{print $NF}' | tail -n 1 || true)"
+    RSS_KB="$(/usr/bin/time -v "$BLOOD" --db "$WORK/db-rss" --no-color build p2p_io.main --release -o "$WORK/p2p-peer-rss" 2>&1 | awk '/Maximum resident set size/{print $NF}' | tail -n 1 || true)"
     RSS_VAL="$( [[ -n "$RSS_KB" ]] && echo $((RSS_KB * 1024)) || true )"
   fi
   if [[ "$RSS_VAL" =~ ^[0-9]+$ ]]; then PEAK_RSS="$RSS_VAL"; fi
-  rm -rf "$WORK/db-rss" "$WORK/mesh-peer-rss"
+  rm -rf "$WORK/db-rss" "$WORK/p2p-peer-rss"
 fi
-cp "$WORK/mesh-peer" "$WORK/mesh-peer-stripped"
-strip "$WORK/mesh-peer-stripped" 2>/dev/null || true
-BIN_BYTES="$(wc -c < "$WORK/mesh-peer-stripped" | tr -d ' ')"
+cp "$WORK/p2p-peer" "$WORK/p2p-peer-stripped"
+strip "$WORK/p2p-peer-stripped" 2>/dev/null || true
+BIN_BYTES="$(wc -c < "$WORK/p2p-peer-stripped" | tr -d ' ')"
 
 # 4. WASM32 cdylib release size (when wasm-ld is available)
 WASM_BYTES="null"
 if command -v wasm-ld >/dev/null 2>&1 || [[ -n "${BLOOD_WASM_LD:-}" ]]; then
-  if BLOOD_CC="${BLOOD_WASM_CC:-${BLOOD_CC:-}}" "$BLOOD" --db "$WORK/db-bld" --no-color build mesh_ffi.main --target wasm32-unknown-unknown --cdylib --release --opt "$WASM_OPT" -o "$WORK/blood_mesh.wasm" >/dev/null 2>&1; then
-    WASM_BYTES="$(wc -c < "$WORK/blood_mesh.wasm" | tr -d ' ')"
+  if BLOOD_CC="${BLOOD_WASM_CC:-${BLOOD_CC:-}}" "$BLOOD" --db "$WORK/db-bld" --no-color build p2p_ffi.main --target wasm32-unknown-unknown --cdylib --release --opt "$WASM_OPT" -o "$WORK/blood_p2p.wasm" >/dev/null 2>&1; then
+    WASM_BYTES="$(wc -c < "$WORK/blood_p2p.wasm" | tr -d ' ')"
   fi
 fi
 
 # 5. iOS arm64 staticlib size (macOS only)
 IOS_BYTES="null"
 if [[ "$OS" == "darwin" && "$ARCH" == "arm64" ]]; then
-  if "$BLOOD" --db "$WORK/db-bld" --no-color build mesh_ffi.main --staticlib --release --target ios-arm64 --rt-prefix blood_mesh -o "$WORK/libblood_mesh_ios.a" >/dev/null 2>&1; then
-    IOS_BYTES="$(wc -c < "$WORK/libblood_mesh_ios.a" | tr -d ' ')"
+  if "$BLOOD" --db "$WORK/db-bld" --no-color build p2p_ffi.main --staticlib --release --target ios-arm64 --rt-prefix blood_p2p -o "$WORK/libblood_p2p_ios.a" >/dev/null 2>&1; then
+    IOS_BYTES="$(wc -c < "$WORK/libblood_p2p_ios.a" | tr -d ' ')"
   fi
 fi
 
 # 6. Deterministic 100-seed chaos sweep (--release)
-CHAOS_MS="$(time_ms "$BLOOD" --db "$WORK/db-bld" --no-color test --release --seeds 0:100 'mesh_verify.mv_tape_swarm_chaos')"
+CHAOS_MS="$(time_ms "$BLOOD" --db "$WORK/db-bld" --no-color test --release --seeds 0:100 'p2p_verify.mv_tape_swarm_chaos')"
 
 # 7. Live 8 MiB encrypted direct loopback throughput (256 x 32 KiB, median of 3 runs)
-THROUGHPUT_MIB_S="$(python3 - "$WORK/mesh-peer" <<'PY'
+THROUGHPUT_MIB_S="$(python3 - "$WORK/p2p-peer" <<'PY'
 import queue, statistics, subprocess, sys, threading, time
 BIN = sys.argv[1]
 def sp(args):
@@ -148,7 +148,7 @@ if ios is not None:
 row = {
     "schema_version": 1,
     "v": "blood.app-bench/1",
-    "repo": "anomalyco/mesh",
+    "repo": "anomalyco/blood-p2p",
     "rev": "${REV}",
     "at": "${AT}",
     "blood_version": "${BVER}",

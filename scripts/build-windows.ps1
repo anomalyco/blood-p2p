@@ -1,5 +1,5 @@
 #requires -Version 5.1
-# Build, check, lint, and test anomalyco/mesh on Windows x64 with Blood 0.0.23.
+# Build, check, lint, and test anomalyco/blood-p2p on Windows x64 with Blood 0.0.23.
 # Compatible with Windows PowerShell 5.1 and PowerShell 7 (pure ASCII).
 # Downloads and SHA-256-verifies the official blood-0.0.23-windows-x86_64.zip
 # unless -BloodBin or -BloodZip is supplied. Keeps BLOOD_CACHE_DIR and the
@@ -142,7 +142,7 @@ if ([string]::IsNullOrWhiteSpace($CacheDir)) {
     if (-not [string]::IsNullOrWhiteSpace($env:BLOOD_CACHE_DIR)) {
         $CacheDir = $env:BLOOD_CACHE_DIR
     } else {
-        $CacheDir = Join-Path $TempBase 'blood-mesh-cache'
+        $CacheDir = Join-Path $TempBase 'blood-p2p-cache'
     }
 }
 $CacheDir = [System.IO.Path]::GetFullPath($CacheDir)
@@ -188,7 +188,7 @@ if ([string]::IsNullOrWhiteSpace($BloodBin)) {
         $BloodBin = $existing
     } else {
         $zipName = "blood-$BloodVer-windows-x86_64.zip"
-        $stage = Join-Path $TempBase ("blood-mesh-dl-" + [System.Guid]::NewGuid().ToString('N'))
+        $stage = Join-Path $TempBase ("blood-p2p-dl-" + [System.Guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Force -Path $stage | Out-Null
         try {
             $zipPath = ''
@@ -259,17 +259,17 @@ $clangFirst = $clangLines | Select-Object -First 1
 Write-Host "==> clang: $clangFirst"
 
 $AllPkgs = @(
-    'pkg/mesh_core',
-    'pkg/mesh_stun',
-    'pkg/mesh_dtls',
-    'pkg/mesh_sctp',
-    'pkg/mesh_ice',
-    'pkg/mesh_relay',
-    'pkg/mesh_conn',
-    'pkg/mesh_verify',
-    'pkg/mesh_io',
-    'pkg/mesh_ffi',
-    'pkg/mesh_relay_srv'
+    'pkg/p2p_core',
+    'pkg/p2p_stun',
+    'pkg/p2p_dtls',
+    'pkg/p2p_sctp',
+    'pkg/p2p_ice',
+    'pkg/p2p_relay',
+    'pkg/p2p_conn',
+    'pkg/p2p_verify',
+    'pkg/p2p_io',
+    'pkg/p2p_ffi',
+    'pkg/p2p_relay_srv'
 )
 
 Push-Location -LiteralPath $Root
@@ -312,22 +312,22 @@ try {
     if (-not $SkipBuild) {
         New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
         $profileFlag = if ($Dev) { '--dev' } else { '--release' }
-        $peerOut = Join-Path $OutDir 'mesh-peer.exe'
-        $relayOut = Join-Path $OutDir 'mesh-relay.exe'
-        $dllOut = Join-Path $OutDir 'blood_mesh.dll'
-        $hdrOut = Join-Path $OutDir 'blood_mesh.h'
+        $peerOut = Join-Path $OutDir 'p2p-peer.exe'
+        $relayOut = Join-Path $OutDir 'p2p-relay.exe'
+        $dllOut = Join-Path $OutDir 'blood_p2p.dll'
+        $hdrOut = Join-Path $OutDir 'blood_p2p.h'
 
-        Write-Host "==> build mesh-peer.exe ($profileFlag)"
-        Invoke-Native -Exe $BloodBin -Arguments @('--db', $DbDir, '--no-color', 'build', 'mesh_io.main', $profileFlag, '-o', $peerOut) -Label 'build mesh-peer.exe'
+        Write-Host "==> build p2p-peer.exe ($profileFlag)"
+        Invoke-Native -Exe $BloodBin -Arguments @('--db', $DbDir, '--no-color', 'build', 'p2p_io.main', $profileFlag, '-o', $peerOut) -Label 'build p2p-peer.exe'
 
-        Write-Host "==> build mesh-relay.exe ($profileFlag)"
-        Invoke-Native -Exe $BloodBin -Arguments @('--db', $DbDir, '--no-color', 'build', 'mesh_relay_srv.main', $profileFlag, '-o', $relayOut) -Label 'build mesh-relay.exe'
+        Write-Host "==> build p2p-relay.exe ($profileFlag)"
+        Invoke-Native -Exe $BloodBin -Arguments @('--db', $DbDir, '--no-color', 'build', 'p2p_relay_srv.main', $profileFlag, '-o', $relayOut) -Label 'build p2p-relay.exe'
 
-        Write-Host "==> build blood_mesh.dll + blood_mesh.h ($profileFlag)"
-        Invoke-Native -Exe $BloodBin -Arguments @('--db', $DbDir, '--no-color', 'build', 'mesh_ffi.main', '--emit', 'cdylib', $profileFlag, '--emit-header', $hdrOut, '-o', $dllOut) -Label 'build blood_mesh.dll'
+        Write-Host "==> build blood_p2p.dll + blood_p2p.h ($profileFlag)"
+        Invoke-Native -Exe $BloodBin -Arguments @('--db', $DbDir, '--no-color', 'build', 'p2p_ffi.main', '--emit', 'cdylib', $profileFlag, '--emit-header', $hdrOut, '-o', $dllOut) -Label 'build blood_p2p.dll'
 
         Write-Host "==> built artifacts in $OutDir"
-        Get-ChildItem -LiteralPath $OutDir | Where-Object { $_.Name -in @('mesh-peer.exe', 'mesh-relay.exe', 'blood_mesh.dll', 'blood_mesh.lib', 'blood_mesh.h') } | ForEach-Object {
+        Get-ChildItem -LiteralPath $OutDir | Where-Object { $_.Name -in @('p2p-peer.exe', 'p2p-relay.exe', 'blood_p2p.dll', 'blood_p2p.lib', 'blood_p2p.h') } | ForEach-Object {
             Write-Host ("  {0} ({1} bytes)" -f $_.Name, $_.Length)
         }
     }
