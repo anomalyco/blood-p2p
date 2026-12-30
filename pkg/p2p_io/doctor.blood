@@ -119,11 +119,10 @@ priv fn doc_run(raw_args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std
 
     if relay is .Some(ra) {
         any_probe = true
-        let .Some(ru) = ra.ip.to_v4_u32() else { ctl_emit("RELAY fail bad_ip"); return 1 }
         let t0 = std.sys.Clock.now()
         let ts = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * 1000000).to_i64() }
         let r_ok = try {
-            let fd = std.sys.Net.connect(mio_to_sys_v4(ru, ra.port), .Some(ts))?
+            let fd = std.sys.Net.connect(mio_to_sys_addr(ra), .Some(ts))?
             std.sys.Net.close_quiet(move fd)
             true
         } catch {

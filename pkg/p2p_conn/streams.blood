@@ -10,8 +10,8 @@ priv const MN_RST_ACK: u8 = 2
 priv const MN_CONN_HALF_ACK: u8 = 4
 priv const MN_NO_STREAM_ACK: u8 = 8
 priv const MN_DEFAULT_MAX_STREAMS: u64 = 1024
-priv const MN_DEFAULT_MAX_STREAM_TX: u64 = 524288
-priv const MN_DEFAULT_MAX_STREAM_RX: u64 = 524288
+priv const MN_DEFAULT_MAX_STREAM_TX: u64 = 2097152
+priv const MN_DEFAULT_MAX_STREAM_RX: u64 = 2097152
 priv const MN_DEFAULT_MAX_STREAM_MSGS: u64 = 1024
 priv const MN_MAX_FENCE_ENTRIES: u64 = 4096
 

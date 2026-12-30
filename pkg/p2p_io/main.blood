@@ -498,8 +498,9 @@ priv fn mio_run_loop(
     0
 }
 
-priv fn mio_run_peer(args: PeerArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, StdinProbe } fails { p2p_core.P2pErr } {
+priv fn mio_run_peer(args: PeerArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, StdinProbe } fails { p2p_core.P2pErr } {
     let sock = mio_bind_udp(args.bind)?
+    mio_tune_udp_bufs(sock)
     defer mio_close(move sock)
     let role_str = if args.is_offer { "offer" } else { "answer" }
     std.sys.Stdio.eprintln("[p2p-peer] role=$role_str local=${mio_format_sockaddr(sock.local)}")
@@ -542,7 +543,7 @@ priv fn mio_run_peer(args: PeerArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock,
     mio_run_loop(mut conn, sock, mut out_q, mut st, deadline_ns)?
 }
 
-priv fn mio_dispatch_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, StdinProbe } {
+priv fn mio_dispatch_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, StdinProbe } {
     let raw_args = std.os.args()
     if raw_args.len() > 0 && raw_args[0] == "control" { return ctl_entry(raw_args) }
     if raw_args.len() > 0 && raw_args[0] == "doctor" { return doc_entry(raw_args) }
@@ -570,6 +571,7 @@ pub fn main() -> u8 {
         std.sys.Random.Live,
         std.sys.Net.Live,
         std.sys.Poll.Live,
+        std.os.Libc,
     } {
         if std.os.target() is .Windows {
             provide { WinStdinSys } {

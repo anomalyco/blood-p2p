@@ -196,9 +196,8 @@ pub fn sc_decode(src: [u8]) -> ScPacket fails { p2p_core.P2pErr } {
     let dst_port = p2p_core.mc_u16_be(mut r, src)?
     let vtag = p2p_core.mc_u32_be(mut r, src)?
     let crc = p2p_core.mc_u32_le(mut r, src)?
-    let copy = sc_bytes(src)
-    for i in 8u64..12 { copy[i] = 0 }
-    if p2p_core.mc_crc32c(copy) != crc { fail .BadChecksum }
+    let got = std.hash.crc32c_from(std.hash.crc32c_from(p2p_core.mc_crc32c(src[0..8]), [0u8, 0, 0, 0]), src[12..])
+    if got != crc { fail .BadChecksum }
     if src_port == 0 || dst_port == 0 { fail .InvalidFormat }
     let chunks: Vec<ScChunk> = []
     while p2p_core.mc_rem(r) > 0 {
@@ -303,13 +302,31 @@ priv fn sc_put_body(mut b: std.bytes.Bytes, chunk: ScChunk) -> (u8, u8) fails { 
     }
 }
 
-priv fn sc_start(h: ScHeader) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.new()
+priv fn sc_start_cap(h: ScHeader, cap: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(cap)
     b.push_u16_be(h.src_port)
     b.push_u16_be(h.dst_port)
     b.push_u32_be(h.vtag)
     b.push_u32_be(0)
     b
+}
+
+priv fn sc_start(h: ScHeader) -> std.bytes.Bytes { sc_start_cap(h, 64) }
+
+/// Encodes a single DATA chunk packet in one allocation without cloning `payload` first.
+priv fn sc_encode_data(h: ScHeader, flags: u8, tsn: u32, sid: u16, ssn: u16, ppid: u32, payload: [u8]) -> Vec<u8> {
+    let chunk_len = 16 + payload.len()
+    let b = sc_start_cap(h, 12 + chunk_len + sc_pad(chunk_len))
+    b.push_byte(0)
+    b.push_byte(flags)
+    b.push_u16_be(chunk_len.to_u16())
+    b.push_u32_be(tsn)
+    b.push_u16_be(sid)
+    b.push_u16_be(ssn)
+    b.push_u32_be(ppid)
+    b.push_bytes(payload)
+    sc_padding(mut b)
+    sc_finish(move b)
 }
 
 priv fn sc_put_chunk(mut b: std.bytes.Bytes, c: ScChunk) fails { p2p_core.P2pErr } {
@@ -341,7 +358,12 @@ pub fn sc_encode(header: ScHeader, chunks: [ScChunk]) -> Vec<u8> fails { p2p_cor
 }
 
 priv fn sc_one(header: ScHeader, chunk: ScChunk) -> Vec<u8> {
-    let b = sc_start(header)
+    let cap: u64 = match chunk {
+        .Data(d) => 28 + d.payload.len() + 3
+        .Sack(s) => 28 + 4 * (s.gap_blocks.len() + s.dup_tsns.len())
+        _ => 64
+    }
+    let b = sc_start_cap(header, cap)
     sc_put_chunk(mut b, chunk) ?? return []
     sc_finish(move b)
 }

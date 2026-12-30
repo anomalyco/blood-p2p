@@ -88,6 +88,10 @@ pub struct ScTx {
     peer_rwnd: u64
     next_ssn: Map<u16, u16>
     queue: Vec<ScFlight>
+    head: u64
+    unsent: u64
+    gap_count: u64
+    rtx_count: u64
     max_tx_bytes: u64
     buffered: u64
     flight: u64
@@ -101,9 +105,28 @@ pub fn sc_tx(tsn: u32, mtu: u64, rwnd: u32) -> ScTx {
     ScTx {
         cc: sc_cong(mtu, rwnd), next_tsn: tsn, highest_sent: prev,
         cum_ack: prev, highest_sack_tsn: prev, peer_rwnd: rwnd.to_u64(), next_ssn: Map.new(),
-        queue: [], max_tx_bytes: 2097152, buffered: 0, flight: 0, outstanding: 0,
+        queue: [], head: 0, unsent: 0, gap_count: 0, rtx_count: 0,
+        max_tx_bytes: 4194304, buffered: 0, flight: 0, outstanding: 0,
         t3: .None, timeouts: 0,
     }
+}
+
+priv fn sc_compact(mut tx: ScTx) {
+    let len = tx.queue.len()
+    if tx.head == len {
+        tx.queue.clear()
+        tx.head = 0
+        tx.unsent = 0
+        return
+    }
+    if tx.head < 64 || tx.head * 2 < len { return }
+    let keep = len - tx.head
+    for i in 0u64..keep {
+        std.slice.swap(mut tx.queue, i, tx.head + i)
+    }
+    tx.queue.truncate(keep)
+    tx.unsent -= tx.head
+    tx.head = 0
 }
 
 /// Reserve the whole message before assigning any TSNs or consuming an SSN.
@@ -111,9 +134,10 @@ priv fn sc_enqueue(mut tx: ScTx, h: ScHeader, sid: u16, ppid: u32, data: [u8], u
     if data.len() == 0 || data.len() > tx.max_tx_bytes.saturating_sub(tx.buffered) { return false }
     let size = tx.cc.mtu - 28
     let count = (data.len() + size - 1) / size
-    if tx.queue.len() + count > 8192 { return false }
+    if (tx.queue.len() - tx.head) + count > 8192 { return false }
     let ssn: u16 = if unordered { 0 } else { tx.next_ssn.get(sid) ?? 0 }
     if !unordered { tx.next_ssn.insert(sid, ssn.wrapping_add(1)) }
+    tx.queue.reserve(count)
     for i in 0u64..count {
         let lo = i * size
         let hi = std.num.min(data.len(), lo + size)
@@ -121,8 +145,7 @@ priv fn sc_enqueue(mut tx: ScTx, h: ScHeader, sid: u16, ppid: u32, data: [u8], u
         if i == 0 { flags = flags | 2 }
         if hi == data.len() { flags = flags | 1 }
         let tsn = tx.next_tsn
-        let d = ScData { flags, tsn, stream_id: sid, ssn, ppid, payload: sc_bytes(data[lo..hi]) }
-        let packet = sc_one(h, .Data(move d))
+        let packet = sc_encode_data(h, flags, tsn, sid, ssn, ppid, data[lo..hi])
         tx.queue.push(ScFlight {
             tsn, packet, payload: hi - lo, sent_at: 0, transmissions: 0, miss_count: 0,
             gap_acked: false, ever_gap_acked: false, retransmit: false, fast: false,
@@ -133,39 +156,46 @@ priv fn sc_enqueue(mut tx: ScTx, h: ScHeader, sid: u16, ppid: u32, data: [u8], u
     true
 }
 
+@inline
 priv fn sc_active(f: ScFlight) -> bool { f.transmissions != 0 && !f.gap_acked && !f.retransmit }
 
-priv fn sc_recount(mut tx: ScTx) {
-    tx.flight = 0
-    tx.outstanding = 0
-    for f in tx.queue {
-        if sc_active(f) {
-            tx.flight += f.packet.len()
-            tx.outstanding += f.payload
-        }
-    }
+priv fn sc_send_slot(mut tx: ScTx, i: u64, now: u64, mut packets: Vec<Vec<u8>>) {
+    tx.queue[i].transmissions += 1
+    tx.queue[i].sent_at = now
+    tx.queue[i].retransmit = false
+    tx.queue[i].miss_count = 0
+    tx.queue[i].fast = false
+    tx.flight += tx.queue[i].packet.len()
+    tx.outstanding += tx.queue[i].payload
+    packets.push(tx.queue[i].packet.clone())
+    if tx.t3 is .None { tx.t3 = .Some(p2p_core.mc_sat_add(now, tx.cc.rto)) }
 }
 
 /// One DATA chunk per DTLS datagram. A single probe is permitted when
 /// the exposed receive window is zero and nothing else is outstanding.
 priv fn sc_flush(mut tx: ScTx, now: u64) -> Vec<Vec<u8>> {
     let packets: Vec<Vec<u8>> = []
-    for f in mut tx.queue {
-        if f.gap_acked || sc_active(f) { continue }
-        if !f.fast && tx.flight >= tx.cc.cwnd { continue }
-        if f.transmissions == 0 {
-            if tx.outstanding + f.payload > tx.peer_rwnd && tx.outstanding != 0 { break }
-            tx.highest_sent = f.tsn
+    if tx.rtx_count > 0 {
+        let len = tx.queue.len()
+        let i = tx.head
+        while i < len && tx.rtx_count > 0 {
+            if tx.queue[i].retransmit && !tx.queue[i].gap_acked
+                && (tx.queue[i].fast || tx.flight < tx.cc.cwnd) {
+                tx.rtx_count -= 1
+                sc_send_slot(mut tx, i, now, mut packets)
+            }
+            i += 1
         }
-        f.transmissions += 1
-        f.sent_at = now
-        f.retransmit = false
-        f.miss_count = 0
-        f.fast = false
-        tx.flight += f.packet.len()
-        tx.outstanding += f.payload
-        packets.push(f.packet.clone())
-        if tx.t3 is .None { tx.t3 = .Some(p2p_core.mc_sat_add(now, tx.cc.rto)) }
+    }
+    let len = tx.queue.len()
+    while tx.unsent < len {
+        let i = tx.unsent
+        if tx.queue[i].transmissions != 0 { tx.unsent += 1; continue }
+        if tx.flight >= tx.cc.cwnd { break }
+        if tx.outstanding + tx.queue[i].payload > tx.peer_rwnd && tx.outstanding != 0 { break }
+        tx.highest_sent = tx.queue[i].tsn
+        tx.unsent += 1
+        sc_send_slot(mut tx, i, now, mut packets)
     }
     packets
 }
@@ -211,35 +241,63 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
     let advance = p2p_core.mc_seq32_lt(tx.cum_ack, s.cum_tsn_ack)
     tx.cum_ack = s.cum_tsn_ack
     tx.peer_rwnd = s.a_rwnd.to_u64()
+    let prev_flight = tx.flight
     let prev_high = tx.highest_sack_tsn
     let new_high = prev_high
     let acked: u64 = 0
     let sampled = false
-    for f in mut tx.queue {
-        if f.transmissions == 0 { break }
-        let cumulative = p2p_core.mc_seq32_le(f.tsn, tx.cum_ack)
-        let hit = cumulative || (!cum_only && sc_in_gap(s, f.tsn))
-        let newly = hit && !f.ever_gap_acked
-        if newly {
-            f.ever_gap_acked = true
-            if !cumulative && p2p_core.mc_seq32_lt(new_high, f.tsn) {
-                new_high = f.tsn
-            }
-            acked += f.packet.len()
-            if !sampled && f.transmissions == 1 {
-                sc_sample(mut tx.cc, now.saturating_sub(f.sent_at))
+    while tx.head < tx.unsent && p2p_core.mc_seq32_le(tx.queue[tx.head].tsn, tx.cum_ack) {
+        let i = tx.head
+        let plen = tx.queue[i].packet.len()
+        let pay = tx.queue[i].payload
+        if !tx.queue[i].ever_gap_acked {
+            acked += plen
+            if !sampled && tx.queue[i].transmissions == 1 {
+                sc_sample(mut tx.cc, now.saturating_sub(tx.queue[i].sent_at))
                 sampled = true
             }
         }
-        if cumulative {
-            tx.buffered -= f.payload
-            f.gap_acked = true
-        } else if hit && (!f.retransmit || newly) {
-            f.gap_acked = true
-            f.retransmit = false
-        } else if !hit && f.gap_acked && advance && !cum_only {
-            f.retransmit = true
-            f.gap_acked = false
+        if sc_active(tx.queue[i]) {
+            tx.flight -= plen
+            tx.outstanding -= pay
+        }
+        if tx.queue[i].gap_acked { tx.gap_count -= 1 }
+        if tx.queue[i].retransmit { tx.rtx_count -= 1 }
+        tx.buffered -= pay
+        tx.queue[i].packet = []
+        tx.head += 1
+    }
+    let has_gaps = !cum_only && !s.gap_blocks.is_empty()
+    let check_renege = !cum_only && advance && tx.gap_count > 0
+    if has_gaps || check_renege {
+        let gap_end: u32 = if has_gaps {
+            let (_, last) = s.gap_blocks[s.gap_blocks.len() - 1]
+            s.cum_tsn_ack.wrapping_add(last.to_u32())
+        } else { tx.cum_ack }
+        for i in tx.head..tx.unsent {
+            if !check_renege && p2p_core.mc_seq32_lt(gap_end, tx.queue[i].tsn) { break }
+            let hit = has_gaps && sc_in_gap(s, tx.queue[i].tsn)
+            let newly = hit && !tx.queue[i].ever_gap_acked
+            let plen = tx.queue[i].packet.len()
+            let pay = tx.queue[i].payload
+            if newly {
+                tx.queue[i].ever_gap_acked = true
+                if p2p_core.mc_seq32_lt(new_high, tx.queue[i].tsn) { new_high = tx.queue[i].tsn }
+                acked += plen
+                if !sampled && tx.queue[i].transmissions == 1 {
+                    sc_sample(mut tx.cc, now.saturating_sub(tx.queue[i].sent_at))
+                    sampled = true
+                }
+            }
+            if hit && (!tx.queue[i].retransmit || newly) {
+                if sc_active(tx.queue[i]) { tx.flight -= plen; tx.outstanding -= pay }
+                if !tx.queue[i].gap_acked { tx.queue[i].gap_acked = true; tx.gap_count += 1 }
+                if tx.queue[i].retransmit { tx.queue[i].retransmit = false; tx.rtx_count -= 1 }
+            } else if !hit && tx.queue[i].gap_acked && check_renege {
+                tx.queue[i].gap_acked = false
+                tx.gap_count -= 1
+                if !tx.queue[i].retransmit { tx.queue[i].retransmit = true; tx.rtx_count += 1 }
+            }
         }
     }
     if p2p_core.mc_seq32_lt(tx.highest_sack_tsn, new_high) {
@@ -249,28 +307,30 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
         tx.highest_sack_tsn = tx.cum_ack
     }
     if advance {
-        sc_increase(mut tx.cc, acked, tx.flight)
+        sc_increase(mut tx.cc, acked, prev_flight)
         if tx.cc.recovery is .Some(end) {
             if p2p_core.mc_seq32_le(end, tx.cum_ack) { tx.cc.recovery = .None }
         }
         tx.timeouts = 0
         tx.t3 = .None
-        tx.queue.retain(|f| !p2p_core.mc_seq32_le(f.tsn, s.cum_tsn_ack))
+        sc_compact(mut tx)
     }
     if p2p_core.mc_seq32_lt(prev_high, new_high) {
-        for f in mut tx.queue {
-            if !p2p_core.mc_seq32_lt(f.tsn, new_high) { break }
-            if !sc_active(f) || f.transmissions != 1 { continue }
-            f.miss_count += 1
-            if f.miss_count == 3 {
-                f.retransmit = true
-                f.fast = true
+        for i in tx.head..tx.unsent {
+            if !p2p_core.mc_seq32_lt(tx.queue[i].tsn, new_high) { break }
+            if !sc_active(tx.queue[i]) || tx.queue[i].transmissions != 1 { continue }
+            tx.queue[i].miss_count += 1
+            if tx.queue[i].miss_count == 3 {
+                tx.flight -= tx.queue[i].packet.len()
+                tx.outstanding -= tx.queue[i].payload
+                tx.queue[i].retransmit = true
+                tx.queue[i].fast = true
+                tx.rtx_count += 1
                 if tx.cc.recovery is .None { sc_loss(mut tx.cc, true, tx.highest_sent) }
                 tx.t3 = .None
             }
         }
     }
-    sc_recount(mut tx)
     if tx.flight == 0 {
         tx.t3 = .None
         tx.cc.partial_bytes_acked = 0
@@ -284,14 +344,15 @@ priv fn sc_timeout(mut tx: ScTx) -> bool {
     tx.timeouts += 1
     sc_loss(mut tx.cc, false, tx.highest_sent)
     tx.t3 = .None
-    for f in mut tx.queue {
-        if f.transmissions != 0 {
-            f.gap_acked = false
-            f.retransmit = true
-            f.fast = false
-            f.miss_count = 0
-        }
+    for i in tx.head..tx.unsent {
+        tx.queue[i].gap_acked = false
+        tx.queue[i].retransmit = true
+        tx.queue[i].fast = false
+        tx.queue[i].miss_count = 0
     }
-    sc_recount(mut tx)
+    tx.gap_count = 0
+    tx.rtx_count = tx.unsent - tx.head
+    tx.flight = 0
+    tx.outstanding = 0
     true
 }

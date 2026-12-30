@@ -23,7 +23,7 @@ impl verify.Model<MVPath, MVPathAct> for PathMutModel {
         if m.kind == .DropTxOnClose && a == .Close && s.has_unacked {
             return .Some(mv_closed_state(false, true, false, true))
         }
-        if m.kind == .NoDwellFlap && a == .Select && s.direct_up && s.active == .Relay && s.relay_up && !s.dwell_ok {
+        if m.kind == .NoDwellFlap && a == .Select && s.direct_up && s.active == .Relay && s.relay_up && s.had_failover && !s.dwell_ok {
             let b = n
             b.active = .Direct
             b.phase = mv_phase_for(s.phase, .Direct)

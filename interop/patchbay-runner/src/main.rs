@@ -714,13 +714,25 @@ async fn run_stream_affinity(bin: &Path) -> Result<CaseOutcome> {
     )))
 }
 
-async fn run_bench(bin: &Path) -> Result<CaseOutcome> {
+async fn run_bench_case(
+    bin: &Path,
+    label: &str,
+    frames: u64,
+    frame_size: u64,
+    rtt_ms: Option<u32>,
+) -> Result<CaseOutcome> {
     let lab = Lab::new().await?;
     let dc = setup_dc(&lab).await?;
     let relay = spawn_relay(&dc.dev, SocketAddr::new(dc.stun1.addr().ip(), 4430)).await?;
     let lan = lab.add_router("lan").build().await?;
     let da = lab.add_device("a").iface("eth0", lan.id()).build().await?;
     let db = lab.add_device("b").iface("eth0", lan.id()).build().await?;
+    if let Some(rtt) = rtt_ms {
+        da.iface("eth0")
+            .unwrap()
+            .set_condition(LinkCondition::new().rtt_ms(rtt), LinkDirection::Both)
+            .await?;
+    }
 
     let mut ob = default_opts(false);
     ob.quiet_rx = true;
@@ -732,8 +744,8 @@ async fn run_bench(bin: &Path) -> Result<CaseOutcome> {
     let mut pa = P2pPeer::spawn(&da, bin, "a", oa).await?;
     exchange_sdp(&mut pa, &mut pb, false).await?;
     let st = pa.wait_direct(Duration::from_secs(10)).await?;
-    pa.send("BENCH 128 16384").await?;
-    let done = pa.wait_prefix("BENCH_DONE ", Duration::from_secs(30)).await?;
+    pa.send(&format!("BENCH {frames} {frame_size}")).await?;
+    let done = pa.wait_prefix("BENCH_DONE ", Duration::from_secs(45)).await?;
     let parts: Vec<&str> = done.split_whitespace().collect();
     let ms_str = parts.get(2).copied().unwrap_or("?");
     let ms_num: Option<u64> = ms_str.parse().ok();
@@ -742,11 +754,11 @@ async fn run_bench(bin: &Path) -> Result<CaseOutcome> {
     let sb = pb.stats().await?;
     pa.kill().await;
     pb.kill().await;
-    if sb.rx_frames != 128 || sb.rx_bytes != 128 * 16384 {
+    if sb.rx_frames != frames || sb.rx_bytes != frames * frame_size {
         return Err(anyhow!("bench rx mismatch: {sb:?}"));
     }
     Ok(CaseOutcome {
-        detail: format!("2MiB in {ms_str}ms ({mbs:.2} MB/s)"),
+        detail: format!("{label} in {ms_str}ms ({mbs:.2} MB/s)"),
         mode: Some(short_mode(&st.mode)),
         latency_ms: ms_num,
         throughput_mbs: Some(mbs),
@@ -1593,7 +1605,11 @@ fn main() -> Result<()> {
         }
         if want("bench") {
             println!("=== bench ===");
-            run_case(tag, "bench_direct_2mib", flt, || run_bench(&bin), &mut blood).await;
+            run_case(tag, "bench_direct_2mib", flt, || run_bench_case(&bin, "2MiB", 128, 16384, None), &mut blood).await;
+            run_case(tag, "bench_direct_32mib", flt, || run_bench_case(&bin, "32MiB", 1024, 32768, None), &mut blood).await;
+            if !no_netem {
+                run_case(tag, "bench_wan_50ms_16mib", flt, || run_bench_case(&bin, "16MiB@50ms", 512, 32768, Some(50)), &mut blood).await;
+            }
         }
 
         let blood_passed = blood.iter().filter(|m| m.ok).count();

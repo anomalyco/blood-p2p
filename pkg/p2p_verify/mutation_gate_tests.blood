@@ -184,8 +184,13 @@ priv fn mv_check_path_dwell(dwell_ms: u64, mut t: std.Tape) -> verify.Check {
     let p = p2p_conn.mn_path_new(cfg, 1)
     p2p_conn.mn_path_set_relay(mut p, true, 90)
     let _ = p2p_conn.mn_path_on_tick(mut p, 1)
+    // Initial upgrade is immediate; trigger one failover so anti-flap dwell applies.
     p2p_conn.mn_path_set_direct(mut p, true, .DirectV4, 10)
-    let early = 2 + t.pick(1999) * MV_MS
+    let _ = p2p_conn.mn_path_on_tick(mut p, 2)
+    for _ in 0u64..3 { p2p_conn.mn_path_on_direct_miss(mut p) }
+    let _ = p2p_conn.mn_path_on_tick(mut p, 3)
+    p2p_conn.mn_path_set_direct(mut p, true, .DirectV4, 10)
+    let early = 4 + t.pick(1999) * MV_MS
     let _ = p2p_conn.mn_path_on_tick(mut p, early)
     if p.active != .Relay {
         return mv_check_fail("path", "dwell", "switched before min_switch_dwell_ms")

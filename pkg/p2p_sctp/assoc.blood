@@ -58,7 +58,7 @@ pub fn sc_new(client: bool, seed: [u8; 32]) -> ScAssoc {
     let secret: [u8; 32] = [0u8; 32]
     defer p2p_core.mc_wipe(mut secret)
     prng.fill(mut secret)
-    let local = ScInit { init_tag: tag, a_rwnd: 262144, out_streams: 1024, in_streams: 1024, init_tsn: tsn }
+    let local = ScInit { init_tag: tag, a_rwnd: 4194304, out_streams: 1024, in_streams: 1024, init_tsn: tsn }
     let peer = ScInit { init_tag: 0, a_rwnd: 0, out_streams: 0, in_streams: 0, init_tsn: 0 }
     ScAssoc {
         state: .Closed, client, finished: false, local_port: SC_PORT, remote_port: SC_PORT,
@@ -334,8 +334,9 @@ pub fn sc_on_packet(mut a: ScAssoc, raw: [u8], now_ns: u64) -> Vec<SctpOut> {
     if a.finished { return sc_late_ack(a, pkt) }
     let data_packet = false
     let ready: Vec<ScData> = []
-    for chunk in pkt.chunks {
-        match chunk {
+    for item in mut pkt.chunks {
+        let chunk = std.mem.replace(mut item, ScChunk.CookieAck)
+        match move chunk {
             .Init { ack, info, params } => sc_on_init(mut a, ack, info, params, now_ns, mut out)
             .CookieEcho(cookie) => {
                 if !sc_echo(mut a, cookie, now_ns, mut out) { return out }
@@ -368,7 +369,7 @@ pub fn sc_on_packet(mut a: ScAssoc, raw: [u8], now_ns: u64) -> Vec<SctpOut> {
                 if !sc_live(a) || a.state == .ShutdownReceived { continue }
                 if d.stream_id >= std.num.min(a.local.in_streams, a.peer.out_streams) { continue }
                 data_packet = true
-                sc_receive(mut a.rx, d, mut ready)
+                sc_receive_owned(mut a.rx, move d, mut ready)
                 if a.rx.invalid {
                     sc_emit(mut out, sc_abort(mut a, now_ns))
                     out.push(.Closed { reason: "invalid fragmented message" })
