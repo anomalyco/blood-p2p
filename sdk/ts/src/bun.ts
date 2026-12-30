@@ -1,0 +1,1462 @@
+import { lookup } from "node:dns/promises"
+import { networkInterfaces } from "node:os"
+import {
+  BP_CAND_HOST,
+  BP_CAND_SRFLX,
+  BP_ERR_BUF_TOO_SMALL,
+  BP_ERR_CLOSED,
+  BP_ERR_FULL,
+  BP_ERR_WOULD_BLOCK,
+  BP_NO_DEADLINE,
+  BP_OK,
+  PollBuffer,
+  SendBatchWriter,
+  decodePollBatch,
+  formatIpv4Be,
+  loadBloodP2p,
+  parseIpv4Be,
+  slicePtr,
+  type BloodP2pSymbols,
+  type PollVisitor,
+} from "./ffi.ts"
+import {
+  SignalClient,
+  identityFromSeed,
+  type Identity,
+  type InboundSignal,
+  type SignalError,
+} from "./signal.ts"
+import {
+  buildStunBindingRequest,
+  parseHostPort,
+  parseStunBindingResponse,
+  type StunMappedAddr,
+} from "./stun.ts"
+import {
+  AsyncQueue,
+  CONN_PHASES,
+  CloseReason,
+  ConnClosedError,
+  DEFAULT_RELAY_URL,
+  DEFAULT_STUN_ADDR,
+  MAX_FRAME_BYTES,
+  MAX_RAW_FRAME_BYTES,
+  StreamResetError,
+  isDirectMode,
+  normalizePeerKey,
+  toCarrier,
+  toHex,
+  type Carrier,
+  type CarrierDescription,
+  type CloseReasonCode,
+  type ConnPhase,
+  type PathMode,
+  type StreamLike,
+} from "./types.ts"
+
+const RESOLVED: Promise<void> = Promise.resolve()
+const LOOPBACK_BE = 0x7f00_0001
+const MAX_UDP_RETRY_QUEUE = 256
+const textEncoder = new TextEncoder()
+
+type UdpSock = Bun.udp.Socket<"buffer">
+
+interface LocalIface {
+  readonly ipBe: number
+  readonly maskBe: number
+}
+
+interface PendingTx {
+  readonly streamId: number
+  readonly data: Uint8Array
+  readonly resolve: () => void
+  readonly reject: (err: unknown) => void
+}
+
+interface QueuedUdp {
+  readonly data: Uint8Array
+  readonly port: number
+  readonly addr: string
+}
+
+export interface BindOptions {
+  /** 32-byte Ed25519 secret seed. */
+  readonly secretKey: Uint8Array
+  /** Signaling/relay WebSocket URL (default `wss://p2p.anoma.ly/ws`). */
+  readonly relayUrl?: string
+  /** STUN `host:port` for srflx discovery, or `false` to disable (default `p2p.anoma.ly:3478`). */
+  readonly stunAddr?: string | false
+  /** Timeout for initial STUN probe in ms (default 1500). */
+  readonly stunTimeoutMs?: number
+  /** Local IPv4 bind address (default `"0.0.0.0"`). */
+  readonly bindHost?: string
+  /** Local UDP bind port (default `0`, ephemeral). */
+  readonly bindPort?: number
+  /** Set `false` to disable UDP completely (relay-only mode). */
+  readonly udp?: boolean
+  /** Path to `libblood_p2p.{so,dylib,dll}` (default `BLOOD_P2P_LIB` or repo `.build/`). */
+  readonly libPath?: string
+  /** Maximum concurrent connections in the native engine (default 256). */
+  readonly maxConns?: number
+  /** Default `raw_datachannel_mode` for inbound connections (default `false`). */
+  readonly rawDataChannel?: boolean
+  /** Signal keepalive interval in ms (default 30000). */
+  readonly keepaliveMs?: number
+  /** Optional WebSocket factory (e.g. custom headers/TLS SNI). */
+  readonly createWebSocket?: (url: string) => WebSocket
+  /** Optional callback for incoming connections (otherwise use `accept()` / `for await`). */
+  readonly onConnection?: (conn: PeerConn) => void
+  /** Optional callback for relay signaling errors. */
+  readonly onSignalError?: (err: SignalError) => void
+}
+
+export interface ConnectOptions {
+  /** Use `raw_datachannel_mode` (no carrier envelope; for plain browser `RTCPeerConnection`). */
+  readonly rawDataChannel?: boolean
+  /** Handshake timeout in ms (default 15000). */
+  readonly timeoutMs?: number
+}
+
+/**
+ * SDK-tracked connection counters.
+ * Note: `p2p_ffi` does not yet export `mn_stats` (`ConnStats`), so native
+ * retransmit/upgrade/tx_full counters are not included here.
+ */
+export interface ConnStats {
+  readonly mode: PathMode
+  readonly phase: ConnPhase
+  readonly rttMs: number
+  readonly bytesTx: number
+  readonly bytesRx: number
+  readonly framesTx: number
+  readonly framesRx: number
+  readonly udpPacketsTx: number
+  readonly udpPacketsRx: number
+  readonly relayFramesTx: number
+  readonly relayFramesRx: number
+}
+
+export interface BatchFrame {
+  readonly streamId: number
+  readonly data: Uint8Array
+}
+
+function nowNs(): bigint {
+  return process.hrtime.bigint()
+}
+
+function nowSecs(): bigint {
+  return BigInt(Math.floor(Date.now() / 1000))
+}
+
+function collectLocalIfaces(bindHost: string): { ifaces: LocalIface[]; primaryBe: number; hasLoopback: boolean } {
+  if (bindHost !== "0.0.0.0") {
+    const ipBe = parseIpv4Be(bindHost)
+    if (ipBe === null) throw new RangeError(`invalid IPv4 bindHost "${bindHost}"`)
+    return {
+      ifaces: [{ ipBe, maskBe: 0xffff_ffff }],
+      primaryBe: ipBe,
+      hasLoopback: (ipBe >>> 24) === 127,
+    }
+  }
+  const primary: LocalIface[] = []
+  const secondary: LocalIface[] = []
+  const all = networkInterfaces()
+  for (const [name, addrs] of Object.entries(all)) {
+    if (!addrs) continue
+    const isVirtual = name.startsWith("docker") || name.startsWith("br-") || name.startsWith("veth")
+    for (const a of addrs) {
+      if (a.family !== "IPv4" || a.internal) continue
+      const ipBe = parseIpv4Be(a.address)
+      const maskBe = parseIpv4Be(a.netmask) ?? 0xffff_ff00
+      if (ipBe === null) continue
+      ;(isVirtual ? secondary : primary).push({ ipBe, maskBe })
+    }
+  }
+  const ifaces = [...primary, ...secondary, { ipBe: LOOPBACK_BE, maskBe: 0xff00_0000 }]
+  const primaryBe = ifaces[0]!.ipBe
+  return { ifaces, primaryBe, hasLoopback: true }
+}
+
+/** One bidirectional, message-framed stream inside a `PeerConn`. */
+export class PeerStream implements StreamLike {
+  readonly id: number
+  readonly conn: PeerConn
+  /** @internal */
+  readonly _rx = new AsyncQueue<Uint8Array>()
+  private localClosed = false
+
+  /** @internal */
+  constructor(conn: PeerConn, id: number) {
+    this.conn = conn
+    this.id = id
+  }
+
+  /** Sends one framed message, awaiting TX window credit only when backpressured. */
+  write(bytes: Uint8Array): Promise<void> {
+    if (this.localClosed) return Promise.reject(new ConnClosedError(CloseReason.LocalClose, false))
+    return this.conn._writeStream(this.id, bytes)
+  }
+
+  /** Sends multiple framed messages in batched `bp_conn_send_batch` calls with backpressure. */
+  writeMany(chunks: readonly Uint8Array[]): Promise<void> {
+    if (this.localClosed) return Promise.reject(new ConnClosedError(CloseReason.LocalClose, false))
+    return this.conn._writeStreamMany(this.id, chunks)
+  }
+
+  /** Reads the next framed message, or `null` once the remote side half-closes. */
+  read(): Promise<Uint8Array | null> {
+    return this._rx.shift()
+  }
+
+  /** Half-closes the local send side of this stream. */
+  close(): void {
+    if (this.localClosed) return
+    this.localClosed = true
+    this.conn._closeStream(this.id)
+  }
+
+  /** Abruptly resets this stream in both directions. */
+  reset(code = 0): void {
+    this.localClosed = true
+    this._rx.close(new StreamResetError(this.id, code))
+    this.conn._resetStream(this.id, code)
+  }
+
+  /** Adapts this stream into an OpenCode-shaped `Carrier`. */
+  toCarrier(): Carrier {
+    return toCarrier(this, () => this.conn.describe())
+  }
+
+  [Symbol.asyncIterator](): AsyncGenerator<Uint8Array, void, void> {
+    return this._rx[Symbol.asyncIterator]()
+  }
+}
+
+/** One authenticated P2P connection (relay-first, upgrading to direct UDP). */
+export class PeerConn {
+  readonly remoteId: string
+  readonly remoteKey: Uint8Array
+  readonly isInitiator: boolean
+  readonly rawDataChannel: boolean
+
+  /** @internal */
+  _handle: bigint
+  /** @internal */
+  _udpPacketsTx = 0
+  /** @internal */
+  _udpPacketsRx = 0
+  /** @internal */
+  _relayFramesTx = 0
+  /** @internal */
+  _relayFramesRx = 0
+
+  private readonly ep: PeerEndpoint
+  private readonly streams = new Map<number, PeerStream>()
+  private readonly incomingStreams = new AsyncQueue<PeerStream>()
+  private readonly pathListeners = new Set<(mode: PathMode, rttMs: number) => void>()
+  private readonly closeListeners = new Set<(reason: CloseReasonCode, retryable: boolean) => void>()
+  private readonly txQueue: PendingTx[] = []
+  private txHead = 0
+  private _mode: PathMode = "none"
+  private _rttMs = 0
+  private _closed = false
+  private _closeReason: CloseReasonCode = CloseReason.LocalClose
+  private _closeRetryable = false
+  private _connected = false
+  private _connectResolve: (() => void) | null = null
+  private _connectReject: ((err: Error) => void) | null = null
+  private _bytesTx = 0
+  private _bytesRx = 0
+  private _framesTx = 0
+  private _framesRx = 0
+
+  /** @internal */
+  constructor(
+    ep: PeerEndpoint,
+    handle: bigint,
+    remoteKey: Uint8Array,
+    remoteId: string,
+    isInitiator: boolean,
+    rawDataChannel: boolean,
+  ) {
+    this.ep = ep
+    this._handle = handle
+    this.remoteKey = remoteKey
+    this.remoteId = remoteId
+    this.isInitiator = isInitiator
+    this.rawDataChannel = rawDataChannel
+  }
+
+  get mode(): PathMode {
+    return this._mode
+  }
+
+  get rttMs(): number {
+    return this._rttMs
+  }
+
+  get closed(): boolean {
+    return this._closed
+  }
+
+  get closeReason(): CloseReasonCode | null {
+    return this._closed ? this._closeReason : null
+  }
+
+  get phase(): ConnPhase {
+    if (this._closed || this._handle === 0n) return "closed"
+    const code = this.ep._lib.bp_conn_phase(this.ep._engine, this._handle)
+    return CONN_PHASES[code] ?? "closed"
+  }
+
+  /** Opens a 0-RTT bidirectional stream (even IDs for initiator, odd for responder). */
+  openStream(): PeerStream {
+    if (this._closed || this._handle === 0n) {
+      throw new ConnClosedError(this._closeReason, this._closeRetryable)
+    }
+    const sid = this.ep._lib.bp_conn_open_stream(this.ep._engine, this._handle)
+    if (sid < 0) {
+      if (sid === BP_ERR_CLOSED) throw new ConnClosedError(this._closeReason, this._closeRetryable)
+      throw new Error(`bp_conn_open_stream failed (${sid})`)
+    }
+    const stream = new PeerStream(this, sid)
+    this.streams.set(sid, stream)
+    return stream
+  }
+
+  /** Accepts the next peer-opened stream, or `null` when the connection closes. */
+  acceptStream(): Promise<PeerStream | null> {
+    return this.incomingStreams.shift()
+  }
+
+  /**
+   * Non-blocking single-frame send. Returns `true` if accepted, `false` if the TX
+   * window is full or no path is ready yet (`WouldBlock`). Throws on closed/oversized.
+   */
+  send(bytes: Uint8Array, streamId = 0): boolean {
+    this.checkFrameSize(bytes.byteLength)
+    if (this._closed || this._handle === 0n) {
+      throw new ConnClosedError(this._closeReason, this._closeRetryable)
+    }
+    const rc = this.ep._lib.bp_conn_send(
+      this.ep._engine,
+      this._handle,
+      streamId,
+      slicePtr(bytes),
+      BigInt(bytes.byteLength),
+      nowNs(),
+    )
+    this.ep._pollAndSchedule(this)
+    if (rc === BP_OK) {
+      this._bytesTx += bytes.byteLength
+      this._framesTx++
+      return true
+    }
+    if (rc === BP_ERR_FULL || rc === BP_ERR_WOULD_BLOCK) return false
+    if (rc === BP_ERR_CLOSED) throw new ConnClosedError(this._closeReason, this._closeRetryable)
+    throw new Error(`bp_conn_send failed (${rc})`)
+  }
+
+  /**
+   * Non-blocking batched send via `bp_conn_send_batch` using the endpoint's
+   * pre-allocated scratch buffer. Returns the number of frames accepted in order.
+   */
+  sendBatch(frames: readonly BatchFrame[]): number {
+    if (frames.length === 0) return 0
+    if (this._closed || this._handle === 0n) {
+      throw new ConnClosedError(this._closeReason, this._closeRetryable)
+    }
+    const writer = this.ep._sendBatch
+    let totalAccepted = 0
+    let idx = 0
+    const now = nowNs()
+    while (idx < frames.length) {
+      writer.reset()
+      const start = idx
+      while (idx < frames.length) {
+        const f = frames[idx]!
+        this.checkFrameSize(f.data.byteLength)
+        if (!writer.push(f.streamId, f.data)) break
+        idx++
+      }
+      const rc = this.ep._lib.bp_conn_send_batch(
+        this.ep._engine,
+        this._handle,
+        writer.bufPtr,
+        BigInt(writer.byteLength),
+        now,
+      )
+      if (rc < 0) {
+        if (rc === BP_ERR_WOULD_BLOCK || rc === BP_ERR_FULL) break
+        this.ep._pollAndSchedule(this)
+        if (rc === BP_ERR_CLOSED) throw new ConnClosedError(this._closeReason, this._closeRetryable)
+        throw new Error(`bp_conn_send_batch failed (${rc})`)
+      }
+      for (let i = 0; i < rc; i++) {
+        this._bytesTx += frames[start + i]!.data.byteLength
+      }
+      this._framesTx += rc
+      totalAccepted += rc
+      if (rc < writer.count) break
+    }
+    this.ep._pollAndSchedule(this)
+    return totalAccepted
+  }
+
+  /** Subscribes to path changes (`relay` <-> `direct-*`). Returns an unsubscribe function. */
+  onPathChange(listener: (mode: PathMode, rttMs: number) => void): () => void {
+    this.pathListeners.add(listener)
+    return () => {
+      this.pathListeners.delete(listener)
+    }
+  }
+
+  /** Subscribes to connection close. Returns an unsubscribe function. */
+  onClose(listener: (reason: CloseReasonCode, retryable: boolean) => void): () => void {
+    if (this._closed) {
+      listener(this._closeReason, this._closeRetryable)
+      return () => {}
+    }
+    this.closeListeners.add(listener)
+    return () => {
+      this.closeListeners.delete(listener)
+    }
+  }
+
+  /** Returns SDK-tracked connection stats (see `ConnStats` note on `mn_stats`). */
+  stats(): ConnStats {
+    return {
+      mode: this._mode,
+      phase: this.phase,
+      rttMs: this._rttMs,
+      bytesTx: this._bytesTx,
+      bytesRx: this._bytesRx,
+      framesTx: this._framesTx,
+      framesRx: this._framesRx,
+      udpPacketsTx: this._udpPacketsTx,
+      udpPacketsRx: this._udpPacketsRx,
+      relayFramesTx: this._relayFramesTx,
+      relayFramesRx: this._relayFramesRx,
+    }
+  }
+
+  /** Returns an OpenCode `Link.Carrier.describe`-compatible route summary. */
+  describe(): CarrierDescription {
+    if (this._mode === "none") return { type: "blood-p2p" }
+    return {
+      type: "blood-p2p",
+      route: { path: isDirectMode(this._mode) ? "direct" : "relayed", rtt: this._rttMs },
+    }
+  }
+
+  /** Begins graceful close/drain. */
+  close(): void {
+    if (this._closed || this._handle === 0n) return
+    this.ep._lib.bp_conn_close(this.ep._engine, this._handle, nowNs())
+    this.ep._pollAndSchedule(this)
+  }
+
+  /** Immediately terminates the connection without draining. */
+  abort(reason: CloseReasonCode = CloseReason.Aborted): void {
+    if (this._closed || this._handle === 0n) return
+    this.ep._lib.bp_conn_abort(this.ep._engine, this._handle, reason)
+    this.ep._pollAndSchedule(this)
+  }
+
+  /** @internal */
+  _waitConnected(timeoutMs: number): Promise<void> {
+    if (this._connected) return RESOLVED
+    if (this._closed) return Promise.reject(new ConnClosedError(this._closeReason, this._closeRetryable))
+    return new Promise<void>((resolve, reject) => {
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              this._connectResolve = null
+              this._connectReject = null
+              this.abort(CloseReason.Transient)
+              reject(new Error(`connect to ${this.remoteId} timed out after ${timeoutMs}ms`))
+            }, timeoutMs)
+          : null
+      this._connectResolve = () => {
+        if (timer !== null) clearTimeout(timer)
+        resolve()
+      }
+      this._connectReject = (err) => {
+        if (timer !== null) clearTimeout(timer)
+        reject(err)
+      }
+    })
+  }
+
+  /** @internal */
+  _writeStream(streamId: number, bytes: Uint8Array): Promise<void> {
+    this.checkFrameSize(bytes.byteLength)
+    if (this._closed || this._handle === 0n) {
+      return Promise.reject(new ConnClosedError(this._closeReason, this._closeRetryable))
+    }
+    if (this.txHead === this.txQueue.length) {
+      const rc = this.ep._lib.bp_conn_send(
+        this.ep._engine,
+        this._handle,
+        streamId,
+        slicePtr(bytes),
+        BigInt(bytes.byteLength),
+        nowNs(),
+      )
+      if (rc === BP_OK) {
+        this._bytesTx += bytes.byteLength
+        this._framesTx++
+        this.ep._pollAndSchedule(this)
+        return RESOLVED
+      }
+      if (rc === BP_ERR_CLOSED) {
+        this.ep._pollAndSchedule(this)
+        return Promise.reject(new ConnClosedError(this._closeReason, this._closeRetryable))
+      }
+      if (rc !== BP_ERR_FULL && rc !== BP_ERR_WOULD_BLOCK) {
+        return Promise.reject(new Error(`bp_conn_send failed (${rc})`))
+      }
+      this.ep._pollAndSchedule(this)
+    }
+    return new Promise<void>((resolve, reject) => {
+      this.txQueue.push({ streamId, data: bytes, resolve, reject })
+    })
+  }
+
+  /** @internal */
+  _writeStreamMany(streamId: number, chunks: readonly Uint8Array[]): Promise<void> {
+    if (chunks.length === 0) return RESOLVED
+    if (this._closed || this._handle === 0n) {
+      return Promise.reject(new ConnClosedError(this._closeReason, this._closeRetryable))
+    }
+    let idx = 0
+    if (this.txHead === this.txQueue.length) {
+      const writer = this.ep._sendBatch
+      const now = nowNs()
+      while (idx < chunks.length) {
+        writer.reset()
+        const start = idx
+        while (idx < chunks.length) {
+          const c = chunks[idx]!
+          this.checkFrameSize(c.byteLength)
+          if (!writer.push(streamId, c)) break
+          idx++
+        }
+        const rc = this.ep._lib.bp_conn_send_batch(
+          this.ep._engine,
+          this._handle,
+          writer.bufPtr,
+          BigInt(writer.byteLength),
+          now,
+        )
+        if (rc < 0) {
+          if (rc === BP_ERR_FULL || rc === BP_ERR_WOULD_BLOCK) {
+            idx = start
+            break
+          }
+          this.ep._pollAndSchedule(this)
+          if (rc === BP_ERR_CLOSED) {
+            return Promise.reject(new ConnClosedError(this._closeReason, this._closeRetryable))
+          }
+          return Promise.reject(new Error(`bp_conn_send_batch failed (${rc})`))
+        }
+        for (let i = 0; i < rc; i++) this._bytesTx += chunks[start + i]!.byteLength
+        this._framesTx += rc
+        if (rc < writer.count) {
+          idx = start + rc
+          break
+        }
+      }
+      this.ep._pollAndSchedule(this)
+      if (idx === chunks.length) return RESOLVED
+    }
+    return new Promise<void>((resolve, reject) => {
+      const noop = () => {}
+      for (let i = idx; i < chunks.length; i++) {
+        const c = chunks[i]!
+        this.checkFrameSize(c.byteLength)
+        const isLast = i === chunks.length - 1
+        this.txQueue.push({
+          streamId,
+          data: c,
+          resolve: isLast ? resolve : noop,
+          reject: isLast ? reject : noop,
+        })
+      }
+    })
+  }
+
+  /** @internal Flushes backpressured stream writes without copying when the TX window is full. */
+  _flushTx(): boolean {
+    if (this._closed || this._handle === 0n || this.txHead >= this.txQueue.length) return false
+    const now = nowNs()
+    let sentAny = false
+    while (this.txHead < this.txQueue.length) {
+      const head = this.txQueue[this.txHead]!
+      // Zero-copy probe/send for the first item and for large frames (>= 16 KiB) so a full
+      // TX window never triggers a wasted 512 KiB memcpy into the batch scratch buffer.
+      if (!sentAny || head.data.byteLength >= 16 * 1024 || this.txQueue.length - this.txHead === 1) {
+        const rc = this.ep._lib.bp_conn_send(
+          this.ep._engine,
+          this._handle,
+          head.streamId,
+          slicePtr(head.data),
+          BigInt(head.data.byteLength),
+          now,
+        )
+        if (rc === BP_OK) {
+          this.txQueue[this.txHead++] = undefined as unknown as PendingTx
+          this._bytesTx += head.data.byteLength
+          this._framesTx++
+          sentAny = true
+          head.resolve()
+          continue
+        }
+        if (rc === BP_ERR_CLOSED) {
+          this.failTxQueue(new ConnClosedError(this._closeReason, this._closeRetryable))
+        }
+        break
+      }
+      const writer = this.ep._sendBatch
+      writer.reset()
+      const start = this.txHead
+      let end = start
+      while (end < this.txQueue.length) {
+        const item = this.txQueue[end]!
+        if (item.data.byteLength >= 16 * 1024 || !writer.push(item.streamId, item.data)) break
+        end++
+      }
+      const rc = this.ep._lib.bp_conn_send_batch(
+        this.ep._engine,
+        this._handle,
+        writer.bufPtr,
+        BigInt(writer.byteLength),
+        now,
+      )
+      if (rc <= 0) {
+        if (rc === BP_ERR_CLOSED) {
+          this.failTxQueue(new ConnClosedError(this._closeReason, this._closeRetryable))
+        }
+        break
+      }
+      for (let i = 0; i < rc; i++) {
+        const item = this.txQueue[start + i]!
+        this.txQueue[start + i] = undefined as unknown as PendingTx
+        this._bytesTx += item.data.byteLength
+        item.resolve()
+      }
+      this._framesTx += rc
+      this.txHead = start + rc
+      if (rc < writer.count) break
+    }
+    if (this.txHead === this.txQueue.length) {
+      this.txQueue.length = 0
+      this.txHead = 0
+    } else if (this.txHead > 512 && this.txHead * 2 >= this.txQueue.length) {
+      this.txQueue.splice(0, this.txHead)
+      this.txHead = 0
+    }
+    return sentAny
+  }
+
+  /** @internal */
+  _closeStream(streamId: number): void {
+    if (this._closed || this._handle === 0n) return
+    this.ep._lib.bp_conn_close_stream(this.ep._engine, this._handle, streamId, nowNs())
+    this.ep._pollAndSchedule(this)
+  }
+
+  /** @internal */
+  _resetStream(streamId: number, code: number): void {
+    if (this._closed || this._handle === 0n) return
+    this.ep._lib.bp_conn_reset_stream(this.ep._engine, this._handle, streamId, code, nowNs())
+    this.ep._pollAndSchedule(this)
+  }
+
+  /** @internal Returns `false` if identity pinning failed and the connection must be aborted. */
+  _onConnected(mode: PathMode, peerKey: Uint8Array | null, deferred: Array<() => void>): boolean {
+    if (!this.rawDataChannel && peerKey !== null && toHex(peerKey) !== this.remoteId) {
+      return false
+    }
+    this._mode = mode
+    this._connected = true
+    const res = this._connectResolve
+    this._connectResolve = null
+    this._connectReject = null
+    if (res) deferred.push(res)
+    if (this.pathListeners.size > 0) {
+      const rtt = this._rttMs
+      deferred.push(() => {
+        for (const fn of this.pathListeners) fn(mode, rtt)
+      })
+    }
+    return true
+  }
+
+  /** @internal */
+  _onPathChanged(mode: PathMode, rttMs: number, deferred: Array<() => void>): void {
+    this._mode = mode
+    this._rttMs = rttMs
+    if (this.pathListeners.size > 0) {
+      deferred.push(() => {
+        for (const fn of this.pathListeners) fn(mode, rttMs)
+      })
+    }
+  }
+
+  /** @internal */
+  _ensureStream(streamId: number): PeerStream {
+    let s = this.streams.get(streamId)
+    if (!s) {
+      s = new PeerStream(this, streamId)
+      this.streams.set(streamId, s)
+      this.incomingStreams.push(s)
+    }
+    return s
+  }
+
+  /** @internal */
+  _onFrame(streamId: number, data: Uint8Array): void {
+    this._bytesRx += data.byteLength
+    this._framesRx++
+    // Copy out of the shared poll scratch buffer before the next bp_conn_poll_batch call.
+    this._ensureStream(streamId)._rx.push(data.slice())
+  }
+
+  /** @internal */
+  _onStreamHalfClosed(streamId: number): void {
+    this._ensureStream(streamId)._rx.close()
+  }
+
+  /** @internal */
+  _onStreamReset(streamId: number, code: number): void {
+    const s = this.streams.get(streamId)
+    if (s) s._rx.close(new StreamResetError(streamId, code))
+  }
+
+  /** @internal */
+  _onHalfClosed(): void {
+    for (const s of this.streams.values()) s._rx.close()
+  }
+
+  /** @internal */
+  _onClosed(reason: CloseReasonCode, retryable: boolean, deferred: Array<() => void>): void {
+    if (this._closed) return
+    this._closed = true
+    this._closeReason = reason
+    this._closeRetryable = retryable
+    this._mode = "none"
+    const err = new ConnClosedError(reason, retryable)
+    const rej = this._connectReject
+    this._connectResolve = null
+    this._connectReject = null
+    if (rej) deferred.push(() => rej(err))
+    this.failTxQueue(err)
+    this.incomingStreams.close()
+    const clean = reason === CloseReason.LocalClose || reason === CloseReason.RemoteClose
+    for (const s of this.streams.values()) s._rx.close(clean ? undefined : err)
+    if (this.closeListeners.size > 0) {
+      const fns = [...this.closeListeners]
+      this.closeListeners.clear()
+      deferred.push(() => {
+        for (const fn of fns) fn(reason, retryable)
+      })
+    }
+    this.ep._removeConn(this)
+  }
+
+  private failTxQueue(err: Error): void {
+    while (this.txHead < this.txQueue.length) {
+      const item = this.txQueue[this.txHead++]!
+      item.reject(err)
+    }
+    this.txQueue.length = 0
+    this.txHead = 0
+  }
+
+  private checkFrameSize(len: number): void {
+    const max = this.rawDataChannel ? MAX_RAW_FRAME_BYTES : MAX_FRAME_BYTES
+    if (len > max) throw new RangeError(`frame of ${len} bytes exceeds max ${max}`)
+  }
+}
+
+/** Native `blood_p2p` endpoint backed by `bun:ffi`, `Bun.udpSocket`, and `SignalClient`. */
+export class PeerEndpoint {
+  /** Lowercase 64-char hex Ed25519 public key. */
+  readonly id: string
+  /** 32-byte Ed25519 public key. */
+  readonly publicKey: Uint8Array
+  /** Local UDP port, or `0` when UDP is disabled. */
+  readonly udpPort: number
+  /** Discovered server-reflexive address from STUN, if any. */
+  srflx: StunMappedAddr | null = null
+
+  /** @internal */
+  readonly _lib: BloodP2pSymbols
+  /** @internal */
+  readonly _engine: bigint
+  /** @internal */
+  readonly _sendBatch = new SendBatchWriter(512 * 1024)
+
+  private readonly seed: Uint8Array
+  private readonly seed64 = new Uint8Array(64)
+  private readonly pollBuf = new PollBuffer(1024 * 1024)
+  private sdpBuf = new Uint8Array(16 * 1024)
+  private readonly signal: SignalClient
+  private readonly udp: UdpSock | null
+  private readonly ifaces: LocalIface[]
+  private readonly primaryIpBe: number
+  private readonly hasLoopback: boolean
+  private readonly defaultRawDc: boolean
+  private readonly onConnection?: (conn: PeerConn) => void
+
+  private readonly conns = new Map<string, PeerConn>()
+  private readonly udpRoutes = new Map<number, PeerConn>()
+  private readonly udpRetry: QueuedUdp[] = []
+  private readonly udpBatch: Array<Uint8Array | number | string> = []
+  private readonly incoming = new AsyncQueue<PeerConn>()
+
+  private readonly deferred: Array<() => void> = []
+  private activeConn: PeerConn | null = null
+  private activeMismatch = false
+  private readonly visitor: PollVisitor = {
+    onSendUdpV4: (ipBe, port, data) => {
+      if (!this.udp || this.activeMismatch) return
+      const conn = this.activeConn!
+      if (this.conns.size > 1) this.udpRoutes.set(ipBe * 65536 + port, conn)
+      this.udpBatch.push(data, port, formatIpv4Be(ipBe))
+      conn._udpPacketsTx++
+    },
+    onSendRelay: (data) => {
+      if (this.activeMismatch) return
+      const conn = this.activeConn!
+      if (this.signal.sendRelay(conn.remoteKey, data)) conn._relayFramesTx++
+    },
+    onSendSignal: (kind, value) => {
+      if (this.activeMismatch) return
+      const conn = this.activeConn!
+      if (kind === "offer" || kind === "answer" || kind === "ice_restart") {
+        this.signal.sendSignal({ type: kind, to: conn.remoteId, sdp: value })
+      } else if (kind === "candidate") {
+        this.signal.sendSignal({ type: "candidate", to: conn.remoteId, candidate: value })
+      }
+    },
+    onConnected: (mode, peerKey) => {
+      if (!this.activeConn!._onConnected(mode, peerKey, this.deferred)) this.activeMismatch = true
+    },
+    onPathChanged: (mode, rttMs) => {
+      if (!this.activeMismatch) this.activeConn!._onPathChanged(mode, rttMs, this.deferred)
+    },
+    onFrame: (streamId, data) => {
+      if (!this.activeMismatch) this.activeConn!._onFrame(streamId, data)
+    },
+    onStreamOpened: (streamId) => {
+      if (!this.activeMismatch) this.activeConn!._ensureStream(streamId)
+    },
+    onStreamHalfClosed: (streamId) => {
+      if (!this.activeMismatch) this.activeConn!._onStreamHalfClosed(streamId)
+    },
+    onStreamReset: (streamId, code) => {
+      if (!this.activeMismatch) this.activeConn!._onStreamReset(streamId, code)
+    },
+    onHalfClosed: () => {
+      if (!this.activeMismatch) this.activeConn!._onHalfClosed()
+    },
+    onClosed: (reason, retryable) => {
+      this.activeConn!._onClosed(reason, retryable, this.deferred)
+    },
+    onNeedIceRestart: () => {
+      // p2p_ffi does not yet export mn_on_network_change for local ICE restart.
+    },
+  }
+
+  private stunTxId: Uint8Array | null = null
+  private stunResolve: ((addr: StunMappedAddr | null) => void) | null = null
+  private timer: ReturnType<typeof setTimeout> | null = null
+  private armedAtMs = Infinity
+  private polling = false
+  private closed = false
+
+  private constructor(
+    lib: BloodP2pSymbols,
+    engine: bigint,
+    identity: Identity,
+    seed: Uint8Array,
+    udp: UdpSock | null,
+    ifaces: LocalIface[],
+    primaryIpBe: number,
+    hasLoopback: boolean,
+    options: BindOptions,
+  ) {
+    this._lib = lib
+    this._engine = engine
+    this.id = identity.id
+    this.publicKey = identity.publicKey
+    this.seed = new Uint8Array(seed)
+    this.udp = udp
+    this.udpPort = udp ? udp.port : 0
+    this.ifaces = ifaces
+    this.primaryIpBe = primaryIpBe
+    this.hasLoopback = hasLoopback
+    this.defaultRawDc = options.rawDataChannel ?? false
+    this.onConnection = options.onConnection
+
+    this.signal = new SignalClient({
+      url: options.relayUrl ?? DEFAULT_RELAY_URL,
+      identity,
+      keepaliveMs: options.keepaliveMs,
+      createWebSocket: options.createWebSocket,
+      onSignal: (msg) => this.handleSignal(msg),
+      onRelay: (fromKey, payload) => this.handleRelay(fromKey, payload),
+      onError: options.onSignalError,
+      onStateChange: (authed) => this.handleRelayState(authed),
+    })
+  }
+
+  /** @internal */
+  static async _bind(options: BindOptions): Promise<PeerEndpoint> {
+    if (options.secretKey.byteLength !== 32) {
+      throw new RangeError("secretKey must be a 32-byte Ed25519 seed")
+    }
+    const lib = loadBloodP2p(options.libPath)
+    const maxConns = options.maxConns ?? 256
+    const engine = lib.bp_engine_new(maxConns)
+    if (engine === 0n) throw new Error(`bp_engine_new(${maxConns}) failed`)
+
+    const identity = await identityFromSeed(options.secretKey)
+    const bindHost = options.bindHost ?? "0.0.0.0"
+    const { ifaces, primaryBe, hasLoopback } = collectLocalIfaces(bindHost)
+
+    let ep: PeerEndpoint | null = null
+    let udp: UdpSock | null = null
+    if (options.udp !== false) {
+      try {
+        udp = await Bun.udpSocket({
+          hostname: bindHost,
+          port: options.bindPort ?? 0,
+          socket: {
+            data(_sock, buf, port, addr) {
+              ep?.handleUdp(buf, port, addr)
+            },
+            drain() {
+              ep?.flushUdpRetry()
+            },
+          },
+        })
+      } catch (err) {
+        lib.bp_engine_free(engine)
+        throw err
+      }
+    }
+
+    ep = new PeerEndpoint(lib, engine, identity, options.secretKey, udp, ifaces, primaryBe, hasLoopback, options)
+    try {
+      const stunAddr = options.stunAddr === undefined ? DEFAULT_STUN_ADDR : options.stunAddr
+      const tasks: Promise<unknown>[] = [ep.signal.ready()]
+      if (udp && stunAddr !== false) {
+        tasks.push(ep.probeStun(stunAddr, options.stunTimeoutMs ?? 1500))
+      }
+      await Promise.all(tasks)
+      return ep
+    } catch (err) {
+      await ep.close()
+      throw err
+    }
+  }
+
+  /** Sends a STUN Binding Request from this endpoint's UDP socket and records `srflx`. */
+  async probeStun(stunAddr: string, timeoutMs = 1500): Promise<StunMappedAddr | null> {
+    if (!this.udp || this.closed) return null
+    let targetIp: string
+    let targetPort: number
+    try {
+      const { host, port } = parseHostPort(stunAddr)
+      targetPort = port
+      targetIp = parseIpv4Be(host) !== null ? host : (await lookup(host, { family: 4 })).address
+    } catch {
+      return null
+    }
+    const txId = crypto.getRandomValues(new Uint8Array(12))
+    const req = buildStunBindingRequest(txId)
+    this.stunTxId = txId
+    return new Promise<StunMappedAddr | null>((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.stunTxId === txId) {
+          this.stunTxId = null
+          this.stunResolve = null
+          resolve(null)
+        }
+      }, timeoutMs)
+      this.stunResolve = (mapped) => {
+        clearTimeout(timer)
+        if (mapped) this.srflx = mapped
+        resolve(mapped)
+      }
+      try {
+        this.udp?.send(req, targetPort, targetIp)
+      } catch {
+        clearTimeout(timer)
+        this.stunTxId = null
+        this.stunResolve = null
+        resolve(null)
+      }
+    })
+  }
+
+  /** Dials `peerKey` (32-byte Uint8Array or 64-char hex) and resolves once connected (relay or direct). */
+  async connect(peerKey: Uint8Array | string, options?: ConnectOptions): Promise<PeerConn> {
+    if (this.closed) throw new Error("endpoint closed")
+    const { bytes, hex } = normalizePeerKey(peerKey)
+    const existing = this.conns.get(hex)
+    if (existing && !existing.closed) return existing
+
+    const rawDc = options?.rawDataChannel ?? false
+    const conn = this.createConn(bytes, hex, true, rawDc)
+    const now = nowNs()
+    this.addLocalCandidates(conn._handle, now)
+    this.callCreateOffer(conn._handle, now)
+    if (!rawDc && this.signal.authed) {
+      this._lib.bp_conn_set_relay_ready(this._engine, conn._handle, 1, now)
+    }
+    this._pollAndSchedule(conn)
+    await conn._waitConnected(options?.timeoutMs ?? 15_000)
+    return conn
+  }
+
+  /** Accepts the next inbound connection, or `null` once the endpoint closes. */
+  accept(): Promise<PeerConn | null> {
+    return this.incoming.shift()
+  }
+
+  [Symbol.asyncIterator](): AsyncGenerator<PeerConn, void, void> {
+    return this.incoming[Symbol.asyncIterator]()
+  }
+
+  /** Closes all connections, the signaling WebSocket, the UDP socket, and frees the native engine. */
+  async close(): Promise<void> {
+    if (this.closed) return
+    this.closed = true
+    if (this.timer !== null) {
+      clearTimeout(this.timer)
+      this.timer = null
+      this.armedAtMs = Infinity
+    }
+    if (this.stunResolve) {
+      const r = this.stunResolve
+      this.stunResolve = null
+      this.stunTxId = null
+      r(null)
+    }
+    const deferred: Array<() => void> = []
+    for (const conn of [...this.conns.values()]) {
+      conn._onClosed(CloseReason.LocalClose, false, deferred)
+    }
+    this.conns.clear()
+    this.udpRoutes.clear()
+    this.udpRetry.length = 0
+    this.incoming.close()
+    this.signal.close()
+    this.udp?.close()
+    this._lib.bp_engine_free(this._engine)
+    this.seed.fill(0)
+    this.seed64.fill(0)
+    for (const fn of deferred) fn()
+  }
+
+  private createConn(remoteKey: Uint8Array, remoteId: string, isInitiator: boolean, rawDc: boolean): PeerConn {
+    // 64-byte seed = ed25519_seed[32] || fresh_rng_seed[32] so p2p_conn uses our exact identity key.
+    this.seed64.set(this.seed, 0)
+    crypto.getRandomValues(this.seed64.subarray(32, 64))
+    const handle = this._lib.bp_conn_new(
+      this._engine,
+      isInitiator ? 1 : 0,
+      rawDc ? 1 : 0,
+      slicePtr(this.seed64),
+      64n,
+      nowSecs(),
+      nowNs(),
+    )
+    this.seed64.fill(0)
+    if (handle === 0n) throw new Error("bp_conn_new failed (engine full or invalid)")
+    const conn = new PeerConn(this, handle, remoteKey, remoteId, isInitiator, rawDc)
+    this.conns.set(remoteId, conn)
+    return conn
+  }
+
+  private addLocalCandidates(handle: bigint, now: bigint): void {
+    if (!this.udp) return
+    const port = this.udp.port
+    for (const iface of this.ifaces) {
+      this._lib.bp_conn_add_candidate(this._engine, handle, iface.ipBe, port, BP_CAND_HOST, now)
+    }
+    if (this.srflx) {
+      this._lib.bp_conn_add_candidate(this._engine, handle, this.srflx.ipBe, this.srflx.port, BP_CAND_SRFLX, now)
+    }
+  }
+
+  private callCreateOffer(handle: bigint, now: bigint): void {
+    while (true) {
+      const rc = this._lib.bp_conn_create_offer(
+        this._engine,
+        handle,
+        now,
+        slicePtr(this.sdpBuf),
+        BigInt(this.sdpBuf.byteLength),
+      )
+      if (rc === BP_ERR_BUF_TOO_SMALL) {
+        this.sdpBuf = new Uint8Array(this.sdpBuf.byteLength * 2)
+        continue
+      }
+      if (rc < 0) throw new Error(`bp_conn_create_offer failed (${rc})`)
+      return
+    }
+  }
+
+  private callOnOffer(handle: bigint, sdp: string, now: bigint): boolean {
+    const sdpBytes = textEncoder.encode(sdp)
+    while (true) {
+      const rc = this._lib.bp_conn_on_offer(
+        this._engine,
+        handle,
+        slicePtr(sdpBytes),
+        BigInt(sdpBytes.byteLength),
+        now,
+        slicePtr(this.sdpBuf),
+        BigInt(this.sdpBuf.byteLength),
+      )
+      if (rc === BP_ERR_BUF_TOO_SMALL) {
+        this.sdpBuf = new Uint8Array(this.sdpBuf.byteLength * 2)
+        continue
+      }
+      return rc >= 0
+    }
+  }
+
+  private handleSignal(msg: InboundSignal): void {
+    if (this.closed) return
+    const now = nowNs()
+    if (msg.type === "offer" || msg.type === "ice_restart") {
+      let conn = this.conns.get(msg.from)
+      let isNew = false
+      if (!conn || conn.closed) {
+        if (msg.type === "ice_restart") return
+        let key: { bytes: Uint8Array; hex: string }
+        try {
+          key = normalizePeerKey(msg.from)
+        } catch {
+          return
+        }
+        conn = this.createConn(key.bytes, key.hex, false, this.defaultRawDc)
+        this.addLocalCandidates(conn._handle, now)
+        isNew = true
+      }
+      if (!this.callOnOffer(conn._handle, msg.sdp, now)) {
+        if (isNew) conn.abort(CloseReason.Aborted)
+        return
+      }
+      if (isNew && !conn.rawDataChannel && this.signal.authed) {
+        this._lib.bp_conn_set_relay_ready(this._engine, conn._handle, 1, now)
+      }
+      this._pollAndSchedule(conn)
+      if (isNew && !conn.closed) {
+        if (this.onConnection) this.onConnection(conn)
+        else this.incoming.push(conn)
+      }
+      return
+    }
+    if (msg.type === "answer") {
+      const conn = this.conns.get(msg.from)
+      if (!conn || conn.closed) return
+      const sdpBytes = textEncoder.encode(msg.sdp)
+      this._lib.bp_conn_on_answer(this._engine, conn._handle, slicePtr(sdpBytes), BigInt(sdpBytes.byteLength), now)
+      this._pollAndSchedule(conn)
+    }
+    // Note: inbound trickle `candidate` messages are ignored until p2p_ffi exports bp_conn_on_remote_candidate.
+  }
+
+  private handleRelay(fromKey: Uint8Array, payload: Uint8Array): void {
+    if (this.closed) return
+    const conn = this.conns.get(toHex(fromKey))
+    if (!conn || conn.closed) return
+    conn._relayFramesRx++
+    this._lib.bp_conn_on_relay(this._engine, conn._handle, slicePtr(payload), BigInt(payload.byteLength), nowNs())
+    this._pollAndSchedule(conn, true)
+  }
+
+  private handleRelayState(authed: boolean): void {
+    if (this.closed) return
+    const now = nowNs()
+    for (const conn of [...this.conns.values()]) {
+      if (conn.closed || conn.rawDataChannel) continue
+      this._lib.bp_conn_set_relay_ready(this._engine, conn._handle, authed ? 1 : 0, now)
+      this._pollAndSchedule(conn, authed)
+    }
+  }
+
+  private matchLocalIp(remoteIpBe: number): number {
+    if (this.ifaces.length === 1) return this.primaryIpBe
+    if (this.hasLoopback && (remoteIpBe >>> 24) === 127) return LOOPBACK_BE
+    for (let i = 0; i < this.ifaces.length; i++) {
+      const iface = this.ifaces[i]!
+      if (((remoteIpBe & iface.maskBe) >>> 0) === ((iface.ipBe & iface.maskBe) >>> 0)) {
+        return iface.ipBe
+      }
+    }
+    return this.primaryIpBe
+  }
+
+  private handleUdp(buf: Uint8Array, remotePort: number, remoteAddr: string): void {
+    if (this.closed || buf.byteLength === 0) return
+    if (this.stunTxId !== null && buf[0]! <= 3) {
+      const mapped = parseStunBindingResponse(buf, this.stunTxId)
+      if (mapped) {
+        const r = this.stunResolve
+        this.stunTxId = null
+        this.stunResolve = null
+        r?.(mapped)
+        return
+      }
+    }
+    if (this.conns.size === 0) return
+    const remoteIpBe = parseIpv4Be(remoteAddr)
+    if (remoteIpBe === null) return
+    const localIpBe = this.matchLocalIp(remoteIpBe)
+    const now = nowNs()
+    const dataPtr = slicePtr(buf)
+    const dataLen = BigInt(buf.byteLength)
+
+    if (this.conns.size === 1) {
+      const conn = this.conns.values().next().value!
+      if (conn.closed) return
+      conn._udpPacketsRx++
+      this._lib.bp_conn_on_udp_v4(
+        this._engine, conn._handle, localIpBe, this.udpPort, remoteIpBe, remotePort, dataPtr, dataLen, now,
+      )
+      this._pollAndSchedule(conn, true)
+      return
+    }
+
+    const routeKey = remoteIpBe * 65536 + remotePort
+    const routed = this.udpRoutes.get(routeKey)
+    if (routed && !routed.closed) {
+      routed._udpPacketsRx++
+      this._lib.bp_conn_on_udp_v4(
+        this._engine, routed._handle, localIpBe, this.udpPort, remoteIpBe, remotePort, dataPtr, dataLen, now,
+      )
+      this._pollAndSchedule(routed, true)
+      return
+    }
+    // Unrouted STUN binding check (e.g. peer-reflexive NAT mapping): fan out to live connections.
+    if (buf[0]! <= 3) {
+      for (const conn of [...this.conns.values()]) {
+        if (conn.closed) continue
+        this._lib.bp_conn_on_udp_v4(
+          this._engine, conn._handle, localIpBe, this.udpPort, remoteIpBe, remotePort, dataPtr, dataLen, now,
+        )
+        this._pollAndSchedule(conn, true)
+      }
+    }
+  }
+
+  /** @internal */
+  _pollAndSchedule(conn: PeerConn, flushTx = false): void {
+    if (this.closed || this.polling) return
+    this.polling = true
+    try {
+      this.drainConn(conn)
+      if (flushTx && !conn.closed && conn._flushTx()) {
+        this.drainConn(conn)
+      }
+    } finally {
+      this.polling = false
+    }
+    this.scheduleTimer()
+    this.runDeferred()
+  }
+
+  private runDeferred(): void {
+    if (this.deferred.length === 0) return
+    const fns = this.deferred.slice()
+    this.deferred.length = 0
+    for (let i = 0; i < fns.length; i++) fns[i]!()
+  }
+
+  private drainConn(conn: PeerConn): void {
+    this.activeConn = conn
+    this.activeMismatch = false
+    const udpBatch = this.udpBatch
+    try {
+      while (!conn.closed && conn._handle !== 0n) {
+        const n = this._lib.bp_conn_poll_batch(
+          this._engine,
+          conn._handle,
+          this.pollBuf.bufPtr,
+          BigInt(this.pollBuf.buf.byteLength),
+        )
+        if (n === 0) break
+        if (n === BP_ERR_BUF_TOO_SMALL) {
+          this.pollBuf.grow()
+          continue
+        }
+        if (n < 0) break
+        udpBatch.length = 0
+        decodePollBatch(this.pollBuf.buf, this.pollBuf.view, n, this.visitor)
+        if (udpBatch.length > 0) this.flushUdpBatch(udpBatch)
+        if (this.activeMismatch && !conn.closed && conn._handle !== 0n) {
+          this._lib.bp_conn_abort(this._engine, conn._handle, CloseReason.IdentityMismatch)
+          this.activeMismatch = false
+        }
+      }
+    } finally {
+      this.activeConn = null
+      this.activeMismatch = false
+    }
+  }
+
+  private flushUdpBatch(batch: Array<Uint8Array | number | string>): void {
+    const udp = this.udp
+    if (!udp) return
+    const count = batch.length / 3
+    if (this.udpRetry.length === 0) {
+      const sent =
+        count === 1
+          ? udp.send(batch[0] as Uint8Array, batch[1] as number, batch[2] as string)
+            ? 1
+            : 0
+          : udp.sendMany(batch)
+      if (sent === count) {
+        batch.length = 0
+        return
+      }
+      for (let i = sent; i < count && this.udpRetry.length < MAX_UDP_RETRY_QUEUE; i++) {
+        const b = i * 3
+        this.udpRetry.push({
+          data: (batch[b] as Uint8Array).slice(),
+          port: batch[b + 1] as number,
+          addr: batch[b + 2] as string,
+        })
+      }
+    } else {
+      for (let i = 0; i < count && this.udpRetry.length < MAX_UDP_RETRY_QUEUE; i++) {
+        const b = i * 3
+        this.udpRetry.push({
+          data: (batch[b] as Uint8Array).slice(),
+          port: batch[b + 1] as number,
+          addr: batch[b + 2] as string,
+        })
+      }
+      this.flushUdpRetry()
+    }
+    batch.length = 0
+  }
+
+  private flushUdpRetry(): void {
+    const udp = this.udp
+    if (!udp || this.udpRetry.length === 0) return
+    let i = 0
+    while (i < this.udpRetry.length) {
+      const q = this.udpRetry[i]!
+      if (!udp.send(q.data, q.port, q.addr)) break
+      i++
+    }
+    if (i === this.udpRetry.length) this.udpRetry.length = 0
+    else if (i > 0) this.udpRetry.splice(0, i)
+  }
+
+  private scheduleTimer(): void {
+    if (this.closed || this.conns.size === 0) {
+      if (this.timer !== null) {
+        clearTimeout(this.timer)
+        this.timer = null
+        this.armedAtMs = Infinity
+      }
+      return
+    }
+    let minNs = BP_NO_DEADLINE
+    for (const conn of this.conns.values()) {
+      if (conn.closed || conn._handle === 0n) continue
+      const dl = this._lib.bp_conn_next_deadline_ns(this._engine, conn._handle)
+      if (dl < minNs) minNs = dl
+    }
+    if (minNs === BP_NO_DEADLINE) {
+      if (this.timer !== null) {
+        clearTimeout(this.timer)
+        this.timer = null
+        this.armedAtMs = Infinity
+      }
+      return
+    }
+    const now = nowNs()
+    const delayMs = minNs <= now ? 0 : Math.min(Number((minNs - now + 999_999n) / 1_000_000n), 0x7fff_ffff)
+    const targetMs = performance.now() + delayMs
+    // Avoid churning setTimeout when an already-armed timer fires within 1 ms earlier.
+    if (this.timer !== null && targetMs >= this.armedAtMs - 0.5 && targetMs <= this.armedAtMs + 50) {
+      return
+    }
+    if (this.timer !== null) clearTimeout(this.timer)
+    this.armedAtMs = targetMs
+    this.timer = setTimeout(() => {
+      this.timer = null
+      this.armedAtMs = Infinity
+      this.onTimer()
+    }, delayMs)
+  }
+
+  private onTimer(): void {
+    if (this.closed) return
+    const now = nowNs()
+    this.polling = true
+    try {
+      for (const conn of [...this.conns.values()]) {
+        if (conn.closed || conn._handle === 0n) continue
+        const dl = this._lib.bp_conn_next_deadline_ns(this._engine, conn._handle)
+        if (dl <= now) {
+          this._lib.bp_conn_on_timer(this._engine, conn._handle, now)
+          this.drainConn(conn)
+        }
+        if (!conn.closed && conn._flushTx()) {
+          this.drainConn(conn)
+        }
+      }
+    } finally {
+      this.polling = false
+    }
+    this.scheduleTimer()
+    this.runDeferred()
+  }
+
+  /** @internal */
+  _removeConn(conn: PeerConn): void {
+    if (conn._handle !== 0n) {
+      if (!this.closed) this._lib.bp_conn_free(this._engine, conn._handle)
+      conn._handle = 0n
+    }
+    if (this.conns.get(conn.remoteId) === conn) this.conns.delete(conn.remoteId)
+    for (const [k, v] of this.udpRoutes) {
+      if (v === conn) this.udpRoutes.delete(k)
+    }
+  }
+}
+
+/** Binds a native `blood_p2p` endpoint (Bun). */
+export function bind(options: BindOptions): Promise<PeerEndpoint> {
+  return PeerEndpoint._bind(options)
+}
+
+export {
+  CloseReason,
+  ConnClosedError,
+  DEFAULT_RELAY_URL,
+  DEFAULT_STUN_ADDR,
+  MAX_FRAME_BYTES,
+  MAX_RAW_FRAME_BYTES,
+  StreamResetError,
+  isDirectMode,
+  toCarrier,
+  type Carrier,
+  type CarrierDescription,
+  type CloseReasonCode,
+  type ConnPhase,
+  type PathMode,
+} from "./types.ts"

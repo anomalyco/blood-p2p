@@ -1,0 +1,261 @@
+export const DEFAULT_RELAY_URL = "wss://p2p.anoma.ly/ws"
+export const DEFAULT_STUN_ADDR = "p2p.anoma.ly:3478"
+
+/** Maximum payload of a binary `relay_data` WebSocket frame (64 KiB). */
+export const MAX_RELAY_DATA_BYTES = 65_536
+/** Maximum single carrier-mode frame: 65536 - 25 (relay AEAD) - 14 (carrier header). */
+export const MAX_FRAME_BYTES = 65_497
+/** Maximum single frame in `raw_datachannel_mode` (negotiated SCTP cap). */
+export const MAX_RAW_FRAME_BYTES = 262_144
+
+export type PathMode = "none" | "relay" | "direct-v4" | "direct-v6" | "direct-lan"
+export type ConnPhase = "init" | "connecting" | "relay-only" | "connected" | "draining" | "closed"
+
+export const PATH_MODES: readonly PathMode[] = [
+  "none",
+  "relay",
+  "direct-v4",
+  "direct-v6",
+  "direct-lan",
+]
+
+export const CONN_PHASES: readonly ConnPhase[] = [
+  "init",
+  "connecting",
+  "relay-only",
+  "connected",
+  "draining",
+  "closed",
+]
+
+/** Close reason codes matching `p2p_conn.CloseReason` / `bp_conn_abort`. */
+export const CloseReason = {
+  LocalClose: 0,
+  RemoteClose: 1,
+  DrainTimeout: 2,
+  IdleTimeout: 3,
+  IceFailed: 4,
+  DtlsFailed: 5,
+  SctpFailed: 6,
+  IdentityMismatch: 7,
+  Aborted: 8,
+  Revoked: 9,
+  PolicyDenied: 10,
+  Transient: 11,
+} as const
+
+export type CloseReasonCode = (typeof CloseReason)[keyof typeof CloseReason]
+
+export const CLOSE_REASON_NAMES: readonly string[] = [
+  "local_close",
+  "remote_close",
+  "drain_timeout",
+  "idle_timeout",
+  "ice_failed",
+  "dtls_failed",
+  "sctp_failed",
+  "identity_mismatch",
+  "aborted",
+  "revoked",
+  "policy_denied",
+  "transient",
+]
+
+export function isDirectMode(mode: PathMode): boolean {
+  return mode === "direct-v4" || mode === "direct-v6" || mode === "direct-lan"
+}
+
+export class ConnClosedError extends Error {
+  readonly reason: CloseReasonCode
+  readonly retryable: boolean
+
+  constructor(reason: CloseReasonCode = CloseReason.LocalClose, retryable = false) {
+    super(`connection closed: ${CLOSE_REASON_NAMES[reason] ?? reason}`)
+    this.name = "ConnClosedError"
+    this.reason = reason
+    this.retryable = retryable
+  }
+}
+
+export class StreamResetError extends Error {
+  readonly streamId: number
+  readonly code: number
+
+  constructor(streamId: number, code: number) {
+    super(`stream ${streamId} reset (code ${code})`)
+    this.name = "StreamResetError"
+    this.streamId = streamId
+    this.code = code
+  }
+}
+
+export interface CarrierDescription {
+  readonly type: "blood-p2p"
+  readonly route?: { readonly path: "relayed" | "direct"; readonly rtt: number }
+}
+
+/**
+ * Promise-based, zero-dependency message carrier matching OpenCode's `Link.Carrier` seam.
+ * Wrap `send` / `receive` with `Effect.tryPromise` when integrating with Effect.
+ */
+export interface Carrier {
+  readonly send: (message: Uint8Array) => Promise<void>
+  readonly receive: () => Promise<Uint8Array>
+  readonly close: () => void
+  readonly describe?: () => CarrierDescription
+}
+
+export interface StreamLike {
+  write(bytes: Uint8Array): Promise<void>
+  read(): Promise<Uint8Array | null>
+  close(): void
+}
+
+/** Adapts a `PeerStream` (or any `StreamLike`) into a `Carrier`. */
+export function toCarrier(stream: StreamLike, describe?: () => CarrierDescription): Carrier {
+  return {
+    send: (message) => stream.write(message),
+    receive: async () => {
+      const msg = await stream.read()
+      if (msg === null) throw new ConnClosedError(CloseReason.RemoteClose, false)
+      return msg
+    },
+    close: () => stream.close(),
+    ...(describe ? { describe } : {}),
+  }
+}
+
+const HEX_TABLE: string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"))
+const HEX_NIBBLE = new Int8Array(128).fill(-1)
+for (let i = 0; i < 10; i++) HEX_NIBBLE[48 + i] = i
+for (let i = 0; i < 6; i++) {
+  HEX_NIBBLE[65 + i] = 10 + i
+  HEX_NIBBLE[97 + i] = 10 + i
+}
+
+export function toHex(bytes: Uint8Array): string {
+  let out = ""
+  for (let i = 0; i < bytes.length; i++) out += HEX_TABLE[bytes[i]!]!
+  return out
+}
+
+export function fromHex(hex: string): Uint8Array {
+  if ((hex.length & 1) !== 0) throw new RangeError("hex string must have even length")
+  const out = new Uint8Array(hex.length >>> 1)
+  for (let i = 0; i < out.length; i++) {
+    const hiCode = hex.charCodeAt(i * 2)
+    const loCode = hex.charCodeAt(i * 2 + 1)
+    const hi = hiCode < 128 ? HEX_NIBBLE[hiCode]! : -1
+    const lo = loCode < 128 ? HEX_NIBBLE[loCode]! : -1
+    if (hi < 0 || lo < 0) throw new RangeError("invalid hex character")
+    out[i] = (hi << 4) | lo
+  }
+  return out
+}
+
+export function normalizePeerKey(key: Uint8Array | string): { bytes: Uint8Array; hex: string } {
+  if (typeof key === "string") {
+    if (key.length !== 64) throw new RangeError("peer key hex must be 64 characters")
+    const bytes = fromHex(key)
+    return { bytes, hex: key.toLowerCase() }
+  }
+  if (key.byteLength !== 32) throw new RangeError("peer key must be 32 bytes")
+  const bytes = new Uint8Array(key)
+  return { bytes, hex: toHex(bytes) }
+}
+
+interface Waiter<T> {
+  resolve: (value: T | null) => void
+  reject: (err: unknown) => void
+}
+
+/**
+ * Minimal O(1) async FIFO queue (head-index array, avoids `Array.shift()` overhead).
+ * `shift()` resolves to `null` once closed cleanly, or rejects if closed with an error.
+ */
+export class AsyncQueue<T> {
+  private items: T[] = []
+  private head = 0
+  private waiters: Waiter<T>[] = []
+  private whead = 0
+  private closed = false
+  private err: unknown = undefined
+  private hasErr = false
+
+  get length(): number {
+    return this.items.length - this.head
+  }
+
+  get isClosed(): boolean {
+    return this.closed
+  }
+
+  push(item: T): boolean {
+    if (this.closed) return false
+    if (this.whead < this.waiters.length) {
+      const w = this.waiters[this.whead++]!
+      if (this.whead === this.waiters.length) {
+        this.waiters.length = 0
+        this.whead = 0
+      }
+      w.resolve(item)
+      return true
+    }
+    this.items.push(item)
+    return true
+  }
+
+  tryShift(): T | undefined {
+    if (this.head >= this.items.length) return undefined
+    const item = this.items[this.head]!
+    this.items[this.head] = undefined as unknown as T
+    this.head++
+    if (this.head === this.items.length) {
+      this.items.length = 0
+      this.head = 0
+    } else if (this.head > 1024 && this.head * 2 >= this.items.length) {
+      this.items = this.items.slice(this.head)
+      this.head = 0
+    }
+    return item
+  }
+
+  shift(): Promise<T | null> {
+    if (this.head < this.items.length) {
+      return Promise.resolve(this.tryShift()!)
+    }
+    if (this.closed) {
+      return this.hasErr ? Promise.reject(this.err) : Promise.resolve(null)
+    }
+    return new Promise<T | null>((resolve, reject) => {
+      this.waiters.push({ resolve, reject })
+    })
+  }
+
+  /** Closes the queue. If `err` is passed, buffered items are discarded and waiters reject. */
+  close(err?: unknown): void {
+    if (this.closed) return
+    this.closed = true
+    if (err !== undefined) {
+      this.hasErr = true
+      this.err = err
+      this.items.length = 0
+      this.head = 0
+    }
+    while (this.whead < this.waiters.length) {
+      const w = this.waiters[this.whead++]!
+      if (this.hasErr) w.reject(this.err)
+      else w.resolve(null)
+    }
+    this.waiters.length = 0
+    this.whead = 0
+  }
+
+  async *[Symbol.asyncIterator](): AsyncGenerator<T, void, void> {
+    while (true) {
+      const next = await this.shift()
+      if (next === null) return
+      yield next
+    }
+  }
+}
