@@ -50,10 +50,10 @@ jobs:
       - name: Sanitizer and guard tests (ASan, UBSan, --guard)
         run: |
           set -euo pipefail
-          PKGS="pkg/p2p_core pkg/p2p_stun pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_relay pkg/p2p_conn pkg/p2p_verify pkg/p2p_io pkg/p2p_ffi pkg/p2p_relay_srv"
+          PKGS="pkg/p2p_core pkg/p2p_stun pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_relay pkg/p2p_conn pkg/p2p_pair pkg/p2p_verify pkg/p2p_io pkg/p2p_ffi pkg/p2p_relay_srv"
           blood --no-color --frozen test --engine native --asan --timeout 180 $PKGS
           blood --no-color --frozen test --engine native --ubsan --timeout 180 $PKGS
-          blood --no-color --frozen test --engine native --guard pkg/p2p_core pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_conn pkg/p2p_ffi
+          blood --no-color --frozen test --engine native --guard pkg/p2p_core pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_conn pkg/p2p_pair pkg/p2p_ffi
 
       - name: Build Linux p2p-peer and WASM32 cdylib (0 imports)
         run: |
@@ -292,6 +292,27 @@ jobs:
             -output .build/xcf/BloodP2P.xcframework
           ls -lh .build/p2p-peer .build/libblood_p2p.dylib .build/libblood_p2p-x64.dylib .build/blood_p2p.h .build/xcf/*.a
           ls -la .build/xcf/BloodP2P.xcframework
+
+  webkit-interop:
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Blood toolchain (macOS)
+        run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
+
+      - name: Build p2p-peer
+        run: |
+          set -euo pipefail
+          mkdir -p .build
+          blood --no-color --frozen build p2p_io.main --release -o .build/p2p-peer
+
+      - name: Run headless WKWebView interop matrix
+        run: python3 interop/webkit-interop.py --p2p-bin .build/p2p-peer --mode matrix --timeout 15
+
   linux-patchbay:
     runs-on: ubuntu-latest
     env:

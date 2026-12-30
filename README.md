@@ -1,22 +1,27 @@
-# p2p
+# blood-p2p
 
 Standalone, pure-Blood P2P transport replacing `iroh` for OpenCode (`Link.Carrier`) and Deadbolt, built on WebRTC standards so browsers are first-class direct peers from day one.
 
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture and design overview.
+
 ## Architecture
 
-- **Pure sans-IO core (`test_caps: []`, zero `unsafe`, zero `@intrinsic`, zero `std.rt.*`, zero C FFI; carries `caps: [.Fs]` solely because Blood `v0.0.27`'s `pkg/tls` maps `std.sys.TlsRoots` under `.Fs`, with zero `std.sys.Fs` / `TlsRoots` calls in core):**
-  - `pkg/p2p_core` — dual-stack IPv4/IPv6 + SSRF checks, generation-stamped IDs (`ConnId`, `PeerId`, `AllocId`), saturating deadlines, RFC 1982 wrap-safe sequence helpers, RFC 7983 demux, Ed25519 identity binding, and RFC crypto/hash helpers (MD5, HMAC-SHA1, CRC-32C + bit oracle, TLS 1.2 PRF-SHA256; MD5/HMAC-SHA1/CRC-32C will switch to stdlib once Blood `v0.0.12` ships).
+12 packages total: 8 pure sans-IO core packages and 4 verification/host adapters.
+
+- **Pure sans-IO core (`test_caps: []`, zero `unsafe`, zero `@intrinsic`, zero `std.rt.*`, zero C FFI; `p2p_pair` has `caps: []` and `deps: []`, while the other 7 carry `caps: [.Fs]` solely because Blood `v0.0.27`'s `pkg/tls` maps `std.sys.TlsRoots` under `.Fs`, with zero `std.sys.Fs` / `TlsRoots` calls in core):**
+  - `pkg/p2p_core` — dual-stack IPv4/IPv6 + SSRF checks, generation-stamped IDs (`ConnId`, `PeerId`, `StreamId`, `AllocId`), saturating deadlines, RFC 1982 wrap-safe sequence helpers, RFC 7983 demux, Ed25519 identity binding, and RFC crypto/hash helpers (MD5, HMAC-SHA1, CRC-32C + bit oracle, TLS 1.2 PRF-SHA256).
   - `pkg/p2p_stun` — RFC 5389/8489 STUN + RFC 8656 TURN client allocation FSM (`ChannelData`, 401/438 retry, all 4 RFC 5769 test vectors).
   - `pkg/p2p_dtls` — RFC 6347 DTLS 1.2 client and server (`0xC02B` AES-128-GCM, `0xCCA9` ChaCha20-Poly1305, X25519/P-256, stateless HVR cookie, EMS RFC 7627, handshake fragmentation/reassembly, flight backoff, 64-bit replay window, self-signed `digitalSignature` leaf cert).
   - `pkg/p2p_sctp` — RFC 9260 SCTP + RFC 8832 DCEP + 60 KiB Safari-safe chunker (LE CRC-32C, simultaneous open, TSN/SSN wrap, 3-dup fast retransmit, `T3-rtx`, delayed SACK, `RE-CONFIG`, `SHUTDOWN` drain).
   - `pkg/p2p_ice` — RFC 8445/8838 dual-stack ICE + trickle + 487 role conflict + `prflx` discovery + RFC 7675 consent freshness + ICE restart + RFC 4566/8841 WebRTC DataChannel SDP codec.
-  - `pkg/p2p_relay` — Ed25519 challenge-auth signaling server (`@derive(std.Json)`) + RFC 8656 TURN server (stateless expiring nonces, private-IP/`::ffff:` SSRF blocking, 3x anti-amplification).
-  - `pkg/p2p_conn` — unified `Link.Carrier` layer (ephemeral X25519+Ed25519 forward-secret relay handshake + AEAD-encrypted relay carrier frames, zero-loss/dup/reorder upgrade to direct via sequence-numbered envelope, `raw_datachannel_mode` for plain `RTCDataChannel`, immediate failover back to relay, ICE restart, clock-jump detection, acknowledged half-close/SHUTDOWN TX drain + hard `mn_abort`, Ed25519 identity pinning, path telemetry `mn_stats`, generation-stamped `ConnTable`).
+  - `pkg/p2p_relay` — Ed25519 challenge-auth signaling server (`@derive(std.Json)`), binary WebSocket `relay_data` frames, cross-box cluster forwarding protocol ([`docs/RELAY_WIRE.md`](docs/RELAY_WIRE.md)), and RFC 8656 TURN server (stateless expiring nonces, private-IP/`::ffff:` SSRF blocking, 3x anti-amplification).
+  - `pkg/p2p_conn` — unified `Link.Carrier` layer (ephemeral X25519+Ed25519 forward-secret relay handshake + AEAD-encrypted relay carrier frames, zero-loss/dup/reorder upgrade to direct via sequence-numbered envelope, independent multi-stream bi-streams, `raw_datachannel_mode` for plain `RTCDataChannel`, immediate failover back to relay, ICE restart, clock-jump detection, acknowledged half-close/SHUTDOWN TX drain + hard `mn_abort`, `AcceptPool`, Ed25519 identity pinning, path telemetry `mn_stats`, generation-stamped `ConnTable`).
+  - `pkg/p2p_pair` — four-word BIP-39 pairing, RFC 9106 Argon2id lookup key derivation, RFC 9382 SPAKE2 over `edwards25519`, single-guess claim-before-answer state machine, and MAC-authenticated device enrollment (`opencode-pair/1`, [`docs/PAIRING.md`](docs/PAIRING.md)).
 - **Verification & host adapters:**
   - `pkg/p2p_verify` — exhaustive BFS model checking, Tarjan temporal liveness, real-code conformance, deterministic 16-cell NAT + 6 extended NAT + 9-rung degradation simulator, differential codec/tamper + structure-aware fuzzing, and 33-mutant `break_gate` suite (using Blood's `pkg/verify`).
   - `pkg/p2p_io` — thin single-poll OS IPv4/IPv6 UDP/Clock/Random adapter (`p2p_io.main` builds the `p2p-peer` live WebRTC interop CLI).
-  - `pkg/p2p_ffi` - batched zero-hop C ABI (`--emit cdylib --emit-header`) and `wasm32-unknown-unknown` (`--emit cdylib`, 0 imports) wrapper around `p2p_conn`.
-  - `pkg/p2p_relay_srv` - deployable STUN/TURN + HTTP `/health` + WebSocket signaling relay server (`p2p-relay`).
+  - `pkg/p2p_ffi` — batched zero-hop C ABI (`--emit cdylib --emit-header`) and `wasm32-unknown-unknown` (`--emit cdylib`, 0 imports) wrapper around `p2p_conn`.
+  - `pkg/p2p_relay_srv` — deployable STUN/TURN (with Linux `IP_PKTINFO` for BGP VIPs) + HTTP `/health` + WebSocket `/ws` signaling + binary `relay_data` + cross-box `wg0` clustering relay server (`p2p-relay`), deployed on Inferno at `p2p.anoma.ly` (production) and `p2p.dev.anoma.ly` (dev).
 
 ## Quickstart
 
@@ -31,7 +36,7 @@ export PATH="$(bash scripts/install-toolchain.sh):$PATH"
 # Or, with Blood v0.0.27 already installed, fetch locked deps directly
 blood pkg fetch
 
-# Run workspace check, lint (all 11 packages), scrubbed native tests, and hygiene checks
+# Run workspace check, lint (all 12 packages), scrubbed native tests, and hygiene checks
 bash scripts/check-all.sh
 
 # Sweep randomized chaos seeds in p2p_verify
@@ -41,6 +46,7 @@ BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --engine native --seeds 0:100 'p2
 blood build p2p_io.main --release -o .build/p2p-peer
 blood build p2p_relay_srv.main --release -o .build/p2p-relay
 blood build p2p_ffi.main --emit cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.dylib
+blood build p2p_ffi.main --target x86_64-apple-darwin --emit cdylib --release --emit-header .build/blood_p2p-x64.h -o .build/libblood_p2p-x64.dylib
 blood build p2p_ffi.main --target wasm32-unknown-unknown --emit cdylib --release -o .build/blood_p2p.wasm
 # Android arm64 (API 28+, 16 KiB PT_LOAD alignment; requires ANDROID_NDK_HOME)
 blood build p2p_ffi.main --target android-arm64 --emit cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.so
@@ -65,13 +71,22 @@ Notes on Windows:
 - `p2p-relay.exe` requires `HTTP_LISTEN_ADDR` (for example `127.0.0.1:8080` or `127.0.0.1:0`) on Windows because Unix domain sockets and `LISTEN_FDS` are POSIX-only. Set `TURN_BIND_IP=127.0.0.1` to bind STUN/TURN UDP sockets to loopback instead of the default `0.0.0.0`.
 - `blood_p2p.dll` is built alongside `blood_p2p.lib` and `blood_p2p.h`; release binaries dynamically link `VCRUNTIME140.dll` (MSVC `/MD`).
 
+## CI, Interop & Deployment
+
+- **CI (`.github/workflows/ci.yml`):** Linux check/lint/scrubbed tests (all 12 packages), ASan/UBSan/`--guard`, 50-seed chaos sweep, 0-import WASM32 cdylib, `p2p-relay` release build (`GLIBC <= 2.41`), `str0m` + 72-cell `netns` NAT matrix, `patchbay` suite, `android-arm64` (16 KiB `PT_LOAD`), `macos-apple-slices` (arm64 `BloodP2P.xcframework` + `x86_64-apple-darwin` dylib), `webkit-interop` (headless `WKWebView` on `macos-15`), and `windows-2025`.
+- **Browser & Iroh parity:** Verified live against OpenSSL 3/4, `str0m`, Chromium/Brave, and Safari/WebKit 26.2 (10/10 `interop/webkit-interop.py` matrix). `.github/workflows/iroh-parity.yml` runs head-to-head `patchbay` parity against Iroh 1.7 (34/34).
+- **Relay (`.github/workflows/deploy.yml`):** Deploys `p2p-relay` to Inferno (`p2p.dev.anoma.ly` on `dev` pushes, `p2p.anoma.ly` via `workflow_dispatch`) using GitHub OIDC and Thermite, with cross-box `wg0` clustering and binary WS `relay_data` ([`docs/RELAY_WIRE.md`](docs/RELAY_WIRE.md)).
+
 ## Docs
 
-- `docs/INTERFACE.md` — locked `v0.1` contract for `p2p_core` and sans-IO conventions.
-- `docs/SOUNDNESS.md` — safety invariants (I1–I16) and verification ledger.
-- `docs/PATCHBAY_SCENARIOS.md` — `iroh/tests/patchbay/` scenarios and extended NAT/WAN cells.
-- `docs/INTEROP.md` — live interop and Linux `netns` receipts and harnesses.
-- `docs/DEVICES_PLAN_GAP.md` — gap map against `opencode-devices-plan`.
+- [`docs/DESIGN.md`](docs/DESIGN.md) — canonical architecture, connection lifecycle, clustering, deployment, and tradeoffs.
+- [`docs/INTERFACE.md`](docs/INTERFACE.md) — locked `v0.1` contract for `p2p_core` and sans-IO conventions.
+- [`docs/RELAY_WIRE.md`](docs/RELAY_WIRE.md) — WebSocket signaling, binary `relay_data`, and `wg0` cluster wire formats.
+- [`docs/PAIRING.md`](docs/PAIRING.md) — `p2p_pair` (`opencode-pair/1`) four-word SPAKE2 pairing spec and rendezvous hook.
+- [`docs/SOUNDNESS.md`](docs/SOUNDNESS.md) — safety invariants (I1–I16) and verification ledger.
+- [`docs/PATCHBAY_SCENARIOS.md`](docs/PATCHBAY_SCENARIOS.md) — `iroh/tests/patchbay/` scenarios, extended NAT/WAN cells, and Iroh 1.7 parity.
+- [`docs/INTEROP.md`](docs/INTEROP.md) — live interop (including Safari/WebKit 26.2) and Linux `netns` receipts and harnesses.
+- [`docs/DEVICES_PLAN_GAP.md`](docs/DEVICES_PLAN_GAP.md) — gap map against `opencode-devices-plan`.
 
 ## Status
 
