@@ -82,17 +82,87 @@ test "mio_parse_args parses defaults, flags, and rejects invalid arguments" {
     assert e_role == want && e_flag == want && e_miss == want
 }
 
-test "mio_bind_udp returns Unsupported cleanly for IPv6" {
-    provide { std.sys.Net.Live } {
-        let .Some(v6) = mio_parse_sockaddr("[::1]:0") else { assert false; return }
-        let err: Option<p2p_core.P2pErr> = try {
-            let s = mio_bind_udp(v6)?
-            mio_close(move s)
-            .None
-        } catch {
-            e => .Some(e)
+priv fn mio_out_queue_len(q: UdpOutQueue) -> u64 { q.items.len() }
+
+priv fn mio_test_ipv6_loopback_available() -> bool needs { std.sys.Net } {
+    try {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost_v6(0))?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Other { code } && (code == std.os.EAFNOSUPPORT || code == std.os.EADDRNOTAVAIL) {
+                false
+            } else {
+                true
+            }
         }
-        assert err == .Some(p2p_core.P2pErr.Unsupported)
+    }
+}
+
+test "loopback IPv6 UDP bind, ephemeral port, WouldBlock, send, recv, cross-family, and close" {
+    provide { std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live } {
+        if !mio_test_ipv6_loopback_available() {
+            std.sys.Stdio.eprintln("[p2p-io-test] skipping IPv6 loopback test: host IPv6 disabled")
+            return
+        }
+        let .Some(lo6) = mio_parse_sockaddr("[::1]:0") else { assert false; return }
+        let a = mio_bind_udp(lo6)?
+        defer mio_close(move a)
+        let b = mio_bind_udp(lo6)?
+        defer mio_close(move b)
+
+        assert a.local.ip.is_v6() && a.local.ip.is_loopback()
+        assert b.local.ip.is_v6() && b.local.ip.is_loopback()
+        assert a.local.port != 0 && b.local.port != 0 && a.local.port != b.local.port
+        assert mio_raw_fd(a) >= 0 && mio_fd(b).raw_fd() >= 0
+
+        let poller = std.sys.Poll.open()?
+        defer mio_test_close_poller(mut poller)
+        let r = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register(mut poller, mio_raw_fd(a), std.sys.Token { raw: 1 }, r)?
+        std.sys.Poll.register(mut poller, mio_raw_fd(b), std.sys.Token { raw: 2 }, r)?
+        let pevs: Vec<std.sys.PollEvent> = []
+
+        let rx = std.bytes.Bytes.with_capacity(2048)
+        assert mio_recv_from(b, mut rx)? is .None
+
+        assert mio_send_to(a, b.local, "ping-v6") == .Sent
+        let _ = mio_poll_wait(mut poller, mut pevs, 200000000)?
+        let .Some((src, n)) = mio_recv_from(b, mut rx)? else { assert false; return }
+        assert src == a.local && n == 7
+        assert rx.to_str_range(0, n)? == "ping-v6"
+
+        assert mio_send_to(b, a.local, "pong-v6") == .Sent
+        let _ = mio_poll_wait(mut poller, mut pevs, 200000000)?
+        let .Some((rsrc, rn)) = mio_recv_from(a, mut rx)? else { assert false; return }
+        assert rsrc == b.local && rn == 7
+        assert rx.to_str_range(0, rn)? == "pong-v6"
+
+        // Cross-family send returns .Closed without touching the peer.
+        let v4_dst = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: b.local.port }
+        assert mio_send_to(a, v4_dst, "nope") == .Closed
+        let v4_sock = mio_bind_udp(p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: 0 })?
+        defer mio_close(move v4_sock)
+        assert mio_send_to(v4_sock, b.local, "nope") == .Closed
+
+        // IPV6_V6ONLY lets [::]:port coexist with 0.0.0.0:port on the same port.
+        let .Some(any6) = mio_parse_sockaddr("[::]:0") else { assert false; return }
+        let coexisted = for _ in 0u64..8 {
+            let w6 = mio_bind_udp(any6)?
+            let any4 = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [0, 0, 0, 0] }, port: w6.local.port }
+            let ok = try {
+                let w4 = mio_bind_udp(any4)?
+                mio_close(move w4)
+                true
+            } catch {
+                p2p_core.P2pErr.Closed => false
+                e => { mio_close(move w6); fail e }
+            }
+            mio_close(move w6)
+            if ok { break true }
+        } else { false }
+        assert coexisted
     }
 }
 

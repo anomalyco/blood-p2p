@@ -1,7 +1,7 @@
 /// Single-poll non-blocking OS UDP socket adapter, address parsing, and SDP base64 framing.
 namespace p2p_io
 
-/// Maximum IPv4 UDP datagram payload read in a single `recv_from`.
+/// Maximum UDP datagram payload read in a single `recv_from`.
 pub const MIO_MAX_UDP_BYTES: u64 = 65535
 
 /// Upper bound on datagrams drained per `mio_step_udp` call so timers cannot be starved.
@@ -32,16 +32,30 @@ pub linear struct UdpSocket {
 priv fn mio_map_io_err(err: std.sys.IoError) -> p2p_core.P2pErr {
     match err.kind {
         .Invalid => .InvalidFormat
-        .Denied => .Forbidden
+        .Denied | .NotPermitted => .Forbidden
         .NotFound => .NotFound
         .TimedOut => .Expired
         .WouldBlock => .RateLimited
-        .BrokenPipe | .UnexpectedEof | .Exists | .NotDir | .IsDir | .NotEmpty | .Other { .. } => .Closed
+        .Other { code } => {
+            if code == std.os.EAFNOSUPPORT || code == std.os.EPROTONOSUPPORT {
+                .Unsupported
+            } else {
+                .Closed
+            }
+        }
+        .BrokenPipe | .UnexpectedEof | .Exists | .NotDir | .IsDir | .NotEmpty => .Closed
     }
 }
 
 priv fn mio_to_sys_v4(ip_u32: u32, port: u16) -> std.sys.SocketAddr {
     std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip_u32), port)
+}
+
+priv fn mio_to_sys_addr(addr: p2p_core.SocketAddr) -> std.sys.SocketAddr {
+    match addr.ip {
+        .V4 { octets } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(octets), addr.port)
+        .V6 { octets } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(octets), addr.port)
+    }
 }
 
 priv fn mio_from_sys_addr(addr: std.sys.SocketAddr) -> p2p_core.SocketAddr {
@@ -51,23 +65,30 @@ priv fn mio_from_sys_addr(addr: std.sys.SocketAddr) -> p2p_core.SocketAddr {
     }
 }
 
-/// Binds a non-blocking IPv4 UDP socket and resolves ephemeral port `0` via `Net.local_port`.
-/// Returns `.Unsupported` for IPv6 (IPv4-only adapter contract).
+/// Binds a non-blocking IPv4 or IPv6 UDP socket and resolves ephemeral port `0` via `Net.local_port`.
+/// Sets `IPV6_V6ONLY` on IPv6 sockets before binding so Linux, macOS, and Windows all stay
+/// single-family and do not collide with IPv4 binds or deliver `::ffff:`-mapped peer addresses.
+/// Returns `.Unsupported` when the host kernel lacks the address family (`EAFNOSUPPORT`).
 pub fn mio_bind_udp(addr: p2p_core.SocketAddr) -> UdpSocket needs { std.sys.Net } fails { p2p_core.P2pErr } {
-    let .Some(ip_u32) = addr.ip.to_v4_u32() else { fail .Unsupported }
-    let fd = std.sys.bind_udp(mio_to_sys_v4(ip_u32, addr.port)) catch { e => fail mio_map_io_err(e) }
+    let sys_addr = mio_to_sys_addr(addr)
+    let fd = std.sys.Net.socket(sys_addr.family(), std.sys.SockKind.Datagram) catch { e => fail mio_map_io_err(e) }
     errdefer std.sys.Net.close_quiet(move fd)
+    if addr.ip.is_v6() {
+        std.sys.Net.set_v6_only(fd, true) catch { e => fail mio_map_io_err(e) }
+    }
+    std.sys.Net.bind(fd, sys_addr) catch { e => fail mio_map_io_err(e) }
     std.sys.Net.set_nonblocking(fd, true) catch { e => fail mio_map_io_err(e) }
     let port = std.sys.Net.local_port(fd) catch { e => fail mio_map_io_err(e) }
     UdpSocket { fd: move fd, local: p2p_core.SocketAddr { ip: addr.ip, port } }
 }
 
-/// Sends one complete UDP datagram without blocking.
-/// Maps success to `.Sent`, `WouldBlock` to `.WouldBlock`, and all other failures to `.Closed`.
+/// Sends one complete UDP datagram without blocking to a peer of the same address family.
+/// Maps success to `.Sent`, `WouldBlock` to `.WouldBlock`, and all other failures (including
+/// cross-family targets) to `.Closed`.
 pub fn mio_send_to(sock: UdpSocket, to: p2p_core.SocketAddr, bytes: [u8]) -> p2p_core.SendResult needs { std.sys.Net } {
-    let .Some(ip_u32) = to.ip.to_v4_u32() else { return .Closed }
+    if sock.local.ip.is_v6() != to.ip.is_v6() { return .Closed }
     try {
-        let _ = std.sys.Net.send_to(sock.fd, mio_to_sys_v4(ip_u32, to.port), bytes)?
+        let _ = std.sys.Net.send_to(sock.fd, mio_to_sys_addr(to), bytes)?
         .Sent
     } catch {
         std.sys.IoError { kind, .. } => if kind == .WouldBlock { .WouldBlock } else { .Closed }
@@ -128,9 +149,6 @@ pub fn mio_recv_from(sock: UdpSocket, mut buf: std.bytes.Bytes) -> Option<(p2p_c
 pub fn mio_out_queue_new(max_len: u64) -> UdpOutQueue {
     UdpOutQueue { items: std.VecDeque.new(), max_len, dropped: 0 }
 }
-
-/// Returns the number of queued outbound datagrams awaiting retry.
-pub fn mio_out_queue_len(q: UdpOutQueue) -> u64 { q.items.len() }
 
 /// Returns `true` when no outbound datagrams are queued for retry.
 pub fn mio_out_queue_is_empty(q: UdpOutQueue) -> bool { q.items.is_empty() }

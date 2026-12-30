@@ -178,6 +178,82 @@ jobs:
             sudo bash interop/netns-matrix.sh "$ob" "$ab"
           done
 
+  android-arm64:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BLOOD_DEV_JIT: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate preinstalled Android NDK
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            echo "::error::Android NDK not found (checked ANDROID_NDK_LATEST_HOME, ANDROID_NDK_HOME, ANDROID_NDK_ROOT)"
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "Using Android NDK: $NDK"
+          cat "$NDK/source.properties" || true
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version | head -n 1
+
+      - name: Install pinned Blood toolchain (Linux)
+        run: bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
+
+      - name: Build Android arm64 cdylib and verify 16 KiB alignment + exports
+        run: |
+          set -euo pipefail
+          OUT_DIR=".build/android-arm64"
+          SO="$OUT_DIR/libblood_p2p.so"
+          HDR="$OUT_DIR/blood_p2p.h"
+          mkdir -p "$OUT_DIR"
+          blood --no-color --frozen build p2p_ffi.main \
+            --target android-arm64 \
+            --emit cdylib \
+            --release \
+            --emit-header "$HDR" \
+            -o "$SO"
+          ls -lh "$SO" "$HDR"
+          test -s "$HDR"
+
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          READELF="$NDK_BIN/llvm-readelf"
+          NM="$NDK_BIN/llvm-nm"
+          [ -x "$READELF" ] || READELF="$(command -v readelf)"
+          [ -x "$NM" ] || NM="$(command -v nm)"
+
+          "$READELF" -h "$SO" | grep -E 'Class:|Type:|Machine:'
+          "$READELF" -h "$SO" | grep -q 'AArch64'
+
+          echo "=== PT_LOAD segments ==="
+          "$READELF" -lW "$SO" | awk '$1 == "LOAD"'
+          load_count=0
+          while read -r align; do
+            load_count=$((load_count + 1))
+            val=$((align))
+            if [ "$val" -lt 16384 ] || [ $((val % 16384)) -ne 0 ]; then
+              echo "::error::LOAD segment alignment $align ($val) is not >= 0x4000 (16 KiB)"
+              exit 1
+            fi
+          done < <("$READELF" -lW "$SO" | awk '$1 == "LOAD" { print $NF }')
+          if [ "$load_count" -eq 0 ]; then
+            echo "::error::no LOAD segments found in $SO"
+            exit 1
+          fi
+          echo "verified $load_count LOAD segments aligned to >= 0x4000 (16 KiB)"
+
+          echo "=== bp_* dynamic exports ==="
+          bp_exports="$("$NM" -D --defined-only "$SO" | awk '$3 ~ /^bp_/ { print $3 }')"
+          printf '%s\n' "$bp_exports"
+          bp_count="$(printf '%s\n' "$bp_exports" | sed '/^$/d' | wc -l | tr -d ' ')"
+          echo "libblood_p2p.so bp_* exports: $bp_count"
+          if [ "$bp_count" -lt 24 ]; then
+            echo "::error::expected at least 24 bp_* exports, got $bp_count"
+            exit 1
+          fi
+
   macos-apple-slices:
     runs-on: macos-15
     env:
@@ -194,6 +270,11 @@ jobs:
           mkdir -p .build/xcf
           blood --no-color build p2p_io.main --release -o .build/p2p-peer
           blood --no-color build p2p_ffi.main --cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.dylib
+          blood --no-color --frozen build p2p_ffi.main --target x86_64-apple-darwin --emit cdylib --release --emit-header .build/blood_p2p-x64.h -o .build/libblood_p2p-x64.dylib
+          lipo -info .build/libblood_p2p-x64.dylib
+          x64_exports="$(nm -gU .build/libblood_p2p-x64.dylib | grep -c ' _bp_')"
+          echo "libblood_p2p-x64.dylib bp_* exports: $x64_exports"
+          test "$x64_exports" -ge 24
           for spec in macos-arm64:macos-arm64 ios-arm64:ios-arm64 ios-sim-arm64:ios-arm64-simulator; do
             t=${spec%%:*}; label=${spec#*:}
             mkdir -p ".build/xcf/headers-$label"
@@ -209,7 +290,7 @@ jobs:
             -library .build/xcf/libblood_p2p-ios-arm64.a           -headers .build/xcf/headers-ios-arm64 \
             -library .build/xcf/libblood_p2p-ios-arm64-simulator.a -headers .build/xcf/headers-ios-arm64-simulator \
             -output .build/xcf/BloodP2P.xcframework
-          ls -lh .build/p2p-peer .build/libblood_p2p.dylib .build/blood_p2p.h .build/xcf/*.a
+          ls -lh .build/p2p-peer .build/libblood_p2p.dylib .build/libblood_p2p-x64.dylib .build/blood_p2p.h .build/xcf/*.a
           ls -la .build/xcf/BloodP2P.xcframework
   linux-patchbay:
     runs-on: ubuntu-latest

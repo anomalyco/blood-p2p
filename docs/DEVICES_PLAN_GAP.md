@@ -15,7 +15,6 @@ Gap map against `opencode-devices-plan` (Dec 2026) for dropping `p2p` in under O
 
 ## Open Gaps
 1. **Four-word pairing + rendezvous (`p2p_pair`):** 4 BIP-39 words (44 bits), 5 min TTL, Argon2id (16 MiB, t=2, 6h UTC bucket), Ed25519 SPAKE2 (awaiting Phase 1 pinned M/N test vectors, single-guess claim-before-answer), MAC'd enrollment (`machine` | `client`, name, platform), and server-side lookup on `p2p_relay` (replacing pkarr/BEP44/DNS-TXT).
-2. **Platform targets & OS UDP IPv6:**
-   - `aarch64-linux-android` (`--cdylib` `.so`, 16 KB page alignment) is not yet in Blood's compiler (`target.blood`, Bionic `std/os`/`std/sys`, NDK `link_policy`).
-   - `x86_64-apple-darwin` `--cdylib` currently fails at link time (`unsupported relocation with subtraction expression`) on Blood `v0.0.12` (and `--staticlib` supports arm64 Apple slices only).
-   - Native IPv6 UDP and UDP sockopts (`IP_DONTFRAG`/`IP_PKTINFO`) await Blood `b134` Part 2 (`p2p_*` core is already dual-stack IPv4/IPv6).
+2. **Platform targets & OS UDP IPv6 (remaining after Blood `v0.0.27`):**
+   - `android-arm64` (`aarch64-unknown-linux-android28`, `--emit cdylib` `.so`, automatic `-Wl,-z,max-page-size=16384` 16 KiB `PT_LOAD` alignment) and `x86_64-apple-darwin` (`--emit cdylib`, 24 `bp_*` exports) are now supported in Blood `v0.0.27` and built in CI (`android-arm64` and `macos-apple-slices`); the XCFramework `--staticlib` slices remain arm64-only.
+   - Native IPv6 UDP (`mio_bind_udp` with `IPV6_V6ONLY=1`, `mio_send_to`, `mio_recv_from`) is now wired in `pkg/p2p_io/udp.blood`. Remaining follow-ups: `IP_DONTFRAG` / `IP_PKTINFO` are still absent from `std.sys.Net` (`pkg/p2p_relay_srv/pktinfo_linux.c` handles Linux `IP_PKTINFO`), `std.sys.Net.local_addrs` returns IPv4 only, and `p2p_io` callers (`control.blood` unspecified-IPv6 guard, `doctor.blood` and `relay_tcp.blood` IPv4-only TCP relay dial) still assume IPv4 in a few spots.
