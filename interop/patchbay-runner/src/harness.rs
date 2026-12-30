@@ -1,8 +1,9 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     process::Stdio,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -85,14 +86,18 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
     crc ^ 0xffff_ffff
 }
 
-pub fn expected_crc(seq: u64, size: usize) -> u32 {
+pub fn make_payload(seq: u64, size: usize) -> Vec<u8> {
     let n = size.max(8);
     let mut buf = Vec::with_capacity(n);
     buf.extend_from_slice(&seq.to_be_bytes());
     for i in 8..n {
         buf.push((seq.wrapping_add(i as u64) & 0xff) as u8);
     }
-    crc32_ieee(&buf)
+    buf
+}
+
+pub fn expected_crc(seq: u64, size: usize) -> u32 {
+    crc32_ieee(&make_payload(seq, size))
 }
 
 #[derive(Default, Clone)]
@@ -104,12 +109,14 @@ pub struct SpawnOpts {
     pub seed: String,
     pub remote_pub: String,
     pub timeout_secs: u64,
+    pub idle_timeout_ms: Option<u64>,
     pub relay_only: bool,
     pub quiet_rx: bool,
 }
 
 const MAX_STDOUT_CHAN: usize = 1024;
 const MAX_BUFFERED_LINES: usize = 2048;
+const MAX_STDERR_LINES: usize = 64;
 
 pub struct P2pPeer {
     pub name: String,
@@ -117,6 +124,7 @@ pub struct P2pPeer {
     stdin: ChildStdin,
     rx: mpsc::Receiver<String>,
     buffered: Vec<String>,
+    stderr_lines: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl P2pPeer {
@@ -131,12 +139,19 @@ impl P2pPeer {
             .arg(&opts.remote_pub)
             .arg("--timeout")
             .arg(opts.timeout_secs.max(10).to_string());
+        if let Some(idle_ms) = opts.idle_timeout_ms {
+            cmd.arg("--idle-timeout-ms").arg(idle_ms.to_string());
+        }
         if opts.relay_only {
             cmd.arg("--relay-only");
         } else if let Some(b) = opts.bind {
             cmd.arg("--bind").arg(b.to_string());
         } else if let Some(ip) = dev.ip() {
-            cmd.arg("--bind").arg(SocketAddr::new(IpAddr::V4(ip), 0).to_string());
+            cmd.arg("--bind")
+                .arg(SocketAddr::new(IpAddr::V4(ip), 0).to_string());
+        } else if let Some(ip6) = dev.ip6() {
+            cmd.arg("--bind")
+                .arg(SocketAddr::new(IpAddr::V6(ip6), 0).to_string());
         } else {
             cmd.arg("--bind").arg("0.0.0.0:0");
         }
@@ -158,6 +173,8 @@ impl P2pPeer {
             .with_context(|| format!("spawn p2p-peer {name}"))?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
+        let stderr = child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?;
+
         let (tx, rx) = mpsc::channel(MAX_STDOUT_CHAN);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -169,12 +186,27 @@ impl P2pPeer {
                 }
             }
         });
+
+        let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
+        let err_buf = stderr_lines.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut g = err_buf.lock().unwrap();
+                if g.len() >= MAX_STDERR_LINES {
+                    g.pop_front();
+                }
+                g.push_back(line);
+            }
+        });
+
         Ok(Self {
             name: name.to_string(),
             child,
             stdin,
             rx,
             buffered: Vec::new(),
+            stderr_lines,
         })
     }
 
@@ -192,6 +224,48 @@ impl P2pPeer {
         self.buffered.push(line);
     }
 
+    fn drain_ready(&mut self) {
+        while let Ok(l) = self.rx.try_recv() {
+            self.push_buffered(l);
+        }
+    }
+
+    fn recent_stdout(&self, n: usize) -> Vec<String> {
+        let start = self.buffered.len().saturating_sub(n);
+        self.buffered[start..].to_vec()
+    }
+
+    fn recent_stderr(&self, n: usize) -> Vec<String> {
+        let g = self.stderr_lines.lock().unwrap();
+        let skip = g.len().saturating_sub(n);
+        g.iter().skip(skip).cloned().collect()
+    }
+
+    fn exit_status_now(&mut self) -> String {
+        match self.child.try_wait() {
+            Ok(Some(st)) => st.to_string(),
+            Ok(None) => "running".to_string(),
+            Err(e) => format!("err({e})"),
+        }
+    }
+
+    async fn exit_status_wait(&mut self) -> String {
+        match tokio::time::timeout(Duration::from_millis(200), self.child.wait()).await {
+            Ok(Ok(st)) => st.to_string(),
+            Ok(Err(e)) => format!("err({e})"),
+            Err(_) => "still-running".to_string(),
+        }
+    }
+
+    /// Snapshot of exit status, recent buffered stdout, and recent stderr for failure reports.
+    pub fn diagnostics(&mut self) -> String {
+        self.drain_ready();
+        let exit = self.exit_status_now();
+        let out = self.recent_stdout(12);
+        let err = self.recent_stderr(20);
+        format!("exit={exit} recent_stdout={out:?} stderr={err:?}")
+    }
+
     pub async fn wait_prefix(&mut self, prefix: &str, timeout: Duration) -> Result<String> {
         if let Some(pos) = self.buffered.iter().position(|l| l.starts_with(prefix)) {
             return Ok(self.buffered.remove(pos));
@@ -200,12 +274,11 @@ impl P2pPeer {
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                let tail: Vec<_> = self.buffered.iter().rev().take(6).cloned().collect();
+                let diag = self.diagnostics();
                 return Err(anyhow!(
-                    "{}: timeout waiting for {:?}; recent={:?}",
+                    "{}: timeout waiting for {:?}; {diag}",
                     self.name,
                     prefix,
-                    tail
                 ));
             }
             match tokio::time::timeout(rem, self.rx.recv()).await {
@@ -215,16 +288,25 @@ impl P2pPeer {
                     }
                     self.push_buffered(line);
                 }
-                Ok(None) => return Err(anyhow!("{}: stdout EOF waiting for {:?}", self.name, prefix)),
+                Ok(None) => {
+                    let exit = self.exit_status_wait().await;
+                    // Give the stderr reader task a brief tick to finish flushing.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let out = self.recent_stdout(12);
+                    let err = self.recent_stderr(20);
+                    return Err(anyhow!(
+                        "{}: stdout EOF waiting for {:?}; exit={exit} recent_stdout={out:?} stderr={err:?}",
+                        self.name,
+                        prefix,
+                    ));
+                }
                 Err(_) => continue,
             }
         }
     }
 
     pub fn take_prefix(&mut self, prefix: &str) -> Vec<String> {
-        while let Ok(l) = self.rx.try_recv() {
-            self.push_buffered(l);
-        }
+        self.drain_ready();
         let mut matched = Vec::new();
         let mut keep = Vec::new();
         for l in self.buffered.drain(..) {
@@ -252,7 +334,12 @@ impl P2pPeer {
                 return Ok(st);
             }
             if Instant::now() >= end {
-                return Err(anyhow!("{}: not direct after {:?}; last={:?}", self.name, timeout, st));
+                return Err(anyhow!(
+                    "{}: not direct after {:?}; last={:?}",
+                    self.name,
+                    timeout,
+                    st
+                ));
             }
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
@@ -266,13 +353,23 @@ impl P2pPeer {
                 return Ok(st);
             }
             if Instant::now() >= end {
-                return Err(anyhow!("{}: not relay after {:?}; last={:?}", self.name, timeout, st));
+                return Err(anyhow!(
+                    "{}: not relay after {:?}; last={:?}",
+                    self.name,
+                    timeout,
+                    st
+                ));
             }
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
     }
 
-    pub async fn wait_recv_verified(&mut self, seq: u64, size: usize, timeout: Duration) -> Result<()> {
+    pub async fn wait_recv_verified(
+        &mut self,
+        seq: u64,
+        size: usize,
+        timeout: Duration,
+    ) -> Result<()> {
         let prefix = format!("RECV {seq} {size} ");
         let line = self.wait_prefix(&prefix, timeout).await?;
         let got: u32 = line
@@ -282,7 +379,9 @@ impl P2pPeer {
             .parse()?;
         let want = expected_crc(seq, size);
         if got != want {
-            return Err(anyhow!("seq {seq}: crc mismatch got={got:#x} want={want:#x}"));
+            return Err(anyhow!(
+                "seq {seq}: crc mismatch got={got:#x} want={want:#x}"
+            ));
         }
         Ok(())
     }
@@ -311,7 +410,11 @@ pub fn decode_sdp(sdp_line: &str) -> Result<String> {
     Ok(String::from_utf8(B64.decode(b64)?)?)
 }
 
-pub async fn exchange_sdp(offerer: &mut P2pPeer, answerer: &mut P2pPeer, strip_host: bool) -> Result<()> {
+pub async fn exchange_sdp(
+    offerer: &mut P2pPeer,
+    answerer: &mut P2pPeer,
+    strip_host: bool,
+) -> Result<()> {
     let mut off = offerer.wait_prefix("SDP ", Duration::from_secs(6)).await?;
     if strip_host {
         off = strip_host_cands(&off)?;

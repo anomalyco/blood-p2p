@@ -21,6 +21,7 @@ priv struct CtlArgs {
     remote_pub: [u8; 32]
     has_remote: bool
     timeout_secs: u64
+    idle_timeout_ms: u64
     cookie: bool
     raw: bool
     relay_only: bool
@@ -76,6 +77,7 @@ priv fn ctl_parse_args(raw_args: [str]) -> CtlArgs fails { p2p_core.P2pErr } {
         remote_pub: [0u8; 32],
         has_remote: false,
         timeout_secs: 60,
+        idle_timeout_ms: 30000,
         cookie: true,
         raw: false,
         relay_only: false,
@@ -119,6 +121,8 @@ priv fn ctl_parse_args(raw_args: [str]) -> CtlArgs fails { p2p_core.P2pErr } {
             out.has_remote = true
         } else if f == "--timeout" {
             out.timeout_secs = std.text.parse_u64(v) catch { std.Malformed { .. } | std.Overflow => fail .InvalidFormat }
+        } else if f == "--idle-timeout-ms" {
+            out.idle_timeout_ms = std.text.parse_u64(v) catch { std.Malformed { .. } | std.Overflow => fail .InvalidFormat }
         } else {
             fail .InvalidFormat
         }
@@ -432,6 +436,7 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
     cfg.raw_datachannel_mode = args.raw
     cfg.require_dtls_cookie = args.cookie
     cfg.dtls_mtu = 1200
+    cfg.idle_timeout_ms = args.idle_timeout_ms
     if args.has_remote { cfg.expected_peer_key = .Some(args.remote_pub) }
     let conn = p2p_conn.mn_new(cfg, conn_seed, now_secs, now_ns)
     defer p2p_conn.mn_wipe(mut conn)
@@ -601,7 +606,7 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
             }
         }
 
-        if p2p_conn.mn_phase(conn) == .Closed { break }
+        if p2p_conn.mn_phase(conn) == .Closed { ctl_emit_stats(conn, st); break }
         if st.stdin_eof && st.send_q.is_empty() && st.echo_q.is_empty() && !st.bench_active { break }
 
         // 6. Wait on poll
