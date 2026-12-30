@@ -224,8 +224,9 @@ jobs:
           [ -x "$READELF" ] || READELF="$(command -v readelf)"
           [ -x "$NM" ] || NM="$(command -v nm)"
 
-          "$READELF" -h "$SO" | grep -E 'Class:|Type:|Machine:'
-          "$READELF" -h "$SO" | grep -q 'AArch64'
+          elf_hdr="$("$READELF" -h "$SO")"
+          printf '%s\n' "$elf_hdr" | grep -E 'Class:|Type:|Machine:'
+          grep -q 'AArch64' <<< "$elf_hdr"
 
           echo "=== PT_LOAD segments ==="
           "$READELF" -lW "$SO" | awk '$1 == "LOAD"'
