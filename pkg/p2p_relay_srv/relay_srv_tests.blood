@@ -356,12 +356,12 @@ test "cluster_io 3-node TCP loopback forwards signaling + 64 KiB binary, moves p
             mrst_step(mut c2, mut s2, mut p2, mut in2)
             mrst_step(mut c3, mut s3, mut p3, mut in3)
             mrst_step(mut c4, mut s4, mut p4, mut in4)
-            if cluster_io_authed_count(c1) == 2 && cluster_io_authed_count(c2) == 2 && cluster_io_authed_count(c3) == 2 {
+            if p2p_relay.mr_cl_authed_count(c1.state) == 2 && p2p_relay.mr_cl_authed_count(c2.state) == 2 && p2p_relay.mr_cl_authed_count(c3.state) == 2 {
                 break
             }
         }
-        assert cluster_io_authed_count(c1) == 2 && cluster_io_authed_count(c2) == 2 && cluster_io_authed_count(c3) == 2
-        assert cluster_io_authed_count(c4) == 0
+        assert p2p_relay.mr_cl_authed_count(c1.state) == 2 && p2p_relay.mr_cl_authed_count(c2.state) == 2 && p2p_relay.mr_cl_authed_count(c3.state) == 2
+        assert p2p_relay.mr_cl_authed_count(c4.state) == 0
 
         // Auth Alice on node 1, Bob on node 2; wait for presence propagation.
         let (pa, pk_a, ka) = mrst_auth(mut s1, [0xA1; 32], std.sys.Clock.now())
@@ -430,6 +430,6 @@ test "cluster_io 3-node TCP loopback forwards signaling + 64 KiB binary, moves p
             if !in3.is_empty() { break }
         }
         assert in3.len() == 1 && (in3[0] is .SendBinary { peer: dp3, .. } && dp3 == pb3)
-        assert cluster_io_authed_count(c4) == 0 && c1.dropped_tx == 0
+        assert p2p_relay.mr_cl_authed_count(c4.state) == 0 && c1.dropped_tx == 0
     }
 }

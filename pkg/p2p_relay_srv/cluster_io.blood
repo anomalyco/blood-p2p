@@ -130,10 +130,6 @@ pub fn cluster_io_new(
     })
 }
 
-/// Returns the number of currently authenticated cluster links.
-pub fn cluster_io_authed_count(io: ClusterIo) -> u64 {
-    if !io.enabled { 0 } else { p2p_relay.mr_cl_authed_count(io.state) }
-}
 
 priv fn cl_conn_drop(move conn: ClusterConn) needs { std.sys.Net } {
     let ClusterConn { fd, rx, tx, .. } = move conn
