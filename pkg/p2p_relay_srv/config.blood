@@ -17,6 +17,10 @@ pub const MRS_DEFAULT_CLUSTER_PORT: u16 = 7946
 pub const MRS_DEFAULT_PEERS_FILE: str = "/run/inferno/peers.hosts"
 /// Default Inferno app name used to match `global.<app>.app.internal` in `peers.hosts`.
 pub const MRS_DEFAULT_APP_NAME: str = "p2p-relay"
+/// Default maximum concurrent HTTP/WebSocket client connections.
+pub const MRS_DEFAULT_MAX_CONNS: u64 = 131_072
+/// Hard upper bound accepted for `MAX_CONNS` (matches Inferno `APP_LIMIT_NOFILE`).
+pub const MRS_MAX_CONNS_LIMIT: u64 = 1_048_576
 
 /// Inter-node cluster configuration (present only when `CLUSTER_BIND_ADDR` or `INFERNO_MESH_IP` is set).
 pub struct ClusterConfig {
@@ -42,6 +46,7 @@ pub struct RelayConfig {
     socket_path: str
     http_listen_addr: Option<std.sys.SocketAddr>
     cluster: Option<ClusterConfig>
+    max_conns: u64 = MRS_DEFAULT_MAX_CONNS
 }
 
 /// Decodes a 64-character hex string (ignoring outer whitespace) into a 32-byte secret.
@@ -67,6 +72,19 @@ pub fn mrs_parse_port(raw: str, fallback: u16) -> Option<u16> {
     }
     if val < 1025 || val > 65535 { return .None }
     .Some(val.to_u16())
+}
+
+/// Parses `MAX_CONNS` in `1..=MRS_MAX_CONNS_LIMIT`, returning `MRS_DEFAULT_MAX_CONNS` when empty.
+pub fn mrs_parse_max_conns(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Some(MRS_DEFAULT_MAX_CONNS) }
+    if trimmed.starts_with("+") { return .None }
+    let val = std.text.parse_u64(trimmed) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow => return .None
+    }
+    if val < 1 || val > MRS_MAX_CONNS_LIMIT { return .None }
+    .Some(val)
 }
 
 /// Parses a required IPv4 address string.
@@ -282,6 +300,12 @@ pub fn mrs_load_config() -> Result<RelayConfig, str> needs { std.sys.Env } {
             return .Err(msg)
         }
     }
+    let .Some(max_conns) = mrs_parse_max_conns(mrs_env_str("MAX_CONNS")) else {
+        p2p_core.mc_wipe(mut auth_secret)
+        p2p_core.mc_wipe(mut nonce_secret)
+        if std.mem.replace(mut cluster, .None) is .Some(cl) { p2p_core.mc_wipe(mut cl.secret) }
+        return .Err("invalid MAX_CONNS (expected 1..1048576)")
+    }
     let hostname = mrs_env_or("INFERNO_HOSTNAME", "unknown")
     let realm = mrs_env_or("TURN_REALM", MRS_DEFAULT_REALM)
     let listen_fds = mrs_env_str("LISTEN_FDS").trim() == "1"
@@ -301,5 +325,6 @@ pub fn mrs_load_config() -> Result<RelayConfig, str> needs { std.sys.Env } {
         socket_path,
         http_listen_addr,
         cluster,
+        max_conns,
     })
 }

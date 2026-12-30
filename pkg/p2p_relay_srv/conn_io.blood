@@ -1,0 +1,551 @@
+/// O(1) HTTP/WebSocket client connection table with zero-byte idle buffers,
+/// a single shared RX scratch buffer, and a direct `send_vectored2` TX fast path.
+namespace p2p_relay_srv
+
+priv const MRS_TOKEN_CONN_BASE: u64 = 0x2000_0000
+priv const MRS_TOKEN_CONN_END: u64 = 0x2010_0000
+
+priv const MRS_NO_CONN: u64 = std.u64.MAX
+priv const MRS_ACCEPT_BATCH: u64 = 128
+priv const MRS_MAX_HTTP_HEAD: u64 = 8192
+priv const MRS_MAX_TX_BYTES: u64 = 524_288
+priv const MRS_MAX_RX_BYTES: u64 = 212_992
+priv const MRS_RECV_CHUNK: u64 = 66_560
+
+@derive(Copy, Eq)
+priv enum ConnPhase {
+    HttpHead
+    WebSocket { peer: p2p_core.PeerId }
+    Closing
+}
+
+priv struct HttpConn {
+    fd: Option<std.os.Fd>
+    phase: ConnPhase
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    tx_off: u64
+    frag: std.bytes.Bytes
+    in_frag: bool
+    frag_is_bin: bool
+    want_writable: bool
+}
+
+/// O(1) connection table with a slot free-list, `peer.slot -> conn_idx` map, and one shared RX scratch buffer.
+priv struct ConnTable {
+    slots: Vec<Option<HttpConn>>
+    free: Vec<u64>
+    peer_to_conn: Vec<u64>
+    max_conns: u64
+    rx_scratch: std.bytes.Bytes
+}
+
+priv fn mrs_ct_new(max_conns: u64) -> ConnTable {
+    ConnTable {
+        slots: [],
+        free: [],
+        peer_to_conn: [],
+        max_conns,
+        rx_scratch: std.bytes.Bytes.with_capacity(MRS_RECV_CHUNK),
+    }
+}
+
+priv fn mrs_conn_new(move fd: std.os.Fd) -> HttpConn {
+    HttpConn {
+        fd: .Some(move fd), phase: .HttpHead,
+        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
+        tx_off: 0, frag: std.bytes.Bytes.new(), in_frag: false, frag_is_bin: false, want_writable: false,
+    }
+}
+
+priv fn mrs_conn_drop(move conn: HttpConn) needs { std.sys.Net } {
+    let HttpConn { fd, .. } = move conn
+    match move fd {
+        .Some(f) => std.sys.Net.close_quiet(move f)
+        .None => ()
+    }
+}
+
+priv fn mrs_conn_put(mut ct: ConnTable, idx: u64, move conn: HttpConn) needs { std.sys.Net } {
+    let prev = std.mem.replace(mut ct.slots[idx], .Some(move conn))
+    match move prev {
+        .Some(old) => mrs_conn_drop(move old)
+        .None => ()
+    }
+}
+
+priv fn mrs_bind_peer(mut ct: ConnTable, peer: p2p_core.PeerId, idx: u64) {
+    let ps = peer.slot.to_u64()
+    let need = ps + 1
+    if ct.peer_to_conn.len() < need {
+        ct.peer_to_conn.reserve(need - ct.peer_to_conn.len())
+        while ct.peer_to_conn.len() < need { ct.peer_to_conn.push(MRS_NO_CONN) }
+    }
+    ct.peer_to_conn[ps] = idx
+}
+
+priv fn mrs_unbind_peer(mut ct: ConnTable, peer: p2p_core.PeerId, idx: u64) {
+    let ps = peer.slot.to_u64()
+    if ps < ct.peer_to_conn.len() && ct.peer_to_conn[ps] == idx {
+        ct.peer_to_conn[ps] = MRS_NO_CONN
+    }
+}
+
+priv fn mrs_conn_close(
+    mut ct: ConnTable, idx: u64, mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    if idx >= ct.slots.len() { return }
+    let old = std.mem.replace(mut ct.slots[idx], .None)
+    let conn = match move old {
+        .Some(c) => c
+        .None => return
+    }
+    ct.free.push(idx)
+    let HttpConn { fd, phase, .. } = move conn
+    if phase is .WebSocket { peer } {
+        mrs_unbind_peer(mut ct, peer, idx)
+        p2p_relay.mr_sig_disconnect(mut sig, peer)
+    }
+    match move fd {
+        .Some(f) => {
+            let _ = try { std.sys.Poll.deregister(mut poller, f.borrow().raw_fd())?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move f)
+        }
+        .None => ()
+    }
+}
+
+priv fn mrs_conn_queue(mut conn: HttpConn, data: [u8]) -> bool {
+    let pending = conn.tx.len() - conn.tx_off
+    if p2p_core.mc_sat_add(pending, data.len()) > MRS_MAX_TX_BYTES { return false }
+    conn.tx.push_bytes(data)
+    true
+}
+
+priv fn mrs_conn_queue2(mut conn: HttpConn, a: [u8], b: [u8]) -> bool {
+    let pending = conn.tx.len() - conn.tx_off
+    let add = p2p_core.mc_sat_add(a.len(), b.len())
+    if p2p_core.mc_sat_add(pending, add) > MRS_MAX_TX_BYTES { return false }
+    if !a.is_empty() { conn.tx.push_bytes(a) }
+    if !b.is_empty() { conn.tx.push_bytes(b) }
+    true
+}
+
+priv fn mrs_set_writable(mut conn: HttpConn, fd: std.os.Fd, idx: u64, need_w: bool, mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    if need_w == conn.want_writable { return true }
+    let interest = if need_w { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let tok = std.sys.Token { raw: MRS_TOKEN_CONN_BASE + idx }
+    try { std.sys.Poll.modify(mut poller, fd.borrow().raw_fd(), tok, interest)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    conn.want_writable = need_w
+    true
+}
+
+priv fn mrs_conn_flush(
+    mut ct: ConnTable, idx: u64, mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    if idx >= ct.slots.len() { return }
+    let taken = std.mem.replace(mut ct.slots[idx], .None)
+    let conn = match move taken { .Some(c) => c, .None => return }
+    let fd_opt = std.mem.take(mut conn.fd)
+    let fd = match move fd_opt {
+        .Some(f) => f
+        .None => { ct.free.push(idx); mrs_conn_drop(move conn); return }
+    }
+    let ok = true
+    while conn.tx_off < conn.tx.len() {
+        let wrote = try { std.sys.Net.send_from(fd, conn.tx, conn.tx_off)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock { ok = false }
+                break
+            }
+        }
+        if wrote == 0 { ok = false; break }
+        conn.tx_off += wrote
+    }
+    if conn.tx_off == conn.tx.len() {
+        if conn.tx.cap() > 0 { conn.tx = std.bytes.Bytes.new() }
+        conn.tx_off = 0
+    } else if conn.tx_off >= 32_768 {
+        let off = conn.tx_off
+        conn.tx.consume(off)
+        conn.tx_off = 0
+    }
+    if conn.phase == .Closing && conn.tx_off == conn.tx.len() { ok = false }
+    if ok { ok = mrs_set_writable(mut conn, fd, idx, conn.tx_off < conn.tx.len(), mut poller) }
+    if std.mem.replace(mut conn.fd, .Some(move fd)) is .Some(old_fd) { std.sys.Net.close_quiet(move old_fd) }
+    mrs_conn_put(mut ct, idx, move conn)
+    if !ok { mrs_conn_close(mut ct, idx, mut sig, mut poller) }
+}
+
+/// Sends one WebSocket frame on `idx`, using zero-copy `send_vectored2` directly when `tx` is empty.
+priv fn mrs_send_ws_idx(
+    mut ct: ConnTable, idx: u64, opcode: u8, payload: [u8],
+    mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    if idx >= ct.slots.len() { return }
+    let taken = std.mem.replace(mut ct.slots[idx], .None)
+    let conn = match move taken { .Some(c) => c, .None => return }
+    let fd_opt = std.mem.take(mut conn.fd)
+    let fd = match move fd_opt {
+        .Some(f) => f
+        .None => { ct.free.push(idx); mrs_conn_drop(move conn); return }
+    }
+    let hdr: [u8; 10] = [0u8; 10]
+    let hlen = ws_encode_header(opcode, payload.len(), mut hdr)
+    let is_close = opcode == WS_OP_CLOSE
+    if is_close {
+        if conn.phase is .WebSocket { peer } { mrs_unbind_peer(mut ct, peer, idx) }
+        conn.phase = .Closing
+    }
+    let ok = true
+    if conn.tx_off == conn.tx.len() {
+        let would_block = false
+        let wrote = try { std.sys.Net.send_vectored2(fd, hdr[0..hlen], payload)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .WouldBlock { would_block = true } else { ok = false }
+                0u64
+            }
+        }
+        let total = hlen + payload.len()
+        if ok && wrote == 0 && !would_block { ok = false }
+        if ok && wrote < total {
+            let queued = if wrote < hlen {
+                mrs_conn_queue2(mut conn, hdr[wrote..hlen], payload)
+            } else {
+                mrs_conn_queue(mut conn, payload[(wrote - hlen)..payload.len()])
+            }
+            if !queued { ok = false }
+        }
+    } else {
+        if !mrs_conn_queue2(mut conn, hdr[0..hlen], payload) && !is_close { ok = false }
+    }
+    let pending = conn.tx_off < conn.tx.len()
+    if is_close && !pending { ok = false }
+    if ok { ok = mrs_set_writable(mut conn, fd, idx, pending, mut poller) }
+    if std.mem.replace(mut conn.fd, .Some(move fd)) is .Some(old_fd) { std.sys.Net.close_quiet(move old_fd) }
+    mrs_conn_put(mut ct, idx, move conn)
+    if !ok { mrs_conn_close(mut ct, idx, mut sig, mut poller) }
+}
+
+priv fn mrs_find_peer_conn(ct: ConnTable, peer: p2p_core.PeerId) -> Option<u64> {
+    let ps = peer.slot.to_u64()
+    if ps >= ct.peer_to_conn.len() { return .None }
+    let idx = ct.peer_to_conn[ps]
+    if idx >= ct.slots.len() { return .None }
+    if ct.slots[idx] is .Some(c) && c.phase == (.WebSocket { peer }) { .Some(idx) } else { .None }
+}
+
+priv fn mrs_send_ws_peer(
+    mut ct: ConnTable, peer: p2p_core.PeerId, opcode: u8, payload: [u8],
+    mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(idx) = mrs_find_peer_conn(ct, peer) else { return }
+    mrs_send_ws_idx(mut ct, idx, opcode, payload, mut sig, mut poller)
+}
+
+priv fn mrs_dispatch_sig_outs(
+    mut ct: ConnTable, outs: Vec<p2p_relay.SigOut>,
+    mut sig: p2p_relay.SigServer, mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    cluster_io_sync_presence(mut cluster, mut sig, mut poller, now_ns)
+    for item in outs {
+        match item {
+            .SendJson { peer, json } => mrs_send_ws_peer(mut ct, peer, WS_OP_TEXT, std.bytes.of_str(json), mut sig, mut poller)
+            .SendBinary { peer, data } => mrs_send_ws_peer(mut ct, peer, WS_OP_BINARY, data, mut sig, mut poller)
+            .Disconnect { peer, .. } => mrs_send_ws_peer(mut ct, peer, WS_OP_CLOSE, [], mut sig, mut poller)
+            .ClusterSend { link, frame } => cluster_io_send_data(mut cluster, link, frame, mut sig, mut poller, now_ns)
+        }
+    }
+}
+
+priv fn mrs_find_crlfcrlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 { return .None }
+    let limit = buf.len() - 3
+    for i in 0u64..limit {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Parses an HTTP/1.1 header block from `buf[off..]`, advancing `off` past `\r\n\r\n`.
+/// Returns `.Some(peer)` if upgraded to WebSocket so any pipelined bytes are processed immediately.
+priv fn mrs_handle_http_head(
+    mut ct: ConnTable, idx: u64, buf: [u8], mut off: u64, mut sig: p2p_relay.SigServer,
+    mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
+) -> Option<p2p_core.PeerId> needs { std.sys.Net, std.sys.Poll } {
+    let slice = buf[off..buf.len()]
+    let .Some(end_pos) = mrs_find_crlfcrlf(slice) else {
+        if slice.len() > MRS_MAX_HTTP_HEAD {
+            let taken = std.mem.replace(mut ct.slots[idx], .None)
+            match move taken {
+                .Some(conn) => {
+                    let _ = mrs_conn_queue(mut conn, std.bytes.of_str(ws_http_response("431 Request Header Fields Too Large", "headers too large\n")))
+                    conn.phase = .Closing
+                    mrs_conn_put(mut ct, idx, move conn)
+                    mrs_conn_flush(mut ct, idx, mut sig, mut poller)
+                }
+                .None => ()
+            }
+            off = buf.len()
+        }
+        return .None
+    }
+    let head_str = std.text.from_utf8_lossy(slice[0..end_pos])
+    let action = ws_parse_http_request(head_str)
+    off += end_pos + 4
+    let taken = std.mem.replace(mut ct.slots[idx], .None)
+    let .Some(conn) = taken else { return .None }
+    let sig_outs: Vec<p2p_relay.SigOut> = []
+    let upgraded: Option<p2p_core.PeerId> = .None
+    match action {
+        .Health => {
+            let _ = mrs_conn_queue(mut conn, std.bytes.of_str(ws_http_response("200 OK", "ok\n")))
+            conn.phase = .Closing
+        }
+        .Upgrade { accept } => {
+            match p2p_relay.mr_sig_accept(mut sig, now_ns) {
+                .Ok((peer, outs)) => {
+                    let _ = mrs_conn_queue(mut conn, std.bytes.of_str(ws_upgrade_response(accept)))
+                    conn.phase = .WebSocket { peer }
+                    mrs_bind_peer(mut ct, peer, idx)
+                    sig_outs = outs
+                    upgraded = .Some(peer)
+                }
+                .Err(_) => {
+                    let _ = mrs_conn_queue(mut conn, std.bytes.of_str(ws_http_response("503 Service Unavailable", "server full\n")))
+                    conn.phase = .Closing
+                }
+            }
+        }
+        .BadRequest => {
+            let _ = mrs_conn_queue(mut conn, std.bytes.of_str(ws_http_response("400 Bad Request", "bad request\n")))
+            conn.phase = .Closing
+        }
+        .NotFound => {
+            let _ = mrs_conn_queue(mut conn, std.bytes.of_str(ws_http_response("404 Not Found", "not found\n")))
+            conn.phase = .Closing
+        }
+    }
+    mrs_conn_put(mut ct, idx, move conn)
+    mrs_conn_flush(mut ct, idx, mut sig, mut poller)
+    if !sig_outs.is_empty() {
+        mrs_dispatch_sig_outs(mut ct, sig_outs, mut sig, mut cluster, mut poller, now_ns)
+    }
+    upgraded
+}
+
+priv fn mrs_process_ws_frames(
+    mut ct: ConnTable, idx: u64, peer: p2p_core.PeerId, buf: [u8], mut off: u64,
+    mut sig: p2p_relay.SigServer, mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    while off < buf.len() {
+        if idx >= ct.slots.len() { return }
+        let alive = ct.slots[idx] is .Some(c) && c.phase == (.WebSocket { peer })
+        if !alive { return }
+        let decoded = ws_decode_frame(buf[off..buf.len()], p2p_relay.MR_SIG_MAX_JSON_BYTES)
+        match decoded {
+            .NeedMore => return
+            .ProtocolError => {
+                off = buf.len()
+                mrs_conn_close(mut ct, idx, mut sig, mut poller)
+                return
+            }
+            .Frame { frame, consumed } => {
+                off += consumed
+                let taken = std.mem.replace(mut ct.slots[idx], .None)
+                let .Some(conn) = taken else { return }
+                let text_opt: Option<str> = .None
+                let bin_opt: Option<Vec<u8>> = .None
+                let pong_opt: Option<Vec<u8>> = .None
+                let send_close = false
+                let proto_err = false
+                match frame {
+                    .Text { payload, fin } => {
+                        if conn.in_frag { proto_err = true }
+                        else if fin {
+                            let s = std.text.from_utf8(payload) catch { std.Malformed { .. } => { proto_err = true; "" } }
+                            if !proto_err { text_opt = .Some(s) }
+                        } else {
+                            conn.frag = std.bytes.Bytes.from_vec(payload)
+                            conn.in_frag = true; conn.frag_is_bin = false
+                        }
+                    }
+                    .Binary { payload, fin } => {
+                        if conn.in_frag { proto_err = true }
+                        else if fin { bin_opt = .Some(payload) }
+                        else {
+                            conn.frag = std.bytes.Bytes.from_vec(payload)
+                            conn.in_frag = true; conn.frag_is_bin = true
+                        }
+                    }
+                    .Continuation { payload, fin } => {
+                        if !conn.in_frag || conn.frag.len() + payload.len() > p2p_relay.MR_SIG_MAX_JSON_BYTES {
+                            proto_err = true
+                        } else {
+                            conn.frag.push_bytes(payload)
+                            if fin {
+                                let b = std.mem.replace(mut conn.frag, std.bytes.Bytes.new())
+                                if conn.frag_is_bin {
+                                    bin_opt = .Some(b.into_vec())
+                                } else {
+                                    let s = b.into_str() catch { std.Malformed { .. } => { proto_err = true; "" } }
+                                    if !proto_err { text_opt = .Some(s) }
+                                }
+                                conn.in_frag = false; conn.frag_is_bin = false
+                            }
+                        }
+                    }
+                    .Ping { payload } => { pong_opt = .Some(payload) }
+                    .Pong => ()
+                    .Close => { send_close = true }
+                }
+                mrs_conn_put(mut ct, idx, move conn)
+                if proto_err {
+                    off = buf.len()
+                    mrs_conn_close(mut ct, idx, mut sig, mut poller)
+                    return
+                }
+                if send_close {
+                    off = buf.len()
+                    p2p_relay.mr_sig_disconnect(mut sig, peer)
+                    mrs_send_ws_idx(mut ct, idx, WS_OP_CLOSE, [], mut sig, mut poller)
+                    return
+                }
+                if pong_opt is .Some(pp) {
+                    mrs_send_ws_idx(mut ct, idx, WS_OP_PONG, pp, mut sig, mut poller)
+                }
+                let outs: Vec<p2p_relay.SigOut> = if text_opt is .Some(msg_json) {
+                    p2p_relay.mr_sig_on_text(mut sig, peer, msg_json, now_ns)
+                } else if bin_opt is .Some(msg_bin) {
+                    p2p_relay.mr_sig_on_binary(mut sig, peer, msg_bin, now_ns)
+                } else { [] }
+                if !outs.is_empty() {
+                    mrs_dispatch_sig_outs(mut ct, outs, mut sig, mut cluster, mut poller, now_ns)
+                }
+            }
+        }
+    }
+}
+
+priv fn mrs_on_conn_readable(
+    mut ct: ConnTable, idx: u64, mut sig: p2p_relay.SigServer,
+    mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if idx >= ct.slots.len() { return }
+    let taken = std.mem.replace(mut ct.slots[idx], .None)
+    let conn = match move taken { .Some(c) => c, .None => return }
+    let fd_opt = std.mem.take(mut conn.fd)
+    let fd = match move fd_opt {
+        .Some(f) => f
+        .None => { ct.free.push(idx); mrs_conn_drop(move conn); return }
+    }
+    // Use the single shared scratch buffer whenever the connection has no buffered partial frame.
+    let using_scratch = conn.rx.is_empty()
+    let buf = if using_scratch {
+        let s = std.mem.replace(mut ct.rx_scratch, std.bytes.Bytes.new())
+        s.clear()
+        s
+    } else {
+        std.mem.replace(mut conn.rx, std.bytes.Bytes.new())
+    }
+    let eof = false
+    for _ in 0u64..8 {
+        if buf.len() >= MRS_MAX_RX_BYTES { break }
+        let room = std.num.min(MRS_RECV_CHUNK, MRS_MAX_RX_BYTES - buf.len())
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, room)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock { eof = true }
+                break
+            }
+        }
+        if n == 0 { eof = true; break }
+    }
+    let phase = conn.phase
+    if std.mem.replace(mut conn.fd, .Some(move fd)) is .Some(old_fd) { std.sys.Net.close_quiet(move old_fd) }
+    mrs_conn_put(mut ct, idx, move conn)
+
+    let off: u64 = 0
+    if !buf.is_empty() {
+        let view = buf.view_of()
+        match phase {
+            .HttpHead => {
+                if mrs_handle_http_head(mut ct, idx, view, mut off, mut sig, mut cluster, mut poller, now_ns) is .Some(peer) {
+                    if off < view.len() {
+                        mrs_process_ws_frames(mut ct, idx, peer, view, mut off, mut sig, mut cluster, mut poller, now_ns)
+                    }
+                }
+            }
+            .WebSocket { peer } => mrs_process_ws_frames(mut ct, idx, peer, view, mut off, mut sig, mut cluster, mut poller, now_ns)
+            .Closing => { off = view.len() }
+        }
+    }
+
+    // Retain only an unconsumed partial-frame tail; drained connections hold 0 heap bytes.
+    if off < buf.len() && !eof && idx < ct.slots.len() {
+        let t2 = std.mem.replace(mut ct.slots[idx], .None)
+        match move t2 {
+            .Some(c2) => {
+                if c2.phase != .Closing {
+                    if using_scratch {
+                        let rem = buf.len() - off
+                        let tail = std.bytes.Bytes.with_capacity(rem)
+                        tail.push_bytes(buf.view_range(off, buf.len()))
+                        c2.rx = tail
+                    } else {
+                        buf.consume(off)
+                        c2.rx = std.mem.replace(mut buf, std.bytes.Bytes.new())
+                    }
+                }
+                mrs_conn_put(mut ct, idx, move c2)
+            }
+            .None => ()
+        }
+    }
+    if using_scratch {
+        buf.clear()
+        ct.rx_scratch = buf
+    }
+    if eof {
+        mrs_conn_close(mut ct, idx, mut sig, mut poller)
+    }
+}
+
+priv fn mrs_accept_conns(
+    listener: std.os.Fd, is_tcp: bool, mut ct: ConnTable, mut poller: std.sys.Poller,
+) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    for _ in 0u64..MRS_ACCEPT_BATCH {
+        let fd = if is_tcp {
+            try { std.sys.Net.accept_nonblocking(listener)? } catch { std.sys.IoError { .. } => break }
+        } else if std.os.target() is .Linux | .MacOs {
+            try { std.os.unix_accept(listener)? } catch { std.os.Errno { .. } => break }
+        } else {
+            break
+        }
+        try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+            std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd); continue }
+        }
+        let idx: u64 = if !ct.free.is_empty() {
+            ct.free.pop() catch { std.NotFound { .. } => { std.sys.Net.close_quiet(move fd); continue } }
+        } else if ct.slots.len() < ct.max_conns {
+            let next_i = ct.slots.len()
+            ct.slots.push(.None)
+            next_i
+        } else {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let tok = std.sys.Token { raw: MRS_TOKEN_CONN_BASE + idx }
+        try { std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), tok, std.sys.Interest.of(.Readable))? } catch {
+            std.sys.IoError { .. } => {
+                ct.free.push(idx)
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+        }
+        mrs_conn_put(mut ct, idx, mrs_conn_new(move fd))
+    }
+}

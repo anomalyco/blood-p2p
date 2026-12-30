@@ -3,7 +3,8 @@
 ## 1. WebSocket client protocol (`/` or `/ws`, RFC 6455)
 
 - **Text frames (`WS_OP_TEXT = 0x1`):** JSON signaling envelopes (`challenge`, `auth`, `authed`,
-  `offer`, `answer`, `ice_restart`, `candidate`, `ping`, `pong`, `error`), capped at 192 KiB
+  `offer`, `answer`, `ice_restart`, `candidate`, `pair_publish`, `pair_published`, `pair_lookup`,
+  `pair_found`, `ping`, `pong`, `error`), capped at 192 KiB
   (`MR_SIG_MAX_JSON_BYTES = 196_608`). Legacy JSON `relay_data` / `payload_hex` is removed and
   returns `error` with `code: "unknown_type"`.
 - **Binary frames (`WS_OP_BINARY = 0x2`):** compact `relay_data` carrier (fragmented frames are
@@ -17,6 +18,33 @@ server -> client:  tag: u8 (0x01) || src_pub: [u8; 32] || payload: [u8; 0..=6553
 The server rejects unauthenticated binary frames (`error` `unauthenticated` + close), applies the
 per-peer token-bucket rate limit, enforces the 64 KiB payload cap (`MR_SIG_MAX_RELAY_DATA = 65_536`,
 total frame `<= 65_569` bytes), and always stamps `src_pub` from the sender's verified Ed25519 key.
+
+### Pairing rendezvous (`pair_publish` / `pair_lookup`)
+
+Two authenticated JSON signaling messages (see `docs/PAIRING.md` §7.1), sharing the per-peer
+token-bucket rate limit:
+
+- **`pair_publish`** (host -> relay): `{ type: "pair_publish", lookup_pub_hex, seq, status, peer_key_hex, ttl_secs, sig_hex }`
+  - `status`: `"open"` (`0x01`), `"used"` (`0x02`), or `"closed"` (`0x03`).
+  - `ttl_secs`: `>= 1`, clamped to `300` (`MR_PAIR_MAX_TTL_SECS`). `0` returns `error` (`invalid_message`).
+  - `peer_key_hex` must match the authenticated sender (else `peer_mismatch`).
+  - `sig_hex`: Ed25519 signature under `LookupKey.seed` over the 63-byte message
+    `"blood-p2p.v1.pair-pub" || 0x00 || u64_be(seq) || status_byte || host_pub(32)`, strictly verified
+    against `lookup_pub` (else `invalid_signature`).
+  - Updates to a live record require `seq > prev_seq` (else `stale_seq`).
+  - Bounded to `16_384` total records (`table_full`) and `16` per host peer key (`quota_exceeded`);
+    expired entries are pruned lazily, on cap pressure, and every 10 s on timer ticks. Records
+    survive host disconnect/reconnect until `ttl_secs` expires.
+  - Replies `pair_published`: `{ type: "pair_published", lookup_pub_hex, seq, status, ttl_secs }`.
+- **`pair_lookup`** (joiner -> relay): `{ type: "pair_lookup", lookup_pub_hex }`
+  - Replies `pair_found`: `{ type: "pair_found", lookup_pub_hex, peer_key_hex, status, seq, sig_hex }`
+    (preserving the host's signature for joiner verification), or `error` (`code: "not_found"`)
+    when absent or expired.
+
+### Server scaling & environment
+
+- `MAX_CONNS`: maximum concurrent HTTP/WebSocket connections, validated `1..=1_048_576` (default
+  `131_072`). Idle connections retain 0 heap bytes of RX/TX/fragment buffers.
 
 ## 2. Inter-node cluster protocol (TCP over Inferno `wg0`)
 
@@ -41,6 +69,7 @@ body: [u8; len - 1]
 | `0x06` | `FwdBin` | `from_key: [u8; 32] \|\| to_key: [u8; 32] \|\| payload: [u8; 0..=65_536]` |
 | `0x07` | `Ping` | empty |
 | `0x08` | `Pong` | empty |
+| `0x09` | `PairPub` | `lookup_pub: [u8; 32] \|\| host_pub: [u8; 32] \|\| seq: u64_be \|\| status: u8 (1..=3) \|\| ttl_secs: u16_be (>= 1) \|\| sig: [u8; 64]` (139 B) |
 
 ### Mutual authentication & tie-breaking
 
@@ -66,7 +95,10 @@ nodes are deterministically broken by keeping the link initiated by the lexicogr
 
 ### Presence, routing, and 1-hop rule
 
-- On `Auth`, each node sends a `Snapshot` of its authenticated local peers (chunked at 1024 entries).
+- On `Auth`, each node sends a `Snapshot` of its authenticated local peers (chunked at 1024 entries),
+  followed by one `PairPub` frame per live non-expired pairing record (carrying its remaining TTL in
+  seconds, clamped to `1..=300`). Each link is capped at `MR_CL_MAX_ROUTES_PER_LINK = 131_072`
+  remote peer routes (excess new routes are dropped cleanly without kicking local peers).
 - Local auth/disconnect events broadcast `Presence` deltas carrying a Lamport `epoch` (floored to
   Unix ms on startup). Ties break on `(epoch, node_id)`. A newer remote `Presence` kicks a stale
   local session (`duplicate_login`) without emitting a `Gone`. A `Gone` removes a remote route only
@@ -74,8 +106,12 @@ nodes are deterministically broken by keeping the link initiated by the lexicogr
 - **Strict 1-hop:** `FwdJson` and `FwdBin` received from a cluster link are delivered to a locally
   connected peer only and are never re-forwarded to another cluster link. `FwdJson` re-validates
   `type` (`offer`, `answer`, `ice_restart`, `candidate`) and re-stamps `from`/`to` from the envelope.
-- **Buffers & keepalives:** 256 KiB RX cap and 2 MiB TX cap per link (top 256 KiB reserved for
-  control frames; data frames drop on overflow, control overflow closes the link). `Ping` every
+- **`PairPub` replication (strict 1-hop):** accepted local `pair_publish` records are broadcast as
+  `PairPub` deltas to every authenticated link. Receivers re-verify `sig`, enforce `seq > prev_seq`
+  and table/per-peer caps, and never re-forward.
+- **Buffers & keepalives:** 256 KiB RX cap and 10 MiB TX cap per link (data frames capped at 2 MiB
+  and dropped on overflow; remaining headroom covers control frames and full 131k-peer + 16k-pair
+  snapshots, closing the link on control overflow; drained buffers shrink above 64 KiB). `Ping` every
   15 s of TX idleness; 45 s RX idle timeout.
 
 ### Environment & Inferno discovery

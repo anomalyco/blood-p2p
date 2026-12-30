@@ -1490,3 +1490,235 @@ test "cluster peer move between nodes, stale gone ignored, and simultaneous-dial
     assert xb.len() == 1 && xb[0] == "dup_tiebreak"
     assert mr_cl_authed_count(ca) == 2 && mr_cl_authed_count(cb) == 2
 }
+priv fn mrt_pair_pub_msg(lookup_seed: [u8; 32], host_pub: [u8; 32], seq: u64, status: str, ttl_secs: u64) -> (SigMsg, [u8; 32], [u8; 64]) {
+    let lpub = p2p_core.mc_ed25519_public(lookup_seed)
+    let sb = mr_pair_status_parse(status) ?? 0u8
+    let sig = p2p_core.mc_ed25519_sign(lookup_seed, mr_pair_sign_msg(seq, sb, host_pub))
+    let m = mr_sig_msg("pair_publish")
+    m.lookup_pub_hex = .Some(p2p_core.mc_hex_encode(lpub))
+    m.peer_key_hex = .Some(p2p_core.mc_hex_encode(host_pub))
+    m.seq = .Some(seq)
+    m.status = .Some(status.clone())
+    m.ttl_secs = .Some(ttl_secs)
+    m.sig_hex = .Some(p2p_core.mc_hex_encode(sig))
+    (m, lpub, sig)
+}
+
+priv fn mrt_pair_lookup_msg(lpub: [u8; 32]) -> SigMsg {
+    let m = mr_sig_msg("pair_lookup")
+    m.lookup_pub_hex = .Some(p2p_core.mc_hex_encode(lpub))
+    m
+}
+
+test "pair_publish and pair_lookup validate sig, peer key, seq, ttl, expiry, and caps" {
+    let cfg = SigConfig {
+        max_peers: 8, max_queue_per_peer: 16, rate_burst: 100, rate_per_sec: 100,
+        auth_timeout_ms: 5_000, idle_timeout_ms: 600_000,
+    }
+    let s = mr_sig_new(cfg, [0x71; 32])
+    defer mr_sig_wipe(mut s)
+    let (host, host_hex) = mrt_auth_peer(mut s, [0x11; 32], 0)?
+    let host_pub = p2p_core.mc_ed25519_public([0x11; 32])
+    let (joiner, _) = mrt_auth_peer(mut s, [0x22; 32], 0)?
+    let other_pub = p2p_core.mc_ed25519_public([0x22; 32])
+    let lseed: [u8; 32] = [0x99; 32]
+
+    // ttl_secs == 0 rejected.
+    let (m0, lpub, _) = mrt_pair_pub_msg(lseed, host_pub, 1, "open", 0)
+    assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(m0), 1 * T_SEC), 0, host)?.code == .Some("invalid_message")
+
+    // Mismatched peer_key_hex rejected.
+    let (mm, _, _) = mrt_pair_pub_msg(lseed, other_pub, 1, "open", 60)
+    assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(mm), 1 * T_SEC), 0, host)?.code == .Some("peer_mismatch")
+
+    // Bad signature rejected.
+    let (mb, _, _) = mrt_pair_pub_msg(lseed, host_pub, 1, "open", 60)
+    mb.sig_hex = .Some(p2p_core.mc_hex_encode([0xAAu8; 64]))
+    assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(mb), 1 * T_SEC), 0, host)?.code == .Some("invalid_signature")
+
+    // Valid publish with ttl=600 clamped to 300.
+    let (m1, _, sig1) = mrt_pair_pub_msg(lseed, host_pub, 1, "open", 600)
+    let r1 = mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(m1), 1 * T_SEC), 0, host)?
+    assert r1.kind == "pair_published" && r1.seq == .Some(1) && r1.status == .Some("open") && r1.ttl_secs == .Some(300)
+
+    // Lookup returns pair_found preserving host's signature.
+    let f1 = mrt_expect_json(mr_sig_on_text(mut s, joiner, std.json.encode(mrt_pair_lookup_msg(lpub)), 2 * T_SEC), 0, joiner)?
+    assert f1.kind == "pair_found" && f1.peer_key_hex == .Some(host_hex.clone())
+    assert f1.status == .Some("open") && f1.seq == .Some(1) && f1.sig_hex == .Some(p2p_core.mc_hex_encode(sig1))
+
+    // Stale seq (equal and lower) rejected.
+    let (ms1, _, _) = mrt_pair_pub_msg(lseed, host_pub, 1, "used", 60)
+    assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(ms1), 2 * T_SEC), 0, host)?.code == .Some("stale_seq")
+    let (ms0, _, _) = mrt_pair_pub_msg(lseed, host_pub, 0, "used", 60)
+    assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(ms0), 2 * T_SEC), 0, host)?.code == .Some("stale_seq")
+
+    // Update open -> used -> closed with higher seq and short ttl=5s.
+    let (m2, _, _) = mrt_pair_pub_msg(lseed, host_pub, 2, "used", 5)
+    assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(m2), 3 * T_SEC), 0, host)?.kind == "pair_published"
+    let (m3, _, sig3) = mrt_pair_pub_msg(lseed, host_pub, 3, "closed", 5)
+    assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(m3), 4 * T_SEC), 0, host)?.kind == "pair_published"
+
+    // Survives host disconnect while unexpired.
+    mr_sig_disconnect(mut s, host)
+    let f3 = mrt_expect_json(mr_sig_on_text(mut s, joiner, std.json.encode(mrt_pair_lookup_msg(lpub)), 8 * T_SEC), 0, joiner)?
+    assert f3.kind == "pair_found" && f3.status == .Some("closed") && f3.seq == .Some(3) && f3.sig_hex == .Some(p2p_core.mc_hex_encode(sig3))
+
+    // Expires at exact 4 + 5 = 9s.
+    let fe = mrt_expect_json(mr_sig_on_text(mut s, joiner, std.json.encode(mrt_pair_lookup_msg(lpub)), 9 * T_SEC), 0, joiner)?
+    assert fe.kind == "error" && fe.code == .Some("not_found")
+
+    // Per-peer cap (16) and prune-on-full after expiry.
+    let (host2, _) = mrt_auth_peer(mut s, [0x11; 32], 10 * T_SEC)?
+    for i in 0u64..MR_PAIR_MAX_PER_PEER {
+        let seed_i: [u8; 32] = [0u8; 32]
+        seed_i[0] = (i + 1).to_u8()
+        let (mi, _, _) = mrt_pair_pub_msg(seed_i, host_pub, 1, "open", 2)
+        assert mrt_expect_json(mr_sig_on_text(mut s, host2, std.json.encode(mi), 10 * T_SEC), 0, host2)?.kind == "pair_published"
+    }
+    let (m_over, _, _) = mrt_pair_pub_msg([0xEE; 32], host_pub, 1, "open", 2)
+    assert mrt_expect_json(mr_sig_on_text(mut s, host2, std.json.encode(m_over), 11 * T_SEC), 0, host2)?.code == .Some("quota_exceeded")
+    // After expiry at 12s, publishing succeeds again.
+    assert mrt_expect_json(mr_sig_on_text(mut s, host2, std.json.encode(m_over), 12 * T_SEC), 0, host2)?.kind == "pair_published"
+
+    // Total table cap.
+    s.pairs.max_records = 1
+    let (m_full, _, _) = mrt_pair_pub_msg([0xEF; 32], other_pub, 1, "open", 10)
+    assert mrt_expect_json(mr_sig_on_text(mut s, joiner, std.json.encode(m_full), 12 * T_SEC), 0, joiner)?.code == .Some("table_full")
+}
+
+test "pair_publish replicates 1-hop across cluster (snapshot + delta) and re-verifies sig and seq" {
+    let secret: [u8; 32] = [0x55; 32]
+    let sa = mr_sig_new(mrt_sig_cfg(), [0x01; 32]); defer mr_sig_wipe(mut sa)
+    let sb = mr_sig_new(mrt_sig_cfg(), [0x02; 32]); defer mr_sig_wipe(mut sb)
+    mr_sig_enable_cluster(mut sa, [0x01; 16])
+    mr_sig_enable_cluster(mut sb, [0x02; 16])
+    let ca = mr_cl_new([0x01; 16], "10.0.0.1:7946", secret, [0x11; 32]); defer mr_cl_wipe(mut ca)
+    let cb = mr_cl_new([0x02; 16], "10.0.0.2:7946", secret, [0x22; 32]); defer mr_cl_wipe(mut cb)
+
+    let (host, host_hex) = mrt_auth_peer(mut sa, [0x31; 32], 1 * T_SEC)?
+    let host_pub = p2p_core.mc_ed25519_public([0x31; 32])
+    let (joiner, _) = mrt_auth_peer(mut sb, [0x32; 32], 1 * T_SEC)?
+    let lseed: [u8; 32] = [0x77; 32]
+
+    // Publish on A BEFORE A<->B connects (tests snapshot replication with remaining TTL).
+    let (m1, lpub, sig1) = mrt_pair_pub_msg(lseed, host_pub, 1, "open", 60)
+    assert mrt_expect_json(mr_sig_on_text(mut sa, host, std.json.encode(m1), 2 * T_SEC), 0, host)?.kind == "pair_published"
+    let _ = mr_cl_flush_presence(mut ca, mut sa, 2 * T_SEC)
+    let _ = mr_cl_flush_presence(mut cb, mut sb, 2 * T_SEC)
+
+    let (lab, lba) = mrt_cl_connect(mut ca, mut sa, mut cb, mut sb, 5 * T_SEC)
+    let f1 = mrt_expect_json(mr_sig_on_text(mut sb, joiner, std.json.encode(mrt_pair_lookup_msg(lpub)), 6 * T_SEC), 0, joiner)?
+    assert f1.kind == "pair_found" && f1.peer_key_hex == .Some(host_hex) && f1.status == .Some("open")
+    assert f1.seq == .Some(1) && f1.sig_hex == .Some(p2p_core.mc_hex_encode(sig1))
+    // Strict 1-hop: B must not re-queue received PairPub records.
+    assert mr_cl_flush_presence(mut cb, mut sb, 6 * T_SEC).is_empty()
+
+    // Update open -> used (seq=2) on A -> delta broadcast to B.
+    let (m2, _, sig2) = mrt_pair_pub_msg(lseed, host_pub, 2, "used", 30)
+    assert mrt_expect_json(mr_sig_on_text(mut sa, host, std.json.encode(m2), 7 * T_SEC), 0, host)?.kind == "pair_published"
+    let outs = mr_cl_flush_presence(mut ca, mut sa, 7 * T_SEC)
+    assert outs.len() == 1
+    let .Send { link: sl, bytes: raw2, .. } = outs[0] else { assert false; return }
+    assert sl == lab
+    let _ = mrt_cl_feed_raw(mut cb, mut sb, lba, raw2, 7 * T_SEC)
+    assert mr_cl_flush_presence(mut cb, mut sb, 7 * T_SEC).is_empty()
+
+    let f2 = mrt_expect_json(mr_sig_on_text(mut sb, joiner, std.json.encode(mrt_pair_lookup_msg(lpub)), 8 * T_SEC), 0, joiner)?
+    assert f2.status == .Some("used") && f2.seq == .Some(2) && f2.sig_hex == .Some(p2p_core.mc_hex_encode(sig2))
+
+    // Tampered sig (seq=3) and stale seq (seq=1) on B are ignored.
+    let bad = mr_cl_encode_pair_pub(PairPubDelta { lookup_pub: lpub, host_pub, seq: 3, status: MR_PAIR_STATUS_CLOSED, ttl_secs: 30, sig: [0x00; 64] })
+    let _ = mrt_cl_feed_raw(mut cb, mut sb, lba, bad, 9 * T_SEC)
+    let stale = mr_cl_encode_pair_pub(PairPubDelta { lookup_pub: lpub, host_pub, seq: 1, status: MR_PAIR_STATUS_OPEN, ttl_secs: 30, sig: sig1 })
+    let _ = mrt_cl_feed_raw(mut cb, mut sb, lba, stale, 9 * T_SEC)
+    let f3 = mrt_expect_json(mr_sig_on_text(mut sb, joiner, std.json.encode(mrt_pair_lookup_msg(lpub)), 9 * T_SEC), 0, joiner)?
+    assert f3.status == .Some("used") && f3.seq == .Some(2)
+}
+
+test "cluster enforces MR_CL_MAX_ROUTES_PER_LINK and tracks counts across updates and drops" {
+    let s = mr_sig_new(mrt_sig_cfg(), [0x08; 32])
+    defer mr_sig_wipe(mut s)
+    mr_sig_enable_cluster(mut s, [0x01; 16])
+    let l1 = LinkId { slot: 0, gen: 1 }
+    let l2 = LinkId { slot: 1, gen: 2 }
+    let out: Vec<ClusterOut> = []
+
+    mr_sig_apply_remote_presence(mut s, l1, [0x02; 16], true, [0xA1; 32], 1, mut out)
+    assert mr_sig_remote_count(s) == 1 && s.remote_counts.get_cloned(l1) == .Some(1)
+
+    // Move route from l1 to l2 with higher epoch -> counts shift cleanly.
+    mr_sig_apply_remote_presence(mut s, l2, [0x03; 16], true, [0xA1; 32], 2, mut out)
+    assert s.remote_counts.get_cloned(l1) is .None && s.remote_counts.get_cloned(l2) == .Some(1)
+
+    // Simulate l1 at MR_CL_MAX_ROUTES_PER_LINK: new route dropped, local peer NOT kicked, l2 unaffected.
+    let (_, _) = mrt_auth_peer(mut s, [0x44; 32], 10)?
+    let local_pk = p2p_core.mc_ed25519_public([0x44; 32])
+    let _ = s.remote_counts.insert(l1, MR_CL_MAX_ROUTES_PER_LINK)
+    mr_sig_apply_remote_presence(mut s, l1, [0x02; 16], true, [0xB1; 32], 5, mut out)
+    mr_sig_apply_remote_presence(mut s, l1, [0x02; 16], true, local_pk, 999, mut out)
+    assert mr_sig_remote_count(s) == 1 && mr_sig_authed_count(s) == 1 && out.is_empty()
+    // Same-link update on l2 at cap still succeeds.
+    let _ = s.remote_counts.insert(l2, MR_CL_MAX_ROUTES_PER_LINK)
+    mr_sig_apply_remote_presence(mut s, l2, [0x03; 16], true, [0xA1; 32], 10, mut out)
+    assert s.remote.get_cloned(mr_key32([0xA1; 32])) is .Some(r) && r.epoch == 10
+
+    // Dropping l2 clears its routes and count.
+    mr_sig_drop_remote_link(mut s, l2)
+    assert mr_sig_remote_count(s) == 0 && s.remote_counts.get_cloned(l2) is .None
+}
+
+test "turn nonce allows up to 5s forward clock skew and rejects 6s" {
+    let srv = mr_turn_new(mrt_turn_cfg(), mrt_turn_users())
+    defer mr_turn_wipe(mut srv)
+    let cli = mrt_v4(203, 0, 113, 77, 50000)
+    // Mint nonce on a box whose clock is at t = 100s.
+    let (nonce, key) = mrt_get_nonce(mut srv, cli, 100 * T_SEC, 0x70)?
+
+    // 6s behind (t = 94s) -> 438 Stale Nonce.
+    let req_early = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate, [0x71; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: 17 }],
+        "alice", "turn.example", nonce, key,
+    )
+    let r_early = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, req_early, 94 * T_SEC)))?
+    assert p2p_stun.ms_find_error(r_early) is .Some(p2p_stun.StunError { code: 438, .. })
+
+    // 5s behind (t = 95s) -> accepted (Allocate success).
+    let req_ok = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Allocate, [0x72; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: 17 }],
+        "alice", "turn.example", nonce, key,
+    )
+    let r_ok = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, req_ok, 95 * T_SEC)))?
+    assert r_ok.class == p2p_stun.StunClass.Success
+}
+
+test "signaling intrusive timer lists stay exact across touch and disconnect" {
+    let cfg = SigConfig {
+        max_peers: 8, max_queue_per_peer: 8, rate_burst: 20, rate_per_sec: 10,
+        auth_timeout_ms: 1_000, idle_timeout_ms: 10_000,
+    }
+    let s = mr_sig_new(cfg, [0x61; 32])
+    defer mr_sig_wipe(mut s)
+    let (p1, _) = mrt_auth_peer(mut s, [0x01; 32], 100 * T_MS)?
+    let (p2, _) = mrt_auth_peer(mut s, [0x02; 32], 200 * T_MS)?
+    let (p3, _) = mrt_auth_peer(mut s, [0x03; 32], 300 * T_MS)?
+    // mrt_auth_peer sends the auth frame at now_ns + 1 ms.
+    assert mr_sig_next_deadline_ns(s) == .Some(10_101 * T_MS)
+
+    // Touch p1 -> moves to tail; p2 becomes earliest.
+    let _ = mr_sig_on_text(mut s, p1, std.json.encode(mr_sig_msg("ping")), 500 * T_MS)
+    assert mr_sig_next_deadline_ns(s) == .Some(10_201 * T_MS)
+
+    // Disconnect p2 -> p3 becomes earliest.
+    mr_sig_disconnect(mut s, p2)
+    assert mr_sig_next_deadline_ns(s) == .Some(10_301 * T_MS)
+
+    // Expire p3, then p1.
+    let o1 = mr_sig_on_timer(mut s, 10_301 * T_MS)
+    assert o1.len() == 2 && (o1[1] is SigOut.Disconnect { peer: dp, .. } && dp == p3)
+    assert mr_sig_next_deadline_ns(s) == .Some(10_500 * T_MS)
+    let o2 = mr_sig_on_timer(mut s, 10_500 * T_MS)
+    assert o2.len() == 2 && (o2[1] is SigOut.Disconnect { peer: dp2, .. } && dp2 == p1)
+    assert mr_sig_next_deadline_ns(s) is .None
+}

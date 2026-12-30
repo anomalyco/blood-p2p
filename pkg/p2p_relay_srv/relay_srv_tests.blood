@@ -34,6 +34,15 @@ test "ws_decode_frame unmasks client text frame and rejects unmasked frames" {
     assert ws_decode_frame(unmasked, 1024) == .ProtocolError
 }
 
+priv fn ws_encode_frame(opcode: u8, payload: [u8]) -> Vec<u8> {
+    let hdr: [u8; 10] = [0u8; 10]
+    let hlen = ws_encode_header(opcode, payload.len(), mut hdr)
+    let out = std.bytes.Bytes.with_capacity(hlen + payload.len())
+    out.push_bytes(hdr[0..hlen])
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
 test "ws_encode_frame formats small and 16-bit server frames" {
     let small = ws_encode_frame(WS_OP_TEXT, std.bytes.of_str("ok"))
     assert small.len() == 4 && small[0] == 0x81 && small[1] == 2 && small[2] == 'o' && small[3] == 'k'
@@ -64,6 +73,14 @@ test "config parsing validates hex secrets, IPv4, and unprivileged ports" {
     assert mrs_parse_http_addr("[::1]:8080") is .Some(_)
     assert mrs_parse_http_addr("") is .None
     assert mrs_parse_http_addr("not-an-addr") is .None
+
+    assert mrs_parse_max_conns("") == .Some(MRS_DEFAULT_MAX_CONNS)
+    assert mrs_parse_max_conns("1") == .Some(1)
+    assert mrs_parse_max_conns("1048576") == .Some(1_048_576)
+    assert mrs_parse_max_conns("0") is .None
+    assert mrs_parse_max_conns("1048577") is .None
+    assert mrs_parse_max_conns("+10") is .None
+    assert mrs_parse_max_conns("abc") is .None
 }
 
 test "turn_io wildcard bind uses IP_PKTINFO for exact source IP, resists hijack, and forgets on Refresh(0)" {

@@ -187,7 +187,8 @@ priv fn mr_turn_verify_nonce(s: TurnServer, client: p2p_core.SocketAddr, nonce: 
     defer p2p_core.mc_wipe(mut want)
     if !p2p_core.mc_ct_eq(raw[5..15], want) { return false }
     let now_secs: u64 = now_ns / MR_NS_PER_SEC
-    now_secs >= epoch && p2p_core.mc_sat_sub(now_secs, epoch) < s.cfg.nonce_ttl_secs
+    // Allow up to 5 s of forward clock skew for cross-box 401 -> 200 across a second boundary.
+    epoch <= p2p_core.mc_sat_add(now_secs, 5) && p2p_core.mc_sat_sub(now_secs, epoch) < s.cfg.nonce_ttl_secs
 }
 
 priv fn mr_turn_secret_nonzero(secret: [u8; 32]) -> bool {
@@ -292,12 +293,11 @@ priv fn mr_turn_pick_port(mut s: TurnServer, now_ns: u64) -> Option<u16> {
     for _i in 0u64..span {
         let cand: u16 = s.next_port
         s.next_port = if cand == hi { lo } else { cand + 1 }
-        let used: bool = false
-        for i in 0u64..s.allocs.len() {
+        let used = for i in 0u64..s.allocs.len() {
             if s.allocs[i].occupied && s.allocs[i].relay_port == cand {
-                if now_ns >= s.allocs[i].expires_ns { mr_turn_remove_alloc(mut s, i) } else { used = true; break }
+                if now_ns >= s.allocs[i].expires_ns { mr_turn_remove_alloc(mut s, i) } else { break true }
             }
-        }
+        } else { false }
         if !used { return .Some(cand) }
     }
     .None
