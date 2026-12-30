@@ -35,19 +35,24 @@ test "carrier: cumulative ACK, overlap, reordered data and a half-close across s
     assert mn_car_enqueue(mut a, 10, "closed", 8) is .Err(.Closed)
 }
 
-test "path: dwell on upgrade, immediate failover, clock jump and idle" {
+test "path: immediate initial upgrade, dwell after failover, clock jump and idle" {
     let p = mn_path_new(mn_path_config(), 1)
     mn_path_set_relay(mut p, true, 1)
     assert mn_path_on_tick(mut p, 1) is .Switch { to: .Relay }
     mn_path_set_direct(mut p, true, .DirectV6, 90)
-    assert mn_path_on_tick(mut p, 2000000000) == .Keep
-    assert mn_path_on_tick(mut p, 2000000001) is .Switch { to: .DirectV6 }
+    // Initial Relay -> Direct upgrade skips dwell (no prior failover).
+    assert mn_path_on_tick(mut p, 2) is .Switch { to: .DirectV6 }
     for _ in 0u64..3 { mn_path_on_direct_miss(mut p) }
-    assert mn_path_on_tick(mut p, 2000000002) is .Switch { to: .Relay }
-    assert mn_path_on_tick(mut p, 122000000002) == .ClockJumpRestart
-    assert p.last_rx_ns == .Some(122000000002) && p.direct_misses == 0
+    assert mn_path_on_tick(mut p, 3) is .Switch { to: .Relay }
+    assert p.had_failover
+    // Subsequent Relay -> Direct re-upgrade enforces min_switch_dwell_ms.
+    mn_path_set_direct(mut p, true, .DirectV6, 90)
+    assert mn_path_on_tick(mut p, 2000000002) == .Keep
+    assert mn_path_on_tick(mut p, 2000000003) is .Switch { to: .DirectV6 }
+    assert mn_path_on_tick(mut p, 122000000003) == .ClockJumpRestart
+    assert p.last_rx_ns == .Some(122000000003) && p.direct_misses == 0
     p.cfg.clock_jump_threshold_ms = 60000
-    assert mn_path_on_tick(mut p, 152000000002) == .Dead
+    assert mn_path_on_tick(mut p, 152000000003) == .Dead
 }
 
 priv fn mn_test_config(a: bool) -> P2pConfig {
@@ -1019,6 +1024,8 @@ test "carrier defers duplicate retransmit while SCTP TX queue is in flight" {
     // Once SCTP TX drains without a carrier ACK, carrier deadline surfaces and retransmits once.
     if std.mem.take(mut p.a.sctp) is .Some(s) {
         s.tx.queue.clear()
+        s.tx.head = 0
+        s.tx.unsent = 0
         s.tx.buffered = 0
         s.tx.flight = 0
         s.tx.outstanding = 0

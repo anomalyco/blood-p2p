@@ -1,6 +1,6 @@
 namespace p2p_verify
 
-// Reachable states/edges: path 774/3945, slots 17/280, replay 34/527, sctp 13/48, relay_sec 41/287, deadline 6/36.
+// Reachable states/edges: path 1334/6721, slots 17/280, replay 34/527, sctp 13/48, relay_sec 41/287, deadline 6/36.
 // Exhaustion is mandatory. A depth or memory cap cannot certify any of these graphs.
 priv fn mv_counts<A>(proof: verify.Proof<A>, ns: u64, ne: u64) {
     let .Proved { stats: .Graph { states, edges, .. } } = proof else { assert false; return }
@@ -32,6 +32,7 @@ priv struct MVPath {
     misses: u32 = 0
     has_unacked: bool = false
     dwell_ok: bool = false
+    had_failover: bool = false
     drain_expired: bool = false
     id_ok: bool = true
     aborted: bool = false
@@ -47,7 +48,7 @@ priv struct MVPath {
 priv struct PathConnModel {}
 
 priv fn mv_choose_active(s: MVPath) -> MVActive {
-    if s.direct_up && (s.active != .Relay || !s.relay_up || s.dwell_ok) { return .Direct }
+    if s.direct_up && (s.active != .Relay || !s.relay_up || !s.had_failover || s.dwell_ok) { return .Direct }
     if s.relay_up { .Relay } else { .None }
 }
 
@@ -100,7 +101,8 @@ impl verify.Model<MVPath, MVPathAct> for PathConnModel {
             .Wait => ()
             .Select => {
                 let next_act = mv_choose_active(s)
-                n.flap = next_act == .Direct && s.active == .Relay && s.relay_up && !s.dwell_ok
+                n.flap = next_act == .Direct && s.active == .Relay && s.relay_up && s.had_failover && !s.dwell_ok
+                if s.active == .Direct && next_act != .Direct { n.had_failover = true }
                 if next_act != s.active { n.dwell_ok = false }
                 n.active = next_act
                 n.phase = mv_phase_for(s.phase, next_act)
@@ -109,7 +111,8 @@ impl verify.Model<MVPath, MVPathAct> for PathConnModel {
             .RelayToggle => {
                 n.relay_up = !s.relay_up
                 let next_act = mv_choose_active(n)
-                n.flap = next_act == .Direct && s.active == .Relay && n.relay_up && !s.dwell_ok
+                n.flap = next_act == .Direct && s.active == .Relay && n.relay_up && s.had_failover && !s.dwell_ok
+                if s.active == .Direct && next_act != .Direct { n.had_failover = true }
                 if next_act != s.active { n.dwell_ok = false }
                 n.active = next_act
                 n.phase = mv_phase_for(s.phase, next_act)
@@ -125,6 +128,7 @@ impl verify.Model<MVPath, MVPathAct> for PathConnModel {
                 n.direct_up = false
                 n.misses = 0
                 let next_act: MVActive = if s.relay_up { .Relay } else { .None }
+                if s.active == .Direct && next_act != .Direct { n.had_failover = true }
                 n.dwell_ok = next_act == s.active
                 n.active = next_act
                 n.phase = mv_phase_for(s.phase, next_act)
@@ -185,7 +189,7 @@ impl verify.Temporal<MVPath, MVPathAct, MVPred, u8> for PathConnModel {
             .DirectDownAndRelayUp => live && !s.direct_up && s.relay_up
             .RelayOrStopped => s.phase == .RelayOnly || s.phase == .Closed
                 || (s.phase == .Draining && s.active == .Relay)
-            .DirectUpAndConnectedReady => live && s.direct_up && (s.dwell_ok || !s.relay_up)
+            .DirectUpAndConnectedReady => live && s.direct_up && (!s.had_failover || s.dwell_ok || !s.relay_up)
             .ConnectedOrStopped => s.phase == .Connected || s.phase == .Closed || s.phase == .Draining
             .DrainingDirectDown => s.phase == .Draining && !s.direct_up && s.relay_up
             .DrainingRelayOrClosed => (s.phase == .Draining && s.active == .Relay) || s.phase == .Closed
@@ -551,7 +555,7 @@ impl verify.Named<MVDeadAct> for DeadlineModel {
 test "mv_path_exhaustive_and_weak_fairness" {
     let spec = PathConnModel {}
     let g = verify.spec<PathConnModel, MVPath, MVPathAct>(spec).try_explore(verify.ExploreOptions { name: "path" })
-    mv_counts(g.verdict, 774, 3945)
+    mv_counts(g.verdict, 1334, 6721)
     let props: Vec<verify.Property<MVPred>> = []
     let fair: Vec<verify.Fairness<u8>> = []
     verify.Temporal.properties(spec, mut props, mut fair)

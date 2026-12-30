@@ -51,6 +51,7 @@ priv struct CtlState {
     bench_total_frames: u64
     bench_sent_frames: u64
     bench_frame_size: u64
+    bench_buf: Vec<u8>
     rx_frames: u64
     rx_bytes: u64
     relay_up_reported: bool
@@ -153,7 +154,6 @@ priv fn ctl_dispatch(
         match move act {
             .SendUdp { to, bytes, .. } => {
                 if sock is .Some(s) { ctl_send_udp_soft(s, to, bytes) }
-                p2p_core.mc_wipe_vec(mut bytes)
             }
             .SendRelay { bytes } => {
                 ctl_relay_queue(mut rt, bytes)
@@ -167,7 +167,7 @@ priv fn ctl_dispatch(
 
 priv fn ctl_build_cands(local: p2p_core.SocketAddr, srflx: Option<p2p_core.SocketAddr>) -> Vec<p2p_ice.Candidate> {
     let out: Vec<p2p_ice.Candidate> = []
-    if local.ip.to_v4_u32() != .Some(0) && local.port != 0 {
+    if !local.ip.is_unspecified() && local.port != 0 {
         out.push(p2p_ice.Candidate {
             foundation: "1",
             component: 1,
@@ -195,13 +195,8 @@ priv fn ctl_build_cands(local: p2p_core.SocketAddr, srflx: Option<p2p_core.Socke
 priv fn ctl_make_payload(seq: u64, size: u64) -> Vec<u8> {
     let n = std.num.max(8u64, size)
     let buf = std.bytes.Bytes.with_capacity(n)
-    for k in 0u64..8 {
-        let shift = (7 - k) * 8
-        buf.push_byte(((seq >> shift) & 0xff).to_u8())
-    }
-    for i in 8u64..n {
-        buf.push_byte(((seq.wrapping_add(i)) & 0xff).to_u8())
-    }
+    buf.push_u64_be(seq)
+    for i in 8u64..n { buf.push_byte(((seq.wrapping_add(i)) & 0xff).to_u8()) }
     buf.into_vec()
 }
 
@@ -352,6 +347,7 @@ priv fn ctl_handle_cmd(
         st.bench_total_frames = cnt
         st.bench_sent_frames = 0
         st.bench_frame_size = sz
+        st.bench_buf = ctl_make_payload(1, sz)
     } else if cmd == "RELAY" && parts.len() >= 2 {
         ctl_relay_close(mut rt, mut poller, true)
         if st.relay_up_reported {
@@ -411,7 +407,7 @@ priv fn ctl_drop_sock_opt(move s: Option<UdpSocket>) needs { std.sys.Net } {
     match move s { .Some(sock) => mio_close(move sock), .None => () }
 }
 
-priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, StdinProbe } fails { p2p_core.P2pErr } {
+priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, StdinProbe } fails { p2p_core.P2pErr } {
     let poller = std.sys.Poll.open() catch { e => fail mio_map_io_err(e) }
     defer mio_close_poller(mut poller)
 
@@ -446,6 +442,7 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
     let srflx = args.srflx
     if !args.relay_only {
         let s = mio_bind_udp(args.bind)?
+        mio_tune_udp_bufs(s)
         let tok = std.sys.Token { raw: MIO_SOCK_TOKEN }
         std.sys.Poll.register(mut poller, mio_raw_fd(s), tok, std.sys.Interest.of(.Readable)) catch {
             e => { mio_close(move s); fail mio_map_io_err(e) }
@@ -485,6 +482,7 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
         bench_total_frames: 0,
         bench_sent_frames: 0,
         bench_frame_size: 0,
+        bench_buf: [],
         rx_frames: 0,
         rx_bytes: 0,
         relay_up_reported: false,
@@ -527,7 +525,7 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
 
         // 2. Drain UDP
         if sock_opt is .Some(s) {
-            for _ in 0u64..256 {
+            for _ in 0u64..MIO_MAX_DRAIN_PER_STEP {
                 let got = mio_recv_from(s, mut rx_udp) catch { e => { let _ = e; break } }
                 let .Some((remote, n)) = got else { break }
                 let acts = p2p_conn.mn_on_udp(mut conn, s.local, remote, rx_udp.view_range(0, n), now)
@@ -581,8 +579,8 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
         }
         if st.bench_active {
             while st.bench_sent_frames < st.bench_total_frames {
-                let payload = ctl_make_payload(st.bench_sent_frames + 1, st.bench_frame_size)
-                let (res, acts) = p2p_conn.mn_send(mut conn, 0, payload, now)
+                std.bytes.store_u64_be_slice(mut st.bench_buf, 0, st.bench_sent_frames + 1)
+                let (res, acts) = p2p_conn.mn_send(mut conn, 0, st.bench_buf, now)
                 ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
                 if res != .Sent { break }
                 st.bench_sent_frames += 1
@@ -597,6 +595,7 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
                     let mbps_x100 = (total_b.saturating_mul(100000)) / el_ns
                     ctl_emit("BENCH_DONE $total_b $el_ms $mbps_x100")
                     st.bench_active = false
+                    st.bench_buf = []
                 }
             }
         }
@@ -659,7 +658,7 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
 }
 
 /// Entry point for `p2p-peer control ...` (scriptable live peer).
-pub fn ctl_entry(raw_args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, StdinProbe } {
+pub fn ctl_entry(raw_args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, StdinProbe } {
     let args = ctl_parse_args(raw_args) catch {
         e => { std.sys.Stdio.eprintln("[p2p-ctl] bad args: $e"); return 2 }
     }

@@ -129,6 +129,7 @@ impl verify.Sut<MVPath, MVPathAct> for MVPathSut {
             misses: t.a.path.direct_misses,
             has_unacked: p2p_conn.mn_car_has_unacked(t.a.carrier),
             dwell_ok: t.now - t.a.path.last_switch_ns >= 2000 * MV_MS,
+            had_failover: t.a.path.had_failover,
             drain_expired: false,
             id_ok: true,
             aborted: false,
@@ -145,7 +146,8 @@ impl verify.Sut<MVPath, MVPathAct> for MVPathSut {
             .Wait => ()
             .RelayToggle => {
                 let up = !t.a.path.relay_up
-                let guarded = t.a.path.active == .Relay && up && t.now - t.a.path.last_switch_ns < 2000 * MV_MS
+                let guarded = t.a.path.active == .Relay && up && t.a.path.had_failover
+                    && t.now - t.a.path.last_switch_ns < 2000 * MV_MS
                 if up {
                     t.wire = [[], []]
                     t.fin_wire = .None
@@ -175,7 +177,7 @@ impl verify.Sut<MVPath, MVPathAct> for MVPathSut {
                 t.pending = true
             }
             .Select => {
-                let guarded = t.a.path.active == .Relay && t.a.path.relay_up
+                let guarded = t.a.path.active == .Relay && t.a.path.relay_up && t.a.path.had_failover
                     && t.now - t.a.path.last_switch_ns < 2000 * MV_MS
                 let out = p2p_conn.mn_on_timer(mut t.a, t.now)
                 mv_capture_a(mut t, out, false)

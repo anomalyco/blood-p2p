@@ -45,8 +45,8 @@ pub enum ConnEvent {
     NeedIceRestart
 }
 
-/// SendRelay carries the decoded bytes of relay_data.payload_hex. Signaling
-/// authentication, peer routing and hex conversion belong to the host.
+/// SendRelay carries the raw payload bytes of a binary WS `relay_data` frame.
+/// Signaling authentication, peer routing and WebSocket framing belong to the host.
 pub enum P2pAction {
     SendUdp { from: Option<p2p_core.SocketAddr>, to: p2p_core.SocketAddr, bytes: Vec<u8> }
     SendRelay { bytes: Vec<u8> }
@@ -80,7 +80,7 @@ pub fn mn_config(id: p2p_core.ConnId, ed25519_seed: [u8; 32], is_initiator: bool
     P2pConfig {
         id, ed25519_seed, expected_peer_key: .None, is_initiator,
         ice_ufrag: ice_ufrag.clone(), ice_pwd: ice_pwd.clone(), tie_breaker,
-        max_tx_bytes: 2097152, max_rx_bytes: 2097152,
+        max_tx_bytes: 4194304, max_rx_bytes: 4194304,
         max_stream_tx_bytes: MN_DEFAULT_MAX_STREAM_TX, max_stream_rx_bytes: MN_DEFAULT_MAX_STREAM_RX,
         max_streams: MN_DEFAULT_MAX_STREAMS, drain_timeout_ms: 10000,
         idle_timeout_ms: 30000, raw_datachannel_mode: false, require_dtls_cookie: true,
@@ -419,7 +419,12 @@ pub fn mn_on_udp(mut c: P2pConn, local: p2p_core.SocketAddr, remote: p2p_core.So
             let ok = c.remote_addr is .Some(_) && ((c.local_addr == .Some(local) && c.remote_addr == .Some(remote))
                 || p2p_ice.mi_pair_validated(c.ice, local, remote))
             if ok && std.mem.take(mut c.dtls) is .Some(d) {
-                let events = p2p_dtls.md_on_datagram(mut d, "$remote", raw, now_ns)
+                // peer_tag is only used for ClientHello cookie verification during the handshake.
+                let events = if d.state == .Established {
+                    p2p_dtls.md_on_datagram(mut d, "", raw, now_ns)
+                } else {
+                    p2p_dtls.md_on_datagram(mut d, "$remote", raw, now_ns)
+                }
                 c.dtls = .Some(move d)
                 mn_dtls_out(mut c, move events, now_ns, mut out)
             }

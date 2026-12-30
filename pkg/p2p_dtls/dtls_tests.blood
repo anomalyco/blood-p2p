@@ -391,7 +391,7 @@ test "md_verify rejects invalid client CertificateVerify before CCS" {
         }
     }
     assert failed && p.server.state == DtlsState.Failed
-    assert p2p_core.mc_ct_eq(p.server.rx.aes, [0u8; 16])
+    assert p2p_core.mc_ct_eq(p.server.rx.aes, [0u8; 16]) && !p.server.rx.aes_ready
     assert p2p_core.mc_ct_eq(p.server.tx.iv, [0u8; 12])
     for x in p.server.master { assert x == 0 }
 }

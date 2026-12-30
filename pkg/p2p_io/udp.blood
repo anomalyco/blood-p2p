@@ -5,7 +5,7 @@ namespace p2p_io
 pub const MIO_MAX_UDP_BYTES: u64 = 65535
 
 /// Upper bound on datagrams drained per `mio_step_udp` call so timers cannot be starved.
-priv const MIO_MAX_DRAIN_PER_STEP: u64 = 256
+priv const MIO_MAX_DRAIN_PER_STEP: u64 = 1024
 
 /// Maximum outbound UDP datagrams retained when `send_to` returns `WouldBlock`.
 pub const MIO_MAX_OUT_QUEUE: u64 = 64
@@ -47,9 +47,6 @@ priv fn mio_map_io_err(err: std.sys.IoError) -> p2p_core.P2pErr {
     }
 }
 
-priv fn mio_to_sys_v4(ip_u32: u32, port: u16) -> std.sys.SocketAddr {
-    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip_u32), port)
-}
 
 priv fn mio_to_sys_addr(addr: p2p_core.SocketAddr) -> std.sys.SocketAddr {
     match addr.ip {
@@ -80,6 +77,22 @@ pub fn mio_bind_udp(addr: p2p_core.SocketAddr) -> UdpSocket needs { std.sys.Net 
     std.sys.Net.set_nonblocking(fd, true) catch { e => fail mio_map_io_err(e) }
     let port = std.sys.Net.local_port(fd) catch { e => fail mio_map_io_err(e) }
     UdpSocket { fd: move fd, local: p2p_core.SocketAddr { ip: addr.ip, port } }
+}
+
+/// Best-effort raise of UDP socket receive/send buffers so high-BDP bursts do not
+/// overflow the OS default (~208 KiB on Linux). Steps down for kernels (e.g. macOS)
+/// that reject values above `maxsockbuf` instead of clamping.
+priv fn mio_tune_udp_bufs(sock: UdpSocket) needs { std.os.Libc } {
+    if std.os.target() is .Wasm { return }
+    let sizes: [i32; 3] = [4194304, 2097152, 1048576]
+    for sz in sizes {
+        let ok = try { std.os.set_option(sock.fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, sz)?; true } catch { std.os.Errno { .. } => false }
+        if ok { break }
+    }
+    for sz in sizes {
+        let ok = try { std.os.set_option(sock.fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, sz)?; true } catch { std.os.Errno { .. } => false }
+        if ok { break }
+    }
 }
 
 /// Sends one complete UDP datagram without blocking to a peer of the same address family.
