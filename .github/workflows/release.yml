@@ -241,7 +241,8 @@ jobs:
           [ -x "$READELF" ] || READELF="$(command -v readelf)"
           [ -x "$NM" ] || NM="$(command -v nm)"
 
-          "$READELF" -h "$SO" | grep -q 'AArch64'
+          elf_hdr="$("$READELF" -h "$SO")"
+          grep -q 'AArch64' <<< "$elf_hdr"
           load_count=0
           while read -r align; do
             load_count=$((load_count + 1))
