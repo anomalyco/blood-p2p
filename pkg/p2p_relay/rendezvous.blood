@@ -1,0 +1,354 @@
+/// Pure sans-IO pairing rendezvous table (`pair_publish` / `pair_lookup`, `docs/PAIRING.md` §7.1)
+/// plus the shared inline 32-byte map key `Key32` used by `SigServer` and `Cluster`.
+namespace p2p_relay
+
+/// Maximum total live pairing rendezvous records stored per relay node.
+pub const MR_PAIR_MAX_RECORDS: u64 = 16_384
+/// Maximum live pairing rendezvous records owned by one authenticated host peer key.
+pub const MR_PAIR_MAX_PER_PEER: u64 = 16
+/// Maximum TTL in seconds for a pairing rendezvous record (values above are clamped).
+pub const MR_PAIR_MAX_TTL_SECS: u64 = 300
+/// Wire `status_byte` for `"open"`.
+pub const MR_PAIR_STATUS_OPEN: u8 = 0x01
+/// Wire `status_byte` for `"used"`.
+pub const MR_PAIR_STATUS_USED: u8 = 0x02
+/// Wire `status_byte` for `"closed"`.
+pub const MR_PAIR_STATUS_CLOSED: u8 = 0x03
+
+priv const MR_PAIR_PUB_DOMAIN: str = "blood-p2p.v1.pair-pub"
+priv const MR_PAIR_PRUNE_INTERVAL_NS: u64 = 10_000_000_000
+priv const MR_CL_PAIR_PUB_BODY_BYTES: u64 = 139
+
+/// Inline, heap-free 32-byte key for `std.Map` (avoids per-peer hex string allocations).
+@derive(Copy, Eq, Hash)
+priv struct Key32 { w0: u64, w1: u64, w2: u64, w3: u64 }
+
+priv fn mr_key32(b: [u8; 32]) -> Key32 {
+    Key32 {
+        w0: mr_cl_read_u64_be(b, 0),
+        w1: mr_cl_read_u64_be(b, 8),
+        w2: mr_cl_read_u64_be(b, 16),
+        w3: mr_cl_read_u64_be(b, 24),
+    }
+}
+
+/// One live pairing rendezvous record stored in `PairTable`.
+@derive(Eq)
+priv struct PairRecord {
+    lookup_pub: [u8; 32]
+    host_pub: [u8; 32]
+    seq: u64
+    status: u8
+    sig: [u8; 64]
+    expires_ns: u64
+}
+
+/// One pairing rendezvous record replicated 1-hop across cluster links (`PairPub`, tag `0x09`).
+@derive(Eq)
+pub struct PairPubDelta {
+    lookup_pub: [u8; 32]
+    host_pub: [u8; 32]
+    seq: u64
+    status: u8
+    ttl_secs: u16
+    sig: [u8; 64]
+}
+
+/// Bounded, TTL-capped in-memory pairing rendezvous table.
+priv struct PairTable {
+    records: Map<Key32, PairRecord>
+    per_peer: Map<Key32, u32>
+    next_prune_ns: u64
+    max_records: u64
+    max_per_peer: u64
+}
+
+priv fn mr_pair_table_new() -> PairTable {
+    PairTable {
+        records: Map.new(),
+        per_peer: Map.new(),
+        next_prune_ns: 0,
+        max_records: MR_PAIR_MAX_RECORDS,
+        max_per_peer: MR_PAIR_MAX_PER_PEER,
+    }
+}
+
+priv fn mr_pair_status_parse(s: str) -> Option<u8> {
+    if s == "open" { .Some(MR_PAIR_STATUS_OPEN) }
+    else if s == "used" { .Some(MR_PAIR_STATUS_USED) }
+    else if s == "closed" { .Some(MR_PAIR_STATUS_CLOSED) }
+    else { .None }
+}
+
+priv fn mr_pair_status_valid(b: u8) -> bool {
+    b == MR_PAIR_STATUS_OPEN || b == MR_PAIR_STATUS_USED || b == MR_PAIR_STATUS_CLOSED
+}
+
+priv fn mr_pair_status_str(b: u8) -> str {
+    if b == MR_PAIR_STATUS_OPEN { "open" }
+    else if b == MR_PAIR_STATUS_USED { "used" }
+    else { "closed" }
+}
+
+/// Builds `"blood-p2p.v1.pair-pub" || 0x00 || u64_be(seq) || status_byte || host_pub(32)` (63 B).
+priv fn mr_pair_sign_msg(seq: u64, status: u8, host_pub: [u8; 32]) -> [u8; 63] {
+    let msg: [u8; 63] = [0u8; 63]
+    for i in 0u64..21 { msg[i] = MR_PAIR_PUB_DOMAIN.byte(i) }
+    msg[21] = 0x00
+    msg[22] = ((seq >> 56) & 0xFF).to_u8()
+    msg[23] = ((seq >> 48) & 0xFF).to_u8()
+    msg[24] = ((seq >> 40) & 0xFF).to_u8()
+    msg[25] = ((seq >> 32) & 0xFF).to_u8()
+    msg[26] = ((seq >> 24) & 0xFF).to_u8()
+    msg[27] = ((seq >> 16) & 0xFF).to_u8()
+    msg[28] = ((seq >> 8) & 0xFF).to_u8()
+    msg[29] = (seq & 0xFF).to_u8()
+    msg[30] = status
+    for i in 0u64..32 { msg[31 + i] = host_pub[i] }
+    msg
+}
+
+priv fn mr_pair_verify(lookup_pub: [u8; 32], seq: u64, status: u8, host_pub: [u8; 32], sig: [u8; 64]) -> bool {
+    if !mr_pair_status_valid(status) { return false }
+    let msg = mr_pair_sign_msg(seq, status, host_pub)
+    p2p_core.mc_ed25519_verify(lookup_pub, msg, sig)
+}
+
+priv fn mr_pair_dec_peer(mut t: PairTable, host_key: Key32) {
+    if t.per_peer.get_cloned(host_key) is .Some(n) {
+        if n <= 1 { let _ = t.per_peer.remove(host_key) }
+        else { let _ = t.per_peer.insert(host_key, n - 1) }
+    }
+}
+
+priv fn mr_pair_inc_peer(mut t: PairTable, host_key: Key32) {
+    let cur: u32 = t.per_peer.get_cloned(host_key) ?? 0u32
+    let _ = t.per_peer.insert(host_key, cur + 1)
+}
+
+priv fn mr_pair_peer_count(t: PairTable, host_key: Key32) -> u64 {
+    (t.per_peer.get_cloned(host_key) ?? 0u32).to_u64()
+}
+
+priv fn mr_pair_prune(mut t: PairTable, now_ns: u64) {
+    t.next_prune_ns = p2p_core.mc_sat_add(now_ns, MR_PAIR_PRUNE_INTERVAL_NS)
+    if t.records.is_empty() { return }
+    let expired: Vec<(Key32, Key32)> = []
+    for rec in t.records.values_view() {
+        if now_ns >= rec.expires_ns {
+            expired.push((mr_key32(rec.lookup_pub), mr_key32(rec.host_pub)))
+        }
+    }
+    for (lk, hk) in expired {
+        if t.records.remove(lk) is .Some(_) {
+            mr_pair_dec_peer(mut t, hk)
+        }
+    }
+}
+
+priv fn mr_pair_maybe_prune(mut t: PairTable, now_ns: u64) {
+    if !t.records.is_empty() && now_ns >= t.next_prune_ns {
+        mr_pair_prune(mut t, now_ns)
+    }
+}
+
+priv fn mr_pair_upsert(
+    mut t: PairTable,
+    lookup_pub: [u8; 32],
+    host_pub: [u8; 32],
+    seq: u64,
+    status: u8,
+    ttl_secs: u64,
+    sig: [u8; 64],
+    now_ns: u64,
+) -> Result<u16, (str, str)> {
+    if ttl_secs == 0 { return .Err(("invalid_message", "ttl_secs must be >= 1")) }
+    let clamped: u64 = std.num.min(ttl_secs, MR_PAIR_MAX_TTL_SECS)
+    if !mr_pair_verify(lookup_pub, seq, status, host_pub, sig) {
+        return .Err(("invalid_signature", "invalid pair_publish signature"))
+    }
+    mr_pair_maybe_prune(mut t, now_ns)
+    let lk = mr_key32(lookup_pub)
+    let hk = mr_key32(host_pub)
+    let expires_ns = p2p_core.mc_sat_add(now_ns, mr_secs_to_ns(clamped))
+    if t.records.get_cloned(lk) is .Some(prev) {
+        if now_ns < prev.expires_ns {
+            if seq <= prev.seq {
+                return .Err(("stale_seq", "seq must be greater than previous seq"))
+            }
+            let prev_hk = mr_key32(prev.host_pub)
+            if prev_hk != hk {
+                if mr_pair_peer_count(t, hk) >= t.max_per_peer {
+                    mr_pair_prune(mut t, now_ns)
+                }
+                if mr_pair_peer_count(t, hk) >= t.max_per_peer {
+                    return .Err(("quota_exceeded", "per-peer pairing record limit reached"))
+                }
+                mr_pair_dec_peer(mut t, prev_hk)
+                mr_pair_inc_peer(mut t, hk)
+            }
+            let _ = t.records.insert(lk, PairRecord { lookup_pub, host_pub, seq, status, sig, expires_ns })
+            return .Ok(clamped.to_u16())
+        }
+        let _ = t.records.remove(lk)
+        mr_pair_dec_peer(mut t, mr_key32(prev.host_pub))
+    }
+    if t.records.len() >= t.max_records || mr_pair_peer_count(t, hk) >= t.max_per_peer {
+        mr_pair_prune(mut t, now_ns)
+    }
+    if mr_pair_peer_count(t, hk) >= t.max_per_peer {
+        return .Err(("quota_exceeded", "per-peer pairing record limit reached"))
+    }
+    if t.records.len() >= t.max_records {
+        return .Err(("table_full", "pairing rendezvous table full"))
+    }
+    let _ = t.records.insert(lk, PairRecord { lookup_pub, host_pub, seq, status, sig, expires_ns })
+    mr_pair_inc_peer(mut t, hk)
+    .Ok(clamped.to_u16())
+}
+
+priv fn mr_pair_lookup(mut t: PairTable, lookup_pub: [u8; 32], now_ns: u64) -> Option<PairRecord> {
+    let lk = mr_key32(lookup_pub)
+    let .Some(rec) = t.records.get_cloned(lk) else { return .None }
+    if now_ns >= rec.expires_ns {
+        let _ = t.records.remove(lk)
+        mr_pair_dec_peer(mut t, mr_key32(rec.host_pub))
+        return .None
+    }
+    .Some(rec)
+}
+
+priv fn mr_pair_snapshot(t: PairTable, now_ns: u64) -> Vec<PairPubDelta> {
+    let out: Vec<PairPubDelta> = []
+    if t.records.is_empty() { return out }
+    for rec in t.records.values_view() {
+        if now_ns < rec.expires_ns {
+            let rem_ns = rec.expires_ns - now_ns
+            let rem_secs = p2p_core.mc_sat_add(rem_ns, MR_NS_PER_SEC - 1) / MR_NS_PER_SEC
+            let ttl = std.num.min(std.num.max(rem_secs, 1u64), MR_PAIR_MAX_TTL_SECS).to_u16()
+            out.push(PairPubDelta {
+                lookup_pub: rec.lookup_pub,
+                host_pub: rec.host_pub,
+                seq: rec.seq,
+                status: rec.status,
+                ttl_secs: ttl,
+                sig: rec.sig,
+            })
+        }
+    }
+    out
+}
+
+priv fn mr_sig_handle_pair_publish(
+    mut s: SigServer, peer: p2p_core.PeerId, sender_key: [u8; 32],
+    msg: SigMsg, now_ns: u64, mut out: Vec<SigOut>,
+) {
+    let .Some(lp_hex) = msg.lookup_pub_hex else {
+        mr_sig_send_err(mut out, peer, "invalid_message", "missing lookup_pub_hex"); return
+    }
+    let .Some(pk_hex) = msg.peer_key_hex else {
+        mr_sig_send_err(mut out, peer, "invalid_message", "missing peer_key_hex"); return
+    }
+    let .Some(sig_hex) = msg.sig_hex else {
+        mr_sig_send_err(mut out, peer, "invalid_message", "missing sig_hex"); return
+    }
+    let .Some(seq) = msg.seq else {
+        mr_sig_send_err(mut out, peer, "invalid_message", "missing seq"); return
+    }
+    let .Some(status_s) = msg.status else {
+        mr_sig_send_err(mut out, peer, "invalid_message", "missing status"); return
+    }
+    let .Some(ttl_secs) = msg.ttl_secs else {
+        mr_sig_send_err(mut out, peer, "invalid_message", "missing ttl_secs"); return
+    }
+    let .Some(lookup_pub) = mr_sig_decode_hex_32(lp_hex) else {
+        mr_sig_send_err(mut out, peer, "invalid_message", "invalid lookup_pub_hex"); return
+    }
+    let .Some(host_pub) = mr_sig_decode_hex_32(pk_hex) else {
+        mr_sig_send_err(mut out, peer, "invalid_message", "invalid peer_key_hex"); return
+    }
+    let .Some(sig) = mr_sig_decode_hex_64(sig_hex) else {
+        mr_sig_send_err(mut out, peer, "invalid_message", "invalid sig_hex"); return
+    }
+    let .Some(status) = mr_pair_status_parse(status_s) else {
+        mr_sig_send_err(mut out, peer, "invalid_message", "invalid status"); return
+    }
+    if host_pub != sender_key {
+        mr_sig_send_err(mut out, peer, "peer_mismatch", "peer_key_hex must match authenticated peer")
+        return
+    }
+    let ttl_u16 = match mr_pair_upsert(mut s.pairs, lookup_pub, host_pub, seq, status, ttl_secs, sig, now_ns) {
+        .Ok(t) => t
+        .Err((code, detail)) => {
+            mr_sig_send_err(mut out, peer, code, detail)
+            return
+        }
+    }
+    if s.cluster_enabled {
+        s.pending_pairs.push(PairPubDelta { lookup_pub, host_pub, seq, status, ttl_secs: ttl_u16, sig })
+    }
+    let ok = mr_sig_msg("pair_published")
+    ok.lookup_pub_hex = .Some(p2p_core.mc_hex_encode(lookup_pub))
+    ok.seq = .Some(seq)
+    ok.status = .Some(mr_pair_status_str(status))
+    ok.ttl_secs = .Some(ttl_u16.to_u64())
+    mr_sig_send(mut out, peer, ok)
+}
+
+priv fn mr_sig_handle_pair_lookup(
+    mut s: SigServer, peer: p2p_core.PeerId, msg: SigMsg, now_ns: u64, mut out: Vec<SigOut>,
+) {
+    let .Some(lp_hex) = msg.lookup_pub_hex else {
+        mr_sig_send_err(mut out, peer, "invalid_message", "missing lookup_pub_hex"); return
+    }
+    let .Some(lookup_pub) = mr_sig_decode_hex_32(lp_hex) else {
+        mr_sig_send_err(mut out, peer, "invalid_message", "invalid lookup_pub_hex"); return
+    }
+    let .Some(rec) = mr_pair_lookup(mut s.pairs, lookup_pub, now_ns) else {
+        mr_sig_send_err(mut out, peer, "not_found", "pairing record not found"); return
+    }
+    let ok = mr_sig_msg("pair_found")
+    ok.lookup_pub_hex = .Some(p2p_core.mc_hex_encode(rec.lookup_pub))
+    ok.peer_key_hex = .Some(p2p_core.mc_hex_encode(rec.host_pub))
+    ok.status = .Some(mr_pair_status_str(rec.status))
+    ok.seq = .Some(rec.seq)
+    ok.sig_hex = .Some(p2p_core.mc_hex_encode(rec.sig))
+    mr_sig_send(mut out, peer, ok)
+}
+
+/// Encodes a 1-hop `PairPub` cluster frame (tag `0x09`, 139-byte body).
+priv fn mr_cl_encode_pair_pub(d: PairPubDelta) -> Vec<u8> {
+    let out = mr_cl_begin(MR_CL_TAG_PAIR_PUB, MR_CL_PAIR_PUB_BODY_BYTES)
+    out.push_bytes(d.lookup_pub)
+    out.push_bytes(d.host_pub)
+    out.push_u64_be(d.seq)
+    out.push_byte(d.status)
+    out.push_u16_be(d.ttl_secs)
+    out.push_bytes(d.sig)
+    out.into_vec()
+}
+
+/// Decodes the 139-byte body of a `PairPub` cluster frame.
+priv fn mr_cl_decode_pair_pub(body: [u8]) -> Option<PairPubDelta> {
+    if body.len() != MR_CL_PAIR_PUB_BODY_BYTES { return .None }
+    let status = body[72]
+    if !mr_pair_status_valid(status) { return .None }
+    let ttl_secs: u16 = (body[73].to_u16() << 8) | body[74].to_u16()
+    if ttl_secs == 0 { return .None }
+    let sig: [u8; 64] = [0u8; 64]
+    let _ = std.slice.copy_bytes(mut sig, body[75..139])
+    .Some(PairPubDelta {
+        lookup_pub: mr_cl_copy_32(body, 0),
+        host_pub: mr_cl_copy_32(body, 32),
+        seq: mr_cl_read_u64_be(body, 64),
+        status,
+        ttl_secs,
+        sig,
+    })
+}
+
+/// Applies a 1-hop replicated `PairPub` from an authenticated cluster link.
+/// Re-verifies `sig` and `seq > prev_seq` and never re-queues onto `pending_pairs`.
+priv fn mr_sig_apply_remote_pair_pub(mut s: SigServer, d: PairPubDelta, now_ns: u64) {
+    let _ = mr_pair_upsert(mut s.pairs, d.lookup_pub, d.host_pub, d.seq, d.status, d.ttl_secs.to_u64(), d.sig, now_ns)
+}

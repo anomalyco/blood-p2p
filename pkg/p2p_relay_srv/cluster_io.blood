@@ -11,8 +11,8 @@ pub const MRS_TOKEN_CLUSTER_BASE: u64 = 0x3000_0000
 pub const MRS_TOKEN_CLUSTER_END: u64 = 0x3001_0000
 
 priv const MRS_CL_MAX_CONNS: u64 = 128
-priv const MRS_CL_MAX_TX_BYTES: u64 = 2_097_152
-priv const MRS_CL_MAX_DATA_TX_BYTES: u64 = 1_835_008
+priv const MRS_CL_MAX_TX_BYTES: u64 = 10_485_760
+priv const MRS_CL_MAX_DATA_TX_BYTES: u64 = 2_097_152
 priv const MRS_CL_MAX_RX_BYTES: u64 = 262_144
 priv const MRS_CL_REFRESH_NS: u64 = 10_000_000_000
 priv const MRS_CL_CONNECT_TIMEOUT_NS: u64 = 5_000_000_000
@@ -234,7 +234,8 @@ priv fn cl_flush_idx(
         conn.tx_off += wrote
     }
     if conn.tx_off == conn.tx.len() {
-        conn.tx.clear(); conn.tx_off = 0
+        if conn.tx.cap() > 65_536 { conn.tx = std.bytes.Bytes.new() } else { conn.tx.clear() }
+        conn.tx_off = 0
     } else if conn.tx_off >= 65_536 {
         let off = conn.tx_off
         conn.tx.consume(off)
@@ -362,9 +363,9 @@ priv fn cl_on_readable(
     let fd_opt = std.mem.take(mut conn.fd)
     let fd = match move fd_opt { .Some(f) => f, .None => { cl_conn_drop(move conn); return } }
     let eof = false
-    for _ in 0u64..32 {
+    for _ in 0u64..16 {
         if conn.rx.len() >= MRS_CL_MAX_RX_BYTES { break }
-        let room = std.num.min(16_384u64, MRS_CL_MAX_RX_BYTES - conn.rx.len())
+        let room = std.num.min(65_536u64, MRS_CL_MAX_RX_BYTES - conn.rx.len())
         let n = try { std.sys.Net.recv_upto(fd, mut conn.rx, room)? } catch {
             std.sys.IoError { kind, .. } => {
                 if kind != .WouldBlock { eof = true }
@@ -374,30 +375,40 @@ priv fn cl_on_readable(
         if n == 0 { eof = true; break }
     }
     let link = conn.link
+    let rx = std.mem.replace(mut conn.rx, std.bytes.Bytes.new())
     if std.mem.replace(mut conn.fd, .Some(move fd)) is .Some(old_fd) { std.sys.Net.close_quiet(move old_fd) }
     cl_conn_put(mut io.conns, idx, move conn)
 
-    for _ in 0u64..64 {
-        if idx >= io.conns.len() { return }
-        let t2 = std.mem.replace(mut io.conns[idx], .None)
-        let .Some(c2) = t2 else { return }
-        if c2.link != link { cl_conn_put(mut io.conns, idx, move c2); return }
-        let dec = p2p_relay.mr_cl_decode_frame(c2.rx.view_of())
-        match dec {
-            .NeedMore => { cl_conn_put(mut io.conns, idx, move c2); break }
+    let off: u64 = 0
+    while off < rx.len() {
+        let alive = idx < io.conns.len() && (io.conns[idx] is .Some(c) && c.link == link)
+        if !alive { return }
+        match p2p_relay.mr_cl_decode_frame(rx.view_range(off, rx.len())) {
+            .NeedMore => break
             .ProtocolError => {
-                cl_conn_put(mut io.conns, idx, move c2)
                 cl_close_idx(mut io, idx, mut sig, mut poller, now_ns)
                 return
             }
             .Frame { frame, consumed } => {
-                c2.rx.consume(consumed)
-                cl_conn_put(mut io.conns, idx, move c2)
+                off += consumed
                 let outs = p2p_relay.mr_cl_on_frame(mut io.state, mut sig, link, frame, now_ns)
                 if !outs.is_empty() {
                     cl_apply_outs(mut io, outs, mut sig, mut poller, now_ns, mut deliver)
                 }
             }
+        }
+    }
+    if idx < io.conns.len() {
+        let t2 = std.mem.replace(mut io.conns[idx], .None)
+        match move t2 {
+            .Some(c2) => {
+                if c2.link == link {
+                    if off < rx.len() { rx.consume(off); c2.rx = rx }
+                    else if rx.cap() <= 65_536 { rx.clear(); c2.rx = rx }
+                }
+                cl_conn_put(mut io.conns, idx, move c2)
+            }
+            .None => ()
         }
     }
     if eof { cl_close_idx(mut io, idx, mut sig, mut poller, now_ns) }

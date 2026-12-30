@@ -158,10 +158,19 @@ pub fn ws_decode_frame(buf: [u8], max_payload: u64) -> WsDecodeResult {
     if buf.len() < need { return .NeedMore }
     let mask = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
     let pstart = off + 4
-    let payload: Vec<u8> = Vec.with_capacity(plen)
-    for i in 0u64..plen {
-        payload.push(buf[pstart + i] ^ mask[i & 3])
+    let out = std.bytes.Bytes.with_capacity(plen)
+    let m32: u32 = mask[0].to_u32() | (mask[1].to_u32() << 8) | (mask[2].to_u32() << 16) | (mask[3].to_u32() << 24)
+    let m64: u64 = m32.to_u64() | (m32.to_u64() << 32)
+    let i: u64 = 0
+    while i + 8 <= plen {
+        out.push_u64_le(std.bytes.load_u64_le(buf, pstart + i) ^ m64)
+        i += 8
     }
+    while i < plen {
+        out.push_byte(buf[pstart + i] ^ mask[i & 3])
+        i += 1
+    }
+    let payload = out.into_vec()
     if opcode == WS_OP_TEXT {
         .Frame { frame: .Text { payload, fin }, consumed: need }
     } else if opcode == WS_OP_BINARY {
@@ -179,21 +188,27 @@ pub fn ws_decode_frame(buf: [u8], max_payload: u64) -> WsDecodeResult {
     }
 }
 
-/// Encodes one unmasked server-to-client RFC 6455 frame (FIN=1).
-pub fn ws_encode_frame(opcode: u8, payload: [u8]) -> Vec<u8> {
-    let plen = payload.len()
-    let out = std.bytes.Bytes.with_capacity(plen + 10)
-    out.push_byte(0x80 | (opcode & 0x0F))
+/// Writes an unmasked server-to-client RFC 6455 header (FIN=1) into `hdr` and returns its length (2, 4, or 10).
+pub fn ws_encode_header(opcode: u8, plen: u64, mut hdr: [u8; 10]) -> u64 {
+    hdr[0] = 0x80 | (opcode & 0x0F)
     if plen < 126 {
-        out.push_byte(plen.to_u8())
+        hdr[1] = plen.to_u8()
+        2
     } else if plen <= 65535 {
-        out.push_byte(126)
-        out.push_byte(((plen >> 8) & 0xFF).to_u8())
-        out.push_byte((plen & 0xFF).to_u8())
+        hdr[1] = 126
+        hdr[2] = ((plen >> 8) & 0xFF).to_u8()
+        hdr[3] = (plen & 0xFF).to_u8()
+        4
     } else {
-        out.push_byte(127)
-        out.push_u64_be(plen)
+        hdr[1] = 127
+        hdr[2] = ((plen >> 56) & 0xFF).to_u8()
+        hdr[3] = ((plen >> 48) & 0xFF).to_u8()
+        hdr[4] = ((plen >> 40) & 0xFF).to_u8()
+        hdr[5] = ((plen >> 32) & 0xFF).to_u8()
+        hdr[6] = ((plen >> 24) & 0xFF).to_u8()
+        hdr[7] = ((plen >> 16) & 0xFF).to_u8()
+        hdr[8] = ((plen >> 8) & 0xFF).to_u8()
+        hdr[9] = (plen & 0xFF).to_u8()
+        10
     }
-    out.push_bytes(payload)
-    out.into_vec()
 }
