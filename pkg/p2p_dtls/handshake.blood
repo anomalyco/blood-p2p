@@ -216,7 +216,7 @@ priv fn md_cookie_slice(src: [u8]) -> Option<DtlsCookieSlice> fails { p2p_core.P
 // Unverified ClientHellos bypass the reassembly pool and flight cache.
 // Fragment 0 may carry a truncated extension tail; only header fields through
 // compression_methods and the cookie-stripped total body size are hashed (§4.2.1).
-priv fn md_cookie_check(mut s: DtlsSession, tag: [u8], seq: u64, f: DtlsFragment, src: [u8], now: u64, mut out: Vec<DtlsOut>) -> bool fails { p2p_core.P2pErr } {
+priv fn md_cookie_check(mut s: DtlsSession, tag: [u8], f: DtlsFragment, src: [u8], now: u64, mut out: Vec<DtlsOut>) -> bool fails { p2p_core.P2pErr } {
     if f.kind != 1 || f.number > 1 || f.offset != 0 { return false }
     let parsed = try { md_cookie_slice(src)? } catch {
         p2p_core.P2pErr.Truncated | p2p_core.P2pErr.InvalidFormat => return false
@@ -250,7 +250,9 @@ priv fn md_cookie_check(mut s: DtlsSession, tag: [u8], seq: u64, f: DtlsFragment
     body.push_bytes(expected)
     let msg = std.bytes.Bytes.new()
     md_fragment(mut msg, 3, 0, body.len(), 0, body)
-    let bytes = md_encode(s.tx, 0, 0, seq, 22, msg)?
+    // Always emit stateless HVR at epoch-0 record seq 0 so it never collides
+    // with ServerHello (seq 1+) after a retransmitted ClientHello (seq >= 1).
+    let bytes = md_encode(s.tx, 0, 0, 0, 22, msg)?
     out.push(.SendDatagram { bytes })
     false
 }

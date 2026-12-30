@@ -629,6 +629,38 @@ test "md_untrusted_seq on valid cookie does not poison server seq" {
     assert md_state(p.client) == DtlsState.Established && md_state(p.server) == DtlsState.Established
 }
 
+test "md_hvr_uses_seq_zero_after_retransmitted_client_hello" {
+    let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    let _ = md_start(mut p.server, 0)
+    // Drop initial ClientHello (record seq 0), as when it arrives before ICE nomination.
+    let _ = md_start(mut p.client, 0)
+    let .Some(at) = md_next_deadline_ns(p.client) else { assert false; return }
+    let ch0_retry = md_packets(md_on_timer(mut p.client, at))
+    assert ch0_retry.len() == 1 && ch0_retry[0][10] == 1
+    // Stateless HVR must use record seq 0 so it never collides with ServerHello (seq 1+)
+    // on peers that enforce an epoch-0 replay window (e.g. WebKit / BoringSSL).
+    let hvr = md_deliver(mut p.server, ch0_retry, at)
+    assert hvr.len() == 1 && hvr[0][13] == 3
+    for i in 5u64..11 { assert hvr[0][i] == 0 }
+    assert !p.server.cookie_verified && p.server.seq[0] == 0
+    let ch1 = md_deliver(mut p.client, hvr, at + 1)
+    let response = md_deliver(mut p.server, ch1, at + 2)
+    let recs = md_split_records(response)
+    assert recs.len() >= 1
+    let seen = md_replay_new()
+    assert md_replay_accept(mut seen, 0)
+    for rec in recs {
+        let r = p2p_core.mc_reader(rec.view_of()[5..11])
+        let rseq = p2p_core.mc_u48_be(mut r, rec.view_of()[5..11])?
+        assert rseq >= 1 && md_replay_accept(mut seen, rseq)
+    }
+    let exchange = md_deliver(mut p.client, response, at + 3)
+    let done = md_deliver(mut p.server, exchange, at + 4)
+    let _ = md_deliver(mut p.client, done, at + 5)
+    assert md_state(p.client) == DtlsState.Established && md_state(p.server) == DtlsState.Established
+}
+
 test "md_server_initial_timeout fires after 60s without ClientHello" {
     let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
     defer md_pair_wipe(mut p)
