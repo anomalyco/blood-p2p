@@ -140,7 +140,7 @@ pub fn mr_turn_wipe(mut s: TurnServer) {
     s.amp = []
 }
 
-priv fn mr_turn_nonce_mac(secret: [u8; 32], epoch_secs: u64, realm: str, ip: p2p_core.IpAddr) -> [u8; 10] {
+priv fn mr_turn_nonce_mac(secret: [u8; 32], epoch_secs: u64, realm: str, ip: p2p_core.IpAddr) -> [u8; 10] needs { crypto.Crypto } {
     let buf = std.bytes.Bytes.with_capacity(MR_TURN_NONCE_DOMAIN.len() + 26 + realm.len())
     buf.push_str(MR_TURN_NONCE_DOMAIN)
     buf.push_u64_be(epoch_secs)
@@ -158,7 +158,7 @@ priv fn mr_turn_nonce_mac(secret: [u8; 32], epoch_secs: u64, realm: str, ip: p2p
     out
 }
 
-priv fn mr_turn_make_nonce(s: TurnServer, client: p2p_core.SocketAddr, now_ns: u64) -> str {
+priv fn mr_turn_make_nonce(s: TurnServer, client: p2p_core.SocketAddr, now_ns: u64) -> str needs { crypto.Crypto } {
     let epoch: u64 = (now_ns / MR_NS_PER_SEC) & 0x0000_00FF_FFFF_FFFF
     let mac: [u8; 10] = mr_turn_nonce_mac(s.cfg.nonce_secret, epoch, s.cfg.realm, client.ip)
     defer p2p_core.mc_wipe(mut mac)
@@ -173,7 +173,7 @@ priv fn mr_turn_make_nonce(s: TurnServer, client: p2p_core.SocketAddr, now_ns: u
     out
 }
 
-priv fn mr_turn_verify_nonce(s: TurnServer, client: p2p_core.SocketAddr, nonce: str, now_ns: u64) -> bool {
+priv fn mr_turn_verify_nonce(s: TurnServer, client: p2p_core.SocketAddr, nonce: str, now_ns: u64) -> bool needs { crypto.Crypto } {
     if nonce.len() != 20 { return false }
     let raw: [u8; 15] = [0u8; 15]
     defer p2p_core.mc_wipe(mut raw)
@@ -309,7 +309,7 @@ priv fn mr_turn_emit(mut s: TurnServer, client: p2p_core.SocketAddr, move bytes:
     }
 }
 
-priv fn mr_turn_challenge(mut s: TurnServer, client: p2p_core.SocketAddr, msg: p2p_stun.StunMsg, code: u16, reason: str, now_ns: u64, ok: bool, mut out: Vec<TurnSrvOut>) {
+priv fn mr_turn_challenge(mut s: TurnServer, client: p2p_core.SocketAddr, msg: p2p_stun.StunMsg, code: u16, reason: str, now_ns: u64, ok: bool, mut out: Vec<TurnSrvOut>) needs { crypto.Crypto } {
     let resp = p2p_stun.ms_make_error_resp(msg.method, msg.tx_id, code, reason)
     resp.attrs.push(p2p_stun.StunAttr.Realm { value: s.cfg.realm.clone() })
     resp.attrs.push(p2p_stun.StunAttr.Nonce { value: mr_turn_make_nonce(s, client, now_ns) })
@@ -325,7 +325,7 @@ priv fn mr_turn_err(mut s: TurnServer, client: p2p_core.SocketAddr, msg: p2p_stu
     mr_turn_emit(mut s, client, move bytes, ok, mut out)
 }
 
-priv fn mr_turn_authenticate(mut s: TurnServer, client: p2p_core.SocketAddr, raw: [u8], msg: p2p_stun.StunMsg, now_ns: u64, has_alloc: bool, mut out: Vec<TurnSrvOut>) -> Option<TurnAuthOk> {
+priv fn mr_turn_authenticate(mut s: TurnServer, client: p2p_core.SocketAddr, raw: [u8], msg: p2p_stun.StunMsg, now_ns: u64, has_alloc: bool, mut out: Vec<TurnSrvOut>) -> Option<TurnAuthOk> needs { crypto.Crypto } {
     let ur: str = if s.cfg.realm.len() <= 16 { "Unauthorized" }
         else if s.cfg.realm.len() <= 24 { "Auth" }
         else { "" }
@@ -581,7 +581,7 @@ priv fn mr_turn_check_unknown_attrs(mut s: TurnServer, client: p2p_core.SocketAd
 }
 
 /// Processes one inbound UDP datagram from `client` on the TURN server listening socket.
-pub fn mr_turn_on_client_packet(mut s: TurnServer, client: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> Vec<TurnSrvOut> {
+pub fn mr_turn_on_client_packet(mut s: TurnServer, client: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> Vec<TurnSrvOut> needs { crypto.Crypto } {
     let out: Vec<TurnSrvOut> = []
     let dm = p2p_core.mc_demux(raw)
     if dm == p2p_core.DemuxKind.ChannelData { mr_turn_handle_channel_data(mut s, client, raw, now_ns, mut out); return out }

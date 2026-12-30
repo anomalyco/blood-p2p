@@ -10,7 +10,7 @@ echo "==> check --all-errors"
 "$BLOOD" --no-color check --all-errors
 
 echo "==> lint (core + verify/io/ffi/relay_srv)"
-for p in "${CORE_PKGS[@]}" pkg/p2p_verify pkg/p2p_io pkg/p2p_ffi pkg/p2p_relay_srv; do
+for p in "${CORE_PKGS[@]}" pkg/p2p_verify pkg/p2p_io pkg/p2p_ffi_core pkg/p2p_ffi pkg/p2p_ffi_wasm pkg/p2p_relay_srv; do
   if [[ -f "$p/package.blood" ]]; then
     "$BLOOD" --no-color lint "$p"
   fi

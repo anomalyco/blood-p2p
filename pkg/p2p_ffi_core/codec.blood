@@ -1,6 +1,6 @@
 /// Wire-format constants, error codes, enum mappings, and batched action codec
 /// for the `p2p_ffi` C ABI and WASM32 wrapper.
-namespace p2p_ffi
+namespace p2p_ffi_core
 
 /// ABI version (`major << 16 | minor << 8 | patch` = 1.0.0).
 pub const BP_VERSION: u32 = 0x00010000u32

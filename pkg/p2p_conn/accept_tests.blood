@@ -90,7 +90,7 @@ test "CloseReason retryable flags distinguish Revoked/PolicyDenied from Transien
     assert saw_tr
 }
 
-test "mn_update_relay hot-swaps relay credentials with a fresh ephemeral handshake" {
+test "mn_update_relay hot-swaps relay credentials with a fresh ephemeral handshake" { provide { crypto.Unaudited } {
     let sa = [11u8; 32]
     let sb = [22u8; 32]
     let ca_cfg = mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, sa, true, "ufragAAA", "pwdAAAAAAAAAAAAAAAAAAAAA", 10)
@@ -121,4 +121,4 @@ test "mn_update_relay hot-swaps relay credentials with a fresh ephemeral handsha
     // Detaching via mn_update_relay(false) resets relay state without emitting SendRelay.
     let ra3 = mn_update_relay(mut a, false, 3000)
     assert ra3.is_empty()
-}
+}}

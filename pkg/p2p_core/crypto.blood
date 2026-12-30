@@ -3,26 +3,22 @@ namespace p2p_core
 
 /// Appends AES-128-GCM ciphertext followed by its 16-byte authentication tag into `out`.
 /// Callers remain responsible for wiping `key` when no longer needed.
-pub fn mc_aes128_gcm_seal(key: [u8; 16], nonce: [u8; 12], aad: [u8], plain: [u8], mut out: std.bytes.Bytes) fails { P2pErr } {
-    try {
-        std.crypto.aes_gcm_seal(key, nonce, aad, plain, mut out)?
-    } catch {
-        std.crypto.AeadError.BadTag
-            | std.crypto.AeadError.InvalidKeyLength
-            | std.crypto.AeadError.InvalidNonceLength
-            | std.crypto.AeadError.InputTooLong => fail .Crypto
-    }
+pub fn mc_aes128_gcm_seal(key: [u8; 16], nonce: [u8; 12], aad: [u8], plain: [u8], mut out: std.bytes.Bytes) needs { crypto.Crypto } fails { P2pErr } {
+    let vec = std.bytes.Bytes.into_vec(std.mem.replace(mut out, std.bytes.Bytes.new()))
+    let res = try crypto.Crypto.aes_gcm_seal_into(key, nonce, aad, plain, mut vec)
+    out = std.bytes.Bytes.from_vec(move vec)
+    if res is .Err(_) { fail .Crypto }
 }
 
-/// Verifies and decrypts AES-128-GCM `ciphertext || tag` into `out`.
-pub fn mc_aes128_gcm_open(key: [u8; 16], nonce: [u8; 12], aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) fails { P2pErr } {
-    try {
-        std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut out)?
-    } catch {
-        std.crypto.AeadError.BadTag => fail .BadAuth
-        std.crypto.AeadError.InvalidKeyLength
-            | std.crypto.AeadError.InvalidNonceLength
-            | std.crypto.AeadError.InputTooLong => fail .Crypto
+/// Verifies and decrypts AES-128-GCM `ciphertext || tag` into `out` via `crypto.Crypto`.
+pub fn mc_aes128_gcm_open(key: [u8; 16], nonce: [u8; 12], aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) needs { crypto.Crypto } fails { P2pErr } {
+    let vec = std.bytes.Bytes.into_vec(std.mem.replace(mut out, std.bytes.Bytes.new()))
+    let res = try crypto.Crypto.aes_gcm_open_into(key, nonce, aad, sealed, mut vec)
+    out = std.bytes.Bytes.from_vec(move vec)
+    match res {
+        .Ok(()) => {}
+        .Err(crypto.Error.AuthFailed) => fail .BadAuth
+        .Err(_) => fail .Crypto
     }
 }
 
@@ -104,18 +100,71 @@ pub fn mc_p256_verify(pub_key: [u8], digest: [u8; 32], sig: [u8]) -> bool {
     }
 }
 
-/// Derives the 32-byte Ed25519 verifying key from a 32-byte seed.
+/// Returns true iff compressed edwards25519 point `pt` (at `off..off+32`) has canonical `y < p`
+/// (`p = 2^255 - 19`) and is neither one of the 8 small-order torsion points (orders 1, 2, 4, 8)
+/// nor either non-canonical `-0` encoding (`x = 0` occurs only at `y = 1` and `y = p - 1`).
 @inline
-pub fn mc_ed25519_public(seed: [u8; 32]) -> [u8; 32] { std.crypto.ed25519_public(seed) }
+priv fn mc_ed_point_strict(pt: [u8], off: u64) -> bool {
+    let y0 = std.bytes.load_u64_le(pt, off)
+    let y1 = std.bytes.load_u64_le(pt, off + 8)
+    let y2 = std.bytes.load_u64_le(pt, off + 16)
+    let y3 = std.bytes.load_u64_le(pt, off + 24) & 0x7fffffffffffffffu64
+    // Reject non-canonical y >= p = 2^255 - 19 and y = p - 1 (order 2, plus -0 sign bit).
+    if y3 == 0x7fffffffffffffffu64 && (y1 & y2) == 0xffffffffffffffffu64 && y0 >= 0xffffffffffffffecu64 {
+        return false
+    }
+    // Reject y = 0 (both order-4 points) and y = 1 (identity, plus -0 sign bit).
+    if (y1 | y2 | y3) == 0u64 && y0 <= 1u64 { return false }
+    // Reject all 4 order-8 torsion points (two y-coordinates, both sign bits).
+    if y0 == 0xb027b2c28f95e826u64 && y1 == 0xf098eff289f4c345u64 && y2 == 0x3933c6d305acdfd5u64 && y3 == 0x05fc536d880238b1u64 {
+        return false
+    }
+    if y0 == 0x4fd84d3d706a17c7u64 && y1 == 0x0f67100d760b3cbau64 && y2 == 0xc6cc392cfa53202au64 && y3 == 0x7a03ac9277fdc74eu64 {
+        return false
+    }
+    true
+}
 
-/// Produces a 64-byte Ed25519 signature over `msg`.
+/// Returns true iff little-endian 32-byte scalar `sig[32..64]` satisfies `S < L`.
 @inline
-pub fn mc_ed25519_sign(seed: [u8; 32], msg: [u8]) -> [u8; 64] { std.crypto.ed25519_sign_bytes(seed, msg) }
+priv fn mc_ed_scalar_canonical(sig: [u8; 64]) -> bool {
+    let s0 = std.bytes.load_u64_le(sig, 32)
+    let s1 = std.bytes.load_u64_le(sig, 40)
+    let s2 = std.bytes.load_u64_le(sig, 48)
+    let s3 = std.bytes.load_u64_le(sig, 56)
+    if s3 != 0x1000000000000000u64 { s3 < 0x1000000000000000u64 }
+    else if s2 != 0u64 { false }
+    else if s1 != 0x14def9dea2f79cd6u64 { s1 < 0x14def9dea2f79cd6u64 }
+    else { s0 < 0x5812631a5cf5d3edu64 }
+}
 
-/// Verifies a 64-byte Ed25519 signature over `msg`.
+/// Derives the 32-byte Ed25519 verifying key from a 32-byte seed via `crypto.Crypto`.
 @inline
-pub fn mc_ed25519_verify(pub_key: [u8; 32], msg: [u8], sig: [u8; 64]) -> bool {
-    std.crypto.ed25519_verify_bytes(pub_key, msg, sig) is std.crypto.SignatureCheck.Valid
+pub fn mc_ed25519_public(seed: [u8; 32]) -> [u8; 32] needs { crypto.Crypto } {
+    match try crypto.Crypto.ed25519_public_key(seed) {
+        .Ok(pk) => pk,
+        .Err(_) => { assert false; [0u8; 32] },
+    }
+}
+
+/// Produces a 64-byte Ed25519 signature over `msg` via `crypto.Crypto`.
+@inline
+pub fn mc_ed25519_sign(seed: [u8; 32], msg: [u8]) -> [u8; 64] needs { crypto.Crypto } {
+    match try crypto.Crypto.ed25519_sign(seed, msg) {
+        .Ok(sig) => sig,
+        .Err(_) => { assert false; [0u8; 64] },
+    }
+}
+
+/// Strictly verifies a 64-byte Ed25519 signature over `msg` via `crypto.Crypto`.
+/// Pre-checks canonical `y < p`, rejects `-0` and all 8 small-order torsion points on both
+/// `pub_key` and `R`, and rejects `S >= L` before delegating to the active backend (AWS-LC's
+/// `ED25519_verify` alone does not reject small-order/identity public keys).
+@inline
+pub fn mc_ed25519_verify(pub_key: [u8; 32], msg: [u8], sig: [u8; 64]) -> bool needs { crypto.Crypto } {
+    if !mc_ed_scalar_canonical(sig) { return false }
+    if !mc_ed_point_strict(pub_key, 0) || !mc_ed_point_strict(sig, 0) { return false }
+    crypto.Crypto.ed25519_verify(pub_key, msg, sig)
 }
 
 /// Ed25519 signature binding a peer's long-term identity to both DTLS certificate fingerprints.
@@ -144,15 +193,15 @@ priv fn mc_identity_msg(role: u8, fp_local: [u8; 32], fp_remote: [u8; 32]) -> [u
 }
 
 /// Signs `"blood-p2p.v1.dtls-bind" || role || fp_local || fp_remote` with `ed_seed`.
-pub fn mc_sign_identity(ed_seed: [u8; 32], role: u8, fp_local: [u8; 32], fp_remote: [u8; 32]) -> McIdentityProof {
+pub fn mc_sign_identity(ed_seed: [u8; 32], role: u8, fp_local: [u8; 32], fp_remote: [u8; 32]) -> McIdentityProof needs { crypto.Crypto } {
     let msg: [u8; 87] = mc_identity_msg(role, fp_local, fp_remote)
-    McIdentityProof { sig: std.crypto.ed25519_sign_bytes(ed_seed, msg) }
+    McIdentityProof { sig: mc_ed25519_sign(ed_seed, msg) }
 }
 
 /// Verifies an `McIdentityProof` against `ed_pub`, `role`, and the local/remote fingerprints.
-pub fn mc_verify_identity(ed_pub: [u8; 32], role: u8, fp_local: [u8; 32], fp_remote: [u8; 32], proof: McIdentityProof) -> bool {
+pub fn mc_verify_identity(ed_pub: [u8; 32], role: u8, fp_local: [u8; 32], fp_remote: [u8; 32], proof: McIdentityProof) -> bool needs { crypto.Crypto } {
     let msg: [u8; 87] = mc_identity_msg(role, fp_local, fp_remote)
-    std.crypto.ed25519_verify_bytes(ed_pub, msg, proof.sig) is std.crypto.SignatureCheck.Valid
+    mc_ed25519_verify(ed_pub, msg, proof.sig)
 }
 
 /// Deterministic ChaCha20-based PRNG seeded from 32 bytes for sans-IO tx_ids, cookies, and nonces.

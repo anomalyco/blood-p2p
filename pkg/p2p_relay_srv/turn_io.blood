@@ -357,7 +357,7 @@ priv fn turn_io_dispatch(
 pub fn turn_io_on_main_readable(
     mut io: TurnIo,
     mut poller: std.sys.Poller,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, PktInfoSys } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, PktInfoSys, crypto.Crypto } {
     let now_ns = turn_io_now_ns(mut io)
     for _ in 0u64..MRS_MAX_UDP_DRAIN {
         let fd_opt = std.mem.take(mut io.main_fd)

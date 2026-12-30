@@ -83,7 +83,7 @@ test "config parsing validates hex secrets, IPv4, and unprivileged ports" {
     assert mrs_parse_max_conns("abc") is .None
 }
 
-test "turn_io wildcard bind uses IP_PKTINFO for exact source IP, resists hijack, and forgets on Refresh(0)" {
+test "turn_io wildcard bind uses IP_PKTINFO for exact source IP, resists hijack, and forgets on Refresh(0)" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
     if !(std.os.target() is .Linux) { return }
     provide { std.sys.Host, PktInfoSys } {
         let poller = std.sys.Poll.open() catch { e => { let _ = e; assert false; return } }
@@ -221,7 +221,7 @@ test "turn_io wildcard bind uses IP_PKTINFO for exact source IP, resists hijack,
         assert p2p_stun.ms_find_lifetime(close_resp) == .Some(0)
         assert p2p_relay.mr_turn_alloc_count(io.server) == 0 && io.client_locals.is_empty()
     }
-}
+}}
 
 test "turn_io_bind_relay_fd widens to 0.0.0.0 only on EADDRNOTAVAIL when wildcard fallback is allowed" {
     if !(std.os.target() is .Linux) { return }
@@ -299,7 +299,7 @@ priv fn mrst_sig_cfg() -> p2p_relay.SigConfig {
     }
 }
 
-priv fn mrst_auth(mut s: p2p_relay.SigServer, seed: [u8; 32], now_ns: u64) -> (p2p_core.PeerId, [u8; 32], str) {
+priv fn mrst_auth(mut s: p2p_relay.SigServer, seed: [u8; 32], now_ns: u64) -> (p2p_core.PeerId, [u8; 32], str) needs { crypto.Crypto } {
     let .Ok((peer, outs)) = p2p_relay.mr_sig_accept(mut s, now_ns) else { assert false; return (p2p_core.PeerId { slot: 0, gen: 0 }, [0u8; 32], "") }
     let .SendJson { json, .. } = outs[0] else { assert false; return (peer, [0u8; 32], "") }
     let ch = std.json.decode<p2p_relay.SigMsg>(json) catch { std.json.Bad { .. } => { assert false; return (peer, [0u8; 32], "") } }
@@ -319,7 +319,7 @@ priv fn mrst_auth(mut s: p2p_relay.SigServer, seed: [u8; 32], now_ns: u64) -> (p
 priv fn mrst_step(
     mut io: ClusterIo, mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller,
     mut inbox: Vec<p2p_relay.SigOut>,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, crypto.Crypto } {
     let now = std.sys.Clock.now()
     cluster_io_sync_presence(mut io, mut sig, mut poller, now)
     cluster_io_on_timer(mut io, mut sig, mut poller, now)
@@ -335,7 +335,7 @@ priv fn mrst_step(
 }
 
 test "cluster_io 3-node TCP loopback forwards signaling + 64 KiB binary, moves peer, and rejects bad secret" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
         let secret: [u8; 32] = [0x33; 32]
         let p1 = std.sys.Poll.open() catch { _ => { assert false; return } }
         defer { let _ = try { std.sys.Poll.close(mut p1)?; true } catch { std.sys.IoError { .. } => false } }

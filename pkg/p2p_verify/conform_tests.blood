@@ -1,6 +1,6 @@
 namespace p2p_verify
 
-priv fn mv_path_cfg(left: bool) -> p2p_conn.P2pConfig {
+priv fn mv_path_cfg(left: bool) -> p2p_conn.P2pConfig needs { crypto.Crypto } {
     let cfg = mv_cfg(left)
     cfg.idle_timeout_ms = 0
     cfg.drain_timeout_ms = 60000
@@ -25,7 +25,7 @@ priv struct MVPathSut {
     flap: bool = false
 }
 
-priv fn mv_path_start() -> MVPathSut {
+priv fn mv_path_start() -> MVPathSut needs { crypto.Crypto } {
     let ca = mv_path_cfg(true)
     let cb = mv_path_cfg(false)
     defer p2p_core.mc_wipe(mut ca.ed25519_seed)
@@ -141,7 +141,7 @@ impl verify.Sut<MVPath, MVPathAct> for MVPathSut {
             flap: t.flap,
         }
     }
-    fn apply(mut t: Self, a: MVPathAct) fails { verify.Refused } {
+    fn apply(mut t: Self, a: MVPathAct) fails { verify.Refused } { provide { crypto.Unaudited } {
         match a {
             .Wait => ()
             .RelayToggle => {
@@ -274,7 +274,7 @@ impl verify.Sut<MVPath, MVPathAct> for MVPathSut {
                 t.pending = false
             }
         }
-    }
+    }}
 }
 
 priv struct MVSlotSut {
@@ -291,7 +291,7 @@ priv fn mv_live(t: p2p_conn.ConnTable, slot: u32) -> u64 {
     0
 }
 
-priv fn mv_ready_template() -> p2p_conn.P2pConn {
+priv fn mv_ready_template() -> p2p_conn.P2pConn needs { crypto.Crypto } {
     let a = mv_conn(true)
     let b = mv_conn(false)
     defer p2p_conn.mn_wipe(mut b)
@@ -308,7 +308,7 @@ impl verify.Sut<MVSlots, MVSlotAct> for MVSlotSut {
     fn observe(t: Self) -> MVSlots {
         MVSlots { a: mv_live(t.table, 0), b: mv_live(t.table, 1), issued: t.table.next_gen - 1, stale_ok: t.stale_ok }
     }
-    fn apply(mut t: Self, a: MVSlotAct) fails { verify.Refused } {
+    fn apply(mut t: Self, a: MVSlotAct) fails { verify.Refused } { provide { crypto.Unaudited } {
         match a {
             .Insert => {
                 let c = t.template.clone()
@@ -330,7 +330,7 @@ impl verify.Sut<MVSlots, MVSlotAct> for MVSlotSut {
                 }
             }
         }
-    }
+    }}
 }
 
 @derive(Copy)
@@ -421,7 +421,7 @@ impl verify.Sut<MVLife, MVLifeAct> for MVSctpSut {
             finished: t.a.finished,
         }
     }
-    fn apply(mut t: Self, act: MVLifeAct) fails { verify.Refused } {
+    fn apply(mut t: Self, act: MVLifeAct) fails { verify.Refused } { provide { crypto.Unaudited } {
         t.now += 1
         match act {
             .Wait => ()
@@ -490,10 +490,10 @@ impl verify.Sut<MVLife, MVLifeAct> for MVSctpSut {
                 t.has_cookie = false
             }
         }
-    }
+    }}
 }
 
-test "mv_conform_path_and_carrier" {
+test "mv_conform_path_and_carrier" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
     let spec = PathConnModel {}
     let g = verify.spec<PathConnModel, MVPath, MVPathAct>(spec).try_explore(verify.ExploreOptions { name: "path" })
     let t = mv_path_start()
@@ -502,9 +502,9 @@ test "mv_conform_path_and_carrier" {
         g.space, mut t, verify.ConformOptions { name: "path", mode: .FirstFailure })
     assert proof is .Proved { .. }
     mv_counts(proof, g.space.states_len(), g.space.generated_edges())
-}
+}}
 
-test "mv_conform_conn_table" {
+test "mv_conform_conn_table" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
     let spec = SlotAbaModel {}
     let g = verify.spec<SlotAbaModel, MVSlots, MVSlotAct>(spec).try_explore(verify.ExploreOptions { name: "slots" })
     let t = MVSlotSut { table: p2p_conn.mn_table_new(2), template: mv_ready_template() }
@@ -520,7 +520,7 @@ test "mv_conform_conn_table" {
     let _ = p2p_conn.mn_set_relay_ready(mut pre, true, 1)
     let (st, actions) = p2p_conn.mn_send(mut pre, 1, "queued", 2)
     assert st == .Sent && actions.is_empty() && pre.carrier.tx_bytes == 6
-}
+}}
 
 test "mv_conform_replay_window" {
     let spec = DtlsReplayModel {}

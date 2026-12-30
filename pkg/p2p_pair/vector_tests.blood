@@ -85,11 +85,14 @@ test "vectors: RFC 9106 section 5.3 Argon2id" {
     let ad = mvt_hex("040404040404040404040404")?
     let tag: [u8; 32] = [0u8; 32]
     defer std.mem.volatile_zero(mut tag)
-    mp_argon2id_into(pw.view_of(), salt.view_of(), secret.view_of(), ad.view_of(), 32u32, 3u32, 4u32, mut tag)?
+    // RFC 9106 §5.3 carries non-empty secret and AD, which crypto.Crypto.argon2_hash_into omits;
+    // the empty-secret/AD lookup vectors below (including 16 MiB) exercise crypto.Crypto directly.
+    let params = std.crypto.Argon2Params { mem_kib: 32u32, iterations: 3u32, parallelism: 4u32, variant: .Argon2id }
+    std.crypto.argon2_into(pw.view_of(), salt.view_of(), secret.view_of(), ad.view_of(), params, mut tag)?
     assert std.enc.hex_str(tag) == "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
 }
 
-test "vectors: lookup buckets and fast Argon2id (cur/prev/next)" {
+test "vectors: lookup buckets and fast Argon2id (cur/prev/next)" { provide { crypto.Unaudited } {
     let bs = mp_lookup_buckets(1798545600u64)
     assert bs[0] == 83266u64 && bs[1] == 83265u64 && bs[2] == 83267u64
     let cfg = LookupConfig { mem_kib: 64u32, iterations: 1u32, parallelism: 1u32, bucket_secs: MP_BUCKET_SECS, domain: MP_LOOKUP_DOMAIN.clone() }
@@ -114,18 +117,18 @@ test "vectors: lookup buckets and fast Argon2id (cur/prev/next)" {
     assert std.enc.hex_str(k_fast_next.seed) == "3a8f5687f058a6025883a59921c25b6b8a85f9758eff9427bdbd6906ecff8434"
     assert std.enc.hex_str(k_fast_next.pub_key) == "a419d8c24239ec82a5761fb29fb6f3ff29df483d4dec1cfc22f2114ad10209bc"
     assert std.enc.hex_str(k_fast_next.key_hash) == "c5fe117281fe8651c1ea15ce70812149ea441fc9438ebdfe7cf09e605f0fdf2d"
-}
+}}
 
-test "vectors: lookup default 16 MiB Argon2id (m=16384, t=2, p=1)" {
+test "vectors: lookup default 16 MiB Argon2id (m=16384, t=2, p=1)" { provide { crypto.Unaudited } {
     let cfg = mp_lookup_config_default()
     let k = mp_derive_lookup_key("violin-garden-tiger-lamp", 83266u64, cfg)?
     defer k.wipe()
     assert std.enc.hex_str(k.seed) == "ecddacb225777daadae21100391144cbae1b5d63ab875c04131f97306e77b28d"
     assert std.enc.hex_str(k.pub_key) == "ea8a27e19c2ada458273b48f58509d62654ac8596a1f37c4479d62e4867852ac"
     assert std.enc.hex_str(k.key_hash) == "82aed4bbe8f4e23c8c355fc43f19c8478a193e991058273ccaf1df93fbb2223e"
-}
+}}
 
-test "vectors: full opencode-pair/1 session (worker-default)" {
+test "vectors: full opencode-pair/1 session (worker-default)" { provide { crypto.Unaudited } {
     let cfg = mp_pair_config_default()
     let code = "violin-garden-tiger-lamp"
     assert std.enc.hex_str(mp_code_hash(code)) == "6c8691ebe47338814252ee241721dd29a4301ad52798f9b2a0d0265960ad7e65"
@@ -218,9 +221,9 @@ test "vectors: full opencode-pair/1 session (worker-default)" {
     assert got_resp.relay_urls.len() == 2u64
     assert got_resp.relay_urls[0] == "wss://relay-us.example/ws"
     assert got_resp.relay_urls[1] == "wss://relay-eu.example/ws"
-}
+}}
 
-test "vectors: full opencode-pair/1 session (client-empty-name)" {
+test "vectors: full opencode-pair/1 session (client-empty-name)" { provide { crypto.Unaudited } {
     let cfg = mp_pair_config_default()
     let code = "abandon-ability-able-zoo"
     assert std.enc.hex_str(mp_code_hash(code)) == "de0a6a2ae89a8d098afd30eaa22c61b23ed1d8b845a89e04ba9051e09bea16b0"
@@ -311,7 +314,7 @@ test "vectors: full opencode-pair/1 session (client-empty-name)" {
     assert joiner.state() is .Completed
     assert got_resp.device_id == "dev_01j9x7k2m4p6q8r0" && got_resp.assigned_name == ""
     assert got_resp.relay_urls.len() == 0u64
-}
+}}
 
 test "vectors: reject all 8 torsion, mixed-order, non-canonical, and off-curve points" {
     // order 1
@@ -387,7 +390,7 @@ test "vectors: reject all 8 torsion, mixed-order, non-canonical, and off-curve p
     assert (try mp_ed_decode_strict(off)) is .Err(PairErr.InvalidPoint)
 }
 
-test "vectors: negative protocol cases (wrong word, tampered pA/pB/confirm/MAC, pA==wM, expiry, replay)" {
+test "vectors: negative protocol cases (wrong word, tampered pA/pB/confirm/MAC, pA==wM, expiry, replay)" { provide { crypto.Unaudited } {
     let cfg = mp_pair_config_default()
     let code = "violin-garden-tiger-lamp"
     let lookup_pub = mvt_hex32("ea8a27e19c2ada458273b48f58509d62654ac8596a1f37c4479d62e4867852ac")?
@@ -511,4 +514,4 @@ test "vectors: negative protocol cases (wrong word, tampered pA/pB/confirm/MAC, 
     defer h11.wipe()
     assert (try mp_host_accept_hello(mut h11, joiner_pub, valid_jh.view_of(), y_rand, nonce_b, 301000000000u64)) is .Err(PairErr.Expired)
     assert h11.state() is .Expired
-}
+}}

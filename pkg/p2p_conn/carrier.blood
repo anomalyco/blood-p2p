@@ -541,7 +541,7 @@ priv fn mn_phys_stream(c: P2pConn, s: p2p_sctp.ScAssoc, ctrl: u16, data: [u8]) -
     (phys, false)
 }
 
-priv fn mn_write_channel(mut c: P2pConn, data: [u8], now: u64, mut out: Vec<P2pAction>) -> p2p_core.SendResult {
+priv fn mn_write_channel(mut c: P2pConn, data: [u8], now: u64, mut out: Vec<P2pAction>) -> p2p_core.SendResult needs { crypto.Crypto } {
     let .Some(sid) = c.channel else { return .WouldBlock }
     if c.remote_addr is .None { return .WouldBlock }
     if c.remote_limit > 0 && data.len() > c.remote_limit { return .Full }
@@ -553,7 +553,7 @@ priv fn mn_write_channel(mut c: P2pConn, data: [u8], now: u64, mut out: Vec<P2pA
     result
 }
 
-priv fn mn_write(mut c: P2pConn, channel: bool, move bytes: Vec<u8>, now: u64, mut out: Vec<P2pAction>) -> p2p_core.SendResult {
+priv fn mn_write(mut c: P2pConn, channel: bool, move bytes: Vec<u8>, now: u64, mut out: Vec<P2pAction>) -> p2p_core.SendResult needs { crypto.Crypto } {
     defer p2p_core.mc_wipe_vec(mut bytes)
     let status = if channel { mn_write_channel(mut c, bytes, now, mut out) }
         else { mn_relay_write(mut c, bytes, mut out) }
@@ -568,7 +568,7 @@ priv fn mn_write(mut c: P2pConn, channel: bool, move bytes: Vec<u8>, now: u64, m
     status
 }
 
-priv fn mn_replay(mut c: P2pConn, move frames: Vec<Vec<u8>>, now: u64, mut out: Vec<P2pAction>) {
+priv fn mn_replay(mut c: P2pConn, move frames: Vec<Vec<u8>>, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     let via = c.path.via_channel
     let blocked = false
     for frame in mut frames {
@@ -580,7 +580,7 @@ priv fn mn_replay(mut c: P2pConn, move frames: Vec<Vec<u8>>, now: u64, mut out: 
     }
 }
 
-priv fn mn_prove(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) {
+priv fn mn_prove(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     let .Some(remote) = c.remote_fp else { return }
     let proof = p2p_core.mc_sign_identity(c.ed_seed, if c.initiator { 0 } else { 1 }, c.cert.fingerprint, remote)
     let frame = mn_car_encode_id_proof(p2p_core.mc_ed25519_public(c.ed_seed), proof.sig)
@@ -593,13 +593,13 @@ priv fn mn_key_allowed(c: P2pConn, key: [u8; 32]) -> bool {
     !p2p_core.mc_ct_eq(key, [0u8; 32])
 }
 
-priv fn mn_verify(c: P2pConn, key: [u8; 32], sig: [u8; 64]) -> bool {
+priv fn mn_verify(c: P2pConn, key: [u8; 32], sig: [u8; 64]) -> bool needs { crypto.Crypto } {
     let .Some(remote) = c.remote_fp else { return false }
     mn_key_allowed(c, key) && p2p_core.mc_verify_identity(key, if c.initiator { 1 } else { 0 },
         remote, c.cert.fingerprint, p2p_core.McIdentityProof { sig })
 }
 
-priv fn mn_receive(mut c: P2pConn, channel: bool, raw: [u8], now: u64, mut out: Vec<P2pAction>) {
+priv fn mn_receive(mut c: P2pConn, channel: bool, raw: [u8], now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     if !mn_car_valid(raw) { return }
     let verified = if channel { c.direct_verified } else { c.relay_verified }
     if raw[2] == 6 && !channel { return }

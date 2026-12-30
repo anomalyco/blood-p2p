@@ -7,12 +7,15 @@ relay-first -> direct path migration, Ed25519 identity pinning, four-word SPAKE2
 
 ## Hard invariants
 - **Pure sans-IO core:** `p2p_core`, `p2p_stun`, `p2p_dtls`, `p2p_sctp`,
-  `p2p_ice`, `p2p_relay`, `p2p_conn`, and `p2p_pair` (8 of 12 workspace packages) have
+  `p2p_ice`, `p2p_relay`, `p2p_conn`, and `p2p_pair` (8 of 14 workspace packages) have
   `test_caps: []`, zero `unsafe`, zero `@intrinsic`, zero `std.rt.*`, zero C FFI (`allow_ffi`
-  forbidden), and zero `std.sys.Fs` / `std.sys.TlsRoots` / `TrustStore` usage. `p2p_pair` declares
-  `caps: []` and `deps: []`; the other 7 core packages currently declare `caps: [.Fs]` solely
-  because Blood `v0.0.27`'s `pkg/tls` widens `std.sys.TlsRoots` from `.Fs`.
-- **Verified Blood `v0.0.27` discipline:**
+  forbidden), and zero `std.sys.Fs` / `std.sys.TlsRoots` / `TrustStore` usage. Core packages
+  request `needs { crypto.Crypto }` via pure `pkg/crypto` (`caps: []`, zero FFI); only native
+  adapter/verify packages (`p2p_io`, `p2p_relay_srv`, `p2p_ffi`, `p2p_verify`) depend on
+  `crypto.awslc` (`allow_ffi: true`). `p2p_pair` declares `caps: []` (depending only on
+  `crypto`); the other 7 core packages currently declare `caps: [.Fs]` solely because Blood
+  `v0.0.28`'s `pkg/tls` widens `std.sys.TlsRoots` from `.Fs`.
+- **Verified Blood `v0.0.28` discipline:**
   - Never call `str.clear()` in pure code (taints `Pure` to `HostEffectful`); use `Bytes` or `""`.
   - Never put `@budget(max_heap_allocs: 0)` on production hot leaves (only on `priv fn` test wrappers).
   - Never use `/* */` comments (Blood uses `//` and `///` only).

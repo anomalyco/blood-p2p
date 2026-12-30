@@ -8,7 +8,7 @@ priv fn mv_addr(ip: u32, port: u16) -> p2p_core.SocketAddr {
     p2p_core.SocketAddr { ip: p2p_core.IpAddr.from_v4_u32(ip), port }
 }
 
-priv fn mv_cfg(left: bool) -> p2p_conn.P2pConfig {
+priv fn mv_cfg(left: bool) -> p2p_conn.P2pConfig needs { crypto.Crypto } {
     let seed = if left { [21u8; 32] } else { [42u8; 32] }
     let other = if left { [42u8; 32] } else { [21u8; 32] }
     let cfg = p2p_conn.mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, seed, left,
@@ -18,7 +18,7 @@ priv fn mv_cfg(left: bool) -> p2p_conn.P2pConfig {
     cfg
 }
 
-priv fn mv_conn(left: bool) -> p2p_conn.P2pConn {
+priv fn mv_conn(left: bool) -> p2p_conn.P2pConn needs { crypto.Crypto } {
     let cfg = mv_cfg(left)
     defer p2p_core.mc_wipe(mut cfg.ed25519_seed)
     p2p_conn.mn_new(cfg, if left { [7u8; 32] } else { [13u8; 32] }, 1797700000, 1)
@@ -33,7 +33,7 @@ priv fn mv_relay_wire(actions: Vec<p2p_conn.P2pAction>, tag: u8) -> Option<Vec<u
     .None
 }
 
-priv fn mv_relay_pair_up(mut a: p2p_conn.P2pConn, mut b: p2p_conn.P2pConn, now: u64) -> Vec<p2p_conn.P2pAction> {
+priv fn mv_relay_pair_up(mut a: p2p_conn.P2pConn, mut b: p2p_conn.P2pConn, now: u64) -> Vec<p2p_conn.P2pAction> needs { crypto.Crypto } {
     let qa: Vec<Vec<u8>> = []
     let qb: Vec<Vec<u8>> = []
     let extra: Vec<p2p_conn.P2pAction> = []
@@ -131,7 +131,7 @@ priv fn mv_response(out: Vec<p2p_relay.TurnSrvOut>) -> Vec<u8> {
     []
 }
 
-priv fn mv_round(mut t: MVTurn, out: Vec<p2p_stun.TurnOut>, now: u64, validated: bool) -> Vec<p2p_stun.TurnOut> {
+priv fn mv_round(mut t: MVTurn, out: Vec<p2p_stun.TurnOut>, now: u64, validated: bool) -> Vec<p2p_stun.TurnOut> needs { crypto.Crypto } {
     let req = mv_request(out)
     let events = p2p_relay.mr_turn_on_client_packet(mut t.server, t.addr, req, now)
     let answer = mv_response(events)
@@ -145,7 +145,7 @@ priv fn mv_round(mut t: MVTurn, out: Vec<p2p_stun.TurnOut>, now: u64, validated:
     p2p_stun.turn_on_packet(mut t.client, answer, now)
 }
 
-priv fn mv_turn_opts(now: u64, block_private: bool, anti_amp: bool, v6: bool) -> MVTurn {
+priv fn mv_turn_opts(now: u64, block_private: bool, anti_amp: bool, v6: bool) -> MVTurn needs { crypto.Crypto } {
     let t = MVTurn {
         server: mv_server_opts(block_private, anti_amp, v6),
         client: p2p_stun.turn_new(p2p_core.AllocId { slot: 0, gen: 1 }, mv_addr(0xcb00710a, 3478),
@@ -162,7 +162,7 @@ priv fn mv_turn_opts(now: u64, block_private: bool, anti_amp: bool, v6: bool) ->
     t
 }
 
-priv fn mv_turn(now: u64) -> MVTurn { mv_turn_opts(now, true, true, false) }
+priv fn mv_turn(now: u64) -> MVTurn needs { crypto.Crypto } { mv_turn_opts(now, true, true, false) }
 
 priv fn mv_turn_wipe(mut t: MVTurn) {
     p2p_stun.turn_wipe(mut t.client)
@@ -170,7 +170,7 @@ priv fn mv_turn_wipe(mut t: MVTurn) {
 }
 
 // One client allocation: Send indication on the outbound leg, Data on return.
-priv fn mv_forward(mut t: MVTurn, left: bool, raw: [u8], now: u64) -> Vec<u8> {
+priv fn mv_forward(mut t: MVTurn, left: bool, raw: [u8], now: u64) -> Vec<u8> needs { crypto.Crypto } {
     let .Some(relayed) = t.client.relayed else { assert false; return [] }
     if left {
         let req = mv_request(p2p_stun.turn_send_to_peer(mut t.client, t.peer, raw, now))
@@ -211,7 +211,7 @@ priv fn mv_ice_packet(events: Vec<p2p_ice.IceOut>) -> Vec<u8> {
     []
 }
 
-priv fn mv_conflict() -> bool {
+priv fn mv_conflict() -> bool needs { crypto.Crypto } {
     let a = mv_conn(true)
     let b = mv_conn(false)
     defer p2p_conn.mn_wipe(mut a)

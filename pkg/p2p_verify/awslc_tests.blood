@@ -1,0 +1,196 @@
+/// Conformance tests exercising `p2p_core`, `p2p_dtls`, and `p2p_pair` against the real
+/// `crypto.awslc.Live` backend (AWS-LC v5.19.0 + phc-winner-argon2 20190702).
+namespace p2p_verify
+
+priv fn mva_hex32(s: str) -> [u8; 32] fails { p2p_core.P2pErr } {
+    let v = p2p_core.mc_hex_decode(s)?
+    if v.len() != 32 { fail .InvalidFormat }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, v.view_of())
+    out
+}
+
+priv fn mva_hex64(s: str) -> [u8; 64] fails { p2p_core.P2pErr } {
+    let v = p2p_core.mc_hex_decode(s)?
+    if v.len() != 64 { fail .InvalidFormat }
+    let out: [u8; 64] = [0u8; 64]
+    let _ = std.slice.copy_bytes(mut out, v.view_of())
+    out
+}
+
+test "awslc: Ed25519 sign/verify and strict rejection of torsion, -0, y >= p, and S >= L" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let seed: [u8; 32] = [0x11u8; 32]
+        let pk = p2p_core.mc_ed25519_public(seed)
+        assert p2p_core.mc_hex_encode(pk) == "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+        let sig = p2p_core.mc_ed25519_sign(seed, "p2p-awslc")
+        assert p2p_core.mc_ed25519_verify(pk, "p2p-awslc", sig)
+        assert !p2p_core.mc_ed25519_verify(pk, "p2p-awslC", sig)
+
+        // Identity binding proof round-trip and tamper rejection.
+        let fp_a: [u8; 32] = [0xaau8; 32]
+        let fp_b: [u8; 32] = [0xbbu8; 32]
+        let proof = p2p_core.mc_sign_identity(seed, 0, fp_a, fp_b)
+        assert p2p_core.mc_verify_identity(pk, 0, fp_a, fp_b, proof)
+        assert !p2p_core.mc_verify_identity(pk, 1, fp_a, fp_b, proof)
+
+        // All 8 canonical Ed25519 small-order torsion points (orders 1, 2, 4, 8),
+        // both non-canonical -0 encodings (x = 0 with sign bit 1 at y = 1 and y = p - 1),
+        // and non-canonical y >= p (p, p + 1, 2^255 - 1).
+        let bad_pts: Vec<[u8; 32]> = [
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128],
+            [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [38, 232, 149, 143, 194, 178, 39, 176, 69, 195, 244, 137, 242, 239, 152, 240, 213, 223, 172, 5, 211, 198, 51, 57, 177, 56, 2, 136, 109, 83, 252, 5],
+            [199, 23, 106, 112, 61, 77, 216, 79, 186, 60, 11, 118, 13, 16, 103, 15, 42, 32, 83, 250, 44, 57, 204, 198, 78, 199, 253, 119, 146, 172, 3, 122],
+            [236, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127],
+            [38, 232, 149, 143, 194, 178, 39, 176, 69, 195, 244, 137, 242, 239, 152, 240, 213, 223, 172, 5, 211, 198, 51, 57, 177, 56, 2, 136, 109, 83, 252, 133],
+            [199, 23, 106, 112, 61, 77, 216, 79, 186, 60, 11, 118, 13, 16, 103, 15, 42, 32, 83, 250, 44, 57, 204, 198, 78, 199, 253, 119, 146, 172, 3, 250],
+            // -0 encodings of (0, 1) and (0, p - 1)
+            [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128],
+            [236, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+            // Non-canonical y = p, y = p + 1, y = 2^255 - 1
+            [237, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127],
+            [238, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127],
+            [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127],
+        ]
+        let id_pt: [u8; 32] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let triv_sig: [u8; 64] = [0u8; 64]
+        let _ = std.slice.copy_bytes(mut triv_sig[0..32], id_pt)
+        // Confirm why the strict pre-check in mc_ed25519_verify is required: raw AWS-LC
+        // ED25519_verify accepts the trivial (A = I, R = I, S = 0) signature.
+        assert crypto.Crypto.ed25519_verify(id_pt, "p2p", triv_sig)
+        for k in bad_pts {
+            assert !p2p_core.mc_ed25519_verify(k, "p2p", triv_sig)
+            assert !p2p_core.mc_ed25519_verify(k, "", [0u8; 64])
+            // Also reject as R against a valid public key, and with S = 0 against itself.
+            let bad_r = sig
+            let _ = std.slice.copy_bytes(mut bad_r[0..32], k)
+            assert !p2p_core.mc_ed25519_verify(pk, "p2p-awslc", bad_r)
+            let self_sig: [u8; 64] = [0u8; 64]
+            let _ = std.slice.copy_bytes(mut self_sig[0..32], k)
+            assert !p2p_core.mc_ed25519_verify(k, "p2p", self_sig)
+        }
+
+        // Non-canonical S = L, S = L + 1, and S = 2^256 - 1.
+        let order_l: [u8; 32] = [237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16]
+        let order_l1 = order_l
+        order_l1[0] = 238
+        for bad_s in [order_l, order_l1, [0xffu8; 32]] {
+            let bad_sig = sig
+            let _ = std.slice.copy_bytes(mut bad_sig[32..64], bad_s)
+            assert !p2p_core.mc_ed25519_verify(pk, "p2p-awslc", bad_sig)
+        }
+    }
+}
+
+test "awslc: HMAC-SHA256 and RFC 5246 TLS 1.2 PRF-SHA256" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let mac = p2p_core.mc_hmac_sha256("key", "The quick brown fox jumps over the lazy dog")
+        assert p2p_core.mc_hex_encode(mac) == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+        let empty_mac = p2p_core.mc_hmac_sha256(b"", b"")
+        assert p2p_core.mc_hex_encode(empty_mac) == "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
+
+        let secret = p2p_core.mc_hex_decode("9bbe436ba940f017b17652849a71db35")?
+        defer p2p_core.mc_wipe_vec(mut secret)
+        let seed = p2p_core.mc_hex_decode("a0ba9f936cda311827a6f796ffd5198c")?
+        let out = p2p_core.mc_tls12_prf_sha256(secret.view_of(), "test label", seed.view_of(), 100)
+        defer p2p_core.mc_wipe_vec(mut out)
+        let want = "e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a"
+        want.push("6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab")
+        want.push("4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff701")
+        want.push("87347b66")
+        assert p2p_core.mc_hex_encode(out.view_of()) == want
+    }
+}
+
+test "awslc: AES-128-GCM and DTLS 1.2 handshake + record round-trip" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let key: [u8; 16] = [0x33u8; 16]
+        defer p2p_core.mc_wipe(mut key)
+        let nonce: [u8; 12] = [0x44u8; 12]
+        let aad = "dtls-aad"
+        let plain = "hello-awslc-aes-128-gcm"
+        let sealed = std.bytes.Bytes.with_capacity(plain.len() + 16)
+        p2p_core.mc_aes128_gcm_seal(key, nonce, aad, plain, mut sealed)?
+        assert sealed.len() == plain.len() + 16
+
+        let opened = std.bytes.Bytes.with_capacity(plain.len())
+        p2p_core.mc_aes128_gcm_open(key, nonce, aad, sealed.view_of(), mut opened)?
+        assert p2p_core.mc_ct_eq(opened.view_of(), plain)
+
+        // Tampered tag, tampered AAD, and truncated input all fail with .BadAuth and leave out empty.
+        let bad = sealed.into_vec()
+        bad[bad.len() - 1] = bad[bad.len() - 1] ^ 1u8
+        let sink = std.bytes.Bytes.with_capacity(64)
+        assert (try p2p_core.mc_aes128_gcm_open(key, nonce, aad, bad.view_of(), mut sink)) is .Err(p2p_core.P2pErr.BadAuth)
+        assert sink.len() == 0
+        bad[bad.len() - 1] = bad[bad.len() - 1] ^ 1u8
+        assert (try p2p_core.mc_aes128_gcm_open(key, nonce, "dtls-aaD", bad.view_of(), mut sink)) is .Err(p2p_core.P2pErr.BadAuth)
+        assert (try p2p_core.mc_aes128_gcm_open(key, nonce, aad, b"short", mut sink)) is .Err(p2p_core.P2pErr.BadAuth)
+        assert sink.len() == 0
+
+        // Full DTLS 1.2 AES-128-GCM (0xC02B) handshake and bidirectional record round-trip.
+        let p = mv_tls(p2p_dtls.MD_AES, false)?
+        defer mv_tls_wipe(mut p)
+        assert mv_handshake(mut p)
+        assert p.client.suite == p2p_dtls.MD_AES && p.server.suite == p2p_dtls.MD_AES
+        let .Ok(c2s) = p2p_dtls.md_send_app(mut p.client, "ping-awslc") else { assert false; return }
+        let s_ev = p2p_dtls.md_on_datagram(mut p.server, "peer", c2s, 10)
+        assert s_ev.len() == 1
+        match s_ev[0] {
+            .AppData { bytes } => assert p2p_core.mc_ct_eq(bytes.view_of(), "ping-awslc")
+            _ => assert false
+        }
+        let .Ok(s2c) = p2p_dtls.md_send_app(mut p.server, "pong-awslc") else { assert false; return }
+        let c_ev = p2p_dtls.md_on_datagram(mut p.client, "peer", s2c, 11)
+        assert c_ev.len() == 1
+        match c_ev[0] {
+            .AppData { bytes } => assert p2p_core.mc_ct_eq(bytes.view_of(), "pong-awslc")
+            _ => assert false
+        }
+    }
+}
+
+test "awslc: p2p_pair RFC 9106 Argon2id 16 MiB vector and full SPAKE2 session" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let code = "violin-garden-tiger-lamp"
+        let lcfg = p2p_pair.mp_lookup_config_default()
+        let lk = p2p_pair.mp_derive_lookup_key(code, 83266u64, lcfg)?
+        defer lk.wipe()
+        assert std.enc.hex_str(lk.seed) == "ecddacb225777daadae21100391144cbae1b5d63ab875c04131f97306e77b28d"
+        assert std.enc.hex_str(lk.pub_key) == "ea8a27e19c2ada458273b48f58509d62654ac8596a1f37c4479d62e4867852ac"
+        assert std.enc.hex_str(lk.key_hash) == "82aed4bbe8f4e23c8c355fc43f19c8478a193e991058273ccaf1df93fbb2223e"
+
+        // Full opencode-pair/1 SPAKE2 + HMAC-authenticated enrollment against pinned vectors.
+        let cfg = p2p_pair.mp_pair_config_default()
+        let joiner_pub = p2p_core.mc_ed25519_public([0x11u8; 32])
+        let host_pub = p2p_core.mc_ed25519_public([0x22u8; 32])
+        let x_rand = mva_hex64("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")?
+        let y_rand = mva_hex64("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f")?
+        let nonce_a = mva_hex32("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")?
+        let nonce_b = mva_hex32("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2")?
+
+        let host = p2p_pair.mp_host_new(code, lk.pub_key, host_pub, 1_000_000_000u64, cfg)?
+        defer host.wipe()
+        let (joiner, f_jh) = p2p_pair.mp_joiner_start(code, lk.pub_key, joiner_pub, host_pub, x_rand, nonce_a, cfg)?
+        defer joiner.wipe()
+        let f_hh = p2p_pair.mp_host_accept_hello(mut host, joiner_pub, f_jh.view_of(), y_rand, nonce_b, 2_000_000_000u64)?
+        let f_jc = p2p_pair.mp_joiner_recv_hello(mut joiner, host_pub, f_hh.view_of())?
+        assert std.enc.hex_str(f_jc.view_of()) == "0103f2121e9f0be522f0cd4e798363cd3fe46cab65439021b01bffbc214fb7dc8028"
+        let f_hc = p2p_pair.mp_host_recv_confirm(mut host, joiner_pub, f_jc.view_of(), 3_000_000_000u64)?
+        assert std.enc.hex_str(f_hc.view_of()) == "010477025ca7f54c651d3c5be12d082f73fc644a70c443ea6fd114221cbc2918f7b0"
+        p2p_pair.mp_joiner_recv_confirm(mut joiner, host_pub, f_hc.view_of())?
+
+        let req = p2p_pair.EnrollReq { ed25519_pub: joiner_pub, role: "worker", name: "gpu-box", platform: "linux-x86_64" }
+        let f_er = p2p_pair.mp_joiner_send_enroll(mut joiner, req)?
+        assert std.enc.hex_str(f_er.view_of()) == "0105d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370006776f726b657200076770752d626f78000c6c696e75782d7838365f36345f4d69b02c0da56753a3b32d2371907a81494973eb189d9f234ebd269c121059"
+        let got_req = p2p_pair.mp_host_recv_enroll(mut host, joiner_pub, f_er.view_of(), 4_000_000_000u64)?
+        assert got_req.role == "worker" && got_req.name == "gpu-box"
+        let resp = p2p_pair.EnrollResp { server_pub: host_pub, device_id: "gpu-box", assigned_name: "gpu-box", relay_urls: ["wss://relay-us.example/ws", "wss://relay-eu.example/ws"] }
+        let f_es = p2p_pair.mp_host_send_enroll_resp(mut host, resp, 5_000_000_000u64)?
+        let got_resp = p2p_pair.mp_joiner_recv_enroll_resp(mut joiner, host_pub, f_es.view_of())?
+        assert got_resp.device_id == "gpu-box" && got_resp.relay_urls.len() == 2u64
+        assert host.state() is .Completed && joiner.state() is .Completed
+    }
+}

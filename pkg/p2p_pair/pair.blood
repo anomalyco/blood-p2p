@@ -101,7 +101,7 @@ pub fn mp_pair_aad(
     buf.into_vec()
 }
 
-priv fn mp_expand_labeled(prk: [u8; 32], label: str, aad: [u8]) -> [u8; 32] fails { PairErr } {
+priv fn mp_expand_labeled(prk: [u8; 32], label: str, aad: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { PairErr } {
     let info = std.bytes.Bytes.with_capacity(label.len() + 1 + aad.len())
     defer info.zeroize()
     info.push_str(label)
@@ -123,7 +123,7 @@ pub fn mp_derive_pair_keys(
     k: [u8; 32],
     w_le: [u8; 32],
     config: PairConfig,
-) -> PairKeys fails { PairErr } {
+) -> PairKeys needs { crypto.Crypto } fails { PairErr } {
     let w_be: [u8; 32] = mp_ed_scalar_le_to_be(w_le)
     defer std.mem.volatile_zero(mut w_be)
     let tt: Vec<u8> = mp_spake2_transcript(joiner_pub, host_pub, pa, pb, k, w_be)
@@ -134,9 +134,9 @@ pub fn mp_derive_pair_keys(
     let sk: Spake2Keys = mp_spake2_derive_keys(tt.view_of(), aad.view_of(), config.spake2.confirm_info_prefix)?
     defer sk.wipe()
 
-    let conf_prk: [u8; 32] = std.crypto.hkdf_sha256_extract(b"", sk.ka)
+    let conf_prk: [u8; 32] = mp_hkdf_extract_zero(sk.ka)?
     defer std.mem.volatile_zero(mut conf_prk)
-    let enr_prk: [u8; 32] = std.crypto.hkdf_sha256_extract(b"", sk.ke)
+    let enr_prk: [u8; 32] = mp_hkdf_extract_zero(sk.ke)?
     defer std.mem.volatile_zero(mut enr_prk)
 
     let k_cj: [u8; 32] = mp_expand_labeled(conf_prk, config.label_confirm_joiner, aad.view_of())?
@@ -148,8 +148,8 @@ pub fn mp_derive_pair_keys(
     let k_es: [u8; 32] = mp_expand_labeled(enr_prk, config.label_enroll_resp, aad.view_of())?
     errdefer std.mem.volatile_zero(mut k_es)
 
-    let confirm_joiner: [u8; 32] = std.crypto.hmac_sha256(k_cj, tt.view_of())
-    let confirm_host: [u8; 32] = std.crypto.hmac_sha256(k_ch, tt.view_of())
+    let confirm_joiner: [u8; 32] = mp_hmac_sha256(k_cj, tt.view_of())?
+    let confirm_host: [u8; 32] = mp_hmac_sha256(k_ch, tt.view_of())?
     PairKeys {
         k_confirm_joiner: k_cj,
         k_confirm_host: k_ch,
@@ -271,7 +271,7 @@ pub fn mp_host_accept_hello_scalar(
     y_le: [u8; 32],
     nonce_b: [u8; 32],
     now_ns: u64,
-) -> Vec<u8> fails { PairErr } {
+) -> Vec<u8> needs { crypto.Crypto } fails { PairErr } {
     mp_host_check_expiry(mut h, now_ns)?
     if !(h.state is .Pending) { fail .AlreadyClaimed }
     let hello: JoinerHello = mp_decode_joiner_hello(hello_frame)?
@@ -320,7 +320,7 @@ pub fn mp_host_accept_hello(
     y_rand64: [u8; 64],
     nonce_b: [u8; 32],
     now_ns: u64,
-) -> Vec<u8> fails { PairErr } {
+) -> Vec<u8> needs { crypto.Crypto } fails { PairErr } {
     let y_le: [u8; 32] = mp_ed_scalar_from_uniform(y_rand64)?
     defer std.mem.volatile_zero(mut y_le)
     mp_host_accept_hello_scalar(mut h, remote_id, hello_frame, y_le, nonce_b, now_ns)?
@@ -365,7 +365,7 @@ pub fn mp_host_recv_enroll(
     remote_id: [u8; 32],
     enroll_frame: [u8],
     now_ns: u64,
-) -> EnrollReq fails { PairErr } {
+) -> EnrollReq needs { crypto.Crypto } fails { PairErr } {
     mp_host_check_expiry(mut h, now_ns)?
     if !(h.state is .Confirmed) { fail .BadState }
     if !mp_ct_eq(remote_id, h.peer_id) {
@@ -395,7 +395,7 @@ pub fn mp_host_send_enroll_resp(
     mut h: HostSession,
     resp: EnrollResp,
     now_ns: u64,
-) -> Vec<u8> fails { PairErr } {
+) -> Vec<u8> needs { crypto.Crypto } fails { PairErr } {
     mp_host_check_expiry(mut h, now_ns)?
     if !(h.state is .EnrollReceived) { fail .BadState }
     if !mp_ct_eq(resp.server_pub, h.host_pub) { fail .IdentityMismatch }
@@ -504,7 +504,7 @@ pub fn mp_joiner_recv_hello(
     mut j: JoinerSession,
     remote_id: [u8; 32],
     hello_frame: [u8],
-) -> Vec<u8> fails { PairErr } {
+) -> Vec<u8> needs { crypto.Crypto } fails { PairErr } {
     if !(j.state is .AwaitingHostHello) { fail .BadState }
     if !mp_ct_eq(remote_id, j.host_pub) {
         mp_joiner_fail(mut j)
@@ -565,7 +565,7 @@ pub fn mp_joiner_recv_confirm(
 }
 
 /// Encodes and MACs `EnrollReq` (only permitted after `HostConfirm` succeeds).
-pub fn mp_joiner_send_enroll(mut j: JoinerSession, req: EnrollReq) -> Vec<u8> fails { PairErr } {
+pub fn mp_joiner_send_enroll(mut j: JoinerSession, req: EnrollReq) -> Vec<u8> needs { crypto.Crypto } fails { PairErr } {
     if !(j.state is .Confirmed) { fail .BadState }
     if !mp_ct_eq(req.ed25519_pub, j.joiner_pub) { fail .IdentityMismatch }
     let frame: Vec<u8> = mp_encode_enroll_req(req, j.keys.k_enroll_req)?
@@ -580,7 +580,7 @@ pub fn mp_joiner_recv_enroll_resp(
     mut j: JoinerSession,
     remote_id: [u8; 32],
     resp_frame: [u8],
-) -> EnrollResp fails { PairErr } {
+) -> EnrollResp needs { crypto.Crypto } fails { PairErr } {
     if !(j.state is .AwaitingEnrollResp) { fail .BadState }
     if !mp_ct_eq(remote_id, j.host_pub) {
         mp_joiner_fail(mut j)

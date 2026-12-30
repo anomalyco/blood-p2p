@@ -28,7 +28,7 @@ priv fn mv_assert_clean<A>(proof: verify.Proof<A>) {
     assert !(proof is .Violated { .. })
 }
 
-priv fn mv_check_ems(require_ems: bool, mut t: std.Tape) -> verify.Check {
+priv fn mv_check_ems(require_ems: bool, mut t: std.Tape) -> verify.Check needs { crypto.Crypto } {
     let suite = if t.pick(2) == 0 { p2p_dtls.MD_AES } else { p2p_dtls.MD_CHACHA }
     let c_cert = p2p_dtls.md_cert_generate([7u8; 32], [1u8; 16], 1797700000) catch {
         e => { let _ = e; return mv_check_fail("dtls", "cert", "cert gen") }
@@ -54,7 +54,7 @@ priv fn mv_check_ems(require_ems: bool, mut t: std.Tape) -> verify.Check {
     verify.Check.Pass
 }
 
-priv fn mv_check_fp(pin: bool, mut t: std.Tape) -> verify.Check {
+priv fn mv_check_fp(pin: bool, mut t: std.Tape) -> verify.Check needs { crypto.Crypto } {
     let suite = if t.pick(2) == 0 { p2p_dtls.MD_AES } else { p2p_dtls.MD_CHACHA }
     let c_cert = p2p_dtls.md_cert_generate([7u8; 32], [1u8; 16], 1797700000) catch {
         e => { let _ = e; return mv_check_fail("dtls", "cert", "cert gen") }
@@ -77,7 +77,7 @@ priv fn mv_check_fp(pin: bool, mut t: std.Tape) -> verify.Check {
     verify.Check.Pass
 }
 
-priv fn mv_check_turn_ssrf(ip_str: str, kind: str, block_private: bool, mut t: std.Tape) -> verify.Check {
+priv fn mv_check_turn_ssrf(ip_str: str, kind: str, block_private: bool, mut t: std.Tape) -> verify.Check needs { crypto.Crypto } {
     let port = (1 + t.pick(65000)).to_u16()
     let .Some(ip) = p2p_ice.mi_parse_ip(ip_str) else { return mv_check_fail("turn", kind, "parse") }
     let tr = mv_turn_opts(1, block_private, true, false)
@@ -92,7 +92,7 @@ priv fn mv_check_turn_ssrf(ip_str: str, kind: str, block_private: bool, mut t: s
     verify.Check.Pass
 }
 
-priv fn mv_check_turn_amp(enforce: bool, mut t: std.Tape) -> verify.Check {
+priv fn mv_check_turn_amp(enforce: bool, mut t: std.Tape) -> verify.Check needs { crypto.Crypto } {
     let s = mv_server_opts(true, enforce, false)
     defer p2p_relay.mr_turn_wipe(mut s)
     let peer = mv_addr(0xc000020a, (4000 + t.pick(2000)).to_u16())
@@ -110,7 +110,7 @@ priv fn mv_check_turn_amp(enforce: bool, mut t: std.Tape) -> verify.Check {
     verify.Check.Pass
 }
 
-priv fn mv_check_turn_alloc28(mut t: std.Tape) -> verify.Check {
+priv fn mv_check_turn_alloc28(mut t: std.Tape) -> verify.Check needs { crypto.Crypto } {
     let cfg = p2p_relay.TurnSrvConfig {
         realm: "relay.inferno.anoma.ly", auth_secret: [17u8; 32], nonce_secret: [34u8; 32],
         relay_ip: p2p_core.IpAddr.from_v4_u32(0xc6336401), port_min: 49152, port_max: 49155,
@@ -226,7 +226,7 @@ priv fn mv_check_path_jump(thresh_ms: u64, mut t: std.Tape) -> verify.Check {
     verify.Check.Pass
 }
 
-priv fn mv_check_ice_unverified_select(allow_unverified: bool, mut t: std.Tape) -> verify.Check {
+priv fn mv_check_ice_unverified_select(allow_unverified: bool, mut t: std.Tape) -> verify.Check needs { crypto.Crypto } {
     let c = mv_conn(false)
     defer p2p_conn.mn_wipe(mut c)
     let local = mv_addr(0xc0000201, 4001)
@@ -247,7 +247,7 @@ priv fn mv_check_ice_unverified_select(allow_unverified: bool, mut t: std.Tape) 
     verify.Check.Pass
 }
 
-priv fn mv_check_relay_tamper(skip_aead: bool, mut t: std.Tape) -> verify.Check {
+priv fn mv_check_relay_tamper(skip_aead: bool, mut t: std.Tape) -> verify.Check needs { crypto.Crypto } {
     let a = mv_conn(true)
     let b = mv_conn(false)
     defer p2p_conn.mn_wipe(mut a)
@@ -273,7 +273,7 @@ priv fn mv_signed_with_sw(salt: u64) -> Vec<u8> {
     p2p_stun.ms_encode_signed(msg, .Some("integrity"), true)
 }
 
-priv fn mv_wire_mutants(mut checks: Vec<verify.BreakVerdict>) {
+priv fn mv_wire_mutants(mut checks: Vec<verify.BreakVerdict>) needs { crypto.Crypto } {
     // 1. DTLS require_ems: true vs false.
     let ems_ok = verify.simulate("ems_clean", mv_sim_opts(4), |mut t, mut _rt| mv_check_ems(true, mut t))
     mv_assert_clean(ems_ok)
@@ -399,7 +399,7 @@ priv fn mv_diff_mutants(mut checks: Vec<verify.BreakVerdict>) {
     checks.push(mv_breaks_id("sctp_crc_skip", "compare", "diff.diverge", crc_v))
 }
 
-test "mv_mutation_gate" {
+test "mv_mutation_gate" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
     let checks: Vec<verify.BreakVerdict> = []
     mv_formal_mutants(mut checks)
     mv_wire_mutants(mut checks)
@@ -413,4 +413,4 @@ test "mv_mutation_gate" {
     }
     assert verify.all_break(checks) is .Ok(33)
     assert distinct.len() == 26
-}
+}}

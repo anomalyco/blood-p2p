@@ -183,7 +183,7 @@ priv fn mr_sig_auth_msg(nonce: [u8; 32]) -> [u8; 53] {
 }
 
 /// Signs `"blood-p2p.v1.sig-auth" || nonce[32]` with an Ed25519 32-byte seed.
-pub fn mr_sig_sign_challenge(seed: [u8; 32], nonce: [u8; 32]) -> [u8; 64] {
+pub fn mr_sig_sign_challenge(seed: [u8; 32], nonce: [u8; 32]) -> [u8; 64] needs { crypto.Crypto } {
     let msg: [u8; 53] = mr_sig_auth_msg(nonce)
     defer p2p_core.mc_wipe(mut msg)
     p2p_core.mc_ed25519_sign(seed, msg)
@@ -394,7 +394,7 @@ priv fn mr_sig_decode_hex_64(hex: str) -> Option<[u8; 64]> {
     .Some(out)
 }
 
-priv fn mr_sig_handle_auth(mut s: SigServer, idx: u64, peer: p2p_core.PeerId, msg: SigMsg, now_ns: u64, mut out: Vec<SigOut>) {
+priv fn mr_sig_handle_auth(mut s: SigServer, idx: u64, peer: p2p_core.PeerId, msg: SigMsg, now_ns: u64, mut out: Vec<SigOut>) needs { crypto.Crypto } {
     let .Some(pk_hex) = msg.peer_key_hex else {
         mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "missing peer_key_hex", mut out)
         return
@@ -501,7 +501,7 @@ priv fn mr_sig_forward(s: SigServer, sender_peer: p2p_core.PeerId, sender_key: [
     mr_sig_send_err(mut out, sender_peer, "peer_not_found", "target peer not connected")
 }
 
-priv fn mr_sig_handle_authed(mut s: SigServer, idx: u64, peer: p2p_core.PeerId, msg: SigMsg, now_ns: u64, mut out: Vec<SigOut>) {
+priv fn mr_sig_handle_authed(mut s: SigServer, idx: u64, peer: p2p_core.PeerId, msg: SigMsg, now_ns: u64, mut out: Vec<SigOut>) needs { crypto.Crypto } {
     mr_sig_touch_idle(mut s, idx, now_ns)
     let sender_key = s.slots[idx].peer_key
     if msg.kind == "ping" {
@@ -531,7 +531,7 @@ priv fn mr_sig_handle_authed(mut s: SigServer, idx: u64, peer: p2p_core.PeerId, 
 }
 
 /// Processes one inbound JSON text frame from `peer`. Stale or unknown `PeerId`s are ignored.
-pub fn mr_sig_on_text(mut s: SigServer, peer: p2p_core.PeerId, json: str, now_ns: u64) -> Vec<SigOut> {
+pub fn mr_sig_on_text(mut s: SigServer, peer: p2p_core.PeerId, json: str, now_ns: u64) -> Vec<SigOut> needs { crypto.Crypto } {
     let out: Vec<SigOut> = []
     let .Some(idx) = mr_sig_lookup(s, peer) else { return out }
     if json.len() > MR_SIG_MAX_JSON_BYTES {

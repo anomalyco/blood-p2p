@@ -6,9 +6,9 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture and design over
 
 ## Architecture
 
-12 packages total: 8 pure sans-IO core packages and 4 verification/host adapters.
+14 packages total: 8 pure sans-IO core packages and 6 verification/host adapters.
 
-- **Pure sans-IO core (`test_caps: []`, zero `unsafe`, zero `@intrinsic`, zero `std.rt.*`, zero C FFI; `p2p_pair` has `caps: []` and `deps: []`, while the other 7 carry `caps: [.Fs]` solely because Blood `v0.0.27`'s `pkg/tls` maps `std.sys.TlsRoots` under `.Fs`, with zero `std.sys.Fs` / `TlsRoots` calls in core):**
+- **Pure sans-IO core (`test_caps: []`, zero `unsafe`, zero `@intrinsic`, zero `std.rt.*`, zero C FFI; `p2p_pair` has `caps: []` and depends only on pure `crypto`, while the other 7 carry `caps: [.Fs]` solely because Blood `v0.0.28`'s `pkg/tls` maps `std.sys.TlsRoots` under `.Fs`, with zero `std.sys.Fs` / `TlsRoots` calls in core):**
   - `pkg/p2p_core` — dual-stack IPv4/IPv6 + SSRF checks, generation-stamped IDs (`ConnId`, `PeerId`, `StreamId`, `AllocId`), saturating deadlines, RFC 1982 wrap-safe sequence helpers, RFC 7983 demux, Ed25519 identity binding, and RFC crypto/hash helpers (MD5, HMAC-SHA1, CRC-32C + bit oracle, TLS 1.2 PRF-SHA256).
   - `pkg/p2p_stun` — RFC 5389/8489 STUN + RFC 8656 TURN client allocation FSM (`ChannelData`, 401/438 retry, all 4 RFC 5769 test vectors).
   - `pkg/p2p_dtls` — RFC 6347 DTLS 1.2 client and server (`0xC02B` AES-128-GCM, `0xCCA9` ChaCha20-Poly1305, X25519/P-256, stateless HVR cookie, EMS RFC 7627, handshake fragmentation/reassembly, flight backoff, 64-bit replay window, self-signed `digitalSignature` leaf cert).
@@ -20,23 +20,32 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture and design over
 - **Verification & host adapters:**
   - `pkg/p2p_verify` — exhaustive BFS model checking, Tarjan temporal liveness, real-code conformance, deterministic 16-cell NAT + 6 extended NAT + 9-rung degradation simulator, differential codec/tamper + structure-aware fuzzing, and 33-mutant `break_gate` suite (using Blood's `pkg/verify`).
   - `pkg/p2p_io` — thin single-poll OS IPv4/IPv6 UDP/Clock/Random adapter (`p2p_io.main` builds the `p2p-peer` live WebRTC interop CLI).
-  - `pkg/p2p_ffi` — batched zero-hop C ABI (`--emit cdylib --emit-header`) and `wasm32-unknown-unknown` (`--emit cdylib`, 0 imports) wrapper around `p2p_conn`.
+  - `pkg/p2p_ffi_core` — shared, backend-agnostic handle registry and batched wire codec around `p2p_conn` (zero FFI).
+  - `pkg/p2p_ffi` — native batched zero-hop C ABI (`--emit cdylib` / `--staticlib --emit-header`) wiring `p2p_ffi_core` to `crypto.awslc.Live`.
+  - `pkg/p2p_ffi_wasm` — freestanding `wasm32-unknown-unknown` (`--emit cdylib`, 0 imports) wrapper wiring `p2p_ffi_core` to `crypto.Unaudited` (`crypto.awslc` has no `wasm32` archive).
   - `pkg/p2p_relay_srv` — deployable STUN/TURN (with Linux `IP_PKTINFO` for BGP VIPs) + HTTP `/health` + WebSocket `/ws` signaling + binary `relay_data` + cross-box `wg0` clustering relay server (`p2p-relay`), deployed on Inferno at `p2p.anoma.ly` (production) and `p2p.dev.anoma.ly` (dev).
 
 ## Quickstart
 
-Requires Blood `v0.0.27` (see `workspace.blood` and `scripts/blood-rev`). First-party dependencies (`tls`, `verify`) are fetched from public `anomalyco/blood` and pinned by commit and BLAKE3 hash in `package.lock`.
+Requires Blood `v0.0.28` (see `workspace.blood` and `scripts/blood-rev`). First-party dependencies (`crypto`, `crypto.awslc`, `tls`, `verify`) are fetched from public `anomalyco/blood` and pinned by commit and BLAKE3 hash in `package.lock`.
+
+### Crypto backend split
+
+Core packages call Blood's capability-free `crypto.Crypto` service (`needs { crypto.Crypto }`) for all covered operations. Native entry points (`p2p_io`, `p2p_relay_srv`, `p2p_ffi`, and `p2p_verify`) wire `crypto.awslc.Live` (statically linked, symbol-prefixed AWS-LC `v5.19.0` + `phc-winner-argon2` `20190702`, no dynamic `libcrypto`); `p2p_ffi_wasm` and pure core unit tests wire `crypto.Unaudited`.
+
+- **Via `crypto.Crypto` (AWS-LC + Argon2 on native):** `HMAC-SHA256` (including TLS 1.2 PRF-SHA256 and HKDF-SHA256 in `p2p_pair`), `Ed25519` (with a strict pre-check in `mc_ed25519_verify` rejecting `y >= p`, `-0`, all 8 small-order torsion points on `A` and `R`, and `S >= L`), `AES-128-GCM` (DTLS 1.2 `0xC02B`), and `Argon2id` (`p2p_pair` lookup key derivation).
+- **Remaining in pure Blood (`std.crypto` / `pkg/tls` / `p2p_pair`, not in `crypto.Crypto`):** `X25519`, NIST `P-256` (ECDH/ECDSA via `pkg/tls`), `ChaCha20-Poly1305` (and `McPrng` ChaCha20 block), `HMAC-SHA1`, `MD5` (TURN RFC 8656), raw `edwards25519` group ops in `p2p_pair/ed25519_group.blood`, and non-secret `SHA-1`/`SHA-256`/`SHA-512`.
 
 ### Linux and macOS
 
 ```sh
-# Install the SHA-256-verified Blood v0.0.27 compiler and fetch package.lock deps
+# Install the SHA-256-verified Blood v0.0.28 compiler and fetch package.lock deps
 export PATH="$(bash scripts/install-toolchain.sh):$PATH"
 
-# Or, with Blood v0.0.27 already installed, fetch locked deps directly
+# Or, with Blood v0.0.28 already installed, fetch locked deps directly
 blood pkg fetch
 
-# Run workspace check, lint (all 12 packages), scrubbed native tests, and hygiene checks
+# Run workspace check, lint (all 14 packages), scrubbed native tests, and hygiene checks
 bash scripts/check-all.sh
 
 # Sweep randomized chaos seeds in p2p_verify
@@ -47,7 +56,7 @@ blood build p2p_io.main --release -o .build/p2p-peer
 blood build p2p_relay_srv.main --release -o .build/p2p-relay
 blood build p2p_ffi.main --emit cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.dylib
 blood build p2p_ffi.main --target x86_64-apple-darwin --emit cdylib --release --emit-header .build/blood_p2p-x64.h -o .build/libblood_p2p-x64.dylib
-blood build p2p_ffi.main --target wasm32-unknown-unknown --emit cdylib --release -o .build/blood_p2p.wasm
+blood build p2p_ffi_wasm.main --target wasm32-unknown-unknown --emit cdylib --release -o .build/blood_p2p.wasm
 # Android arm64 (API 28+, 16 KiB PT_LOAD alignment; requires ANDROID_NDK_HOME)
 blood build p2p_ffi.main --target android-arm64 --emit cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.so
 ```
@@ -57,7 +66,7 @@ blood build p2p_ffi.main --target android-arm64 --emit cdylib --release --emit-h
 Requires Windows 10/11 x64, PowerShell 5.1 or 7, LLVM/Clang 16+ (with `lld-link`), MSVC C++ Build Tools, and the Windows SDK.
 
 ```powershell
-# Download and SHA-256-verify Blood v0.0.27, fetch package.lock deps, check, lint,
+# Download and SHA-256-verify Blood v0.0.28, fetch package.lock deps, check, lint,
 # run scrubbed native tests, and build p2p-peer.exe, p2p-relay.exe, and blood_p2p.dll
 pwsh -NoProfile -File scripts/build-windows.ps1
 
@@ -73,7 +82,7 @@ Notes on Windows:
 
 ## CI, Interop & Deployment
 
-- **CI (`.github/workflows/ci.yml`):** Linux check/lint/scrubbed tests (all 12 packages), ASan/UBSan/`--guard`, 50-seed chaos sweep, 0-import WASM32 cdylib, `p2p-relay` release build (`GLIBC <= 2.41`), `str0m` + 72-cell `netns` NAT matrix, `patchbay` suite, `android-arm64` (16 KiB `PT_LOAD`), `macos-apple-slices` (arm64 `BloodP2P.xcframework` + `x86_64-apple-darwin` dylib), `webkit-interop` (headless `WKWebView` on `macos-15`), and `windows-2025`.
+- **CI (`.github/workflows/ci.yml`):** Linux check/lint/scrubbed tests (all 14 packages), ASan/UBSan/`--guard`, 50-seed chaos sweep, 0-import WASM32 cdylib, `p2p-relay` release build (`GLIBC <= 2.41`), `str0m` + 72-cell `netns` NAT matrix, `patchbay` suite, `android-arm64` (16 KiB `PT_LOAD`), `macos-apple-slices` (arm64 `BloodP2P.xcframework` + `x86_64-apple-darwin` dylib), `webkit-interop` (headless `WKWebView` on `macos-15`), and `windows-2025`.
 - **Browser & Iroh parity:** Verified live against OpenSSL 3/4, `str0m`, Chromium/Brave, and Safari/WebKit 26.2 (10/10 `interop/webkit-interop.py` matrix). `.github/workflows/iroh-parity.yml` runs head-to-head `patchbay` parity against Iroh 1.7 (34/34).
 - **Relay (`.github/workflows/deploy.yml`):** Deploys `p2p-relay` to Inferno (`p2p.dev.anoma.ly` on `dev` pushes, `p2p.anoma.ly` via `workflow_dispatch`) using GitHub OIDC and Thermite, with cross-box `wg0` clustering and binary WS `relay_data` ([`docs/RELAY_WIRE.md`](docs/RELAY_WIRE.md)).
 

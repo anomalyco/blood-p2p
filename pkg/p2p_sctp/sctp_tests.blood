@@ -46,7 +46,7 @@ priv fn sc_test_message(events: [SctpOut], ppid: u32, expected: [u8]) -> bool {
     false
 }
 
-priv fn sc_test_handshake(mut a: ScAssoc, mut b: ScAssoc) {
+priv fn sc_test_handshake(mut a: ScAssoc, mut b: ScAssoc) needs { crypto.Crypto } {
     let init = sc_connect(mut a, 1)
     let reply = sc_test_packet(sc_on_packet(mut b, init[0], 2))
     let echo = sc_test_packet(sc_on_packet(mut a, reply, 3))
@@ -56,7 +56,7 @@ priv fn sc_test_handshake(mut a: ScAssoc, mut b: ScAssoc) {
     assert sc_state(a) == .Established && sc_state(b) == .Established
 }
 
-priv fn sc_test_pair() -> (ScAssoc, ScAssoc) {
+priv fn sc_test_pair() -> (ScAssoc, ScAssoc) needs { crypto.Crypto } {
     let a = sc_new(true, [21u8; 32])
     let b = sc_new(false, [45u8; 32])
     sc_test_handshake(mut a, mut b)
@@ -69,7 +69,7 @@ priv fn sc_test_reseal(mut raw: Vec<u8>) {
     for i in 0u64..4 { raw[i + 8] = ((crc >> i.to_u32() * 8) & 255).to_u8() }
 }
 
-test "stateless INIT ACK, tag validation, HMAC, lifetime and duplicate COOKIE ECHO" {
+test "stateless INIT ACK, tag validation, HMAC, lifetime and duplicate COOKIE ECHO" { provide { crypto.Unaudited } {
     let a = sc_new(true, [1u8; 32])
     let b = sc_new(false, [2u8; 32])
     a.local_port = 5001
@@ -104,9 +104,9 @@ test "stateless INIT ACK, tag validation, HMAC, lifetime and duplicate COOKIE EC
     sc_test_reseal(mut wrong)
     assert sc_on_packet(mut b, wrong, 9).len() == 0
     assert sc_test_message(sc_on_packet(mut b, p[0], 10), 53, "ok")
-}
+}}
 
-test "simultaneous INIT, crossed echoes and bidirectional DATA" {
+test "simultaneous INIT, crossed echoes and bidirectional DATA" { provide { crypto.Unaudited } {
     let a = sc_new(true, [3u8; 32])
     let b = sc_new(false, [4u8; 32])
     let ia = sc_connect(mut a, 1)
@@ -126,9 +126,9 @@ test "simultaneous INIT, crossed echoes and bidirectional DATA" {
     let (_, y) = sc_send(mut b, 1, 53, "right", true, 7)
     assert sc_test_message(sc_on_packet(mut b, x[0], 8), 51, "left")
     assert sc_test_message(sc_on_packet(mut a, y[0], 8), 53, "right")
-}
+}}
 
-priv fn sc_test_channel(mut a: ScAssoc, mut b: ScAssoc, want: u16) {
+priv fn sc_test_channel(mut a: ScAssoc, mut b: ScAssoc, want: u16) needs { crypto.Crypto } {
     let .Some((sid, packets)) = sc_open_channel(mut a, "p2p", "raw", 10) else { assert false; return }
     assert sid == want
     let opened = sc_on_packet(mut b, packets[0], 11)
@@ -144,7 +144,7 @@ priv fn sc_test_channel(mut a: ScAssoc, mut b: ScAssoc, want: u16) {
     assert found
 }
 
-test "DCEP OPEN and ACK, DTLS roles, binary and string empty PPIDs" {
+test "DCEP OPEN and ACK, DTLS roles, binary and string empty PPIDs" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     sc_test_channel(mut a, mut b, 0)
     sc_test_channel(mut b, mut a, 1)
@@ -156,9 +156,9 @@ test "DCEP OPEN and ACK, DTLS roles, binary and string empty PPIDs" {
     assert sc_test_message(sc_on_packet(mut b, binary[0], 15), 57, "")
     let (_, text) = sc_send(mut b, 1, PPID_STRING, "", false, 16)
     assert sc_test_message(sc_on_packet(mut a, text[0], 17), 56, "")
-}
+}}
 
-test "wraparound TSN and SSN gaps, duplicates and ordered delivery" {
+test "wraparound TSN and SSN gaps, duplicates and ordered delivery" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     a.tx = sc_tx(0xfffffffe, 1160, 262144)
     b.rx = sc_rx(0xfffffffe)
@@ -184,7 +184,7 @@ test "wraparound TSN and SSN gaps, duplicates and ordered delivery" {
     for n in 0u64..5 { assert sc_test_message(events.view_of()[n..n + 1], 53, [n.to_u8()]) }
     assert b.rx.cum_tsn_ack == 2 && sc_expected(b.rx, 0) == 3
     assert b.rx.buffered == 0 && b.rx.seen.len() == 0
-}
+}}
 
 priv fn sc_test_data(n: u64) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
@@ -192,7 +192,7 @@ priv fn sc_test_data(n: u64) -> Vec<u8> {
     b.into_vec()
 }
 
-test "20 KiB B E fragments in reverse order with duplicate and separate unordered stream" {
+test "20 KiB B E fragments in reverse order with duplicate and separate unordered stream" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     a.tx.cc.cwnd = 65536
     let data = sc_test_data(20480)
@@ -211,10 +211,10 @@ test "20 KiB B E fragments in reverse order with duplicate and separate unordere
     let complete = sc_on_packet(mut b, packets[0], 15)
     assert sc_test_message(complete, 53, data) && b.rx.buffered == 0
     assert sc_on_packet(mut b, packets[0], 16).len() == 1
-}
+}}
 
 
-test "three distinct gap reports fast retransmit the missing TSN before T3" {
+test "three distinct gap reports fast retransmit the missing TSN before T3" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     a.tx.cc.cwnd = 12000
     let packets: Vec<Vec<u8>> = []
@@ -241,9 +241,9 @@ test "three distinct gap reports fast retransmit the missing TSN before T3" {
     let ack = sc_test_packet(sc_on_timer(mut b, 200000070))
     let _ = sc_on_packet(mut a, ack, 200000080)
     assert a.tx.queue.len() == 0 && a.tx.cc.recovery is .None && a.tx.t3 is .None
-}
+}}
 
-test "T3 backs off, Karn excludes retransmissions, recovery and retransmission limit" {
+test "T3 backs off, Karn excludes retransmissions, recovery and retransmission limit" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     let (_, p) = sc_send(mut a, 0, 51, "lost", false, 10)
     assert sc_next_deadline_ns(a) is .Some(1000000010)
@@ -264,9 +264,9 @@ test "T3 backs off, Karn excludes retransmissions, recovery and retransmission l
     assert ev.len() == 2 && ev[1] is .Closed { .. } && sc_test_packet(ev)[12] == 6
     assert sc_state(a) == .Closed && sc_next_deadline_ns(a) is .None
     assert p2p_core.mc_ct_eq(a.cookie_secret, [0u8; 32])
-}
+}}
 
-test "shutdown pending drains the entire send queue including unsent fragments" {
+test "shutdown pending drains the entire send queue including unsent fragments" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     let data = sc_test_data(8200)
     let (_, first) = sc_send(mut a, 0, 53, data, false, 10)
@@ -301,9 +301,9 @@ test "shutdown pending drains the entire send queue including unsent fragments" 
     assert complete[12] == 14 && a.state == .Closed
     let done = sc_on_packet(mut b, complete, 62)
     assert done[0] is .Closed { .. } && b.state == .Closed
-}
+}}
 
-test "bounded TX and zero window probe preserve TSNs, SSNs and queued bytes" {
+test "bounded TX and zero window probe preserve TSNs, SSNs and queued bytes" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     a.tx.max_tx_bytes = 8
     a.tx.peer_rwnd = 0
@@ -325,9 +325,9 @@ test "bounded TX and zero window probe preserve TSNs, SSNs and queued bytes" {
     let (_, again) = sc_send(mut a, 0, 51, "next", false, 200000080)
     assert std.bytes.load_u16_be(again[0], 22) == 2
     assert sc_test_message(sc_on_packet(mut b, again[0], 200000090), 51, "next")
-}
+}}
 
-test "heartbeat echo and matching opaque token" {
+test "heartbeat echo and matching opaque token" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     let hb = sc_test_packet(sc_on_timer(mut a, 30000000012))
     assert hb[12] == 4
@@ -335,9 +335,9 @@ test "heartbeat echo and matching opaque token" {
     assert hb_ack[12] == 5 && p2p_core.mc_ct_eq(hb.view_of()[16..], hb_ack.view_of()[16..])
     let _ = sc_on_packet(mut a, hb_ack, 30000000014)
     assert a.heartbeat_misses == 0 && a.heartbeat_token.len() == 0
-}
+}}
 
-test "RFC 6525 bidirectional reset, duplicate request and stream reuse" {
+test "RFC 6525 bidirectional reset, duplicate request and stream reuse" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     sc_test_channel(mut a, mut b, 0)
     let req = sc_close_channel(mut a, 0, 40)
@@ -355,7 +355,7 @@ test "RFC 6525 bidirectional reset, duplicate request and stream reuse" {
     assert sid == 0 && std.bytes.load_u16_be(packets[0], 22) == 0
     let opened = sc_on_packet(mut b, packets[0], 47)
     assert opened.len() > 1
-}
+}}
 
 priv fn sc_test_bad_chunk(mut r: ScChunkReasm, raw: [u8]) -> bool {
     let _ = sc_chunk_push(mut r, raw, 4) ?? return true
@@ -390,7 +390,7 @@ test "Safari 60 KiB application framing: 200 KiB reorder, replay, bounds and exp
     assert rx.partials.len() == 0 && rx.buffered == 0
 }
 
-test "malformed lengths, short fixed chunks and packet chunk cap" {
+test "malformed lengths, short fixed chunks and packet chunk cap" { provide { crypto.Unaudited } {
     let a = sc_new(true, [7u8; 32])
     for n in [0u64, 1, 2, 3, 7, 8, 11, 12, 15, 16, 19, 20, 31, 32] {
         let p = sc_test_data(n)
@@ -412,7 +412,7 @@ test "malformed lengths, short fixed chunks and packet chunk cap" {
         sc_test_reseal(mut p)
         assert !sc_valid(p)
     }
-}
+}}
 
 
 test "control chunk codec, parameter padding, mixed SACK, final omitted padding" {
@@ -448,7 +448,7 @@ test "control chunk codec, parameter padding, mixed SACK, final omitted padding"
     }
 }
 
-test "full receive window can withdraw a late gap and admit the missing TSN" {
+test "full receive window can withdraw a late gap and admit the missing TSN" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     b.rx.max_rx_bytes = 4
     let (_, x) = sc_send(mut a, 0, 53, "abcd", false, 10)
@@ -461,7 +461,7 @@ test "full receive window can withdraw a late gap and admit the missing TSN" {
     let resend = sc_test_packet(sc_on_packet(mut a, sc_test_packet(fill), 15))
     assert p2p_core.mc_ct_eq(resend, y[0])
     assert sc_test_message(sc_on_packet(mut b, resend, 16), 53, "efgh")
-}
+}}
 
 test "first and second RTT samples, congestion avoidance, saturating handshake timer" {
     let cc = sc_cong(1160, 262144)
@@ -484,7 +484,7 @@ test "first and second RTT samples, congestion avoidance, saturating handshake t
     assert p2p_core.mc_ct_eq(sc_test_packet(sc_on_timer(mut a, deadline)), init[0])
 }
 
-test "lost SHUTDOWN COMPLETE uses reflected verification tag and ABORT validates T" {
+test "lost SHUTDOWN COMPLETE uses reflected verification tag and ABORT validates T" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     let shutdown = sc_close(mut a, 10)
     let ack = sc_test_packet(sc_on_packet(mut b, shutdown[0], 11))
@@ -500,9 +500,9 @@ test "lost SHUTDOWN COMPLETE uses reflected verification tag and ABORT validates
     let normal = sc_abort(mut x, 11)
     let result = sc_on_packet(mut y, normal, 12)
     assert result[0] is .Closed { .. } && y.state == .Closed
-}
+}}
 
-test "oversize incomplete B E sequence stays bounded and aborts" {
+test "oversize incomplete B E sequence stays bounded and aborts" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     b.rx.max_message_size = 1500
     let data = sc_test_data(4000)
@@ -511,10 +511,10 @@ test "oversize incomplete B E sequence stays bounded and aborts" {
     assert b.rx.buffered == 1132
     let ev = sc_on_packet(mut b, packets[1], 12)
     assert b.state == .Closed && b.rx.buffered == 0 && sc_test_packet(ev)[12] == 6
-}
+}}
 
 
-test "default cwnd drains four Safari frames through DATA fragmentation using SACKs" {
+test "default cwnd drains four Safari frames through DATA fragmentation using SACKs" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     let data = sc_test_data(204800)
     let frames = sc_chunk_message(data, SC_MAX_CHUNK)
@@ -554,9 +554,9 @@ test "default cwnd drains four Safari frames through DATA fragmentation using SA
         let _ = sc_on_packet(mut a, sack, at + 100)
     }
     assert complete && i < 256 && a.tx.buffered == 0 && b.rx.buffered == 0
-}
+}}
 
-test "orphan non-B DATA chunk aborts instead of leaking rx buffer" {
+test "orphan non-B DATA chunk aborts instead of leaking rx buffer" { provide { crypto.Unaudited } {
     let rx = sc_rx(100)
     let ready: Vec<ScData> = []
     sc_receive(mut rx, ScData { flags: 0, tsn: 100, stream_id: 0, ssn: 0, ppid: 53, payload: [1u8] }, mut ready)
@@ -577,9 +577,9 @@ test "orphan non-B DATA chunk aborts instead of leaking rx buffer" {
     let (_, ok) = sc_send(mut c, 0, 53, "hi", false, 11)
     let ev2 = sc_on_packet(mut d, ok[0], 12)
     assert d.state == .Closed && d.rx.buffered == 0 && sc_test_packet(ev2)[12] == 6
-}
+}}
 
-test "alternating reordered SACKs and SHUTDOWN do not renege or halve cwnd" {
+test "alternating reordered SACKs and SHUTDOWN do not renege or halve cwnd" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     a.tx.cc.cwnd = 12000
     let pkts: Vec<Vec<u8>> = []
@@ -606,9 +606,9 @@ test "alternating reordered SACKs and SHUTDOWN do not renege or halve cwnd" {
     assert a.state == .ShutdownReceived && a.tx.queue[h + 1].gap_acked && a.tx.queue[h + 2].gap_acked
     let rtx = sc_test_packets(sc_on_timer(mut a, 2000000000))
     assert rtx.len() >= 1 && !a.tx.queue[h + 1].gap_acked && !a.tx.queue[h + 2].gap_acked
-}
+}}
 
-test "sc_open_channel respects peer.out_streams and DCEP ACK waits for TX space" {
+test "sc_open_channel respects peer.out_streams and DCEP ACK waits for TX space" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     a.peer.out_streams = 2
     let .Some((s0, _)) = sc_open_channel(mut a, "zero", "", 10) else { assert false; return }
@@ -629,7 +629,7 @@ test "sc_open_channel respects peer.out_streams and DCEP ACK waits for TX space"
     assert !d.channels[0].ack_pending && ack[28] == 2 && std.bytes.load_u32_be(ack, 24) == 50
     let confirmed = sc_on_packet(mut c, ack, 200000016)
     assert confirmed.len() == 1 && confirmed[0] is .ChannelOpen { stream_id: 0, .. }
-}
+}}
 
 test "ScChunkReasm stores pieces lazily without exhausting slots on bogus count" {
     let tiny: Vec<u8> = [0, 0, 0, 99, 0, 0, 255, 255, 0, 7]
@@ -659,7 +659,7 @@ test "ScChunkReasm stores pieces lazily without exhausting slots on bogus count"
     assert p2p_core.mc_ct_eq(msg, "ok") && rx2.partials.len() == 15
 }
 
-test "INIT-ACK initializes ssthresh, CookieWait rejects T=1 ABORT and P3 guards" {
+test "INIT-ACK initializes ssthresh, CookieWait rejects T=1 ABORT and P3 guards" { provide { crypto.Unaudited } {
     let a = sc_new(true, [71u8; 32])
     let b = sc_new(false, [72u8; 32])
     a.tx.cc = sc_cong(1160, 0)
@@ -698,4 +698,4 @@ test "INIT-ACK initializes ssthresh, CookieWait rejects T=1 ABORT and P3 guards"
     a.tx.rtx_count = 1
     let burst = sc_flush(mut a.tx, 13)
     assert burst.len() == 1 && p2p_core.mc_ct_eq(burst[0], a.tx.queue[2].packet)
-}
+}}

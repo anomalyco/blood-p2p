@@ -1,5 +1,5 @@
 /// RFC 9106 Argon2id (`v = 0x13`) rendezvous lookup key derivation over 6-hour UTC buckets.
-/// Reuses Blood `std.crypto.argon2_into` / `std.crypto.argon2id_into` and `std.crypto.ed25519_public`.
+/// Routes Argon2id and Ed25519 public-key derivation through `crypto.Crypto`.
 namespace p2p_pair
 
 /// Default domain-separation label for the Argon2id lookup salt.
@@ -97,43 +97,31 @@ pub fn mp_lookup_key_hash(pub_key: [u8; 32]) -> [u8; 32] {
     std.crypto.sha256(buf.view_of())
 }
 
-/// Thin wrapper around `std.crypto.argon2_into` (RFC 9106 Argon2id, `v = 0x13`) mapping
-/// `std.crypto.Argon2Error` to `PairErr.InvalidParams`.
+/// Thin wrapper around `crypto.argon2.hash_into` (RFC 9106 Argon2id, `v = 0x13`, empty secret
+/// and associated data) mapping `crypto.Error` to `PairErr.InvalidParams`.
 pub fn mp_argon2id_into(
     password: [u8],
     salt: [u8],
-    secret: [u8],
-    associated_data: [u8],
     mem_kib: u32,
     iterations: u32,
     parallelism: u32,
     mut out: [u8],
-) fails { PairErr } {
-    let params = std.crypto.Argon2Params {
+) needs { crypto.Crypto } fails { PairErr } {
+    let params = crypto.argon2.Params {
         mem_kib,
         iterations,
         parallelism,
-        variant: std.crypto.Argon2Variant.Argon2id,
+        variant: crypto.argon2.Variant.Argon2id,
     }
-    try {
-        std.crypto.argon2_into(password, salt, secret, associated_data, params, mut out)?
-    } catch {
-        std.crypto.Argon2Error.InvalidParallelism
-            | std.crypto.Argon2Error.InvalidIterations
-            | std.crypto.Argon2Error.MemoryTooSmall
-            | std.crypto.Argon2Error.PasswordTooLong
-            | std.crypto.Argon2Error.SaltTooShort
-            | std.crypto.Argon2Error.SaltTooLong
-            | std.crypto.Argon2Error.SecretTooLong
-            | std.crypto.Argon2Error.AssociatedDataTooLong
-            | std.crypto.Argon2Error.TagTooShort
-            | std.crypto.Argon2Error.TagTooLong => fail .InvalidParams
+    match try crypto.argon2.hash_into(password, salt, params, mut out) {
+        .Ok(()) => {}
+        .Err(_) => fail .InvalidParams
     }
 }
 
 /// Normalizes `code` and derives the 32-byte Ed25519 lookup seed, public key, and lookup key hash
 /// for `bucket` using RFC 9106 Argon2id (`v = 0x13`).
-pub fn mp_derive_lookup_key(code: str, bucket: u64, config: LookupConfig) -> LookupKey fails { PairErr } {
+pub fn mp_derive_lookup_key(code: str, bucket: u64, config: LookupConfig) -> LookupKey needs { crypto.Crypto } fails { PairErr } {
     if config.bucket_secs == 0 { fail .InvalidParams }
     let canon: str = mp_parse_code(code)?
     let pw = std.bytes.Bytes.with_capacity(canon.len())
@@ -146,14 +134,15 @@ pub fn mp_derive_lookup_key(code: str, bucket: u64, config: LookupConfig) -> Loo
     mp_argon2id_into(
         pw.view_of(),
         salt.view_of(),
-        b"",
-        b"",
         config.mem_kib,
         config.iterations,
         config.parallelism,
         mut seed,
     )?
-    let pub_key: [u8; 32] = std.crypto.ed25519_public(seed)
+    let pub_key: [u8; 32] = match try crypto.Crypto.ed25519_public_key(seed) {
+        .Ok(pk) => pk,
+        .Err(_) => fail .InvalidParams,
+    }
     let key_hash: [u8; 32] = mp_lookup_key_hash(pub_key)
     LookupKey { bucket, seed, pub_key, key_hash }
 }

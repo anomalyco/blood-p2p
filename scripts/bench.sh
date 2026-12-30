@@ -38,7 +38,7 @@ BIMAGE="$(printf '%s' "$BVER_RAW" | grep -oE '#[0-9a-f]{6,16}' | head -n 1 || ec
 BVER="${BLOOD_VERSION_OVERRIDE:-$BLOOD_TAG}"
 LOAD1="$(python3 -c 'import os; print(f"{os.getloadavg()[0]:.2f}")' 2>/dev/null || echo "")"
 
-PKGS="pkg/p2p_core pkg/p2p_stun pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_relay pkg/p2p_conn pkg/p2p_verify pkg/p2p_io pkg/p2p_ffi"
+PKGS="pkg/p2p_core pkg/p2p_stun pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_relay pkg/p2p_conn pkg/p2p_verify pkg/p2p_io pkg/p2p_ffi_core pkg/p2p_ffi pkg/p2p_ffi_wasm"
 
 time_ms() {
   python3 -c 'import subprocess, sys, time
@@ -78,7 +78,7 @@ BIN_BYTES="$(wc -c < "$WORK/p2p-peer-stripped" | tr -d ' ')"
 # 4. WASM32 cdylib release size (when wasm-ld is available)
 WASM_BYTES="null"
 if command -v wasm-ld >/dev/null 2>&1 || [[ -n "${BLOOD_WASM_LD:-}" ]]; then
-  if BLOOD_CC="${BLOOD_WASM_CC:-${BLOOD_CC:-}}" "$BLOOD" --db "$WORK/db-bld" --no-color build p2p_ffi.main --target wasm32-unknown-unknown --cdylib --release --opt "$WASM_OPT" -o "$WORK/blood_p2p.wasm" >/dev/null 2>&1; then
+  if BLOOD_CC="${BLOOD_WASM_CC:-${BLOOD_CC:-}}" "$BLOOD" --db "$WORK/db-bld" --no-color build p2p_ffi_wasm.main --target wasm32-unknown-unknown --cdylib --release --opt "$WASM_OPT" -o "$WORK/blood_p2p.wasm" >/dev/null 2>&1; then
     WASM_BYTES="$(wc -c < "$WORK/blood_p2p.wasm" | tr -d ' ')"
   fi
 fi

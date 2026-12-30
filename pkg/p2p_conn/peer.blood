@@ -241,7 +241,7 @@ priv fn mn_udp(c: P2pConn, move bytes: Vec<u8>, mut out: Vec<P2pAction>) {
     if c.remote_addr is .Some(to) { out.push(.SendUdp { from: c.local_addr, to, bytes }) }
 }
 
-priv fn mn_seal(mut c: P2pConn, packet: [u8], now: u64, mut out: Vec<P2pAction>) {
+priv fn mn_seal(mut c: P2pConn, packet: [u8], now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     if std.mem.take(mut c.dtls) is .Some(d) {
         let sealed = p2p_dtls.md_send_app(mut d, packet)
         c.dtls = .Some(move d)
@@ -252,7 +252,7 @@ priv fn mn_seal(mut c: P2pConn, packet: [u8], now: u64, mut out: Vec<P2pAction>)
     }
 }
 
-priv fn mn_packets(mut c: P2pConn, packets: [Vec<u8>], now: u64, mut out: Vec<P2pAction>) {
+priv fn mn_packets(mut c: P2pConn, packets: [Vec<u8>], now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     for pkt in packets { mn_seal(mut c, pkt, now, mut out) }
 }
 
@@ -261,7 +261,7 @@ priv fn mn_message_limit(c: P2pConn) -> u64 {
     else { p2p_relay.MR_SIG_MAX_RELAY_DATA - MN_RELAY_OVERHEAD }
 }
 
-priv fn mn_start_sctp(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) {
+priv fn mn_start_sctp(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     let seed = [0u8; 32]
     defer p2p_core.mc_wipe(mut seed)
     c.rng.fill(mut seed)
@@ -274,7 +274,7 @@ priv fn mn_start_sctp(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) {
     mn_packets(mut c, packets, now, mut out)
 }
 
-priv fn mn_sctp_out(mut c: P2pConn, move events: Vec<p2p_sctp.SctpOut>, now: u64, mut out: Vec<P2pAction>) {
+priv fn mn_sctp_out(mut c: P2pConn, move events: Vec<p2p_sctp.SctpOut>, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     for item in mut events {
         if c.phase == .Closed || c.sctp is .None { break }
         let ev = std.mem.replace(mut item, p2p_sctp.SctpOut.Connected)
@@ -325,7 +325,7 @@ priv fn mn_sctp_out(mut c: P2pConn, move events: Vec<p2p_sctp.SctpOut>, now: u64
     mn_check_drain(mut c, mut out)
 }
 
-priv fn mn_dtls_out(mut c: P2pConn, move events: Vec<p2p_dtls.DtlsOut>, now: u64, mut out: Vec<P2pAction>) {
+priv fn mn_dtls_out(mut c: P2pConn, move events: Vec<p2p_dtls.DtlsOut>, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     for item in mut events {
         if c.phase == .Closed { break }
         let ev = std.mem.replace(mut item, p2p_dtls.DtlsOut.Closed { reason: 0 })
@@ -355,7 +355,7 @@ priv fn mn_dtls_out(mut c: P2pConn, move events: Vec<p2p_dtls.DtlsOut>, now: u64
     }
 }
 
-priv fn mn_start_dtls(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) {
+priv fn mn_start_dtls(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     if c.dtls is .Some(_) || c.remote_fp is .None { return }
     let cert = p2p_core.McDtlsCert {
         key_p256: c.cert.key_p256, cert_der: c.cert.cert_der.clone(), fingerprint: c.cert.fingerprint,
@@ -374,7 +374,7 @@ priv fn mn_start_dtls(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) {
     mn_dtls_out(mut c, move actions, now, mut out)
 }
 
-priv fn mn_ice_out(mut c: P2pConn, move events: Vec<p2p_ice.IceOut>, now: u64, mut out: Vec<P2pAction>) {
+priv fn mn_ice_out(mut c: P2pConn, move events: Vec<p2p_ice.IceOut>, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     for item in mut events {
         if c.phase == .Closed { break }
         let ev = std.mem.replace(mut item, p2p_ice.IceOut.ConsentLost)
@@ -397,13 +397,13 @@ priv fn mn_ice_out(mut c: P2pConn, move events: Vec<p2p_ice.IceOut>, now: u64, m
     }
 }
 
-priv fn mn_ice_timer(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) {
+priv fn mn_ice_timer(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     if c.ice_paused || c.phase == .Closed { return }
     let events = p2p_ice.mi_on_timer(mut c.ice, now)
     mn_ice_out(mut c, move events, now, mut out)
 }
 
-pub fn mn_on_udp(mut c: P2pConn, local: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> Vec<P2pAction> {
+pub fn mn_on_udp(mut c: P2pConn, local: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
     let out: Vec<P2pAction> = []
     if c.phase == .Closed || c.ice_paused { return out }
     match p2p_core.mc_demux(raw) {
@@ -436,13 +436,13 @@ pub fn mn_on_udp(mut c: P2pConn, local: p2p_core.SocketAddr, remote: p2p_core.So
 
 /// The largest migratable message is 65536 bytes minus relay and carrier framing.
 /// Browser mode uses the negotiated SCTP message limit instead.
-pub fn mn_send(mut c: P2pConn, stream_id: u16, bytes: [u8], now_ns: u64) -> (p2p_core.SendResult, Vec<P2pAction>) {
+pub fn mn_send(mut c: P2pConn, stream_id: u16, bytes: [u8], now_ns: u64) -> (p2p_core.SendResult, Vec<P2pAction>) needs { crypto.Crypto } {
     let (status, out) = mn_try_send(mut c, stream_id, bytes, now_ns)
     if status == .Full { c.stats.tx_full_count = c.stats.tx_full_count.saturating_add(1) }
     (status, out)
 }
 
-priv fn mn_try_send(mut c: P2pConn, stream_id: u16, bytes: [u8], now_ns: u64) -> (p2p_core.SendResult, Vec<P2pAction>) {
+priv fn mn_try_send(mut c: P2pConn, stream_id: u16, bytes: [u8], now_ns: u64) -> (p2p_core.SendResult, Vec<P2pAction>) needs { crypto.Crypto } {
     if c.phase == .Closed || c.phase == .Draining { return (.Closed, []) }
     if c.path.active == .None && !c.relay.ready { return (.WouldBlock, []) }
     let out: Vec<P2pAction> = []
@@ -478,7 +478,7 @@ pub fn mn_abort(mut c: P2pConn, reason: CloseReason) -> Vec<P2pAction> {
     out
 }
 
-pub fn mn_close(mut c: P2pConn, now_ns: u64) -> Vec<P2pAction> {
+pub fn mn_close(mut c: P2pConn, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
     let out: Vec<P2pAction> = []
     if c.phase == .Closed || c.phase == .Draining { return out }
     c.phase = .Draining
@@ -503,7 +503,7 @@ pub fn mn_close(mut c: P2pConn, now_ns: u64) -> Vec<P2pAction> {
     out
 }
 
-pub fn mn_on_timer(mut c: P2pConn, now_ns: u64) -> Vec<P2pAction> {
+pub fn mn_on_timer(mut c: P2pConn, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
     let out: Vec<P2pAction> = []
     if c.phase == .Closed { return out }
     if c.drain_deadline is .Some(end) {

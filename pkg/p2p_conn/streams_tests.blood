@@ -1,12 +1,12 @@
 namespace p2p_conn
 
-priv fn mn_st_pair_relay() -> MnPair {
+priv fn mn_st_pair_relay() -> MnPair needs { crypto.Crypto } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     mn_relay(mut p)
     p
 }
 
-priv fn mn_st_route_one(mut p: MnPair, from_a: bool, move actions: Vec<P2pAction>, drop_udp_idx: Option<u64>) -> Vec<P2pAction> {
+priv fn mn_st_route_one(mut p: MnPair, from_a: bool, move actions: Vec<P2pAction>, drop_udp_idx: Option<u64>) -> Vec<P2pAction> needs { crypto.Crypto } {
     let dropped: Vec<P2pAction> = []
     let udp_seen: u64 = 0
     let forward: Vec<P2pAction> = []
@@ -27,7 +27,7 @@ priv fn mn_st_route_one(mut p: MnPair, from_a: bool, move actions: Vec<P2pAction
     dropped
 }
 
-test "streams: RFC 8832 parity, collision avoidance, raw/closed rejection and max_streams cap" {
+test "streams: RFC 8832 parity, collision avoidance, raw/closed rejection and max_streams cap" { provide { crypto.Unaudited } {
     let ca = mn_test_config(true)
     ca.max_streams = 3
     let cb = mn_test_config(false)
@@ -63,9 +63,9 @@ test "streams: RFC 8832 parity, collision avoidance, raw/closed rejection and ma
     assert mn_open_stream(mut raw) == .Err(.Unsupported)
     let _ = mn_abort(mut p.a, .Aborted)
     assert mn_open_stream(mut p.a) == .Err(.Closed)
-}
+}}
 
-test "streams: dropped SCTP fragment on bulk stream does not stall SSE stream on direct path" {
+test "streams: dropped SCTP fragment on bulk stream does not stall SSE stream on direct path" { provide { crypto.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_upgrade(mut p)
@@ -110,9 +110,9 @@ test "streams: dropped SCTP fragment on bulk stream does not stall SSE stream on
     let rst_c = mn_reset_stream(mut p.a, cancel, 77u16, p.now)
     mn_route(mut p, true, move rst_c)
     assert p.right.stream_reset == [(cancel, 77u16)]
-}
+}}
 
-test "streams: independent delivery across direct-to-relay migration" {
+test "streams: independent delivery across direct-to-relay migration" { provide { crypto.Unaudited } {
     let p = mn_st_pair_relay()
     defer mn_test_wipe(mut p)
 
@@ -138,9 +138,9 @@ test "streams: independent delivery across direct-to-relay migration" {
     assert p.right.streams == [0u16, 2u16, 2u16]
     assert p2p_core.mc_ct_eq(p.right.frames[1], "b0") && p2p_core.mc_ct_eq(p.right.frames[2], "b1")
     assert p.a.carrier.tx_bytes == 0 && p.b.carrier.rx_bytes == 0
-}
+}}
 
-test "streams: per-stream TX/RX caps prevent starvation and replay is round-robin" {
+test "streams: per-stream TX/RX caps prevent starvation and replay is round-robin" { provide { crypto.Unaudited } {
     let ca = mn_test_config(true)
     ca.max_tx_bytes = 200
     ca.max_stream_tx_bytes = 64
@@ -189,9 +189,9 @@ test "streams: per-stream TX/RX caps prevent starvation and replay is round-robi
     assert r.rx_bytes == 32
     let _ = mn_car_on_frame(mut r, s1, 2)
     assert r.rx_bytes == 48
-}
+}}
 
-test "streams: per-stream half-close fences earlier DATA, stays half-duplex, and recovers lost FIN ACK" {
+test "streams: per-stream half-close fences earlier DATA, stays half-duplex, and recovers lost FIN ACK" { provide { crypto.Unaudited } {
     let p = mn_st_pair_relay()
     defer mn_test_wipe(mut p)
     let .Ok(sid) = mn_open_stream(mut p.a) else { assert false; return }
@@ -224,9 +224,9 @@ test "streams: per-stream half-close fences earlier DATA, stays half-duplex, and
     mn_route(mut p, false, move bfin)
     assert p.left.stream_half == [sid]
     assert mn_stream_count(p.a) == 0 && mn_stream_count(p.b) == 0
-}
+}}
 
-test "streams: reset releases TX credit immediately, handles early reset and simultaneous reset" {
+test "streams: reset releases TX credit immediately, handles early reset and simultaneous reset" { provide { crypto.Unaudited } {
     let ca = mn_test_config(true)
     ca.max_stream_tx_bytes = 32
     let p = mn_pair(ca, mn_test_config(false))
@@ -267,9 +267,9 @@ test "streams: reset releases TX credit immediately, handles early reset and sim
     mn_route(mut p, false, move rb)
     assert p.left.stream_reset.len() == rcnt_a && p.right.stream_reset.len() == rcnt_b
     assert mn_stream_count(p.a) == 0 && mn_stream_count(p.b) == 0
-}
+}}
 
-test "streams: tombstone eviction bounds memory over sequential stream churn" {
+test "streams: tombstone eviction bounds memory over sequential stream churn" { provide { crypto.Unaudited } {
     let ca = mn_test_config(true)
     ca.max_streams = 4
     let cb = mn_test_config(false)
@@ -298,9 +298,9 @@ test "streams: tombstone eviction bounds memory over sequential stream churn" {
     }
     assert mn_stream_count(p.a) == 0 && mn_stream_count(p.b) == 0
     assert p.a.carrier.streams.len() <= 72 && p.b.carrier.streams.len() <= 72
-}
+}}
 
-test "streams: independent per-stream RTO, conn FIN overtaking stream FIN, fence tightening, max_streams=1" {
+test "streams: independent per-stream RTO, conn FIN overtaking stream FIN, fence tightening, max_streams=1" { provide { crypto.Unaudited } {
     // 1. Steady ACKs on stream 0 must not push back stream 2's retransmission timer.
     let a = mn_car_new(1024, 1024)
     let b = mn_car_new(1024, 1024)
@@ -352,9 +352,9 @@ test "streams: independent per-stream RTO, conn FIN overtaking stream FIN, fence
     mn_route(mut q, true, move da)
     mn_route(mut q, false, move db)
     assert q.right.frames.len() == 1 && q.left.frames.len() == 1
-}
+}}
 
-test "streams: connection half-close fences multiple unacked streams and wraps high IDs over SCTP" {
+test "streams: connection half-close fences multiple unacked streams and wraps high IDs over SCTP" { provide { crypto.Unaudited } {
     let p = mn_st_pair_relay()
     defer mn_test_wipe(mut p)
     let (_, a0) = mn_send(mut p.a, 0u16, "x", p.now)
@@ -377,4 +377,4 @@ test "streams: connection half-close fences multiple unacked streams and wraps h
         mn_route(mut q, true, move out)
     }
     assert q.right.streams == [1023u16, 1024u16, 1025u16, 65534u16]
-}
+}}

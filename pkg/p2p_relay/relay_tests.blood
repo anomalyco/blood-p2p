@@ -70,7 +70,7 @@ priv fn mrt_expect_json(outs: Vec<SigOut>, idx: u64, want_peer: p2p_core.PeerId)
     }
 }
 
-priv fn mrt_auth_peer(mut s: SigServer, seed: [u8; 32], now_ns: u64) -> (p2p_core.PeerId, str) fails { std.json.Bad, p2p_core.P2pErr } {
+priv fn mrt_auth_peer(mut s: SigServer, seed: [u8; 32], now_ns: u64) -> (p2p_core.PeerId, str) needs { crypto.Crypto } fails { std.json.Bad, p2p_core.P2pErr } {
     let acc = mr_sig_accept(mut s, now_ns)
     let .Ok(pair) = acc else { assert false; return (p2p_core.PeerId { slot: 0, gen: 0 }, "") }
     let (peer, outs) = pair
@@ -132,7 +132,7 @@ priv fn mrt_alloc_via_raw(
     client: p2p_core.SocketAddr,
     now_ns: u64,
     tx_seed: u8,
-) -> (p2p_core.SocketAddr, str, [u8; 16]) fails { p2p_core.P2pErr } {
+) -> (p2p_core.SocketAddr, str, [u8; 16]) needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     let key = p2p_stun.ms_long_term_key("alice", "turn.example", "s3cr3t")
     let req1 = p2p_stun.StunMsg {
         class: p2p_stun.StunClass.Request,
@@ -163,7 +163,7 @@ priv fn mrt_alloc_via_raw(
     (relayed, nonce, key)
 }
 
-test "signaling challenge-auth happy path and anti-spoof from overwrite" {
+test "signaling challenge-auth happy path and anti-spoof from overwrite" { provide { crypto.Unaudited } {
     let s = mr_sig_new(mrt_sig_cfg(), [0x01; 32])
     let (pa, ka) = mrt_auth_peer(mut s, [0x10; 32], 100 * T_MS)?
     let (pb, kb) = mrt_auth_peer(mut s, [0x20; 32], 200 * T_MS)?
@@ -267,9 +267,9 @@ test "signaling challenge-auth happy path and anti-spoof from overwrite" {
     assert mr_sig_authed_count(s) == 1
     mr_sig_wipe(mut s)
     assert mr_sig_authed_count(s) == 0
-}
+}}
 
-test "signaling bad sig unauthed stale PeerId duplicate kick rate limit and timeouts" {
+test "signaling bad sig unauthed stale PeerId duplicate kick rate limit and timeouts" { provide { crypto.Unaudited } {
     let cfg = SigConfig {
         max_peers: 4,
         max_queue_per_peer: 8,
@@ -358,9 +358,9 @@ test "signaling bad sig unauthed stale PeerId duplicate kick rate limit and time
         assert mr_sig_accept(mut s, 7_000 * T_MS + i) is .Ok(_)
     }
     assert mr_sig_accept(mut s, 7_010 * T_MS) is .Err(p2p_core.P2pErr.Full)
-}
+}}
 
-test "end-to-end TurnClient and TurnServer full lifecycle with stale nonce recovery" {
+test "end-to-end TurnClient and TurnServer full lifecycle with stale nonce recovery" { provide { crypto.Unaudited } {
     let srv_addr = mrt_v4(203, 0, 113, 10, 3478)
     let cli_addr = mrt_v4(192, 0, 2, 10, 51000)
     let peer = mrt_v4(192, 0, 2, 99, 6000)
@@ -443,9 +443,9 @@ test "end-to-end TurnClient and TurnServer full lifecycle with stale nonce recov
     assert mr_turn_alloc_count(srv) == 0
     mr_turn_wipe(mut srv)
     p2p_stun.turn_wipe(mut cli)
-}
+}}
 
-test "TURN SSRF and private IP blocking on CreatePermission and ChannelBind" {
+test "TURN SSRF and private IP blocking on CreatePermission and ChannelBind" { provide { crypto.Unaudited } {
     let srv = mr_turn_new(mrt_turn_cfg(), mrt_turn_users())
     let cli = mrt_v4(192, 0, 2, 11, 52000)
     let (_, nonce, key) = mrt_alloc_via_raw(mut srv, cli, 0, 0x10)?
@@ -516,9 +516,9 @@ test "TURN SSRF and private IP blocking on CreatePermission and ChannelBind" {
         attrs: [p2p_stun.StunAttr.XorPeerAddr { addr: pub_p0 }, p2p_stun.StunAttr.Data { bytes: [1u8, 2] }],
     })
     assert mr_turn_on_client_packet(mut srv, cli, send0, T_MS).len() == 0
-}
+}}
 
-test "TURN unpermitted drop and permission or allocation expiry reclaims port" {
+test "TURN unpermitted drop and permission or allocation expiry reclaims port" { provide { crypto.Unaudited } {
     let cfg = mrt_turn_cfg()
     cfg.port_min = 50000
     cfg.port_max = 50000
@@ -550,9 +550,9 @@ test "TURN unpermitted drop and permission or allocation expiry reclaims port" {
     let cli2 = mrt_v4(192, 0, 2, 13, 53001)
     let (relayed2, _, _) = mrt_alloc_via_raw(mut srv, cli2, 22 * T_SEC, 0x04)?
     assert relayed2.port == 50000
-}
+}}
 
-test "TURN capacity 508 wrong transport 442 duplicate 437 binding and malformed packets" {
+test "TURN capacity 508 wrong transport 442 duplicate 437 binding and malformed packets" { provide { crypto.Unaudited } {
     let cfg = mrt_turn_cfg()
     cfg.max_allocs = 1
     cfg.port_min = 50010
@@ -701,13 +701,13 @@ test "TURN capacity 508 wrong transport 442 duplicate 437 binding and malformed 
     mr_turn_wipe(mut srv)
     assert srv.cfg.auth_secret == [0u8; 32] && srv.cfg.nonce_secret == [0u8; 32]
     assert mr_turn_alloc_count(srv) == 0
-}
+}}
 priv fn mrt_get_nonce(
     mut srv: TurnServer,
     client: p2p_core.SocketAddr,
     now_ns: u64,
     tx_seed: u8,
-) -> (str, [u8; 16]) fails { p2p_core.P2pErr } {
+) -> (str, [u8; 16]) needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     let key = p2p_stun.ms_long_term_key("alice", "turn.example", "s3cr3t")
     let req = p2p_stun.StunMsg {
         class: p2p_stun.StunClass.Request,
@@ -727,7 +727,7 @@ priv fn mrt_expect_err(outs: Vec<TurnSrvOut>, want_code: u16) fails { p2p_core.P
     assert e.code == want_code
 }
 
-test "TURN idempotent Allocate retransmit replays cached response and new tx_id returns 437" {
+test "TURN idempotent Allocate retransmit replays cached response and new tx_id returns 437" { provide { crypto.Unaudited } {
     let srv = mr_turn_new(mrt_turn_cfg(), mrt_turn_users())
     let cli = mrt_v4(192, 0, 2, 41, 51100)
     let (nonce, key) = mrt_get_nonce(mut srv, cli, 0, 0x01)?
@@ -755,9 +755,9 @@ test "TURN idempotent Allocate retransmit replays cached response and new tx_id 
         "alice", "turn.example", nonce, key,
     )
     mrt_expect_err(mr_turn_on_client_packet(mut srv, cli, other, 3 * T_SEC), 437)?
-}
+}}
 
-test "TURN Allocate address-family 440, EVEN-PORT/RESERVATION-TOKEN, and missing transport 400" {
+test "TURN Allocate address-family 440, EVEN-PORT/RESERVATION-TOKEN, and missing transport 400" { provide { crypto.Unaudited } {
     let srv = mr_turn_new(mrt_turn_cfg(), mrt_turn_users())
     let cli = mrt_v4(192, 0, 2, 42, 51200)
     let (nonce, key) = mrt_get_nonce(mut srv, cli, 0, 0x10)?
@@ -843,9 +843,9 @@ test "TURN Allocate address-family 440, EVEN-PORT/RESERVATION-TOKEN, and missing
     mrt_expect_err(mr_turn_on_client_packet(mut srv6, cli, cp_v4, T_MS), 443)?
     let cp_v6_ok = mrt_raw_signed_req(p2p_stun.StunMethod.CreatePermission, [0x24; 12], move [p2p_stun.StunAttr.XorPeerAddr { addr: v6_pub }], "alice", "turn.example", n6, k6)
     assert p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv6, cli, cp_v6_ok, T_MS)))?.class == p2p_stun.StunClass.Success
-}
+}}
 
-test "TURN lifetime floor preserves Refresh 0 delete, expired port reuse delivers first datagram" {
+test "TURN lifetime floor preserves Refresh 0 delete, expired port reuse delivers first datagram" { provide { crypto.Unaudited } {
     let cfg = mrt_turn_cfg()
     cfg.port_min = 50000
     cfg.port_max = 50000
@@ -894,9 +894,9 @@ test "TURN lifetime floor preserves Refresh 0 delete, expired port reuse deliver
     let rr_zero = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli2, r_zero, 22 * T_SEC)))?
     assert p2p_stun.ms_find_lifetime(rr_zero) == .Some(0)
     assert mr_turn_alloc_count(srv) == 0
-}
+}}
 
-test "TURN CreatePermission dedup, Send unknown attr, channel/size guards, IP hardening, and signal ns" {
+test "TURN CreatePermission dedup, Send unknown attr, channel/size guards, IP hardening, and signal ns" { provide { crypto.Unaudited } {
     let srv = mr_turn_new(mrt_turn_cfg(), mrt_turn_users())
     let cli = mrt_v4(192, 0, 2, 61, 51400)
     let (relayed, nonce, key) = mrt_alloc_via_raw(mut srv, cli, 0, 0x40)?
@@ -1007,9 +1007,9 @@ test "TURN CreatePermission dedup, Send unknown attr, channel/size guards, IP ha
     assert mr_ms_to_ns(max_ms) == max_ms * MR_NS_PER_MS && mr_ms_to_ns(max_ms + 1) == std.u64.MAX
     let max_s: u64 = std.u64.MAX / MR_NS_PER_SEC
     assert mr_secs_to_ns(max_s) == max_s * MR_NS_PER_SEC && mr_secs_to_ns(max_s + 1) == std.u64.MAX
-}
+}}
 
-test "TURN server authenticates ephemeral REST credentials via auth_secret and reports active ports" {
+test "TURN server authenticates ephemeral REST credentials via auth_secret and reports active ports" { provide { crypto.Unaudited } {
     let cfg = mrt_turn_cfg()
     let srv = mr_turn_new(cfg, [])
     defer mr_turn_wipe(mut srv)
@@ -1050,8 +1050,8 @@ test "TURN server authenticates ephemeral REST credentials via auth_secret and r
     let dec2 = p2p_stun.ms_decode(resp2) catch { e => { let _ = e; assert false; return } }
     assert p2p_stun.ms_find_error(dec2).is_some()
     assert mr_turn_alloc_count(srv) == 1
-}
-test "TURN 401 challenge fits 3x anti-amplification for standard 28-byte RFC 8656 Allocate on prod realm" {
+}}
+test "TURN 401 challenge fits 3x anti-amplification for standard 28-byte RFC 8656 Allocate on prod realm" { provide { crypto.Unaudited } {
     let cfg = TurnSrvConfig {
         realm: "relay.inferno.anoma.ly",
         auth_secret: [0x11; 32],
@@ -1141,7 +1141,7 @@ test "TURN 401 challenge fits 3x anti-amplification for standard 28-byte RFC 865
     let stolen_outs = mr_turn_on_client_packet(mut srv, other_cli, stolen, now + 3 * T_MS)
     let stolen_msg = p2p_stun.ms_decode(mrt_srv_client_pkt(stolen_outs)) catch { e => { let _ = e; assert false; return } }
     assert p2p_stun.ms_find_error(stolen_msg) is .Some(p2p_stun.StunError { code: 438, .. })
-}
+}}
 
 priv fn mrt_cl_pump_pair(
     mut ca: Cluster, mut sa: SigServer, la: LinkId,
@@ -1150,7 +1150,7 @@ priv fn mrt_cl_pump_pair(
     now_ns: u64,
     mut del_a: Vec<SigOut>, mut del_b: Vec<SigOut>,
     mut closed_a: Vec<str>, mut closed_b: Vec<str>,
-) {
+) needs { crypto.Crypto } {
     let qa: Vec<Vec<u8>> = []
     let qb: Vec<Vec<u8>> = []
     for o in move init_a {
@@ -1204,7 +1204,7 @@ priv fn mrt_cl_connect(
     mut ca: Cluster, mut sa: SigServer,
     mut cb: Cluster, mut sb: SigServer,
     now_ns: u64,
-) -> (LinkId, LinkId) {
+) -> (LinkId, LinkId) needs { crypto.Crypto } {
     let .Ok((la, oa)) = mr_cl_open_link(mut ca, true, now_ns) else { assert false; return (mr_cl_null_link(), mr_cl_null_link()) }
     let .Ok((lb, ob)) = mr_cl_open_link(mut cb, false, now_ns) else { assert false; return (mr_cl_null_link(), mr_cl_null_link()) }
     let da: Vec<SigOut> = []; let db: Vec<SigOut> = []
@@ -1214,13 +1214,13 @@ priv fn mrt_cl_connect(
     (la, lb)
 }
 
-priv fn mrt_cl_feed_raw(mut cl: Cluster, mut sig: SigServer, link: LinkId, raw: [u8], now_ns: u64) -> Vec<ClusterOut> {
+priv fn mrt_cl_feed_raw(mut cl: Cluster, mut sig: SigServer, link: LinkId, raw: [u8], now_ns: u64) -> Vec<ClusterOut> needs { crypto.Crypto } {
     let .Frame { frame, consumed } = mr_cl_decode_frame(raw) else { assert false; return [] }
     assert consumed == raw.len()
     mr_cl_on_frame(mut cl, mut sig, link, frame, now_ns)
 }
 
-test "signaling binary frame rejects unauthenticated peer and enforces rate limit" {
+test "signaling binary frame rejects unauthenticated peer and enforces rate limit" { provide { crypto.Unaudited } {
     let cfg = SigConfig {
         max_peers: 4, max_queue_per_peer: 8, rate_burst: 2, rate_per_sec: 1,
         auth_timeout_ms: 1_000, idle_timeout_ms: 5_000,
@@ -1247,9 +1247,9 @@ test "signaling binary frame rejects unauthenticated peer and enforces rate limi
     assert mrt_expect_json(r2, 0, pa)?.code == .Some("rate_limited")
     let r3 = mr_sig_on_binary(mut s, pa, f, 1_105 * T_MS)
     assert r3.len() == 1 && (r3[0] is SigOut.SendBinary { peer: tp2, .. } && tp2 == pb)
-}
+}}
 
-test "cluster 3-node handshake, snapshot, signaling + binary relay, and strict 1-hop no-loop" {
+test "cluster 3-node handshake, snapshot, signaling + binary relay, and strict 1-hop no-loop" { provide { crypto.Unaudited } {
     let secret: [u8; 32] = [0x42; 32]
     let sa = mr_sig_new(mrt_sig_cfg(), [0x01; 32]); defer mr_sig_wipe(mut sa)
     let sb = mr_sig_new(mrt_sig_cfg(), [0x02; 32]); defer mr_sig_wipe(mut sb)
@@ -1347,9 +1347,9 @@ test "cluster 3-node handshake, snapshot, signaling + binary relay, and strict 1
     assert acl == lac
     let co = mrt_cl_feed_raw(mut cc, mut sc, lca, acf, 96 * T_MS)
     assert co.len() == 1 && (co[0] is .Deliver { out: .SendBinary { peer: cp, .. } } && cp == pc)
-}
+}}
 
-test "cluster rejects bad secret, self-connect, unauthed frames, malformed wire, and enforces timers" {
+test "cluster rejects bad secret, self-connect, unauthed frames, malformed wire, and enforces timers" { provide { crypto.Unaudited } {
     let sa = mr_sig_new(mrt_sig_cfg(), [0x01; 32]); defer mr_sig_wipe(mut sa)
     let sb = mr_sig_new(mrt_sig_cfg(), [0x02; 32]); defer mr_sig_wipe(mut sb)
     mr_sig_enable_cluster(mut sa, [0x01; 16])
@@ -1408,9 +1408,9 @@ test "cluster rejects bad secret, self-connect, unauthed frames, malformed wire,
     let io = mr_cl_on_timer(mut ca, mut sa, 1_000 + MR_CL_IDLE_TIMEOUT_NS)
     assert io.len() == 1 && (io[0] is .Close { reason: ir, .. } && ir == "idle_timeout")
     assert mr_sig_remote_count(sa) == 0 && mr_cl_authed_count(ca) == 0
-}
+}}
 
-test "cluster peer move between nodes, stale gone ignored, and simultaneous-dial tie-break" {
+test "cluster peer move between nodes, stale gone ignored, and simultaneous-dial tie-break" { provide { crypto.Unaudited } {
     let secret: [u8; 32] = [0x77; 32]
     let sa = mr_sig_new(mrt_sig_cfg(), [0x01; 32]); defer mr_sig_wipe(mut sa)
     let sb = mr_sig_new(mrt_sig_cfg(), [0x02; 32]); defer mr_sig_wipe(mut sb)
@@ -1489,8 +1489,8 @@ test "cluster peer move between nodes, stale gone ignored, and simultaneous-dial
     assert xa.len() == 1 && xa[0] == "dup_tiebreak"
     assert xb.len() == 1 && xb[0] == "dup_tiebreak"
     assert mr_cl_authed_count(ca) == 2 && mr_cl_authed_count(cb) == 2
-}
-priv fn mrt_pair_pub_msg(lookup_seed: [u8; 32], host_pub: [u8; 32], seq: u64, status: str, ttl_secs: u64) -> (SigMsg, [u8; 32], [u8; 64]) {
+}}
+priv fn mrt_pair_pub_msg(lookup_seed: [u8; 32], host_pub: [u8; 32], seq: u64, status: str, ttl_secs: u64) -> (SigMsg, [u8; 32], [u8; 64]) needs { crypto.Crypto } {
     let lpub = p2p_core.mc_ed25519_public(lookup_seed)
     let sb = mr_pair_status_parse(status) ?? 0u8
     let sig = p2p_core.mc_ed25519_sign(lookup_seed, mr_pair_sign_msg(seq, sb, host_pub))
@@ -1510,7 +1510,7 @@ priv fn mrt_pair_lookup_msg(lpub: [u8; 32]) -> SigMsg {
     m
 }
 
-test "pair_publish and pair_lookup validate sig, peer key, seq, ttl, expiry, and caps" {
+test "pair_publish and pair_lookup validate sig, peer key, seq, ttl, expiry, and caps" { provide { crypto.Unaudited } {
     let cfg = SigConfig {
         max_peers: 8, max_queue_per_peer: 16, rate_burst: 100, rate_per_sec: 100,
         auth_timeout_ms: 5_000, idle_timeout_ms: 600_000,
@@ -1584,9 +1584,9 @@ test "pair_publish and pair_lookup validate sig, peer key, seq, ttl, expiry, and
     s.pairs.max_records = 1
     let (m_full, _, _) = mrt_pair_pub_msg([0xEF; 32], other_pub, 1, "open", 10)
     assert mrt_expect_json(mr_sig_on_text(mut s, joiner, std.json.encode(m_full), 12 * T_SEC), 0, joiner)?.code == .Some("table_full")
-}
+}}
 
-test "pair_publish replicates 1-hop across cluster (snapshot + delta) and re-verifies sig and seq" {
+test "pair_publish replicates 1-hop across cluster (snapshot + delta) and re-verifies sig and seq" { provide { crypto.Unaudited } {
     let secret: [u8; 32] = [0x55; 32]
     let sa = mr_sig_new(mrt_sig_cfg(), [0x01; 32]); defer mr_sig_wipe(mut sa)
     let sb = mr_sig_new(mrt_sig_cfg(), [0x02; 32]); defer mr_sig_wipe(mut sb)
@@ -1633,9 +1633,9 @@ test "pair_publish replicates 1-hop across cluster (snapshot + delta) and re-ver
     let _ = mrt_cl_feed_raw(mut cb, mut sb, lba, stale, 9 * T_SEC)
     let f3 = mrt_expect_json(mr_sig_on_text(mut sb, joiner, std.json.encode(mrt_pair_lookup_msg(lpub)), 9 * T_SEC), 0, joiner)?
     assert f3.status == .Some("used") && f3.seq == .Some(2)
-}
+}}
 
-test "cluster enforces MR_CL_MAX_ROUTES_PER_LINK and tracks counts across updates and drops" {
+test "cluster enforces MR_CL_MAX_ROUTES_PER_LINK and tracks counts across updates and drops" { provide { crypto.Unaudited } {
     let s = mr_sig_new(mrt_sig_cfg(), [0x08; 32])
     defer mr_sig_wipe(mut s)
     mr_sig_enable_cluster(mut s, [0x01; 16])
@@ -1665,9 +1665,9 @@ test "cluster enforces MR_CL_MAX_ROUTES_PER_LINK and tracks counts across update
     // Dropping l2 clears its routes and count.
     mr_sig_drop_remote_link(mut s, l2)
     assert mr_sig_remote_count(s) == 0 && s.remote_counts.get_cloned(l2) is .None
-}
+}}
 
-test "turn nonce allows up to 5s forward clock skew and rejects 6s" {
+test "turn nonce allows up to 5s forward clock skew and rejects 6s" { provide { crypto.Unaudited } {
     let srv = mr_turn_new(mrt_turn_cfg(), mrt_turn_users())
     defer mr_turn_wipe(mut srv)
     let cli = mrt_v4(203, 0, 113, 77, 50000)
@@ -1691,9 +1691,9 @@ test "turn nonce allows up to 5s forward clock skew and rejects 6s" {
     )
     let r_ok = p2p_stun.ms_decode(mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, cli, req_ok, 95 * T_SEC)))?
     assert r_ok.class == p2p_stun.StunClass.Success
-}
+}}
 
-test "signaling intrusive timer lists stay exact across touch and disconnect" {
+test "signaling intrusive timer lists stay exact across touch and disconnect" { provide { crypto.Unaudited } {
     let cfg = SigConfig {
         max_peers: 8, max_queue_per_peer: 8, rate_burst: 20, rate_per_sec: 10,
         auth_timeout_ms: 1_000, idle_timeout_ms: 10_000,
@@ -1721,4 +1721,4 @@ test "signaling intrusive timer lists stay exact across touch and disconnect" {
     let o2 = mr_sig_on_timer(mut s, 10_500 * T_MS)
     assert o2.len() == 2 && (o2[1] is SigOut.Disconnect { peer: dp2, .. } && dp2 == p1)
     assert mr_sig_next_deadline_ns(s) is .None
-}
+}}

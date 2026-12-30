@@ -122,17 +122,16 @@ priv fn md_p256_scalar_valid(scalar: [u8; 32]) -> bool {
     false
 }
 
-priv fn md_ephemeral(seed: [u8; 32], server: bool) -> [u8; 32] {
+priv fn md_ephemeral(seed: [u8; 32], server: bool) -> [u8; 32] needs { crypto.Crypto } {
     let label = if server { "server ecdhe" } else { "client ecdhe" }
     let first = p2p_core.mc_hmac_sha256(seed, label)
     if md_p256_scalar_valid(first) { return first }
     p2p_core.mc_wipe(mut first)
+    let msg: [u8; 13] = [0u8; 13]
+    for i in 0u64..12 { msg[i] = label.byte(i) }
     for ctr in 0u64..256 {
-        let mac = std.crypto.HmacSha256.new(seed)
-        mac.update(label)
-        mac.update([ctr.to_u8()])
-        let cand: [u8; 32] = [0u8; 32]
-        mac.finish_into_wipe(mut cand)
+        msg[12] = ctr.to_u8()
+        let cand = p2p_core.mc_hmac_sha256(seed, msg)
         if md_p256_scalar_valid(cand) { return cand }
         p2p_core.mc_wipe(mut cand)
     }
@@ -141,7 +140,7 @@ priv fn md_ephemeral(seed: [u8; 32], server: bool) -> [u8; 32] {
 
 /// Borrows the config. The caller retains responsibility for wiping its key
 /// and its fresh, unpredictable 32-byte seed after creating the session.
-pub fn md_new(cfg: DtlsConfig, seed: [u8; 32], now_ns: u64) -> DtlsSession {
+pub fn md_new(cfg: DtlsConfig, seed: [u8; 32], now_ns: u64) -> DtlsSession needs { crypto.Crypto } {
     let server = cfg.role == DtlsRole.Server
     let random = p2p_core.mc_hmac_sha256(seed, if server { "server random" } else { "client random" })
     DtlsSession {
@@ -208,14 +207,14 @@ priv fn md_abort(mut s: DtlsSession, err: p2p_core.P2pErr, mut out: Vec<DtlsOut>
     out.push(.Error { err })
 }
 
-priv fn md_send_flight(mut s: DtlsSession, now: u64, mut out: Vec<DtlsOut>) fails { p2p_core.P2pErr } {
+priv fn md_send_flight(mut s: DtlsSession, now: u64, mut out: Vec<DtlsOut>) needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     md_flush(mut s, mut out)?
     s.delay = 500000000
     s.expiry = p2p_core.mc_sat_add(now, 60000000000)
     s.deadline = .Some(p2p_core.mc_sat_add(now, s.delay))
 }
 
-pub fn md_start(mut s: DtlsSession, now_ns: u64) -> Vec<DtlsOut> {
+pub fn md_start(mut s: DtlsSession, now_ns: u64) -> Vec<DtlsOut> needs { crypto.Crypto } {
     let out: Vec<DtlsOut> = []
     if s.state != DtlsState.New { return out }
     s.state = .Handshaking
@@ -236,7 +235,7 @@ pub fn md_start(mut s: DtlsSession, now_ns: u64) -> Vec<DtlsOut> {
     out
 }
 
-pub fn md_on_timer(mut s: DtlsSession, now_ns: u64) -> Vec<DtlsOut> {
+pub fn md_on_timer(mut s: DtlsSession, now_ns: u64) -> Vec<DtlsOut> needs { crypto.Crypto } {
     let out: Vec<DtlsOut> = []
     let .Some(at) = s.deadline else { return out }
     if now_ns < at { return out }
@@ -254,13 +253,13 @@ pub fn md_on_timer(mut s: DtlsSession, now_ns: u64) -> Vec<DtlsOut> {
     out
 }
 
-pub fn md_send_app(mut s: DtlsSession, plain: [u8]) -> Result<Vec<u8>, p2p_core.P2pErr> {
+pub fn md_send_app(mut s: DtlsSession, plain: [u8]) -> Result<Vec<u8>, p2p_core.P2pErr> needs { crypto.Crypto } {
     if s.state != DtlsState.Established { return .Err(.BadState) }
     let wire = md_emit(s.tx, s.suite, mut s.seq, 1, 23, plain) catch { e => return .Err(e) }
     .Ok(wire)
 }
 
-priv fn md_shutdown(mut s: DtlsSession, reason: u8, mut out: Vec<DtlsOut>) {
+priv fn md_shutdown(mut s: DtlsSession, reason: u8, mut out: Vec<DtlsOut>) needs { crypto.Crypto } {
     if s.state == DtlsState.Established && reason == 0 {
         try {
             let bytes = md_emit(s.tx, s.suite, mut s.seq, 1, 21, [1u8, 0])?
@@ -271,7 +270,7 @@ priv fn md_shutdown(mut s: DtlsSession, reason: u8, mut out: Vec<DtlsOut>) {
     out.push(.Closed { reason })
 }
 
-pub fn md_close(mut s: DtlsSession) -> Vec<DtlsOut> {
+pub fn md_close(mut s: DtlsSession) -> Vec<DtlsOut> needs { crypto.Crypto } {
     let out: Vec<DtlsOut> = []
     if s.state != DtlsState.Closed && s.state != DtlsState.Failed {
         md_shutdown(mut s, 0, mut out)
@@ -301,7 +300,7 @@ priv fn md_kind_ok(s: DtlsSession, number: u16, kind: u8) -> bool {
     }
 }
 
-priv fn md_receive_handshake(mut s: DtlsSession, tag: [u8], data: [u8], now: u64, mut out: Vec<DtlsOut>) fails { p2p_core.P2pErr } {
+priv fn md_receive_handshake(mut s: DtlsSession, tag: [u8], data: [u8], now: u64, mut out: Vec<DtlsOut>) needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     let r = p2p_core.mc_reader(data)
     while p2p_core.mc_rem(r) > 0 {
         let f = if s.epoch == 0 {
@@ -378,7 +377,7 @@ priv fn md_receive_handshake(mut s: DtlsSession, tag: [u8], data: [u8], now: u64
     }
 }
 
-priv fn md_clear_record(mut s: DtlsSession, tag: [u8], kind: u8, data: [u8], now: u64, mut out: Vec<DtlsOut>) fails { p2p_core.P2pErr } {
+priv fn md_clear_record(mut s: DtlsSession, tag: [u8], kind: u8, data: [u8], now: u64, mut out: Vec<DtlsOut>) needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     if data.len() > 16384 { return }
     // Epoch-0 records are unauthenticated (RFC 6347 §4.1.2.7): never gate or
     // advance a record replay window here, and discard plaintext alerts.
@@ -398,7 +397,7 @@ priv fn md_clear_record(mut s: DtlsSession, tag: [u8], kind: u8, data: [u8], now
     md_drain_early(mut s, now, mut out)?
 }
 
-priv fn md_drain_early(mut s: DtlsSession, now: u64, mut out: Vec<DtlsOut>) fails { p2p_core.P2pErr } {
+priv fn md_drain_early(mut s: DtlsSession, now: u64, mut out: Vec<DtlsOut>) needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     if s.epoch == 0 && s.phase == DtlsPhase.Change && s.early_ccs {
         s.epoch = 1
         s.phase = .Finished
@@ -414,7 +413,7 @@ priv fn md_drain_early(mut s: DtlsSession, now: u64, mut out: Vec<DtlsOut>) fail
     }
 }
 
-priv fn md_sealed_record(mut s: DtlsSession, seq: u64, kind: u8, data: [u8], now: u64, mut out: Vec<DtlsOut>) fails { p2p_core.P2pErr } {
+priv fn md_sealed_record(mut s: DtlsSession, seq: u64, kind: u8, data: [u8], now: u64, mut out: Vec<DtlsOut>) needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     if !md_replay_check(s.window, seq) { return }
     // RFC 6347 §4.1.2.7: silently discard invalid records without committing
     // their sequence numbers or terminating a working association.
@@ -435,7 +434,7 @@ priv fn md_sealed_record(mut s: DtlsSession, seq: u64, kind: u8, data: [u8], now
     }
 }
 
-priv fn md_records(mut s: DtlsSession, tag: [u8], raw: [u8], now: u64, mut out: Vec<DtlsOut>) fails { p2p_core.P2pErr } {
+priv fn md_records(mut s: DtlsSession, tag: [u8], raw: [u8], now: u64, mut out: Vec<DtlsOut>) needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     let r = p2p_core.mc_reader(raw)
     while p2p_core.mc_rem(r) >= 13 {
         let kind = p2p_core.mc_u8(mut r, raw)?
@@ -469,7 +468,7 @@ priv fn md_records(mut s: DtlsSession, tag: [u8], raw: [u8], now: u64, mut out: 
     }
 }
 
-pub fn md_on_datagram(mut s: DtlsSession, peer_tag: [u8], raw: [u8], now_ns: u64) -> Vec<DtlsOut> {
+pub fn md_on_datagram(mut s: DtlsSession, peer_tag: [u8], raw: [u8], now_ns: u64) -> Vec<DtlsOut> needs { crypto.Crypto } {
     let out: Vec<DtlsOut> = []
     if s.state == DtlsState.Handshaking || s.state == DtlsState.Established {
         md_records(mut s, peer_tag, raw, now_ns, mut out) catch { e => md_abort(mut s, e, mut out) }

@@ -78,7 +78,7 @@ priv fn mn_relay_begin(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) {
     mn_relay_init(c.relay, mut out)
 }
 
-pub fn mn_set_relay_ready(mut c: P2pConn, ready: bool, now_ns: u64) -> Vec<P2pAction> {
+pub fn mn_set_relay_ready(mut c: P2pConn, ready: bool, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
     let out: Vec<P2pAction> = []
     if c.phase == .Closed || c.raw || c.relay.ready == ready { return out }
     mn_relay_reset(mut c)
@@ -90,7 +90,7 @@ pub fn mn_set_relay_ready(mut c: P2pConn, ready: bool, now_ns: u64) -> Vec<P2pAc
 /// Resets the relay session for a runtime relay endpoint swap, wiping ephemeral
 /// relay keys without disturbing an active direct path. When `ready` is `true`,
 /// immediately starts a fresh ephemeral X25519+Ed25519 handshake on the new relay.
-pub fn mn_update_relay(mut c: P2pConn, ready: bool, now_ns: u64) -> Vec<P2pAction> {
+pub fn mn_update_relay(mut c: P2pConn, ready: bool, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
     let out: Vec<P2pAction> = []
     if c.phase == .Closed || c.raw { return out }
     mn_relay_reset(mut c)
@@ -121,7 +121,7 @@ priv fn mn_relay_key(mut k: MnRelayKey, block: [u8], off: u64) {
     let _ = std.slice.copy_bytes(mut k.iv, block[off + 32..off + 44])
 }
 
-priv fn mn_relay_keys(mut r: MnRelay, initiator: bool) -> bool {
+priv fn mn_relay_keys(mut r: MnRelay, initiator: bool) -> bool needs { crypto.Crypto } {
     defer p2p_core.mc_wipe(mut r.secret)
     let pk = [0u8; 32]
     let _ = std.slice.copy_bytes(mut pk, r.remote[..32])
@@ -164,7 +164,7 @@ priv fn mn_auth_aad(r: MnRelay, initiator: bool) -> [u8; 34] {
     aad
 }
 
-priv fn mn_make_auth(c: P2pConn) -> Vec<u8> fails { p2p_core.P2pErr } {
+priv fn mn_make_auth(c: P2pConn) -> Vec<u8> needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     let msg = mn_relay_identity(c.relay, c.initiator)
     let aad = mn_auth_aad(c.relay, c.initiator)
     let id = std.bytes.Bytes.with_capacity(96)
@@ -177,7 +177,7 @@ priv fn mn_make_auth(c: P2pConn) -> Vec<u8> fails { p2p_core.P2pErr } {
     b.into_vec()
 }
 
-priv fn mn_open_auth(c: P2pConn, raw: [u8]) -> Option<[u8; 32]> {
+priv fn mn_open_auth(c: P2pConn, raw: [u8]) -> Option<[u8; 32]> needs { crypto.Crypto } {
     let id = std.bytes.Bytes.with_capacity(96)
     defer id.zeroize()
     let aad = mn_auth_aad(c.relay, !c.initiator)
@@ -193,7 +193,7 @@ priv fn mn_open_auth(c: P2pConn, raw: [u8]) -> Option<[u8; 32]> {
     .Some(pk)
 }
 
-priv fn mn_relay_auth(mut c: P2pConn, raw: [u8], now: u64, mut out: Vec<P2pAction>) {
+priv fn mn_relay_auth(mut c: P2pConn, raw: [u8], now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     let .Some(pk) = mn_open_auth(c, raw) else { mn_relay_fail(mut c, mut out); return }
     // A peer retrying its authenticated flight may have missed our Auth.
     // Bound replies, never grant duplicate liveness or replay queued data.
@@ -214,7 +214,7 @@ priv fn mn_relay_auth(mut c: P2pConn, raw: [u8], now: u64, mut out: Vec<P2pActio
     mn_choose(mut c, now, mut out)
 }
 
-priv fn mn_peer_init(mut c: P2pConn, hello: [u8], now: u64, mut out: Vec<P2pAction>) {
+priv fn mn_peer_init(mut c: P2pConn, hello: [u8], now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     if c.relay.tx_seq != 0 {
         if p2p_core.mc_ct_eq(c.relay.remote, hello) {
             // Ignore the Init. Only an accompanying valid Auth can elicit a retry.
@@ -266,7 +266,7 @@ priv fn mn_relay_write(mut c: P2pConn, frame: [u8], mut out: Vec<P2pAction>) -> 
     .Sent
 }
 
-priv fn mn_relay_data(mut c: P2pConn, raw: [u8], now: u64, mut out: Vec<P2pAction>) {
+priv fn mn_relay_data(mut c: P2pConn, raw: [u8], now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     if !c.relay_verified || raw.len() < MN_RELAY_OVERHEAD + MN_HEADER { return }
     let seq = std.bytes.load_u64_be(raw, 1)
     if seq == 0 || seq >= std.u64.MAX - 1 { return }
@@ -292,7 +292,7 @@ priv fn mn_relay_data(mut c: P2pConn, raw: [u8], now: u64, mut out: Vec<P2pActio
     mn_receive(mut c, false, frame, now, mut out)
 }
 
-pub fn mn_on_relay_data(mut c: P2pConn, raw: [u8], now_ns: u64) -> Vec<P2pAction> {
+pub fn mn_on_relay_data(mut c: P2pConn, raw: [u8], now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
     let out: Vec<P2pAction> = []
     if !c.relay.ready || raw.is_empty() || raw.len() > p2p_relay.MR_SIG_MAX_RELAY_DATA { return out }
     if raw[0] == 1 && raw.len() == 65 {
