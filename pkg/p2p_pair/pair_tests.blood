@@ -1,0 +1,349 @@
+/// Pure unit tests for `p2p_pair`: BIP-39 integrity, RFC 9382 Appendix A/B, edwards25519 group
+/// laws, scalar reduction, wire framing bounds/UTF-8, state-machine invariants, and `PendingTable`.
+namespace p2p_pair
+
+priv fn mpt_hex(s: str) -> Vec<u8> fails { PairErr } {
+    let out = std.bytes.Bytes.new()
+    try {
+        let _ = out.push_hex_decoded(s)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidFrame
+    }
+    out.into_vec()
+}
+
+priv fn mpt_rand64(seed: u8) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0u64..64 {
+        out[i] = ((i * 31 + seed.to_u64() * 17 + 1) & 0xff).to_u8()
+    }
+    out
+}
+
+test "BIP-39 wordlist SHA-256, strict ordering, and index round-trip" {
+    let h = std.crypto.Sha256.new()
+    let prev: str = ""
+    for i in 0u64..MP_WORD_COUNT {
+        let .Some(w) = mp_word_at(i.to_u16()) else { assert false; return }
+        if i > 0 {
+            // Verify strictly increasing ASCII order.
+            let lt: bool = false
+            let eq_prefix: bool = true
+            let n: u64 = if prev.len() < w.len() { prev.len() } else { w.len() }
+            for j in 0u64..n {
+                if prev.byte(j) != w.byte(j) {
+                    lt = prev.byte(j) < w.byte(j)
+                    eq_prefix = false
+                    break
+                }
+            }
+            if eq_prefix { lt = prev.len() < w.len() }
+            assert lt
+        }
+        let .Some(idx) = mp_word_index(w) else { assert false; return }
+        assert idx.to_u64() == i
+        h.update(w)
+        h.update("\n")
+        prev = w
+    }
+    assert mp_word_at(2048u16) is .None
+    let digest: [u8; 32] = h.finish()
+    assert std.enc.hex_str(digest) == MP_BIP39_SHA256_HEX
+}
+
+test "RFC 9382 Appendix A reproduces edwards25519 M (iter 21) and N (iter 7)" {
+    let hm: [u8; 32] = std.crypto.sha256("edwards25519 point generation seed (M)")
+    let m_iter: u64 = 1
+    while !mp_ed_validate_pubkey(hm) {
+        hm = std.crypto.sha256(hm)
+        m_iter += 1
+        assert m_iter < 100
+    }
+    assert m_iter == 21
+    assert mp_ct_eq(hm, MP_SPAKE2_M)
+
+    let hn: [u8; 32] = std.crypto.sha256("edwards25519 point generation seed (N)")
+    let n_iter: u64 = 1
+    while !mp_ed_validate_pubkey(hn) {
+        hn = std.crypto.sha256(hn)
+        n_iter += 1
+        assert n_iter < 100
+    }
+    assert n_iter == 7
+    assert mp_ct_eq(hn, MP_SPAKE2_N)
+}
+
+test "RFC 9382 Appendix B all 4 transcript and key-schedule vectors" {
+    // Vector 1: A='server', B='client'
+    let pa1 = mpt_hex("04a56fa807caaa53a4d28dbb9853b9815c61a411118a6fe516a8798434751470f9010153ac33d0d5f2047ffdb1a3e42c9b4e6be662766e1eeb4116988ede5f912c")?
+    let pb1 = mpt_hex("0406557e482bd03097ad0cbaa5df82115460d951e3451962f1eaf4367a420676d09857ccbc522686c83d1852abfa8ed6e4a1155cf8f1543ceca528afb591a1e0b7")?
+    let k1 = mpt_hex("0412af7e89717850671913e6b469ace67bd90a4df8ce45c2af19010175e37eed69f75897996d539356e2fa6a406d528501f907e04d97515fbe83db277b715d3325")?
+    let w1 = mpt_hex("2ee57912099d31560b3a44b1184b9b4866e904c49d12ac5042c97dca461b1a5f")?
+    let tt1 = mp_spake2_transcript("server", "client", pa1.view_of(), pb1.view_of(), k1.view_of(), w1.view_of())
+    defer mp_wipe_vec(mut tt1)
+    let sk1 = mp_spake2_derive_keys(tt1.view_of(), b"", MP_SPAKE2_CONFIRM_INFO)?
+    defer sk1.wipe()
+    assert std.enc.hex_str(sk1.ke) == "0e0672dc86f8e45565d338b0540abe69"
+    assert std.enc.hex_str(sk1.ka) == "15bdf72e2b35b5c9e5663168e960a91b"
+    assert std.enc.hex_str(sk1.kc_a) == "00c12546835755c86d8c0db7851ae86f"
+    assert std.enc.hex_str(sk1.kc_b) == "a9fa3406c3b781b93d804485430ca27a"
+    assert std.enc.hex_str(sk1.conf_a) == "58ad4aa88e0b60d5061eb6b5dd93e80d9c4f00d127c65b3b35b1b5281fee38f0"
+    assert std.enc.hex_str(sk1.conf_b) == "d3e2e547f1ae04f2dbdbf0fc4b79f8ecff2dff314b5d32fe9fcef2fb26dc459b"
+
+    // Vector 2: A='', B='client'
+    let pa2 = mpt_hex("04a897b769e681c62ac1c2357319a3d363f610839c4477720d24cbe32f5fd85f44fb92ba966578c1b712be6962498834078262caa5b441ecfa9d4a9485720e918a")?
+    let pb2 = mpt_hex("04e0f816fd1c35e22065d5556215c097e799390d16661c386e0ecc84593974a61b881a8c82327687d0501862970c64565560cb5671f696048050ca66ca5f8cc7fc")?
+    let k2 = mpt_hex("048f83ec9f6e4f87cc6f9dc740bdc2769725f923364f01c84148c049a39a735ebda82eac03e00112fd6a5710682767cff5361f7e819e53d8d3c3a2922e0d837aa6")?
+    let w2 = mpt_hex("0548d8729f730589e579b0475a582c1608138ddf7054b73b5381c7e883e2efae")?
+    let tt2 = mp_spake2_transcript(b"", "client", pa2.view_of(), pb2.view_of(), k2.view_of(), w2.view_of())
+    defer mp_wipe_vec(mut tt2)
+    let sk2 = mp_spake2_derive_keys(tt2.view_of(), b"", MP_SPAKE2_CONFIRM_INFO)?
+    defer sk2.wipe()
+    assert std.enc.hex_str(sk2.ke) == "642f05c473c2cd79909f9a841e2f30a7"
+    assert std.enc.hex_str(sk2.ka) == "0bf89b18180af97353ba198789c2b963"
+    assert std.enc.hex_str(sk2.kc_a) == "c6be376fc7cd1301fd0a13adf3e7bffd"
+    assert std.enc.hex_str(sk2.kc_b) == "b7243f4ae60440a49b3f8cab3c1fba07"
+    assert std.enc.hex_str(sk2.conf_a) == "47d29e6666af1b7dd450d571233085d7a9866e4d49d2645e2df975489521232b"
+    assert std.enc.hex_str(sk2.conf_b) == "3313c5cefc361d27fb16847a91c2a73b766ffa90a4839122a9b70a2f6bd1d6df"
+
+    // Vector 3: A='server', B=''
+    let pa3 = mpt_hex("04f88fb71c99bfffaea370966b7eb99cd4be0ff1a7d335caac4211c4afd855e2e15a873b298503ad8ba1d9cbb9a392d2ba309b48bfd7879aefd0f2cea6009763b0")?
+    let pb3 = mpt_hex("040c269d6be017dccb15182ac6bfcd9e2a14de019dd587eaf4bdfd353f031101e7cca177f8eb362a6e83e7d5e729c0732e1b528879c086f39ba0f31a9661bd34db")?
+    let k3 = mpt_hex("0445ee233b8ecb51ebd6e7da3f307e88a1616bae2166121221fdc0dadb986afaf3ec8a988dc9c626fa3b99f58a7ca7c9b844bb3e8dd9554aafc5b53813504c1cbe")?
+    let w3 = mpt_hex("626e0cdc7b14c9db3e52a0b1b3a768c98e37852d5db30febe0497b14eae8c254")?
+    let tt3 = mp_spake2_transcript("server", b"", pa3.view_of(), pb3.view_of(), k3.view_of(), w3.view_of())
+    defer mp_wipe_vec(mut tt3)
+    let sk3 = mp_spake2_derive_keys(tt3.view_of(), b"", MP_SPAKE2_CONFIRM_INFO)?
+    defer sk3.wipe()
+    assert std.enc.hex_str(sk3.ke) == "005184ff460da2ce59062c87733c299c"
+    assert std.enc.hex_str(sk3.ka) == "3521297d736598fc0a1127600efa1afb"
+    assert std.enc.hex_str(sk3.kc_a) == "f3da53604f0aeecea5a33be7bddf6edf"
+    assert std.enc.hex_str(sk3.kc_b) == "9e3f86848736f159bd92b6e107ec6799"
+    assert std.enc.hex_str(sk3.conf_a) == "bc9f9bbe99f26d0b2260e6456e05a86196a3307ec6663a18bf6ac825736533b2"
+    assert std.enc.hex_str(sk3.conf_b) == "c2370e1bf813b086dff0d834e74425a06e6390f48f5411900276dcccc5a297ec"
+
+    // Vector 4: A='', B=''
+    let pa4 = mpt_hex("04a65b367a3f613cf9f0654b1b28a1e3a8a40387956c8ba6063e8658563890f46ca1ef6a676598889fc28de2950ab8120b79a5ef1ea4c9f44bc98f585634b46d66")?
+    let pb4 = mpt_hex("04589f13218822710d98d8b2123a079041052d9941b9cf88c6617ddb2fcc0494662eea8ba6b64692dc318250030c6af045cb738bc81ba35b043c3dcb46adf6f58d")?
+    let k4 = mpt_hex("041a3c03d51b452537ca2a1fea6110353c6d5ed483c4f0f86f4492ca3f378d40a994b4477f93c64d928edbbcd3e85a7c709b7ea73ee97986ce3d1438e135543772")?
+    let w4 = mpt_hex("7bf46c454b4c1b25799527d896508afd5fc62ef4ec59db1efb49113063d70cca")?
+    let tt4 = mp_spake2_transcript(b"", b"", pa4.view_of(), pb4.view_of(), k4.view_of(), w4.view_of())
+    defer mp_wipe_vec(mut tt4)
+    let sk4 = mp_spake2_derive_keys(tt4.view_of(), b"", MP_SPAKE2_CONFIRM_INFO)?
+    defer sk4.wipe()
+    assert std.enc.hex_str(sk4.ke) == "fc6374762ba5cf11f4b2caa08b2cd1b9"
+    assert std.enc.hex_str(sk4.ka) == "907ae0e26e8d6234318d91583cd74c86"
+    assert std.enc.hex_str(sk4.kc_a) == "5dbd2f477166b7fb6d61febbd77a5563"
+    assert std.enc.hex_str(sk4.kc_b) == "7689b4654407a5faeffdc8f18359d8a3"
+    assert std.enc.hex_str(sk4.conf_a) == "dfb4db8d48ae5a675963ea5e6c19d98d4ea028d8e898dad96ea19a80ade95dca"
+    assert std.enc.hex_str(sk4.conf_b) == "d0f0609d1613138d354f7e95f19fb556bf52d751947241e8c7118df5ef0ae175"
+}
+
+test "edwards25519 group laws, std.crypto.ed25519_public parity, and scalar reduction" {
+    let b = mp_ed_basepoint()
+    let id = mp_ed_identity()
+    assert mp_ed_is_identity(id)
+    assert !mp_ed_is_identity(b)
+    assert std.enc.hex_str(mp_ed_encode(b)) == "5866666666666666666666666666666666666666666666666666666666666666"
+    assert mp_ed_eq(mp_ed_add(b, id), b)
+    assert mp_ed_eq(mp_ed_add(b, mp_ed_neg(b)), id)
+    assert mp_ed_eq(mp_ed_dbl(b), mp_ed_add(b, b))
+    assert mp_ed_is_identity(mp_ed_scalar_mul_base(MP_ED_L_LE))
+
+    // Parity with std.crypto.ed25519_public for clamped SHA-512(seed)[0..32].
+    for s in 1u64..5 {
+        let seed: [u8; 32] = [s.to_u8(); 32]
+        let want: [u8; 32] = std.crypto.ed25519_public(seed)
+        let h: [u8; 64] = std.crypto.sha512(seed)
+        let sc: [u8; 32] = [0u8; 32]
+        for i in 0u64..32 { sc[i] = h[i] }
+        sc[0] = sc[0] & 248u8
+        sc[31] = (sc[31] & 127u8) | 64u8
+        let got: [u8; 32] = mp_ed_encode(mp_ed_scalar_mul_base(sc))
+        assert mp_ct_eq(got, want)
+    }
+
+    // Scalar reduction: 0, L -> 0, L+1 -> 1, and BE == reversed LE.
+    let z64: [u8; 64] = [0u8; 64]
+    assert mp_ed_scalar_is_zero(mp_ed_scalar_reduce_64_le(z64))
+    assert (try mp_ed_scalar_from_uniform(z64)) is .Err(PairErr.InvalidScalar)
+    let l64: [u8; 64] = [0u8; 64]
+    for i in 0u64..32 { l64[i] = MP_ED_L_LE[i] }
+    assert mp_ed_scalar_is_zero(mp_ed_scalar_reduce_64_le(l64))
+    assert (try mp_ed_scalar_from_uniform(l64)) is .Err(PairErr.InvalidScalar)
+    assert !mp_ed_scalar_is_canonical(MP_ED_L_LE)
+    l64[0] = l64[0] + 1
+    let one = mp_ed_scalar_reduce_64_le(l64)
+    assert one[0] == 1u8 && mp_ed_scalar_is_canonical(one)
+    for i in 1u64..32 { assert one[i] == 0u8 }
+
+    let r_le = mpt_rand64(9)
+    let r_be: [u8; 64] = [0u8; 64]
+    for i in 0u64..64 { r_be[i] = r_le[63 - i] }
+    assert mp_ct_eq(mp_ed_scalar_reduce_64_le(r_le), mp_ed_scalar_reduce_64_be(r_be))
+
+    // Zero or non-canonical scalar rejected by SPAKE2.
+    let cfg = mp_spake2_config_default()
+    assert (try mp_spake2_msg_a(one, [0u8; 32], cfg)) is .Err(PairErr.InvalidScalar)
+    assert (try mp_spake2_msg_a(MP_ED_L_LE, one, cfg)) is .Err(PairErr.InvalidScalar)
+    assert (try mp_spake2_msg_b(one, MP_ED_L_LE, cfg)) is .Err(PairErr.InvalidScalar)
+}
+
+test "lookup bucket saturation and invalid Argon2id parameters" {
+    let b0 = mp_lookup_buckets(0u64)
+    assert b0[0] == 0u64 && b0[1] == 0u64 && b0[2] == 1u64
+    let bmax = mp_lookup_buckets_with(std.u64.MAX, 1u64)?
+    assert bmax[0] == std.u64.MAX && bmax[1] == std.u64.MAX - 1 && bmax[2] == std.u64.MAX
+    assert (try mp_lookup_bucket_with(100u64, 0u64)) is .Err(PairErr.InvalidParams)
+
+    let bad_cfg = LookupConfig { mem_kib: 4u32, iterations: 1u32, parallelism: 1u32, bucket_secs: MP_BUCKET_SECS, domain: MP_LOOKUP_DOMAIN.clone() }
+    assert (try mp_derive_lookup_key("violin-garden-tiger-lamp", 1u64, bad_cfg)) is .Err(PairErr.InvalidParams)
+
+    // Unnormalized URL and canonical code derive the exact same lookup key.
+    let fast = LookupConfig { mem_kib: 16u32, iterations: 1u32, parallelism: 1u32, bucket_secs: MP_BUCKET_SECS, domain: MP_LOOKUP_DOMAIN.clone() }
+    let k1 = mp_derive_lookup_key("violin-garden-tiger-lamp", 42u64, fast)?
+    defer k1.wipe()
+    let k2 = mp_derive_lookup_key("https://example.com/auth/connect/VIOLIN-GARDEN-TIGER-LAMP?a=1#b", 42u64, fast)?
+    defer k2.wipe()
+    assert mp_ct_eq(k1.seed, k2.seed)
+    assert mp_ct_eq(k1.pub_key, k2.pub_key)
+}
+
+test "wire framing: invalid UTF-8, bounds, trailing bytes, and open-string role" {
+    let key: [u8; 32] = [0x55u8; 32]
+    let pk: [u8; 32] = std.crypto.ed25519_public([0x11u8; 32])
+
+    // Open-string role and empty name/platform round-trip.
+    let req = EnrollReq { ed25519_pub: pk, role: "bridge", name: "", platform: "" }
+    let enc = mp_encode_enroll_req(req, key)?
+    assert mp_frame_type(enc.view_of())? == MP_MSG_ENROLL_REQ
+    let dec = mp_decode_enroll_req(enc.view_of(), key)?
+    assert dec.role == "bridge" && dec.name == "" && dec.platform == ""
+
+    // Empty role rejected; oversized role rejected.
+    assert (try mp_encode_enroll_req(EnrollReq { ed25519_pub: pk, role: "", name: "", platform: "" }, key)) is .Err(PairErr.InvalidFrame)
+    let long_role: str = ""
+    for _i in 0u64..65 { long_role.push_byte('a') }
+    assert (try mp_encode_enroll_req(EnrollReq { ed25519_pub: pk, role: long_role, name: "", platform: "" }, key)) is .Err(PairErr.TooLarge)
+
+    // Invalid UTF-8 inside a validly MAC'd EnrollReq is rejected.
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(MP_WIRE_VERSION)
+    raw.push_byte(MP_MSG_ENROLL_REQ)
+    raw.push_bytes(pk)
+    raw.push_u16_be(2u16)
+    raw.push_byte(0xc0) // overlong UTF-8 lead byte
+    raw.push_byte(0xaf)
+    raw.push_u16_be(0u16)
+    raw.push_u16_be(0u16)
+    let mac = std.crypto.hmac_sha256(key, raw.view_of())
+    raw.push_bytes(mac)
+    let raw_v = raw.into_vec()
+    assert (try mp_decode_enroll_req(raw_v.view_of(), key)) is .Err(PairErr.InvalidFrame)
+
+    // Too many relay URLs rejected.
+    let urls: Vec<str> = []
+    for _i in 0u64..17 { urls.push("wss://r.example/ws") }
+    let big_resp = EnrollResp { server_pub: pk, device_id: "dev_1", assigned_name: "", relay_urls: urls }
+    assert (try mp_encode_enroll_resp(big_resp, key)) is .Err(PairErr.TooLarge)
+}
+
+test "state machine: forged enroll pubkey with valid MAC, saturating TTL, and out-of-order calls" {
+    let cfg = mp_pair_config_default()
+    let code = "violin-garden-tiger-lamp"
+    let lookup_pub = std.crypto.ed25519_public([0x01u8; 32])
+    let joiner_pub = std.crypto.ed25519_public([0x02u8; 32])
+    let host_pub = std.crypto.ed25519_public([0x03u8; 32])
+    let other_pub = std.crypto.ed25519_public([0x04u8; 32])
+    let xr = mpt_rand64(1)
+    let yr = mpt_rand64(2)
+    let na: [u8; 32] = [0xaa; 32]
+    let nb: [u8; 32] = [0xbb; 32]
+
+    // Saturating TTL near u64::MAX never wraps to a small timestamp.
+    let h_sat = mp_host_new(code, lookup_pub, host_pub, std.u64.MAX - 10, cfg)?
+    defer h_sat.wipe()
+    assert h_sat.expires_ns() == std.u64.MAX
+
+    // Out-of-order: joiner cannot send enroll before HostConfirm; host cannot recv_enroll before confirm.
+    let h = mp_host_new(code, lookup_pub, host_pub, 100u64, cfg)?
+    defer h.wipe()
+    let (j, jh) = mp_joiner_start(code, lookup_pub, joiner_pub, host_pub, xr, na, cfg)?
+    defer j.wipe()
+    let req = EnrollReq { ed25519_pub: joiner_pub, role: "worker", name: "w1", platform: "linux" }
+    assert (try mp_joiner_send_enroll(mut j, req)) is .Err(PairErr.BadState)
+    let hh = mp_host_accept_hello(mut h, joiner_pub, jh.view_of(), yr, nb, 200u64)?
+    let jc = mp_joiner_recv_hello(mut j, host_pub, hh.view_of())?
+    assert (try mp_joiner_send_enroll(mut j, EnrollReq { ed25519_pub: joiner_pub, role: "worker", name: "w1", platform: "linux" })) is .Err(PairErr.BadState)
+    assert (try mp_host_recv_enroll(mut h, joiner_pub, b"", 250u64)) is .Err(PairErr.BadState)
+    let hc = mp_host_recv_confirm(mut h, joiner_pub, jc.view_of(), 300u64)?
+    mp_joiner_recv_confirm(mut j, host_pub, hc.view_of())?
+
+    // Even with a valid k_enroll_req MAC, enrolling a different ed25519_pub != remote_id is rejected & burns.
+    let w_le = mp_password_to_scalar(code, cfg.spake2.pw_domain)
+    defer std.mem.volatile_zero(mut w_le)
+    let x_le = mp_ed_scalar_from_uniform(xr)?
+    defer std.mem.volatile_zero(mut x_le)
+    let y_le = mp_ed_scalar_from_uniform(yr)?
+    defer std.mem.volatile_zero(mut y_le)
+    let pa = mp_spake2_msg_a(w_le, x_le, cfg.spake2)?
+    let pb = mp_spake2_msg_b(w_le, y_le, cfg.spake2)?
+    let k = mp_spake2_shared_a(w_le, x_le, pb, cfg.spake2)?
+    defer std.mem.volatile_zero(mut k)
+    let keys = mp_derive_pair_keys(joiner_pub, host_pub, lookup_pub, na, nb, pa, pb, k, w_le, cfg)?
+    defer keys.wipe()
+    let forged = mp_encode_enroll_req(EnrollReq { ed25519_pub: other_pub, role: "worker", name: "w1", platform: "linux" }, keys.k_enroll_req)?
+    assert (try mp_host_recv_enroll(mut h, joiner_pub, forged.view_of(), 400u64)) is .Err(PairErr.IdentityMismatch)
+    assert h.state() is .Burned
+
+    // Joiner refuses to send EnrollReq with a key != joiner_pub.
+    assert (try mp_joiner_send_enroll(mut j, EnrollReq { ed25519_pub: other_pub, role: "worker", name: "w1", platform: "linux" })) is .Err(PairErr.IdentityMismatch)
+}
+
+test "PendingTable: routing, generation stamps, capacity, prune, and cancel" {
+    let cfg = mp_pair_config_default()
+    let host_pub = std.crypto.ed25519_public([0x10u8; 32])
+    let joiner_pub = std.crypto.ed25519_public([0x20u8; 32])
+    let lk1 = std.crypto.ed25519_public([0x31u8; 32])
+    let lk2 = std.crypto.ed25519_public([0x32u8; 32])
+    let lk3 = std.crypto.ed25519_public([0x33u8; 32])
+
+    let tbl = mp_table_new(2u64)
+    defer tbl.wipe()
+    let s1 = mp_host_new("violin-garden-tiger-lamp", lk1, host_pub, 100u64, cfg)?
+    let id1 = mp_table_insert(mut tbl, move s1, 100u64)?
+    let s2 = mp_host_new("abandon-ability-able-zoo", lk2, host_pub, 100u64, cfg)?
+    let id2 = mp_table_insert(mut tbl, move s2, 100u64)?
+    assert id1.is_valid() && id2.is_valid() && id1 != id2
+    assert mp_table_active_count(tbl) == 2u64
+
+    let s3 = mp_host_new("violin-garden-tiger-lake", lk3, host_pub, 100u64, cfg)?
+    assert (try mp_table_insert(mut tbl, move s3, 100u64)) is .Err(PairErr.Full)
+
+    // Unknown lookup does not affect id1 or id2.
+    let (ju, jhu) = mp_joiner_start("violin-garden-tiger-lake", lk3, joiner_pub, host_pub, mpt_rand64(3), [1u8; 32], cfg)?
+    defer ju.wipe()
+    assert (try mp_table_claim_hello(mut tbl, joiner_pub, jhu.view_of(), mpt_rand64(4), [2u8; 32], 200u64)) is .Err(PairErr.UnknownLookup)
+    assert mp_table_state(tbl, id1) is .Some(HostState.Pending)
+    assert mp_table_state(tbl, id2) is .Some(HostState.Pending)
+
+    // Cancel id1 and reuse its slot; stale id1 must not match the new session.
+    assert mp_table_cancel(mut tbl, id1)
+    assert !mp_table_cancel(mut tbl, id1)
+    assert mp_table_state(tbl, id1) is .None
+    let s4 = mp_host_new("violin-garden-tiger-lake", lk3, host_pub, 200u64, cfg)?
+    let id3 = mp_table_insert(mut tbl, move s4, 200u64)?
+    assert id3.slot == id1.slot && id3.gen > id1.gen
+    assert mp_table_state(tbl, id1) is .None
+    assert mp_table_state(tbl, id3) is .Some(HostState.Pending)
+
+    // Claim id3 via table routing.
+    let (claimed_id, _hh) = mp_table_claim_hello(mut tbl, joiner_pub, jhu.view_of(), mpt_rand64(5), [3u8; 32], 300u64)?
+    assert claimed_id == id3
+    assert mp_table_state(tbl, id3) is .Some(HostState.Claimed)
+
+    // Prune after TTL frees both.
+    let freed = mp_table_prune(mut tbl, 200u64 + MP_DEFAULT_TTL_NS)
+    assert freed == 2u64
+    assert mp_table_active_count(tbl) == 0u64
+}

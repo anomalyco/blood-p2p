@@ -1,0 +1,445 @@
+{
+  "schema": "opencode-pair/1-vectors-v1",
+  "protocol": "opencode-pair/1",
+  "ciphersuite": "SPAKE2-EDWARDS25519-SHA256-HKDF-HMAC",
+  "parameters": {
+    "bip39_english_sha256": "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda",
+    "code_words": 4,
+    "code_bits": 44,
+    "ttl_secs": 300,
+    "bucket_secs": 21600,
+    "argon2": {
+      "variant": "argon2id",
+      "version": 19,
+      "mem_kib": 16384,
+      "iterations": 2,
+      "parallelism": 1,
+      "tag_len": 32,
+      "salt_format": "domain || 0x00 || u64_be(bucket)",
+      "domain": "opencode-pair.v1.lookup",
+      "lookup_hash_domain": "opencode-pair.v1.lookup-hash",
+      "code_hash_domain": "opencode-pair.v1.code-hash"
+    },
+    "spake2": {
+      "group": "edwards25519",
+      "cofactor": 8,
+      "order_l_le_hex": "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010",
+      "basepoint_hex": "5866666666666666666666666666666666666666666666666666666666666666",
+      "M_hex": "d048032c6ea0b6d697ddc2e86bda85a33adac920f1bf18e1b0c6d166a5cecdaf",
+      "M_seed": "edwards25519 point generation seed (M)",
+      "M_rfc9382_iter": 21,
+      "N_hex": "d3bfb518f44f3430f29d0c92af503865a1ed3281dc69b35dd868ba85f886c4ab",
+      "N_seed": "edwards25519 point generation seed (N)",
+      "N_rfc9382_iter": 7,
+      "pw_domain": "opencode-pair.v1.spake2-pw",
+      "pw_to_scalar": "OS2IP_LE(SHA-512(len_le64(pw_domain) || pw_domain || len_le64(code) || code)) mod L",
+      "transcript_w_encoding": "32-byte big-endian (RFC 9382 section 3.3)",
+      "aad_format": "lp(protocol) || lp(lookup_pub) || lp(nonce_a) || lp(nonce_b)",
+      "subkeys": {
+        "confirm_joiner": "opencode-pair.v1.confirm-joiner",
+        "confirm_host": "opencode-pair.v1.confirm-host",
+        "enroll_req": "opencode-pair.v1.enroll-req",
+        "enroll_resp": "opencode-pair.v1.enroll-resp",
+        "info_format": "label || 0x00 || aad",
+        "confirm_ikm": "Ka (SHA-256(TT)[16..32])",
+        "enroll_ikm": "Ke (SHA-256(TT)[0..16])"
+      }
+    }
+  },
+  "words": {
+    "encode": [
+      {
+        "entropy6_hex": "000000000000",
+        "bits44_hex": "00000000000",
+        "code": "abandon-abandon-abandon-abandon"
+      },
+      {
+        "entropy6_hex": "ffffffffffff",
+        "bits44_hex": "fffffffffff",
+        "code": "zoo-zoo-zoo-zoo"
+      },
+      {
+        "entropy6_hex": "f44bf787be60",
+        "bits44_hex": "f44bf787be6",
+        "code": "violin-garden-tiger-lamp"
+      },
+      {
+        "entropy6_hex": "f44bf787be6f",
+        "bits44_hex": "f44bf787be6",
+        "code": "violin-garden-tiger-lamp"
+      },
+      {
+        "entropy6_hex": "000004017ff0",
+        "bits44_hex": "000004017ff",
+        "code": "abandon-ability-able-zoo"
+      }
+    ],
+    "parse_valid": [
+      {
+        "input": "violin-garden-tiger-lamp",
+        "canonical": "violin-garden-tiger-lamp"
+      },
+      {
+        "input": "  VIOLIN  Garden\tTiGeR\nLAMP  ",
+        "canonical": "violin-garden-tiger-lamp"
+      },
+      {
+        "input": "Violin-Garden Tiger-Lamp",
+        "canonical": "violin-garden-tiger-lamp"
+      },
+      {
+        "input": "https://host.example/auth/connect/violin-garden-tiger-lamp",
+        "canonical": "violin-garden-tiger-lamp"
+      },
+      {
+        "input": "https://host.example:8443/auth/connect/VIOLIN-GARDEN-TIGER-LAMP/?foo=1&bar=2#frag",
+        "canonical": "violin-garden-tiger-lamp"
+      },
+      {
+        "input": "http://127.0.0.1:4096/auth/connect/violin-garden-tiger-lamp#section",
+        "canonical": "violin-garden-tiger-lamp"
+      },
+      {
+        "input": "/auth/connect/violin-garden-tiger-lamp?x=1",
+        "canonical": "violin-garden-tiger-lamp"
+      }
+    ],
+    "parse_invalid": [
+      {
+        "input": "",
+        "error": "WrongWordCount"
+      },
+      {
+        "input": "violin-garden-tiger",
+        "error": "WrongWordCount"
+      },
+      {
+        "input": "violin-garden-tiger-lamp-zoo",
+        "error": "WrongWordCount"
+      },
+      {
+        "input": "violin--garden-tiger-lamp",
+        "error": "WrongWordCount"
+      },
+      {
+        "input": "-violin-garden-tiger-lamp",
+        "error": "WrongWordCount"
+      },
+      {
+        "input": "violin-garden-tiger-lamp-",
+        "error": "WrongWordCount"
+      },
+      {
+        "input": "https://violin-garden-tiger-lamp",
+        "error": "WrongWordCount"
+      },
+      {
+        "input": "violin-garden-tiger-notaword",
+        "error": "UnknownWord",
+        "pos": 3
+      },
+      {
+        "input": "notaword-garden-tiger-lamp",
+        "error": "UnknownWord",
+        "pos": 0
+      },
+      {
+        "input": "violin-g4rden-tiger-lamp",
+        "error": "UnknownWord",
+        "pos": 1
+      },
+      {
+        "input": "violin-garden-tiger-l\u00e4mp",
+        "error": "NonAscii"
+      }
+    ]
+  },
+  "argon2id_rfc9106_s5_3": {
+    "password_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+    "salt_hex": "02020202020202020202020202020202",
+    "secret_hex": "0303030303030303",
+    "ad_hex": "040404040404040404040404",
+    "mem_kib": 32,
+    "iterations": 3,
+    "parallelism": 4,
+    "tag_hex": "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
+  },
+  "lookup": {
+    "unix_secs": 1798545600,
+    "buckets_cur_prev_next": [
+      83266,
+      83265,
+      83267
+    ],
+    "default_16mib": {
+      "code": "violin-garden-tiger-lamp",
+      "bucket": 83266,
+      "domain": "opencode-pair.v1.lookup",
+      "mem_kib": 16384,
+      "iterations": 2,
+      "parallelism": 1,
+      "salt_hex": "6f70656e636f64652d706169722e76312e6c6f6f6b7570000000000000014542",
+      "seed_hex": "ecddacb225777daadae21100391144cbae1b5d63ab875c04131f97306e77b28d",
+      "pub_key_hex": "ea8a27e19c2ada458273b48f58509d62654ac8596a1f37c4479d62e4867852ac",
+      "key_hash_hex": "82aed4bbe8f4e23c8c355fc43f19c8478a193e991058273ccaf1df93fbb2223e"
+    },
+    "fast_cur": {
+      "code": "violin-garden-tiger-lamp",
+      "bucket": 83266,
+      "domain": "opencode-pair.v1.lookup",
+      "mem_kib": 64,
+      "iterations": 1,
+      "parallelism": 1,
+      "salt_hex": "6f70656e636f64652d706169722e76312e6c6f6f6b7570000000000000014542",
+      "seed_hex": "605abbf5cb537042a6bc647c4f81422173f7f1b8d6c6a01dd708cda36d0aba65",
+      "pub_key_hex": "1f3a27a9243a2ccc77d1be769820275c6c238e9b04ab2e4bbbc532038c23b85e",
+      "key_hash_hex": "387e6829ac4a9a51ac75dd578d554ed266f249414c48fdbc65998145432277a9"
+    },
+    "fast_prev": {
+      "code": "violin-garden-tiger-lamp",
+      "bucket": 83265,
+      "domain": "opencode-pair.v1.lookup",
+      "mem_kib": 64,
+      "iterations": 1,
+      "parallelism": 1,
+      "salt_hex": "6f70656e636f64652d706169722e76312e6c6f6f6b7570000000000000014541",
+      "seed_hex": "87ca468645e6dfe8b2c8dfd983ac10fc0c4711d04ffa77907ca37d0001336c6b",
+      "pub_key_hex": "42e98daec9daf2c017fe4bce61670953f256d70e8bbdd419b4e579aab8384603",
+      "key_hash_hex": "0075974c9c21208618c7623615c7aa9044eb48cfd5d6ede8ea34664cfd29b07c"
+    },
+    "fast_next": {
+      "code": "violin-garden-tiger-lamp",
+      "bucket": 83267,
+      "domain": "opencode-pair.v1.lookup",
+      "mem_kib": 64,
+      "iterations": 1,
+      "parallelism": 1,
+      "salt_hex": "6f70656e636f64652d706169722e76312e6c6f6f6b7570000000000000014543",
+      "seed_hex": "3a8f5687f058a6025883a59921c25b6b8a85f9758eff9427bdbd6906ecff8434",
+      "pub_key_hex": "a419d8c24239ec82a5761fb29fb6f3ff29df483d4dec1cfc22f2114ad10209bc",
+      "key_hash_hex": "c5fe117281fe8651c1ea15ce70812149ea441fc9438ebdfe7cf09e605f0fdf2d"
+    }
+  },
+  "sessions": [
+    {
+      "name": "worker-default",
+      "code": "violin-garden-tiger-lamp",
+      "code_hash_hex": "6c8691ebe47338814252ee241721dd29a4301ad52798f9b2a0d0265960ad7e65",
+      "lookup_pub_hex": "ea8a27e19c2ada458273b48f58509d62654ac8596a1f37c4479d62e4867852ac",
+      "joiner_seed_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "joiner_pub_hex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+      "host_seed_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+      "host_pub_hex": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+      "x_rand64_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "x_le_hex": "7a3c6282f02d37a05023b60d5428e6cc5961d4c31221937adae0b574e4d07205",
+      "y_rand64_hex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+      "y_le_hex": "c96df00be8c42e58f4e1d8f2726694899b090dffc7e136634fc67427b85daf0b",
+      "nonce_a_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "nonce_b_hex": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "w_sha512_hex": "a56c312d36b1c87da48e886befc27aa439defba6ef5d14688de2307a5c6a16b8c50f1bc8d7bfa65018b0d7e287be4fc3fd241e008fb407812e9dabda912b647e",
+      "w_le_hex": "9791c2a37105d2c008320c8cad432a4df0a0d319e65557e310b4569820445705",
+      "w_be_hex": "055744209856b410e35755e619d3a0f04d2a43ad8c0c3208c0d20571a3c29197",
+      "pA_hex": "f31f1e1faae655c191154fb3b4ab5ed5715b6c942485ef932d4b7bc54a38f93f",
+      "pB_hex": "89f86968b623e1f46a53e282842d8697a58baa2ea766c040b238f0d7adbad215",
+      "K_hex": "224a0fa57710230ebd75e55e300cb2f09450475e3a6085a86d2db015dfd46d54",
+      "aad_hex": "0f000000000000006f70656e636f64652d706169722f312000000000000000ea8a27e19c2ada458273b48f58509d62654ac8596a1f37c4479d62e4867852ac2000000000000000a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a12000000000000000b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "tt_hex": "2000000000000000d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787372000000000000000a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f02000000000000000f31f1e1faae655c191154fb3b4ab5ed5715b6c942485ef932d4b7bc54a38f93f200000000000000089f86968b623e1f46a53e282842d8697a58baa2ea766c040b238f0d7adbad2152000000000000000224a0fa57710230ebd75e55e300cb2f09450475e3a6085a86d2db015dfd46d542000000000000000055744209856b410e35755e619d3a0f04d2a43ad8c0c3208c0d20571a3c29197",
+      "tt_hash_hex": "19452ba1e788e3f8925aff0c9ff2d29c0ccc931a96caa19eac22e6b5f09ad5ea",
+      "ke_hex": "19452ba1e788e3f8925aff0c9ff2d29c",
+      "ka_hex": "0ccc931a96caa19eac22e6b5f09ad5ea",
+      "rfc9382_kc_a_hex": "bb9b1ccb93c809b0d97b2cbd0800e4ba",
+      "rfc9382_kc_b_hex": "11b248ffd2c0dac36bf8f62b976c89fe",
+      "rfc9382_conf_a_hex": "c627d7ef44fbeba2ed57fcc17181a5dd4559efea0ca5c1a75cab280317fca0e0",
+      "rfc9382_conf_b_hex": "1ea83412718812840b84b32ace2ccc9dd0a3fcac49e91b09a42fec74737041f9",
+      "k_confirm_joiner_hex": "315b8ed8eb20a93caa326381c386c49db7ea5be6a9a595aa51d1bfccb7d85f8e",
+      "k_confirm_host_hex": "121bfb14a47cdbb1c15a5e7c843c0443f3acdc2bdee57efdce7f9a74f7b79a28",
+      "k_enroll_req_hex": "35dd9acd6e18cbdc7e2b58afd2b7dfcd607ae3846da877a785bc68b070a1ce55",
+      "k_enroll_resp_hex": "154211a1b2352fa6a2a597ecc8e3cae0e65b91d57cda290aa286489a75c8d886",
+      "confirm_joiner_hex": "f2121e9f0be522f0cd4e798363cd3fe46cab65439021b01bffbc214fb7dc8028",
+      "confirm_host_hex": "77025ca7f54c651d3c5be12d082f73fc644a70c443ea6fd114221cbc2918f7b0",
+      "enroll_req": {
+        "ed25519_pub_hex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        "role": "worker",
+        "name": "gpu-box",
+        "platform": "linux-x86_64",
+        "mac_hex": "5f4d69b02c0da56753a3b32d2371907a81494973eb189d9f234ebd269c121059"
+      },
+      "enroll_resp": {
+        "server_pub_hex": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+        "device_id": "gpu-box",
+        "assigned_name": "gpu-box",
+        "relay_urls": [
+          "wss://relay-us.example/ws",
+          "wss://relay-eu.example/ws"
+        ],
+        "mac_hex": "ed2e20e78ba14faf2657bba76f7105e987d092e065180d863109191bf33d7831"
+      },
+      "frames": {
+        "joiner_hello_hex": "0101ea8a27e19c2ada458273b48f58509d62654ac8596a1f37c4479d62e4867852aca1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1f31f1e1faae655c191154fb3b4ab5ed5715b6c942485ef932d4b7bc54a38f93f",
+        "host_hello_hex": "0102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b289f86968b623e1f46a53e282842d8697a58baa2ea766c040b238f0d7adbad215",
+        "joiner_confirm_hex": "0103f2121e9f0be522f0cd4e798363cd3fe46cab65439021b01bffbc214fb7dc8028",
+        "host_confirm_hex": "010477025ca7f54c651d3c5be12d082f73fc644a70c443ea6fd114221cbc2918f7b0",
+        "enroll_req_hex": "0105d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370006776f726b657200076770752d626f78000c6c696e75782d7838365f36345f4d69b02c0da56753a3b32d2371907a81494973eb189d9f234ebd269c121059",
+        "enroll_resp_hex": "0106a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f000076770752d626f7800076770752d626f78000200197773733a2f2f72656c61792d75732e6578616d706c652f777300197773733a2f2f72656c61792d65752e6578616d706c652f7773ed2e20e78ba14faf2657bba76f7105e987d092e065180d863109191bf33d7831"
+      }
+    },
+    {
+      "name": "client-empty-name",
+      "code": "abandon-ability-able-zoo",
+      "code_hash_hex": "de0a6a2ae89a8d098afd30eaa22c61b23ed1d8b845a89e04ba9051e09bea16b0",
+      "lookup_pub_hex": "e6c87209ed8f43a781c0f5952377bcd35e463db3e0a0a308ab037489ef5b9441",
+      "joiner_seed_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+      "joiner_pub_hex": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",
+      "host_seed_hex": "4444444444444444444444444444444444444444444444444444444444444444",
+      "host_pub_hex": "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48",
+      "x_rand64_hex": "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bc",
+      "x_le_hex": "4aa70a615c257b2a6f0e1d418c6d294e5bead6ae68915f33e8835f538b5a3d0e",
+      "y_rand64_hex": "05121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b38",
+      "y_le_hex": "16744857467e7974af0f6f79f6fa81f3669c6f623e2e75c2be869abc2270cb06",
+      "nonce_a_hex": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "nonce_b_hex": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+      "w_sha512_hex": "f513067a41e1426f456e6441e444f49f39900afc3cc17f6decd2f16aee3ee851137d509e5547c41a7f77a4d616f3232b37d3dc33f408d6bbc03adc947fed5de9",
+      "w_le_hex": "39bc6147cf4babd4e9e0be97f95c12ed12488bd78b8a5cf6d604b9c59df66d07",
+      "w_be_hex": "076df69dc5b904d6f65c8a8bd78b4812ed125cf997bee0e9d4ab4bcf4761bc39",
+      "pA_hex": "9e8c67681cdc191a0d53415c2c3128a9ca68f9699233e0d1cf79e94044e05f11",
+      "pB_hex": "ba4a699ad82271fd722f46a6484656e7fbefb7da436f62b94b64894d00b98a19",
+      "K_hex": "4584c8db82cdd00620effd4b6ad95a57a0987c4c89e4c5640fb968c5520a2f72",
+      "aad_hex": "0f000000000000006f70656e636f64652d706169722f312000000000000000e6c87209ed8f43a781c0f5952377bcd35e463db3e0a0a308ab037489ef5b94412000000000000000c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c32000000000000000d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+      "tt_hex": "200000000000000017cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce2000000000000000d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c4820000000000000009e8c67681cdc191a0d53415c2c3128a9ca68f9699233e0d1cf79e94044e05f112000000000000000ba4a699ad82271fd722f46a6484656e7fbefb7da436f62b94b64894d00b98a1920000000000000004584c8db82cdd00620effd4b6ad95a57a0987c4c89e4c5640fb968c5520a2f722000000000000000076df69dc5b904d6f65c8a8bd78b4812ed125cf997bee0e9d4ab4bcf4761bc39",
+      "tt_hash_hex": "9cd607e7e5db2713e3e626559987e468e5b776bd659a4b94e9f16d7ed243e18e",
+      "ke_hex": "9cd607e7e5db2713e3e626559987e468",
+      "ka_hex": "e5b776bd659a4b94e9f16d7ed243e18e",
+      "rfc9382_kc_a_hex": "4df27fa90eb7b4338147f4884e73b5ca",
+      "rfc9382_kc_b_hex": "6da347322cab136d4ad541c820e1c47d",
+      "rfc9382_conf_a_hex": "2bb6c612271d7cbe0ba253431dcf89ef5373d62b9a55d93d1422da48c3f44306",
+      "rfc9382_conf_b_hex": "4a670d0d19eb4fc70a58590ee910dc112162738be1895474252df6accc1c8e71",
+      "k_confirm_joiner_hex": "70aefedbb59377e91fd44f3bfe1ca5bd47bd5b02a1f7968a4fc5525468438e14",
+      "k_confirm_host_hex": "384ab6faf2a37b8691f77f2a93052b979689581bb0b0273be070d4f0e0eba44c",
+      "k_enroll_req_hex": "c96dd065fa6c0f9c3ccc4a075b0cc0d0603ef61a87fad4b4be22e883fbbfde63",
+      "k_enroll_resp_hex": "e45321ccd0557152e4e9f493d3e606d333c67b22957e11c48bc904521a3b861d",
+      "confirm_joiner_hex": "6e35c6dd47da96fcc1fa31aefa6869fb84ca8bdbd4370380787d987fefa20a3b",
+      "confirm_host_hex": "526578b19a821707e1480f29c2e02beed33ca727483c44406f9645ede6877510",
+      "enroll_req": {
+        "ed25519_pub_hex": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",
+        "role": "client",
+        "name": "",
+        "platform": "ios-arm64",
+        "mac_hex": "44789551f5d04ee7a3b3bfbda053c3b074cc48ddea3ef60110577aa83200d23a"
+      },
+      "enroll_resp": {
+        "server_pub_hex": "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48",
+        "device_id": "dev_01j9x7k2m4p6q8r0",
+        "assigned_name": "",
+        "relay_urls": [],
+        "mac_hex": "001c072739bf15bf60e8a6c9b9a78dcc1142345c367c9cf31f638b6edd872dea"
+      },
+      "frames": {
+        "joiner_hello_hex": "0101e6c87209ed8f43a781c0f5952377bcd35e463db3e0a0a308ab037489ef5b9441c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c39e8c67681cdc191a0d53415c2c3128a9ca68f9699233e0d1cf79e94044e05f11",
+        "host_hello_hex": "0102d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4ba4a699ad82271fd722f46a6484656e7fbefb7da436f62b94b64894d00b98a19",
+        "joiner_confirm_hex": "01036e35c6dd47da96fcc1fa31aefa6869fb84ca8bdbd4370380787d987fefa20a3b",
+        "host_confirm_hex": "0104526578b19a821707e1480f29c2e02beed33ca727483c44406f9645ede6877510",
+        "enroll_req_hex": "010517cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce0006636c69656e7400000009696f732d61726d363444789551f5d04ee7a3b3bfbda053c3b074cc48ddea3ef60110577aa83200d23a",
+        "enroll_resp_hex": "0106d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c4800146465765f30316a3978376b326d3470367138723000000000001c072739bf15bf60e8a6c9b9a78dcc1142345c367c9cf31f638b6edd872dea"
+      }
+    }
+  ],
+  "negative": {
+    "torsion_points": [
+      {
+        "hex": "0100000000000000000000000000000000000000000000000000000000000000",
+        "order": 1
+      },
+      {
+        "hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "order": 2
+      },
+      {
+        "hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "order": 4
+      },
+      {
+        "hex": "0000000000000000000000000000000000000000000000000000000000000080",
+        "order": 4
+      },
+      {
+        "hex": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "order": 8
+      },
+      {
+        "hex": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        "order": 8
+      },
+      {
+        "hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "order": 8
+      },
+      {
+        "hex": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        "order": 8
+      }
+    ],
+    "mixed_order_points": [
+      {
+        "name": "base_plus_order2",
+        "hex": "9599999999999999999999999999999999999999999999999999999999999999"
+      },
+      {
+        "name": "base_plus_order8",
+        "hex": "da99e28ba529cdde35a25fba9059e78ecaee239f99755b9b1aa4f65df00803e2"
+      }
+    ],
+    "non_canonical_points": [
+      {
+        "name": "y_eq_p",
+        "hex": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      {
+        "name": "y_eq_p_plus_1",
+        "hex": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      {
+        "name": "y_eq_2_255_minus_1",
+        "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      {
+        "name": "neg_zero_x_at_y_1",
+        "hex": "0100000000000000000000000000000000000000000000000000000000000080"
+      },
+      {
+        "name": "neg_zero_x_at_y_minus_1",
+        "hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      }
+    ],
+    "off_curve_point_hex": "0200000000000000000000000000000000000000000000000000000000000000",
+    "pA_eq_wM_hex": "bcd8b66301bb3006f25b6060caa65523234f10d0412e7eba9b8146c6d133b281",
+    "wrong_word": {
+      "host_code": "violin-garden-tiger-lamp",
+      "joiner_code": "violin-garden-tiger-lake",
+      "joiner_hello_hex": "0101ea8a27e19c2ada458273b48f58509d62654ac8596a1f37c4479d62e4867852aca1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1294792ebaa32dc6bee5bcfd7ec62f64233be88b5277354ae0d233ec5692632c8",
+      "expected_error": "BadConfirm",
+      "host_state_after": "Burned"
+    },
+    "tampered_pA_valid_point_hex": "4c1eac95b88378aa619a9eef91670375ef92b707be9ca28a0184535287731da0",
+    "tampered_pB_valid_point_hex": "da946bfc18c24cbc24190e7958a8403ba2353f104b902256b94af582825cc5c6",
+    "tampered_joiner_confirm_hex": "0103f2121e9f0be522f0cd4e798363cd3fe46cab65439021b01bffbc214fb7dc8029",
+    "tampered_host_confirm_hex": "010477025ca7f54c651d3c5be12d082f73fc644a70c443ea6fd114221cbc2918f7b1",
+    "tampered_enroll_req_mac_hex": "0105d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370006776f726b657200076770752d626f78000c6c696e75782d7838365f36345f4d69b02c0da56753a3b32d2371907a81494973eb189d9f234ebd269c121058",
+    "tampered_enroll_resp_mac_hex": "0106a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f000076770752d626f7800076770752d626f78000200197773733a2f2f72656c61792d75732e6578616d706c652f777300197773733a2f2f72656c61792d65752e6578616d706c652f7773ed2e20e78ba14faf2657bba76f7105e987d092e065180d863109191bf33d7830",
+    "mismatched_remote_id_hex": "332ebe8d27cb7323b3a401c1c13b5dd64bccc0e10ecda1c2b5d11a03779a85e5",
+    "unknown_lookup_pub_hex": "b2491d9502ae28630a2bacb2e0c74510ffcdd328c334ff3e1393e75b2d31e7dc",
+    "replay_after_burn": {
+      "description": "replaying a valid JoinerHello after a failed confirmation must fail with Burned",
+      "expected_error": "Burned"
+    },
+    "second_guess_while_claimed": {
+      "description": "a second JoinerHello naming the same lookup_pub while Claimed must fail with AlreadyClaimed",
+      "expected_error": "AlreadyClaimed"
+    },
+    "expired_code": {
+      "created_ns": 1000000000,
+      "ttl_ns": 300000000000,
+      "attempt_ns": 301000000000,
+      "expected_error": "Expired"
+    }
+  }
+}

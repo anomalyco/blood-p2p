@@ -1,0 +1,605 @@
+/// Pure sans-I/O `opencode-pair/1` key schedule, single-guess claim-before-answer host/joiner
+/// state machines, and generation-stamped `PendingTable`.
+///
+/// Roles:
+/// - **Joiner (A):** initiates, uses `M`, sends `JoinerHello`, confirms first (`JoinerConfirm`),
+///   then sends MAC'd `EnrollReq` after verifying `HostConfirm`.
+/// - **Host (B):** holds pending code, uses `N`, transitions `Pending -> Claimed` on the first
+///   `JoinerHello` naming its `lookup_pub` *before* answering with `HostHello`. Any failed proof,
+///   invalid `pA`, identity mismatch, or bad MAC transitions the session to `Burned` (never reused).
+///   An unknown `lookup_pub` returns `PairErr.UnknownLookup` without burning the code.
+namespace p2p_pair
+
+pub const MP_LABEL_CONFIRM_JOINER: str = "opencode-pair.v1.confirm-joiner"
+pub const MP_LABEL_CONFIRM_HOST: str = "opencode-pair.v1.confirm-host"
+pub const MP_LABEL_ENROLL_REQ: str = "opencode-pair.v1.enroll-req"
+pub const MP_LABEL_ENROLL_RESP: str = "opencode-pair.v1.enroll-resp"
+
+/// Parameterized `opencode-pair/1` protocol configuration.
+@derive(Eq)
+pub struct PairConfig {
+    pub spake2: Spake2Config
+    pub ttl_ns: u64
+    pub protocol_label: str
+    pub label_confirm_joiner: str
+    pub label_confirm_host: str
+    pub label_enroll_req: str
+    pub label_enroll_resp: str
+}
+
+/// Returns the default `opencode-pair/1` configuration (5-minute TTL, RFC 9382 `edwards25519`).
+pub fn mp_pair_config_default() -> PairConfig {
+    PairConfig {
+        spake2: mp_spake2_config_default(),
+        ttl_ns: MP_DEFAULT_TTL_NS,
+        protocol_label: MP_PAIR_ALPN.clone(),
+        label_confirm_joiner: MP_LABEL_CONFIRM_JOINER.clone(),
+        label_confirm_host: MP_LABEL_CONFIRM_HOST.clone(),
+        label_enroll_req: MP_LABEL_ENROLL_REQ.clone(),
+        label_enroll_resp: MP_LABEL_ENROLL_RESP.clone(),
+    }
+}
+
+/// Clones a `PairConfig`.
+pub fn PairConfig.clone_config(c: PairConfig) -> PairConfig {
+    PairConfig {
+        spake2: c.spake2.clone_config(),
+        ttl_ns: c.ttl_ns,
+        protocol_label: c.protocol_label.clone(),
+        label_confirm_joiner: c.label_confirm_joiner.clone(),
+        label_confirm_host: c.label_confirm_host.clone(),
+        label_enroll_req: c.label_enroll_req.clone(),
+        label_enroll_resp: c.label_enroll_resp.clone(),
+    }
+}
+
+/// Distinct 32-byte HKDF-SHA256 subkeys and confirmation tags for one `opencode-pair/1` session.
+/// Per RFC 9382 §4, confirmation subkeys derive strictly from `Ka` and enrollment subkeys strictly
+/// from `Ke`. Intentionally non-`Copy`; wipe via `defer keys.wipe()`.
+pub struct PairKeys {
+    pub k_confirm_joiner: [u8; 32]
+    pub k_confirm_host: [u8; 32]
+    pub k_enroll_req: [u8; 32]
+    pub k_enroll_resp: [u8; 32]
+    pub confirm_joiner: [u8; 32]
+    pub confirm_host: [u8; 32]
+}
+
+priv fn mp_pair_keys_zero() -> PairKeys {
+    PairKeys {
+        k_confirm_joiner: [0u8; 32],
+        k_confirm_host: [0u8; 32],
+        k_enroll_req: [0u8; 32],
+        k_enroll_resp: [0u8; 32],
+        confirm_joiner: [0u8; 32],
+        confirm_host: [0u8; 32],
+    }
+}
+
+/// Volatile-zeroes all four subkeys and both confirmation tags.
+pub fn PairKeys.wipe(mut k: PairKeys) {
+    std.mem.volatile_zero(mut k.k_confirm_joiner)
+    std.mem.volatile_zero(mut k.k_confirm_host)
+    std.mem.volatile_zero(mut k.k_enroll_req)
+    std.mem.volatile_zero(mut k.k_enroll_resp)
+    std.mem.volatile_zero(mut k.confirm_joiner)
+    std.mem.volatile_zero(mut k.confirm_host)
+}
+
+/// Encodes `aad = lp(protocol_label) || lp(lookup_pub) || lp(nonce_a) || lp(nonce_b)`.
+pub fn mp_pair_aad(
+    protocol_label: str,
+    lookup_pub: [u8; 32],
+    nonce_a: [u8; 32],
+    nonce_b: [u8; 32],
+) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(32 + protocol_label.len() + 96)
+    mp_push_lp_str(mut buf, protocol_label)
+    mp_push_lp(mut buf, lookup_pub)
+    mp_push_lp(mut buf, nonce_a)
+    mp_push_lp(mut buf, nonce_b)
+    buf.into_vec()
+}
+
+priv fn mp_expand_labeled(prk: [u8; 32], label: str, aad: [u8]) -> [u8; 32] fails { PairErr } {
+    let info = std.bytes.Bytes.with_capacity(label.len() + 1 + aad.len())
+    defer info.zeroize()
+    info.push_str(label)
+    info.push_byte(0)
+    info.push_bytes(aad)
+    mp_hkdf_expand_32(prk, info.view_of())?
+}
+
+/// Derives `PairKeys` bound to both Ed25519 identities, `lookup_pub`, both 32-byte nonces,
+/// both PAKE messages (`pA`, `pB`), the cofactor-cleared shared point `K`, and `w`.
+pub fn mp_derive_pair_keys(
+    joiner_pub: [u8; 32],
+    host_pub: [u8; 32],
+    lookup_pub: [u8; 32],
+    nonce_a: [u8; 32],
+    nonce_b: [u8; 32],
+    pa: [u8; 32],
+    pb: [u8; 32],
+    k: [u8; 32],
+    w_le: [u8; 32],
+    config: PairConfig,
+) -> PairKeys fails { PairErr } {
+    let w_be: [u8; 32] = mp_ed_scalar_le_to_be(w_le)
+    defer std.mem.volatile_zero(mut w_be)
+    let tt: Vec<u8> = mp_spake2_transcript(joiner_pub, host_pub, pa, pb, k, w_be)
+    defer mp_wipe_vec(mut tt)
+    let aad: Vec<u8> = mp_pair_aad(config.protocol_label, lookup_pub, nonce_a, nonce_b)
+    defer mp_wipe_vec(mut aad)
+
+    let sk: Spake2Keys = mp_spake2_derive_keys(tt.view_of(), aad.view_of(), config.spake2.confirm_info_prefix)?
+    defer sk.wipe()
+
+    let conf_prk: [u8; 32] = std.crypto.hkdf_sha256_extract(b"", sk.ka)
+    defer std.mem.volatile_zero(mut conf_prk)
+    let enr_prk: [u8; 32] = std.crypto.hkdf_sha256_extract(b"", sk.ke)
+    defer std.mem.volatile_zero(mut enr_prk)
+
+    let k_cj: [u8; 32] = mp_expand_labeled(conf_prk, config.label_confirm_joiner, aad.view_of())?
+    errdefer std.mem.volatile_zero(mut k_cj)
+    let k_ch: [u8; 32] = mp_expand_labeled(conf_prk, config.label_confirm_host, aad.view_of())?
+    errdefer std.mem.volatile_zero(mut k_ch)
+    let k_er: [u8; 32] = mp_expand_labeled(enr_prk, config.label_enroll_req, aad.view_of())?
+    errdefer std.mem.volatile_zero(mut k_er)
+    let k_es: [u8; 32] = mp_expand_labeled(enr_prk, config.label_enroll_resp, aad.view_of())?
+    errdefer std.mem.volatile_zero(mut k_es)
+
+    let confirm_joiner: [u8; 32] = std.crypto.hmac_sha256(k_cj, tt.view_of())
+    let confirm_host: [u8; 32] = std.crypto.hmac_sha256(k_ch, tt.view_of())
+    PairKeys {
+        k_confirm_joiner: k_cj,
+        k_confirm_host: k_ch,
+        k_enroll_req: k_er,
+        k_enroll_resp: k_es,
+        confirm_joiner,
+        confirm_host,
+    }
+}
+
+/// Lifecycle state of a host-side pending pairing code.
+@derive(Copy, Eq, Show)
+pub enum HostState {
+    Pending
+    Claimed
+    Confirmed
+    EnrollReceived
+    Completed
+    Burned
+    Expired
+}
+
+/// Host-side (party B) single-guess `opencode-pair/1` session. Non-`Copy`; wipe via `defer h.wipe()`.
+pub struct HostSession {
+    priv state: HostState
+    priv config: PairConfig
+    priv host_pub: [u8; 32]
+    priv lookup_pub: [u8; 32]
+    priv lookup_hash: [u8; 32]
+    priv code_hash: [u8; 32]
+    priv peer_id: [u8; 32]
+    priv expires_ns: u64
+    priv w_le: [u8; 32]
+    priv keys: PairKeys
+}
+
+/// Returns the current `HostState`.
+@inline
+pub fn HostSession.state(h: HostSession) -> HostState { h.state }
+
+/// Returns the saturating expiry timestamp in nanoseconds.
+@inline
+pub fn HostSession.expires_ns(h: HostSession) -> u64 { h.expires_ns }
+
+/// Returns the lookup public key associated with this pending code.
+@inline
+pub fn HostSession.lookup_pub(h: HostSession) -> [u8; 32] { h.lookup_pub }
+
+/// Returns the domain-separated SHA-256 hash of `lookup_pub`.
+@inline
+pub fn HostSession.lookup_hash(h: HostSession) -> [u8; 32] { h.lookup_hash }
+
+/// Returns the domain-separated SHA-256 hash of the canonical four-word code.
+@inline
+pub fn HostSession.code_hash(h: HostSession) -> [u8; 32] { h.code_hash }
+
+/// Volatile-zeroes all secret material (`w_le` and derived `PairKeys`).
+pub fn HostSession.wipe(mut h: HostSession) {
+    std.mem.volatile_zero(mut h.w_le)
+    h.keys.wipe()
+}
+
+priv fn mp_host_burn(mut h: HostSession) {
+    h.wipe()
+    h.state = .Burned
+}
+
+priv fn mp_host_check_expiry(mut h: HostSession, now_ns: u64) fails { PairErr } {
+    if h.state is .Burned { fail .Burned }
+    if h.state is .Expired { fail .Expired }
+    if now_ns >= h.expires_ns {
+        h.wipe()
+        h.state = .Expired
+        fail .Expired
+    }
+}
+
+/// Creates a new `Pending` host session for `code` (normalized) with a saturating TTL deadline.
+/// Strictly validates both `lookup_pub` and `host_pub` as non-identity prime-order Ed25519 keys.
+pub fn mp_host_new(
+    code: str,
+    lookup_pub: [u8; 32],
+    host_pub: [u8; 32],
+    now_ns: u64,
+    config: PairConfig,
+) -> HostSession fails { PairErr } {
+    let canon: str = mp_parse_code(code)?
+    if !mp_ed_validate_pubkey(lookup_pub) { fail .InvalidPoint }
+    if !mp_ed_validate_pubkey(host_pub) { fail .InvalidPoint }
+    let pw = std.bytes.Bytes.with_capacity(canon.len())
+    defer pw.zeroize()
+    pw.push_str(canon)
+    let w_le: [u8; 32] = mp_password_to_scalar(pw.view_of(), config.spake2.pw_domain)
+    HostSession {
+        state: .Pending,
+        config: config.clone_config(),
+        host_pub,
+        lookup_pub,
+        lookup_hash: mp_lookup_key_hash(lookup_pub),
+        code_hash: mp_code_hash(canon),
+        peer_id: [0u8; 32],
+        expires_ns: mp_sat_add(now_ns, config.ttl_ns),
+        w_le,
+        keys: mp_pair_keys_zero(),
+    }
+}
+
+/// Explicitly cancels and burns a host session, wiping all secret material.
+pub fn mp_host_cancel(mut h: HostSession) {
+    mp_host_burn(mut h)
+}
+
+/// Claims the pending code on the first `JoinerHello` naming `h.lookup_pub` and emits `HostHello`,
+/// using an explicit canonical non-zero scalar `y_le` (prefer `mp_host_accept_hello` with 64 random bytes).
+pub fn mp_host_accept_hello_scalar(
+    mut h: HostSession,
+    remote_id: [u8; 32],
+    hello_frame: [u8],
+    y_le: [u8; 32],
+    nonce_b: [u8; 32],
+    now_ns: u64,
+) -> Vec<u8> fails { PairErr } {
+    mp_host_check_expiry(mut h, now_ns)?
+    if !(h.state is .Pending) { fail .AlreadyClaimed }
+    let hello: JoinerHello = mp_decode_joiner_hello(hello_frame)?
+    // Unknown lookup key MUST NOT burn this pending code.
+    if !mp_ct_eq(hello.lookup_pub, h.lookup_pub) { fail .UnknownLookup }
+
+    // Claim-before-answer invariant: transition to Claimed BEFORE validating pA or emitting pB.
+    h.state = .Claimed
+    h.peer_id = remote_id
+
+    if !mp_ed_validate_pubkey(remote_id) {
+        mp_host_burn(mut h)
+        fail .InvalidPoint
+    }
+    let pb: [u8; 32] = try {
+        mp_spake2_msg_b(h.w_le, y_le, h.config.spake2)?
+    } catch {
+        e => { mp_host_burn(mut h); fail e }
+    }
+    let k: [u8; 32] = try {
+        mp_spake2_shared_b(h.w_le, y_le, hello.pa, h.config.spake2)?
+    } catch {
+        e => { mp_host_burn(mut h); fail e }
+    }
+    defer std.mem.volatile_zero(mut k)
+    let keys: PairKeys = try {
+        mp_derive_pair_keys(
+            remote_id, h.host_pub, h.lookup_pub,
+            hello.nonce_a, nonce_b, hello.pa, pb, k, h.w_le, h.config,
+        )?
+    } catch {
+        e => { mp_host_burn(mut h); fail e }
+    }
+    // Password scalar is no longer needed once subkeys are derived.
+    std.mem.volatile_zero(mut h.w_le)
+    h.keys = keys
+    mp_encode_host_hello(nonce_b, pb)
+}
+
+/// Claims the pending code on the first `JoinerHello` naming `h.lookup_pub` and emits `HostHello`,
+/// deriving ephemeral `y` from 64 caller-supplied uniform random bytes.
+pub fn mp_host_accept_hello(
+    mut h: HostSession,
+    remote_id: [u8; 32],
+    hello_frame: [u8],
+    y_rand64: [u8; 64],
+    nonce_b: [u8; 32],
+    now_ns: u64,
+) -> Vec<u8> fails { PairErr } {
+    let y_le: [u8; 32] = mp_ed_scalar_from_uniform(y_rand64)?
+    defer std.mem.volatile_zero(mut y_le)
+    mp_host_accept_hello_scalar(mut h, remote_id, hello_frame, y_le, nonce_b, now_ns)?
+}
+
+/// Verifies the joiner's `JoinerConfirm` (joiner confirms first) and returns `HostConfirm`.
+/// Any failure burns the session permanently and wipes all secrets.
+pub fn mp_host_recv_confirm(
+    mut h: HostSession,
+    remote_id: [u8; 32],
+    confirm_frame: [u8],
+    now_ns: u64,
+) -> Vec<u8> fails { PairErr } {
+    mp_host_check_expiry(mut h, now_ns)?
+    if !(h.state is .Claimed) { fail .BadState }
+    if !mp_ct_eq(remote_id, h.peer_id) {
+        mp_host_burn(mut h)
+        fail .IdentityMismatch
+    }
+    let got: [u8; 32] = try {
+        mp_decode_confirm(confirm_frame, MP_MSG_JOINER_CONFIRM)?
+    } catch {
+        e => { mp_host_burn(mut h); fail e }
+    }
+    if !mp_ct_eq(got, h.keys.confirm_joiner) {
+        mp_host_burn(mut h)
+        fail .BadConfirm
+    }
+    let out: Vec<u8> = mp_encode_confirm(MP_MSG_HOST_CONFIRM, h.keys.confirm_host)
+    std.mem.volatile_zero(mut h.keys.k_confirm_joiner)
+    std.mem.volatile_zero(mut h.keys.k_confirm_host)
+    std.mem.volatile_zero(mut h.keys.confirm_joiner)
+    std.mem.volatile_zero(mut h.keys.confirm_host)
+    h.state = .Confirmed
+    out
+}
+
+/// Verifies the MAC'd `EnrollReq`, checks strict Ed25519 validity and `ed25519_pub == remote_id`,
+/// and transitions `Confirmed -> EnrollReceived`. Any failure burns and wipes the session.
+pub fn mp_host_recv_enroll(
+    mut h: HostSession,
+    remote_id: [u8; 32],
+    enroll_frame: [u8],
+    now_ns: u64,
+) -> EnrollReq fails { PairErr } {
+    mp_host_check_expiry(mut h, now_ns)?
+    if !(h.state is .Confirmed) { fail .BadState }
+    if !mp_ct_eq(remote_id, h.peer_id) {
+        mp_host_burn(mut h)
+        fail .IdentityMismatch
+    }
+    let req: EnrollReq = try {
+        mp_decode_enroll_req(enroll_frame, h.keys.k_enroll_req)?
+    } catch {
+        e => { mp_host_burn(mut h); fail e }
+    }
+    if !mp_ed_validate_pubkey(req.ed25519_pub) {
+        mp_host_burn(mut h)
+        fail .InvalidPoint
+    }
+    if !mp_ct_eq(req.ed25519_pub, remote_id) {
+        mp_host_burn(mut h)
+        fail .IdentityMismatch
+    }
+    std.mem.volatile_zero(mut h.keys.k_enroll_req)
+    h.state = .EnrollReceived
+    req
+}
+
+/// Encodes and MACs `EnrollResp`, transitions `EnrollReceived -> Completed`, and wipes all secrets.
+pub fn mp_host_send_enroll_resp(
+    mut h: HostSession,
+    resp: EnrollResp,
+    now_ns: u64,
+) -> Vec<u8> fails { PairErr } {
+    mp_host_check_expiry(mut h, now_ns)?
+    if !(h.state is .EnrollReceived) { fail .BadState }
+    if !mp_ct_eq(resp.server_pub, h.host_pub) { fail .IdentityMismatch }
+    let frame: Vec<u8> = mp_encode_enroll_resp(resp, h.keys.k_enroll_resp)?
+    h.wipe()
+    h.state = .Completed
+    frame
+}
+
+/// Lifecycle state of a joiner-side `opencode-pair/1` session.
+@derive(Copy, Eq, Show)
+pub enum JoinerState {
+    AwaitingHostHello
+    AwaitingHostConfirm
+    Confirmed
+    AwaitingEnrollResp
+    Completed
+    Failed
+}
+
+/// Joiner-side (party A) `opencode-pair/1` session. Non-`Copy`; wipe via `defer j.wipe()`.
+pub struct JoinerSession {
+    priv state: JoinerState
+    priv config: PairConfig
+    priv joiner_pub: [u8; 32]
+    priv host_pub: [u8; 32]
+    priv lookup_pub: [u8; 32]
+    priv nonce_a: [u8; 32]
+    priv pa: [u8; 32]
+    priv w_le: [u8; 32]
+    priv x_le: [u8; 32]
+    priv keys: PairKeys
+}
+
+/// Returns the current `JoinerState`.
+@inline
+pub fn JoinerSession.state(j: JoinerSession) -> JoinerState { j.state }
+
+/// Volatile-zeroes all secret material (`w_le`, `x_le`, `nonce_a`, and `PairKeys`).
+pub fn JoinerSession.wipe(mut j: JoinerSession) {
+    std.mem.volatile_zero(mut j.w_le)
+    std.mem.volatile_zero(mut j.x_le)
+    std.mem.volatile_zero(mut j.nonce_a)
+    j.keys.wipe()
+}
+
+priv fn mp_joiner_fail(mut j: JoinerSession) {
+    j.wipe()
+    j.state = .Failed
+}
+
+/// Starts a joiner session with an explicit canonical non-zero scalar `x_le`, returning
+/// `(session, joiner_hello_frame)`.
+pub fn mp_joiner_start_scalar(
+    code: str,
+    lookup_pub: [u8; 32],
+    joiner_pub: [u8; 32],
+    host_pub: [u8; 32],
+    x_le: [u8; 32],
+    nonce_a: [u8; 32],
+    config: PairConfig,
+) -> (JoinerSession, Vec<u8>) fails { PairErr } {
+    let canon: str = mp_parse_code(code)?
+    if !mp_ed_validate_pubkey(lookup_pub) { fail .InvalidPoint }
+    if !mp_ed_validate_pubkey(joiner_pub) { fail .InvalidPoint }
+    if !mp_ed_validate_pubkey(host_pub) { fail .InvalidPoint }
+    let pw = std.bytes.Bytes.with_capacity(canon.len())
+    defer pw.zeroize()
+    pw.push_str(canon)
+    let w_le: [u8; 32] = mp_password_to_scalar(pw.view_of(), config.spake2.pw_domain)
+    errdefer std.mem.volatile_zero(mut w_le)
+    let pa: [u8; 32] = mp_spake2_msg_a(w_le, x_le, config.spake2)?
+    let frame: Vec<u8> = mp_encode_joiner_hello(lookup_pub, nonce_a, pa)
+    let sess = JoinerSession {
+        state: .AwaitingHostHello,
+        config: config.clone_config(),
+        joiner_pub,
+        host_pub,
+        lookup_pub,
+        nonce_a,
+        pa,
+        w_le,
+        x_le,
+        keys: mp_pair_keys_zero(),
+    }
+    (sess, frame)
+}
+
+/// Starts a joiner session deriving ephemeral `x` from 64 caller-supplied uniform random bytes.
+pub fn mp_joiner_start(
+    code: str,
+    lookup_pub: [u8; 32],
+    joiner_pub: [u8; 32],
+    host_pub: [u8; 32],
+    x_rand64: [u8; 64],
+    nonce_a: [u8; 32],
+    config: PairConfig,
+) -> (JoinerSession, Vec<u8>) fails { PairErr } {
+    let x_le: [u8; 32] = mp_ed_scalar_from_uniform(x_rand64)?
+    defer std.mem.volatile_zero(mut x_le)
+    mp_joiner_start_scalar(code, lookup_pub, joiner_pub, host_pub, x_le, nonce_a, config)?
+}
+
+/// Processes `HostHello`, derives `PairKeys`, wipes `w_le` and `x_le`, and emits `JoinerConfirm`.
+pub fn mp_joiner_recv_hello(
+    mut j: JoinerSession,
+    remote_id: [u8; 32],
+    hello_frame: [u8],
+) -> Vec<u8> fails { PairErr } {
+    if !(j.state is .AwaitingHostHello) { fail .BadState }
+    if !mp_ct_eq(remote_id, j.host_pub) {
+        mp_joiner_fail(mut j)
+        fail .IdentityMismatch
+    }
+    let hello: HostHello = try {
+        mp_decode_host_hello(hello_frame)?
+    } catch {
+        e => { mp_joiner_fail(mut j); fail e }
+    }
+    let k: [u8; 32] = try {
+        mp_spake2_shared_a(j.w_le, j.x_le, hello.pb, j.config.spake2)?
+    } catch {
+        e => { mp_joiner_fail(mut j); fail e }
+    }
+    defer std.mem.volatile_zero(mut k)
+    let keys: PairKeys = try {
+        mp_derive_pair_keys(
+            j.joiner_pub, j.host_pub, j.lookup_pub,
+            j.nonce_a, hello.nonce_b, j.pa, hello.pb, k, j.w_le, j.config,
+        )?
+    } catch {
+        e => { mp_joiner_fail(mut j); fail e }
+    }
+    std.mem.volatile_zero(mut j.w_le)
+    std.mem.volatile_zero(mut j.x_le)
+    let out: Vec<u8> = mp_encode_confirm(MP_MSG_JOINER_CONFIRM, keys.confirm_joiner)
+    j.keys = keys
+    std.mem.volatile_zero(mut j.keys.k_confirm_joiner)
+    std.mem.volatile_zero(mut j.keys.confirm_joiner)
+    j.state = .AwaitingHostConfirm
+    out
+}
+
+/// Verifies `HostConfirm` in constant time and transitions to `Confirmed`.
+pub fn mp_joiner_recv_confirm(
+    mut j: JoinerSession,
+    remote_id: [u8; 32],
+    confirm_frame: [u8],
+) fails { PairErr } {
+    if !(j.state is .AwaitingHostConfirm) { fail .BadState }
+    if !mp_ct_eq(remote_id, j.host_pub) {
+        mp_joiner_fail(mut j)
+        fail .IdentityMismatch
+    }
+    let got: [u8; 32] = try {
+        mp_decode_confirm(confirm_frame, MP_MSG_HOST_CONFIRM)?
+    } catch {
+        e => { mp_joiner_fail(mut j); fail e }
+    }
+    if !mp_ct_eq(got, j.keys.confirm_host) {
+        mp_joiner_fail(mut j)
+        fail .BadConfirm
+    }
+    std.mem.volatile_zero(mut j.keys.k_confirm_host)
+    std.mem.volatile_zero(mut j.keys.confirm_host)
+    j.state = .Confirmed
+}
+
+/// Encodes and MACs `EnrollReq` (only permitted after `HostConfirm` succeeds).
+pub fn mp_joiner_send_enroll(mut j: JoinerSession, req: EnrollReq) -> Vec<u8> fails { PairErr } {
+    if !(j.state is .Confirmed) { fail .BadState }
+    if !mp_ct_eq(req.ed25519_pub, j.joiner_pub) { fail .IdentityMismatch }
+    let frame: Vec<u8> = mp_encode_enroll_req(req, j.keys.k_enroll_req)?
+    std.mem.volatile_zero(mut j.keys.k_enroll_req)
+    j.state = .AwaitingEnrollResp
+    frame
+}
+
+/// Verifies the MAC'd `EnrollResp`, checks strict Ed25519 validity and `server_pub == host_pub`,
+/// transitions to `Completed`, and wipes all secrets.
+pub fn mp_joiner_recv_enroll_resp(
+    mut j: JoinerSession,
+    remote_id: [u8; 32],
+    resp_frame: [u8],
+) -> EnrollResp fails { PairErr } {
+    if !(j.state is .AwaitingEnrollResp) { fail .BadState }
+    if !mp_ct_eq(remote_id, j.host_pub) {
+        mp_joiner_fail(mut j)
+        fail .IdentityMismatch
+    }
+    let resp: EnrollResp = try {
+        mp_decode_enroll_resp(resp_frame, j.keys.k_enroll_resp)?
+    } catch {
+        e => { mp_joiner_fail(mut j); fail e }
+    }
+    if !mp_ed_validate_pubkey(resp.server_pub) {
+        mp_joiner_fail(mut j)
+        fail .InvalidPoint
+    }
+    if !mp_ct_eq(resp.server_pub, j.host_pub) {
+        mp_joiner_fail(mut j)
+        fail .IdentityMismatch
+    }
+    j.wipe()
+    j.state = .Completed
+    resp
+}

@@ -1,0 +1,170 @@
+/// Bounded, generation-stamped in-memory table of pending host-side pairing sessions.
+/// Routes incoming `JoinerHello` frames by `lookup_pub` without burning unrelated codes.
+namespace p2p_pair
+
+priv struct PendingSlot {
+    occupied: bool
+    gen: u64
+    sess: HostSession
+}
+
+/// Bounded table of active `HostSession`s keyed by generation-stamped `PairId`.
+pub struct PendingTable {
+    priv max_active: u64
+    priv next_gen: u64
+    priv slots: Vec<PendingSlot>
+}
+
+/// Creates an empty `PendingTable` allowing at most `max_active` concurrent non-terminal sessions.
+pub fn mp_table_new(max_active: u64) -> PendingTable {
+    PendingTable { max_active, next_gen: 1, slots: [] }
+}
+
+priv fn mp_state_is_terminal(st: HostState) -> bool {
+    st is .Completed || st is .Burned || st is .Expired
+}
+
+/// Returns the number of currently occupied non-terminal slots.
+pub fn mp_table_active_count(t: PendingTable) -> u64 {
+    let n: u64 = 0
+    for i in 0u64..t.slots.len() {
+        if t.slots[i].occupied && !mp_state_is_terminal(t.slots[i].sess.state()) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Expires and wipes any session whose `expires_ns <= now_ns` or that has reached a terminal state.
+/// Returns the number of slots freed.
+pub fn mp_table_prune(mut t: PendingTable, now_ns: u64) -> u64 {
+    let freed: u64 = 0
+    for i in 0u64..t.slots.len() {
+        if t.slots[i].occupied
+            && (mp_state_is_terminal(t.slots[i].sess.state()) || now_ns >= t.slots[i].sess.expires_ns()) {
+            t.slots[i].sess.wipe()
+            t.slots[i].occupied = false
+            t.slots[i].gen = 0
+            freed += 1
+        }
+    }
+    freed
+}
+
+/// Inserts a `HostSession` after pruning expired/terminal entries. Fails `.Full` if at capacity
+/// (wiping the rejected `sess` before failing).
+pub fn mp_table_insert(mut t: PendingTable, move sess: HostSession, now_ns: u64) -> PairId fails { PairErr } {
+    let _ = mp_table_prune(mut t, now_ns)
+    if mp_table_active_count(t) >= t.max_active {
+        let dead: HostSession = sess
+        dead.wipe()
+        fail .Full
+    }
+    let gen: u64 = t.next_gen
+    t.next_gen = t.next_gen.saturating_add(1)
+    for i in 0u64..t.slots.len() {
+        if !t.slots[i].occupied {
+            t.slots[i].occupied = true
+            t.slots[i].gen = gen
+            t.slots[i].sess = sess
+            return PairId { slot: i.to_u32(), gen }
+        }
+    }
+    let idx: u64 = t.slots.len()
+    t.slots.push(PendingSlot { occupied: true, gen, sess })
+    PairId { slot: idx.to_u32(), gen }
+}
+
+priv fn mp_table_valid_idx(t: PendingTable, id: PairId) -> Option<u64> {
+    if !id.is_valid() { return .None }
+    let idx: u64 = id.slot.to_u64()
+    if idx >= t.slots.len() { return .None }
+    if !t.slots[idx].occupied || t.slots[idx].gen != id.gen { return .None }
+    .Some(idx)
+}
+
+/// Returns the `HostState` for `id`, or `.None` if `id` is stale or absent.
+pub fn mp_table_state(t: PendingTable, id: PairId) -> Option<HostState> {
+    let .Some(idx) = mp_table_valid_idx(t, id) else { return .None }
+    .Some(t.slots[idx].sess.state())
+}
+
+/// Finds the session matching `hello_frame`'s `lookup_pub`, claims it before answering, and returns
+/// `(PairId, host_hello_frame)`. Fails `.UnknownLookup` without burning any slot if none matches.
+pub fn mp_table_claim_hello(
+    mut t: PendingTable,
+    remote_id: [u8; 32],
+    hello_frame: [u8],
+    y_rand64: [u8; 64],
+    nonce_b: [u8; 32],
+    now_ns: u64,
+) -> (PairId, Vec<u8>) fails { PairErr } {
+    let hello: JoinerHello = mp_decode_joiner_hello(hello_frame)?
+    let found: Option<u64> = .None
+    for i in 0u64..t.slots.len() {
+        if t.slots[i].occupied && mp_ct_eq(t.slots[i].sess.lookup_pub(), hello.lookup_pub) {
+            found = .Some(i)
+        }
+    }
+    let .Some(idx) = found else { fail .UnknownLookup }
+    let id = PairId { slot: idx.to_u32(), gen: t.slots[idx].gen }
+    let frame: Vec<u8> = mp_host_accept_hello(
+        mut t.slots[idx].sess, remote_id, hello_frame, y_rand64, nonce_b, now_ns,
+    )?
+    (id, frame)
+}
+
+/// Forwards `JoinerConfirm` to the session identified by `id` and returns `HostConfirm`.
+pub fn mp_table_recv_confirm(
+    mut t: PendingTable,
+    id: PairId,
+    remote_id: [u8; 32],
+    confirm_frame: [u8],
+    now_ns: u64,
+) -> Vec<u8> fails { PairErr } {
+    let .Some(idx) = mp_table_valid_idx(t, id) else { fail .UnknownLookup }
+    mp_host_recv_confirm(mut t.slots[idx].sess, remote_id, confirm_frame, now_ns)?
+}
+
+/// Forwards `EnrollReq` to the session identified by `id` and returns the verified `EnrollReq`.
+pub fn mp_table_recv_enroll(
+    mut t: PendingTable,
+    id: PairId,
+    remote_id: [u8; 32],
+    enroll_frame: [u8],
+    now_ns: u64,
+) -> EnrollReq fails { PairErr } {
+    let .Some(idx) = mp_table_valid_idx(t, id) else { fail .UnknownLookup }
+    mp_host_recv_enroll(mut t.slots[idx].sess, remote_id, enroll_frame, now_ns)?
+}
+
+/// Encodes and MACs `EnrollResp` for `id`, transitioning the session to `Completed`.
+pub fn mp_table_send_enroll_resp(
+    mut t: PendingTable,
+    id: PairId,
+    resp: EnrollResp,
+    now_ns: u64,
+) -> Vec<u8> fails { PairErr } {
+    let .Some(idx) = mp_table_valid_idx(t, id) else { fail .UnknownLookup }
+    mp_host_send_enroll_resp(mut t.slots[idx].sess, resp, now_ns)?
+}
+
+/// Cancels and removes `id` (wiping its secrets). Returns `true` if `id` was present.
+pub fn mp_table_cancel(mut t: PendingTable, id: PairId) -> bool {
+    let .Some(idx) = mp_table_valid_idx(t, id) else { return false }
+    mp_host_cancel(mut t.slots[idx].sess)
+    t.slots[idx].occupied = false
+    t.slots[idx].gen = 0
+    true
+}
+
+/// Wipes and removes every session in `t`.
+pub fn PendingTable.wipe(mut t: PendingTable) {
+    for i in 0u64..t.slots.len() {
+        if t.slots[i].occupied {
+            t.slots[i].sess.wipe()
+            t.slots[i].occupied = false
+            t.slots[i].gen = 0
+        }
+    }
+}
