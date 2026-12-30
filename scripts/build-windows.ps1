@@ -1,7 +1,7 @@
 #requires -Version 5.1
-# Build, check, lint, and test anomalyco/blood-p2p on Windows x64 with Blood 0.0.23.
+# Build, check, lint, and test anomalyco/blood-p2p on Windows x64 with Blood 0.0.27.
 # Compatible with Windows PowerShell 5.1 and PowerShell 7 (pure ASCII).
-# Downloads and SHA-256-verifies the official blood-0.0.23-windows-x86_64.zip
+# Downloads and SHA-256-verifies the official blood-0.0.27-windows-x86_64.zip
 # unless -BloodBin or -BloodZip is supplied. Keeps BLOOD_CACHE_DIR and the
 # workspace store outside the checkout and never edits global PATH or registry.
 [CmdletBinding()]
