@@ -1,0 +1,612 @@
+/// Pure sans-IO inter-node cluster protocol for `p2p-relay` (HMAC-SHA256 mutual auth,
+/// Lamport-epoch presence gossip + snapshot on open, and strict 1-hop forwarding).
+namespace p2p_relay
+
+/// Cluster wire protocol version.
+pub const MR_CL_VERSION: u8 = 1
+/// Maximum length of one cluster frame (`tag || body`, excluding 4-byte `u32_be` length).
+pub const MR_CL_MAX_FRAME_BYTES: u64 = 200_000
+/// Maximum byte length of an advertised `ip:port` string in `Hello`.
+pub const MR_CL_MAX_ADV_BYTES: u64 = 64
+/// Maximum presence entries packed into one outbound `Snapshot` frame.
+pub const MR_CL_SNAPSHOT_CHUNK: u64 = 1024
+/// Maximum accepted presence entries in an inbound `Snapshot` frame.
+pub const MR_CL_MAX_SNAPSHOT_ENTRIES: u64 = 4096
+/// Maximum concurrent cluster links tracked by one `Cluster`.
+pub const MR_CL_MAX_LINKS: u64 = 128
+/// Handshake timeout in nanoseconds (10 s).
+pub const MR_CL_AUTH_TIMEOUT_NS: u64 = 10_000_000_000
+/// Keepalive ping interval in nanoseconds (15 s).
+pub const MR_CL_PING_INTERVAL_NS: u64 = 15_000_000_000
+/// Authenticated link receive-idle timeout in nanoseconds (45 s).
+pub const MR_CL_IDLE_TIMEOUT_NS: u64 = 45_000_000_000
+
+priv const MR_CL_TAG_HELLO: u8 = 0x01
+priv const MR_CL_TAG_AUTH: u8 = 0x02
+priv const MR_CL_TAG_PRESENCE: u8 = 0x03
+priv const MR_CL_TAG_SNAPSHOT: u8 = 0x04
+priv const MR_CL_TAG_FWD_JSON: u8 = 0x05
+priv const MR_CL_TAG_FWD_BIN: u8 = 0x06
+priv const MR_CL_TAG_PING: u8 = 0x07
+priv const MR_CL_TAG_PONG: u8 = 0x08
+priv const MR_CL_AUTH_DOMAIN: str = "blood-p2p.v1.cluster-auth"
+priv const MR_CL_ROLE_OUTBOUND: u8 = 0x01
+priv const MR_CL_ROLE_INBOUND: u8 = 0x02
+
+/// Generation-stamped handle for an inter-node cluster link (`gen == 0` is invalid).
+@derive(Copy, Eq, Show)
+pub struct LinkId { slot: u32, gen: u64 }
+
+/// Returns an invalid/null `LinkId`.
+pub fn mr_cl_null_link() -> LinkId { LinkId { slot: 0, gen: 0 } }
+/// Returns `true` when `id` has a non-zero generation.
+pub fn mr_cl_link_valid(id: LinkId) -> bool { id.gen != 0 }
+
+/// One remote peer route stored inside `SigServer`.
+@derive(Copy, Eq)
+pub struct RemoteRoute { link: LinkId, node_id: [u8; 16], epoch: u64 }
+
+/// One local peer presence delta queued for broadcast to authenticated cluster links.
+@derive(Copy, Eq)
+pub struct SigPresence { present: bool, peer_key: [u8; 32], epoch: u64 }
+
+/// One `(peer_key, epoch)` entry in a `Snapshot` frame.
+@derive(Copy, Eq)
+pub struct ClSnapEntry { peer_key: [u8; 32], epoch: u64 }
+
+/// Decoded inter-node cluster wire frame.
+@derive(Eq)
+pub enum ClFrame {
+    Hello { version: u8, node_id: [u8; 16], nonce: [u8; 32], advertise: str }
+    Auth { mac: [u8; 32] }
+    Presence { present: bool, peer_key: [u8; 32], epoch: u64 }
+    Snapshot { entries: Vec<ClSnapEntry> }
+    FwdJson { from_key: [u8; 32], to_key: [u8; 32], json: str }
+    FwdBin { from_key: [u8; 32], to_key: [u8; 32], payload: Vec<u8> }
+    Ping
+    Pong
+}
+
+/// Result of attempting to decode one length-prefixed cluster frame from a byte stream.
+@derive(Eq)
+pub enum ClDecodeResult {
+    NeedMore
+    Frame { frame: ClFrame, consumed: u64 }
+    ProtocolError
+}
+
+/// Outbound actions emitted by `Cluster` transitions.
+@derive(Eq)
+pub enum ClusterOut {
+    Send { link: LinkId, bytes: Vec<u8>, control: bool }
+    Close { link: LinkId, reason: str }
+    Authed { link: LinkId, node_id: [u8; 16], advertise: str }
+    Deliver { out: SigOut }
+}
+
+@derive(Copy, Eq)
+priv enum ClPhase { WaitHello, WaitAuth, Authed }
+
+priv struct ClSlot {
+    occupied: bool
+    gen: u64
+    outbound: bool
+    phase: ClPhase
+    my_nonce: [u8; 32]
+    peer_nonce: [u8; 32]
+    peer_node_id: [u8; 16]
+    peer_adv: str
+    opened_ns: u64
+    last_rx_ns: u64
+    last_tx_ns: u64
+}
+
+/// Pure sans-IO cluster link and mutual-authentication state machine.
+pub struct Cluster {
+    node_id: [u8; 16]
+    advertise: str
+    priv secret: [u8; 32]
+    priv rng: p2p_core.McPrng
+    priv slots: Vec<ClSlot>
+    priv free_list: Vec<u32>
+    priv active_count: u64
+    priv authed_count: u64
+    priv next_gen: u64
+}
+
+priv fn mr_cl_empty_slot() -> ClSlot {
+    ClSlot {
+        occupied: false, gen: 0, outbound: false, phase: .WaitHello,
+        my_nonce: [0u8; 32], peer_nonce: [0u8; 32], peer_node_id: [0u8; 16],
+        peer_adv: "", opened_ns: 0, last_rx_ns: 0, last_tx_ns: 0,
+    }
+}
+
+priv fn mr_cl_node_lt(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0u64..16 {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    false
+}
+
+priv fn mr_cl_read_u32_be(b: [u8], o: u64) -> u32 {
+    (b[o].to_u32() << 24) | (b[o + 1].to_u32() << 16) | (b[o + 2].to_u32() << 8) | b[o + 3].to_u32()
+}
+
+priv fn mr_cl_read_u64_be(b: [u8], o: u64) -> u64 {
+    (mr_cl_read_u32_be(b, o).to_u64() << 32) | mr_cl_read_u32_be(b, o + 4).to_u64()
+}
+
+priv fn mr_cl_copy_16(b: [u8], o: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let _ = std.slice.copy_bytes(mut out, b[o..(o + 16)])
+    out
+}
+
+priv fn mr_cl_copy_32(b: [u8], o: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, b[o..(o + 32)])
+    out
+}
+
+priv fn mr_cl_begin(tag: u8, body_len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body_len + 5)
+    out.push_u32_be((body_len + 1).to_u32())
+    out.push_byte(tag)
+    out
+}
+
+/// Computes the mutual-auth HMAC-SHA256 tag over domain separator, role, node IDs, nonces, and advertise strings.
+pub fn mr_cl_compute_auth_mac(
+    secret: [u8; 32], sender_outbound: bool,
+    sender_id: [u8; 16], peer_id: [u8; 16],
+    sender_nonce: [u8; 32], peer_nonce: [u8; 32],
+    sender_adv: str, peer_adv: str,
+) -> [u8; 32] {
+    let cap = MR_CL_AUTH_DOMAIN.len() + 99 + sender_adv.len() + peer_adv.len()
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    defer buf.zeroize()
+    buf.push_str(MR_CL_AUTH_DOMAIN)
+    buf.push_byte(if sender_outbound { MR_CL_ROLE_OUTBOUND } else { MR_CL_ROLE_INBOUND })
+    buf.push_bytes(sender_id)
+    buf.push_bytes(peer_id)
+    buf.push_bytes(sender_nonce)
+    buf.push_bytes(peer_nonce)
+    buf.push_byte(sender_adv.len().to_u8())
+    buf.push_str(sender_adv)
+    buf.push_byte(peer_adv.len().to_u8())
+    buf.push_str(peer_adv)
+    p2p_core.mc_hmac_sha256(secret, buf.view_of())
+}
+
+/// Encodes a `Hello` frame.
+pub fn mr_cl_encode_hello(node_id: [u8; 16], nonce: [u8; 32], advertise: str) -> Vec<u8> {
+    let adv_len = std.num.min(advertise.len(), MR_CL_MAX_ADV_BYTES)
+    let out = mr_cl_begin(MR_CL_TAG_HELLO, 50 + adv_len)
+    out.push_byte(MR_CL_VERSION)
+    out.push_bytes(node_id)
+    out.push_bytes(nonce)
+    out.push_byte(adv_len.to_u8())
+    out.push_str_range(advertise, 0, adv_len)
+    out.into_vec()
+}
+
+/// Encodes an `Auth` frame.
+pub fn mr_cl_encode_auth(mac: [u8; 32]) -> Vec<u8> {
+    let out = mr_cl_begin(MR_CL_TAG_AUTH, 32)
+    out.push_bytes(mac)
+    out.into_vec()
+}
+
+/// Encodes a `Presence` frame.
+pub fn mr_cl_encode_presence(present: bool, peer_key: [u8; 32], epoch: u64) -> Vec<u8> {
+    let out = mr_cl_begin(MR_CL_TAG_PRESENCE, 41)
+    out.push_byte(if present { 1 } else { 0 })
+    out.push_bytes(peer_key)
+    out.push_u64_be(epoch)
+    out.into_vec()
+}
+
+/// Encodes a `Snapshot` frame for `entries` (caller keeps `entries.len() <= MR_CL_SNAPSHOT_CHUNK`).
+pub fn mr_cl_encode_snapshot(entries: [ClSnapEntry]) -> Vec<u8> {
+    let out = mr_cl_begin(MR_CL_TAG_SNAPSHOT, 4 + entries.len() * 40)
+    out.push_u32_be(entries.len().to_u32())
+    for e in entries { out.push_bytes(e.peer_key); out.push_u64_be(e.epoch) }
+    out.into_vec()
+}
+
+/// Encodes a 1-hop `FwdJson` frame.
+pub fn mr_cl_encode_fwd_json(from_key: [u8; 32], to_key: [u8; 32], json: str) -> Vec<u8> {
+    let out = mr_cl_begin(MR_CL_TAG_FWD_JSON, 64 + json.len())
+    out.push_bytes(from_key)
+    out.push_bytes(to_key)
+    out.push_str(json)
+    out.into_vec()
+}
+
+/// Encodes a 1-hop `FwdBin` frame.
+pub fn mr_cl_encode_fwd_bin(from_key: [u8; 32], to_key: [u8; 32], payload: [u8]) -> Vec<u8> {
+    let out = mr_cl_begin(MR_CL_TAG_FWD_BIN, 64 + payload.len())
+    out.push_bytes(from_key)
+    out.push_bytes(to_key)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// Encodes a `Ping` frame.
+pub fn mr_cl_encode_ping() -> Vec<u8> { mr_cl_begin(MR_CL_TAG_PING, 0).into_vec() }
+/// Encodes a `Pong` frame.
+pub fn mr_cl_encode_pong() -> Vec<u8> { mr_cl_begin(MR_CL_TAG_PONG, 0).into_vec() }
+
+/// Decodes one length-prefixed cluster frame from `buf`.
+pub fn mr_cl_decode_frame(buf: [u8]) -> ClDecodeResult {
+    if buf.len() < 4 { return .NeedMore }
+    let flen: u64 = mr_cl_read_u32_be(buf, 0).to_u64()
+    if flen == 0 || flen > MR_CL_MAX_FRAME_BYTES { return .ProtocolError }
+    let total = flen + 4
+    if buf.len() < total { return .NeedMore }
+    let tag = buf[4]
+    let body = buf[5..total]
+    let blen = body.len()
+    if tag == MR_CL_TAG_HELLO {
+        if blen < 50 { return .ProtocolError }
+        let adv_len: u64 = body[49].to_u64()
+        if adv_len > MR_CL_MAX_ADV_BYTES || blen != 50 + adv_len { return .ProtocolError }
+        let adv = std.bytes.to_str(body[50..blen]) catch { std.Malformed { .. } => return .ProtocolError }
+        .Frame { frame: .Hello { version: body[0], node_id: mr_cl_copy_16(body, 1), nonce: mr_cl_copy_32(body, 17), advertise: adv }, consumed: total }
+    } else if tag == MR_CL_TAG_AUTH {
+        if blen != 32 { return .ProtocolError }
+        .Frame { frame: .Auth { mac: mr_cl_copy_32(body, 0) }, consumed: total }
+    } else if tag == MR_CL_TAG_PRESENCE {
+        if blen != 41 || (body[0] != 0 && body[0] != 1) { return .ProtocolError }
+        .Frame { frame: .Presence { present: body[0] == 1, peer_key: mr_cl_copy_32(body, 1), epoch: mr_cl_read_u64_be(body, 33) }, consumed: total }
+    } else if tag == MR_CL_TAG_SNAPSHOT {
+        if blen < 4 { return .ProtocolError }
+        let count: u64 = mr_cl_read_u32_be(body, 0).to_u64()
+        if count > MR_CL_MAX_SNAPSHOT_ENTRIES || blen != 4 + count * 40 { return .ProtocolError }
+        let entries: Vec<ClSnapEntry> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            let off = 4 + i * 40
+            entries.push(ClSnapEntry { peer_key: mr_cl_copy_32(body, off), epoch: mr_cl_read_u64_be(body, off + 32) })
+        }
+        .Frame { frame: .Snapshot { entries }, consumed: total }
+    } else if tag == MR_CL_TAG_FWD_JSON {
+        if blen <= 64 || blen - 64 > MR_SIG_MAX_JSON_BYTES { return .ProtocolError }
+        let json = std.bytes.to_str(body[64..blen]) catch { std.Malformed { .. } => return .ProtocolError }
+        .Frame { frame: .FwdJson { from_key: mr_cl_copy_32(body, 0), to_key: mr_cl_copy_32(body, 32), json }, consumed: total }
+    } else if tag == MR_CL_TAG_FWD_BIN {
+        if blen < 64 || blen - 64 > MR_SIG_MAX_RELAY_DATA { return .ProtocolError }
+        let payload = std.bytes.Bytes.with_capacity(blen - 64)
+        payload.push_bytes(body[64..blen])
+        .Frame { frame: .FwdBin { from_key: mr_cl_copy_32(body, 0), to_key: mr_cl_copy_32(body, 32), payload: payload.into_vec() }, consumed: total }
+    } else if tag == MR_CL_TAG_PING && blen == 0 {
+        .Frame { frame: .Ping, consumed: total }
+    } else if tag == MR_CL_TAG_PONG && blen == 0 {
+        .Frame { frame: .Pong, consumed: total }
+    } else {
+        .ProtocolError
+    }
+}
+
+/// Enables cluster presence tracking and remote routing on `sig` with this node's unique `node_id`.
+pub fn mr_sig_enable_cluster(mut sig: SigServer, node_id: [u8; 16]) {
+    sig.cluster_enabled = true
+    sig.node_id = node_id
+}
+
+/// Raises `sig`'s Lamport epoch floor (e.g. to Unix ms on startup) so restarted nodes outrank stale sessions.
+pub fn mr_sig_set_epoch_floor(mut sig: SigServer, floor: u64) {
+    if floor > sig.lamport { sig.lamport = floor }
+}
+
+/// Returns the number of remote peer routes currently known to `sig`.
+pub fn mr_sig_remote_count(sig: SigServer) -> u64 { sig.remote.len() }
+
+/// Returns a snapshot of all currently authenticated local peers on `sig`.
+pub fn mr_sig_local_snapshot(sig: SigServer) -> Vec<ClSnapEntry> {
+    let out: Vec<ClSnapEntry> = Vec.with_capacity(sig.authed_count)
+    for slot in sig.slots {
+        if slot.occupied && slot.authed {
+            out.push(ClSnapEntry { peer_key: slot.peer_key, epoch: slot.epoch })
+        }
+    }
+    out
+}
+
+/// Removes all remote peer routes owned by `link`.
+pub fn mr_sig_drop_remote_link(mut sig: SigServer, link: LinkId) {
+    if !sig.remote.is_empty() {
+        sig.remote.retain(|_k: str, r: RemoteRoute| -> bool { r.link != link })
+    }
+}
+
+priv fn mr_cl_wins(epoch: u64, node_id: [u8; 16], cur_epoch: u64, cur_node: [u8; 16]) -> bool {
+    epoch > cur_epoch || (epoch == cur_epoch && mr_cl_node_lt(cur_node, node_id))
+}
+
+/// Applies one remote presence update from an authenticated cluster link.
+pub fn mr_sig_apply_remote_presence(
+    mut sig: SigServer, link: LinkId, node_id: [u8; 16],
+    present: bool, peer_key: [u8; 32], epoch: u64, mut out: Vec<ClusterOut>,
+) {
+    if epoch > sig.lamport { sig.lamport = epoch }
+    let key = p2p_core.mc_hex_encode(peer_key)
+    if !present {
+        if sig.remote.get_cloned(key) is .Some(cur) && cur.node_id == node_id && cur.epoch <= epoch {
+            let _ = sig.remote.remove(key)
+        }
+        return
+    }
+    if sig.by_key.get_cloned(key) is .Some(local_u32) {
+        let lidx = local_u32.to_u64()
+        if lidx < sig.slots.len() && sig.slots[lidx].occupied && sig.slots[lidx].authed {
+            if !mr_cl_wins(epoch, node_id, sig.slots[lidx].epoch, sig.node_id) { return }
+            let old_peer = p2p_core.PeerId { slot: local_u32, gen: sig.slots[lidx].gen }
+            out.push(.Deliver { out: SigOut.Disconnect { peer: old_peer, reason: "duplicate_login" } })
+            mr_sig_remove_slot(mut sig, lidx, false)
+        }
+    }
+    if sig.remote.get_cloned(key) is .Some(cur) {
+        let same_ok = cur.link == link && epoch >= cur.epoch
+        if !same_ok && !mr_cl_wins(epoch, node_id, cur.epoch, cur.node_id) { return }
+    }
+    sig.remote.insert(key, RemoteRoute { link, node_id, epoch })
+}
+
+/// Delivers a 1-hop forwarded signaling JSON message to a locally connected peer only.
+/// Re-validates `kind` and re-stamps `from`/`to` from the authenticated ingress envelope.
+pub fn mr_sig_deliver_remote_json(sig: SigServer, from_key: [u8; 32], to_key: [u8; 32], json: str, mut out: Vec<ClusterOut>) {
+    let to_hex = p2p_core.mc_hex_encode(to_key)
+    let .Some(target) = mr_sig_lookup_local_key(sig, to_hex) else { return }
+    let msg: SigMsg = std.json.decode<SigMsg>(json) catch { std.json.Bad { .. } => return }
+    let fwd = if msg.kind == "offer" || msg.kind == "answer" || msg.kind == "ice_restart" {
+        let .Some(sdp) = msg.sdp else { return }
+        let m = mr_sig_msg(msg.kind)
+        m.sdp = .Some(sdp.clone())
+        m
+    } else if msg.kind == "candidate" {
+        let .Some(cand) = msg.candidate else { return }
+        let m = mr_sig_msg("candidate")
+        m.candidate = .Some(cand.clone())
+        m.sdp_mid = match msg.sdp_mid { .Some(v) => .Some(v.clone()), .None => .None }
+        m
+    } else {
+        return
+    }
+    fwd.from_peer = .Some(p2p_core.mc_hex_encode(from_key))
+    fwd.to = .Some(to_hex)
+    out.push(.Deliver { out: SigOut.SendJson { peer: target, json: std.json.encode(fwd) } })
+}
+
+/// Delivers a 1-hop forwarded binary `relay_data` payload to a locally connected peer only.
+pub fn mr_sig_deliver_remote_bin(sig: SigServer, from_key: [u8; 32], to_key: [u8; 32], payload: [u8], mut out: Vec<ClusterOut>) {
+    if payload.len() > MR_SIG_MAX_RELAY_DATA { return }
+    let .Some(target) = mr_sig_lookup_local_key(sig, p2p_core.mc_hex_encode(to_key)) else { return }
+    out.push(.Deliver { out: SigOut.SendBinary { peer: target, data: mr_sig_encode_relay_bin(from_key, payload) } })
+}
+
+/// Creates a new sans-IO `Cluster` instance.
+pub fn mr_cl_new(node_id: [u8; 16], advertise: str, secret: [u8; 32], seed: [u8; 32]) -> Cluster {
+    let adv_len = std.num.min(advertise.len(), MR_CL_MAX_ADV_BYTES)
+    Cluster {
+        node_id, advertise: advertise[0..adv_len].clone(), secret,
+        rng: p2p_core.mc_prng(seed), slots: [], free_list: [],
+        active_count: 0, authed_count: 0, next_gen: 1,
+    }
+}
+
+/// Volatile-zeroes the cluster secret, PRNG state, and all handshake nonces.
+pub fn mr_cl_wipe(mut cl: Cluster) {
+    p2p_core.mc_wipe(mut cl.secret)
+    cl.rng.wipe()
+    for slot in mut cl.slots {
+        p2p_core.mc_wipe(mut slot.my_nonce)
+        p2p_core.mc_wipe(mut slot.peer_nonce)
+        slot.occupied = false
+        slot.peer_adv = ""
+    }
+    cl.slots = []; cl.free_list = []; cl.active_count = 0; cl.authed_count = 0
+}
+
+/// Returns the number of currently authenticated cluster links.
+pub fn mr_cl_authed_count(cl: Cluster) -> u64 { cl.authed_count }
+
+priv fn mr_cl_lookup(cl: Cluster, link: LinkId) -> Option<u64> {
+    if !mr_cl_link_valid(link) { return .None }
+    let idx = link.slot.to_u64()
+    if idx >= cl.slots.len() || !cl.slots[idx].occupied || cl.slots[idx].gen != link.gen { return .None }
+    .Some(idx)
+}
+
+priv fn mr_cl_remove_slot(mut cl: Cluster, mut sig: SigServer, idx: u64) {
+    if idx >= cl.slots.len() || !cl.slots[idx].occupied { return }
+    let id = LinkId { slot: idx.to_u32(), gen: cl.slots[idx].gen }
+    if cl.slots[idx].phase == .Authed {
+        mr_sig_drop_remote_link(mut sig, id)
+        if cl.authed_count > 0 { cl.authed_count -= 1 }
+    }
+    p2p_core.mc_wipe(mut cl.slots[idx].my_nonce)
+    p2p_core.mc_wipe(mut cl.slots[idx].peer_nonce)
+    cl.slots[idx] = mr_cl_empty_slot()
+    if cl.active_count > 0 { cl.active_count -= 1 }
+    cl.free_list.push(idx.to_u32())
+}
+
+priv fn mr_cl_fail_link(mut cl: Cluster, mut sig: SigServer, idx: u64, link: LinkId, reason: str, mut out: Vec<ClusterOut>) {
+    mr_cl_remove_slot(mut cl, mut sig, idx)
+    out.push(.Close { link, reason: reason.clone() })
+}
+
+/// Registers a newly connected TCP link and returns its `LinkId` plus the initial `Hello` frame.
+pub fn mr_cl_open_link(mut cl: Cluster, outbound: bool, now_ns: u64) -> Result<(LinkId, Vec<ClusterOut>), p2p_core.P2pErr> {
+    if cl.active_count >= MR_CL_MAX_LINKS { return .Err(p2p_core.P2pErr.Full) }
+    let slot_u32: u32 = if cl.free_list.len() > 0 {
+        cl.free_list.pop() catch { std.NotFound { .. } => return .Err(p2p_core.P2pErr.Full) }
+    } else {
+        let i = cl.slots.len().to_u32()
+        cl.slots.push(mr_cl_empty_slot())
+        i
+    }
+    let gen = cl.next_gen
+    cl.next_gen = if cl.next_gen == std.u64.MAX { 1 } else { cl.next_gen + 1 }
+    let nonce: [u8; 32] = [0u8; 32]
+    defer p2p_core.mc_wipe(mut nonce)
+    cl.rng.fill(mut nonce)
+    cl.slots[slot_u32.to_u64()] = ClSlot {
+        occupied: true, gen, outbound, phase: .WaitHello,
+        my_nonce: nonce, peer_nonce: [0u8; 32], peer_node_id: [0u8; 16],
+        peer_adv: "", opened_ns: now_ns, last_rx_ns: now_ns, last_tx_ns: now_ns,
+    }
+    cl.active_count += 1
+    let link = LinkId { slot: slot_u32, gen }
+    let hello = mr_cl_encode_hello(cl.node_id, nonce, cl.advertise)
+    .Ok((link, [.Send { link, bytes: hello, control: true }]))
+}
+
+/// Removes a closed link and drops all remote peer routes owned by it.
+pub fn mr_cl_close_link(mut cl: Cluster, mut sig: SigServer, link: LinkId) {
+    if mr_cl_lookup(cl, link) is .Some(idx) { mr_cl_remove_slot(mut cl, mut sig, idx) }
+}
+
+priv fn mr_cl_emit_snapshot(sig: SigServer, link: LinkId, mut out: Vec<ClusterOut>) {
+    let snap = mr_sig_local_snapshot(sig)
+    let off: u64 = 0
+    while off < snap.len() {
+        let end = std.num.min(off + MR_CL_SNAPSHOT_CHUNK, snap.len())
+        out.push(.Send { link, bytes: mr_cl_encode_snapshot(snap[off..end]), control: true })
+        off = end
+    }
+}
+
+priv fn mr_cl_handle_auth(mut cl: Cluster, mut sig: SigServer, idx: u64, link: LinkId, mac: [u8; 32], now_ns: u64, mut out: Vec<ClusterOut>) {
+    let expected = mr_cl_compute_auth_mac(
+        cl.secret, !cl.slots[idx].outbound, cl.slots[idx].peer_node_id, cl.node_id,
+        cl.slots[idx].peer_nonce, cl.slots[idx].my_nonce, cl.slots[idx].peer_adv, cl.advertise,
+    )
+    defer p2p_core.mc_wipe(mut expected)
+    let ok = p2p_core.mc_ct_eq(expected, mac)
+    p2p_core.mc_wipe(mut cl.slots[idx].my_nonce)
+    p2p_core.mc_wipe(mut cl.slots[idx].peer_nonce)
+    if !ok { mr_cl_fail_link(mut cl, mut sig, idx, link, "auth_failed", mut out); return }
+    let peer_id = cl.slots[idx].peer_node_id
+    let this_out = cl.slots[idx].outbound
+    for oi in 0u64..cl.slots.len() {
+        if oi != idx && cl.slots[oi].occupied && cl.slots[oi].phase == .Authed && cl.slots[oi].peer_node_id == peer_id {
+            let other_id = LinkId { slot: oi.to_u32(), gen: cl.slots[oi].gen }
+            let keep_this = cl.slots[oi].outbound == this_out || this_out == mr_cl_node_lt(cl.node_id, peer_id)
+            if keep_this {
+                mr_cl_fail_link(mut cl, mut sig, oi, other_id, "dup_tiebreak", mut out)
+            } else {
+                mr_cl_fail_link(mut cl, mut sig, idx, link, "dup_tiebreak", mut out)
+                return
+            }
+        }
+    }
+    cl.slots[idx].phase = .Authed
+    cl.slots[idx].last_rx_ns = now_ns
+    cl.slots[idx].last_tx_ns = now_ns
+    cl.authed_count += 1
+    out.push(.Authed { link, node_id: peer_id, advertise: cl.slots[idx].peer_adv.clone() })
+    mr_cl_emit_snapshot(sig, link, mut out)
+}
+
+/// Processes one decoded frame on `link`. Stale or unknown `LinkId`s are ignored.
+pub fn mr_cl_on_frame(mut cl: Cluster, mut sig: SigServer, link: LinkId, frame: ClFrame, now_ns: u64) -> Vec<ClusterOut> {
+    let out: Vec<ClusterOut> = []
+    let .Some(idx) = mr_cl_lookup(cl, link) else { return out }
+    if now_ns > cl.slots[idx].last_rx_ns { cl.slots[idx].last_rx_ns = now_ns }
+    let phase = cl.slots[idx].phase
+    if frame is .Hello { version, node_id, nonce, advertise } {
+        if phase != .WaitHello { mr_cl_fail_link(mut cl, mut sig, idx, link, "unexpected_hello", mut out); return out }
+        if version != MR_CL_VERSION || advertise.len() > MR_CL_MAX_ADV_BYTES {
+            mr_cl_fail_link(mut cl, mut sig, idx, link, "bad_hello", mut out); return out
+        }
+        if node_id == cl.node_id { mr_cl_fail_link(mut cl, mut sig, idx, link, "self_connect", mut out); return out }
+        cl.slots[idx].peer_node_id = node_id
+        cl.slots[idx].peer_nonce = nonce
+        cl.slots[idx].peer_adv = advertise.clone()
+        cl.slots[idx].phase = .WaitAuth
+        let mac = mr_cl_compute_auth_mac(
+            cl.secret, cl.slots[idx].outbound, cl.node_id, node_id,
+            cl.slots[idx].my_nonce, nonce, cl.advertise, advertise,
+        )
+        defer p2p_core.mc_wipe(mut mac)
+        cl.slots[idx].last_tx_ns = now_ns
+        out.push(.Send { link, bytes: mr_cl_encode_auth(mac), control: true })
+        return out
+    }
+    if frame is .Auth { mac } {
+        if phase != .WaitAuth { mr_cl_fail_link(mut cl, mut sig, idx, link, "unexpected_auth", mut out); return out }
+        mr_cl_handle_auth(mut cl, mut sig, idx, link, mac, now_ns, mut out)
+        return out
+    }
+    if phase != .Authed { mr_cl_fail_link(mut cl, mut sig, idx, link, "unauthenticated", mut out); return out }
+    let nid = cl.slots[idx].peer_node_id
+    match frame {
+        .Presence { present, peer_key, epoch } => mr_sig_apply_remote_presence(mut sig, link, nid, present, peer_key, epoch, mut out)
+        .Snapshot { entries } => {
+            for e in entries { mr_sig_apply_remote_presence(mut sig, link, nid, true, e.peer_key, e.epoch, mut out) }
+        }
+        .FwdJson { from_key, to_key, json } => mr_sig_deliver_remote_json(sig, from_key, to_key, json, mut out)
+        .FwdBin { from_key, to_key, payload } => mr_sig_deliver_remote_bin(sig, from_key, to_key, payload, mut out)
+        .Ping => {
+            cl.slots[idx].last_tx_ns = now_ns
+            out.push(.Send { link, bytes: mr_cl_encode_pong(), control: true })
+        }
+        .Pong | .Hello { .. } | .Auth { .. } => ()
+    }
+    out
+}
+
+/// Drains pending local presence deltas from `sig` and broadcasts them to every authenticated link.
+pub fn mr_cl_flush_presence(mut cl: Cluster, mut sig: SigServer, now_ns: u64) -> Vec<ClusterOut> {
+    let out: Vec<ClusterOut> = []
+    if sig.pending_presence.is_empty() { return out }
+    let deltas = std.mem.replace(mut sig.pending_presence, [])
+    if cl.authed_count == 0 { return out }
+    for d in deltas {
+        let frame = mr_cl_encode_presence(d.present, d.peer_key, d.epoch)
+        for idx in 0u64..cl.slots.len() {
+            if cl.slots[idx].occupied && cl.slots[idx].phase == .Authed {
+                cl.slots[idx].last_tx_ns = now_ns
+                out.push(.Send { link: LinkId { slot: idx.to_u32(), gen: cl.slots[idx].gen }, bytes: frame.clone(), control: true })
+            }
+        }
+    }
+    out
+}
+
+/// Fires handshake timeouts, idle timeouts, and keepalive pings.
+pub fn mr_cl_on_timer(mut cl: Cluster, mut sig: SigServer, now_ns: u64) -> Vec<ClusterOut> {
+    let out: Vec<ClusterOut> = []
+    for idx in 0u64..cl.slots.len() {
+        if !cl.slots[idx].occupied { continue }
+        let link = LinkId { slot: idx.to_u32(), gen: cl.slots[idx].gen }
+        if cl.slots[idx].phase != .Authed {
+            if now_ns >= p2p_core.mc_sat_add(cl.slots[idx].opened_ns, MR_CL_AUTH_TIMEOUT_NS) {
+                mr_cl_fail_link(mut cl, mut sig, idx, link, "auth_timeout", mut out)
+            }
+        } else if now_ns >= p2p_core.mc_sat_add(cl.slots[idx].last_rx_ns, MR_CL_IDLE_TIMEOUT_NS) {
+            mr_cl_fail_link(mut cl, mut sig, idx, link, "idle_timeout", mut out)
+        } else if now_ns >= p2p_core.mc_sat_add(cl.slots[idx].last_tx_ns, MR_CL_PING_INTERVAL_NS) {
+            cl.slots[idx].last_tx_ns = now_ns
+            out.push(.Send { link, bytes: mr_cl_encode_ping(), control: true })
+        }
+    }
+    out
+}
+
+/// Returns the earliest monotonic deadline in nanoseconds for `mr_cl_on_timer`.
+pub fn mr_cl_next_deadline_ns(cl: Cluster) -> Option<u64> {
+    let best: Option<u64> = .None
+    for slot in cl.slots {
+        if !slot.occupied { continue }
+        if slot.phase != .Authed {
+            best = mr_min_opt(best, p2p_core.mc_sat_add(slot.opened_ns, MR_CL_AUTH_TIMEOUT_NS))
+        } else {
+            best = mr_min_opt(best, p2p_core.mc_sat_add(slot.last_rx_ns, MR_CL_IDLE_TIMEOUT_NS))
+            best = mr_min_opt(best, p2p_core.mc_sat_add(slot.last_tx_ns, MR_CL_PING_INTERVAL_NS))
+        }
+    }
+    best
+}

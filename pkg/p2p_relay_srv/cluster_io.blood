@@ -1,0 +1,614 @@
+/// Portable non-blocking TCP adapter driving `p2p_relay.Cluster` via `std.sys.Net` and `std.sys.Poll`.
+/// Handles Inferno `/run/inferno/peers.hosts` discovery, `CLUSTER_PEERS`, exponential-backoff
+/// reconnects, bounded per-link RX/TX buffers, and control-frame headroom.
+namespace p2p_relay_srv
+
+/// Poll token for the inter-node cluster TCP listener socket.
+pub const MRS_TOKEN_CLUSTER_LISTEN: u64 = 3
+/// Poll token base for inter-node cluster TCP connections (`MRS_TOKEN_CLUSTER_BASE + idx`).
+pub const MRS_TOKEN_CLUSTER_BASE: u64 = 0x3000_0000
+/// Poll token upper bound (exclusive) for inter-node cluster TCP connections.
+pub const MRS_TOKEN_CLUSTER_END: u64 = 0x3001_0000
+
+priv const MRS_CL_MAX_CONNS: u64 = 128
+priv const MRS_CL_MAX_TX_BYTES: u64 = 2_097_152
+priv const MRS_CL_MAX_DATA_TX_BYTES: u64 = 1_835_008
+priv const MRS_CL_MAX_RX_BYTES: u64 = 262_144
+priv const MRS_CL_REFRESH_NS: u64 = 10_000_000_000
+priv const MRS_CL_CONNECT_TIMEOUT_NS: u64 = 5_000_000_000
+priv const MRS_CL_BACKOFF_MIN_NS: u64 = 250_000_000
+priv const MRS_CL_BACKOFF_MAX_NS: u64 = 30_000_000_000
+
+priv struct ClusterConn {
+    fd: Option<std.os.Fd>
+    link: p2p_relay.LinkId
+    connecting: bool
+    outbound: bool
+    authed: bool
+    target_key: str
+    started_ns: u64
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    tx_off: u64
+    want_writable: bool
+}
+
+priv struct ClusterTarget {
+    key: str
+    addr: std.sys.SocketAddr
+    next_dial_ns: u64
+    backoff_ns: u64
+}
+
+/// Host TCP I/O state wrapping a sans-IO `p2p_relay.Cluster` (inert when `enabled == false`).
+pub struct ClusterIo {
+    enabled: bool
+    listen_fd: Option<std.os.Fd>
+    bind_addr: std.sys.SocketAddr
+    advertise: str
+    static_peers: Vec<std.sys.SocketAddr>
+    peers_file: str
+    peers_host: str
+    state: p2p_relay.Cluster
+    priv conns: Vec<Option<ClusterConn>>
+    priv targets: Vec<ClusterTarget>
+    next_refresh_ns: u64
+    dropped_tx: u64
+}
+
+/// Returns an inert `ClusterIo` used when clustering is disabled.
+pub fn cluster_io_disabled() -> ClusterIo {
+    ClusterIo {
+        enabled: false,
+        listen_fd: .None,
+        bind_addr: std.sys.SocketAddr.localhost(0),
+        advertise: "",
+        static_peers: [],
+        peers_file: "",
+        peers_host: "",
+        state: p2p_relay.mr_cl_new([0u8; 16], "", [0u8; 32], [0u8; 32]),
+        conns: [],
+        targets: [],
+        next_refresh_ns: std.u64.MAX,
+        dropped_tx: 0,
+    }
+}
+
+/// Opens the cluster TCP listener (if `config` is `.Some`) and enables cluster routing on `sig`.
+pub fn cluster_io_new(
+    config: Option<ClusterConfig>,
+    mut sig: p2p_relay.SigServer,
+    mut poller: std.sys.Poller,
+    now_mono: u64,
+    wall_ns: u64,
+) -> Result<ClusterIo, str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(c) = config else { return .Ok(cluster_io_disabled()) }
+    let fd = std.sys.Net.listen(c.bind_addr, std.sys.ListenOptions { backlog: 128 }) catch {
+        e => return .Err("cluster listen ${c.bind_addr.text()}: $e")
+    }
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+        e => { std.sys.Net.close_quiet(move fd); return .Err("cluster set_nonblocking: $e") }
+    }
+    let port = std.sys.Net.local_port(fd) catch {
+        e => { std.sys.Net.close_quiet(move fd); return .Err("cluster local_port: $e") }
+    }
+    let bound = c.bind_addr.with_port(port)
+    let advertise = bound.text()
+    let tok = std.sys.Token { raw: MRS_TOKEN_CLUSTER_LISTEN }
+    try { std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), tok, std.sys.Interest.of(.Readable))? } catch {
+        e => { std.sys.Net.close_quiet(move fd); return .Err("cluster poll register: $e") }
+    }
+    let rnd = std.sys.Random.bytes(48) catch {
+        e => {
+            let _ = try { std.sys.Poll.deregister(mut poller, fd.borrow().raw_fd())?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move fd)
+            return .Err("cluster random seed: $e")
+        }
+    }
+    defer p2p_core.mc_wipe_vec(mut rnd)
+    let node_id: [u8; 16] = [0u8; 16]
+    let seed: [u8; 32] = [0u8; 32]
+    defer p2p_core.mc_wipe(mut seed)
+    let _ = std.slice.copy_bytes(mut node_id, rnd[0..16])
+    let _ = std.slice.copy_bytes(mut seed, rnd[16..48])
+    p2p_relay.mr_sig_enable_cluster(mut sig, node_id)
+    p2p_relay.mr_sig_set_epoch_floor(mut sig, wall_ns / 1_000_000)
+    let state = p2p_relay.mr_cl_new(node_id, advertise, c.secret, seed)
+    .Ok(ClusterIo {
+        enabled: true,
+        listen_fd: .Some(move fd),
+        bind_addr: bound,
+        advertise,
+        static_peers: c.static_peers.clone(),
+        peers_file: c.peers_file.clone(),
+        peers_host: c.peers_host.clone(),
+        state,
+        conns: [],
+        targets: [],
+        next_refresh_ns: now_mono,
+        dropped_tx: 0,
+    })
+}
+
+/// Returns the number of currently authenticated cluster links.
+pub fn cluster_io_authed_count(io: ClusterIo) -> u64 {
+    if !io.enabled { 0 } else { p2p_relay.mr_cl_authed_count(io.state) }
+}
+
+priv fn cl_conn_drop(move conn: ClusterConn) needs { std.sys.Net } {
+    let ClusterConn { fd, rx, tx, .. } = move conn
+    rx.zeroize()
+    tx.zeroize()
+    match move fd { .Some(f) => std.sys.Net.close_quiet(move f), .None => () }
+}
+
+priv fn cl_conn_put(mut conns: Vec<Option<ClusterConn>>, idx: u64, move conn: ClusterConn) needs { std.sys.Net } {
+    if std.mem.replace(mut conns[idx], .Some(move conn)) is .Some(old) { cl_conn_drop(move old) }
+}
+
+priv fn cl_alloc_slot(mut conns: Vec<Option<ClusterConn>>) -> Option<u64> {
+    for i in 0u64..conns.len() {
+        if conns[i] is .None { return .Some(i) }
+    }
+    if conns.len() >= MRS_CL_MAX_CONNS { return .None }
+    let idx = conns.len()
+    conns.push(.None)
+    .Some(idx)
+}
+
+priv fn cl_bump_backoff(mut targets: Vec<ClusterTarget>, key: str, now_ns: u64) {
+    if key.is_empty() { return }
+    for t in mut targets {
+        if t.key == key {
+            t.next_dial_ns = p2p_core.mc_sat_add(now_ns, t.backoff_ns)
+            t.backoff_ns = std.num.min(t.backoff_ns.saturating_mul(2), MRS_CL_BACKOFF_MAX_NS)
+            return
+        }
+    }
+}
+
+priv fn cl_reset_backoff(mut targets: Vec<ClusterTarget>, key: str) {
+    if key.is_empty() { return }
+    for t in mut targets {
+        if t.key == key { t.backoff_ns = MRS_CL_BACKOFF_MIN_NS; return }
+    }
+}
+
+priv fn cl_has_conn_for(conns: [Option<ClusterConn>], key: str) -> bool {
+    for opt in conns {
+        if opt is .Some(c) && c.target_key == key { return true }
+    }
+    false
+}
+
+priv fn cl_find_link(conns: [Option<ClusterConn>], link: p2p_relay.LinkId) -> Option<u64> {
+    if !p2p_relay.mr_cl_link_valid(link) { return .None }
+    for i in 0u64..conns.len() {
+        if conns[i] is .Some(c) && c.link == link { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cl_close_idx(
+    mut io: ClusterIo, idx: u64, mut sig: p2p_relay.SigServer,
+    mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if idx >= io.conns.len() { return }
+    let old = std.mem.replace(mut io.conns[idx], .None)
+    let conn = match move old { .Some(c) => c, .None => return }
+    let link = conn.link
+    let key = conn.target_key.clone()
+    let ClusterConn { fd, rx, tx, .. } = move conn
+    rx.zeroize()
+    tx.zeroize()
+    if p2p_relay.mr_cl_link_valid(link) {
+        p2p_relay.mr_cl_close_link(mut io.state, mut sig, link)
+    }
+    match move fd {
+        .Some(f) => {
+            let _ = try { std.sys.Poll.deregister(mut poller, f.borrow().raw_fd())?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move f)
+        }
+        .None => ()
+    }
+    if !key.is_empty() && !cl_has_conn_for(io.conns, key) {
+        cl_bump_backoff(mut io.targets, key, now_ns)
+    }
+}
+
+priv fn cl_flush_idx(
+    mut io: ClusterIo, idx: u64, mut sig: p2p_relay.SigServer,
+    mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if idx >= io.conns.len() { return }
+    let taken = std.mem.replace(mut io.conns[idx], .None)
+    let conn = match move taken { .Some(c) => c, .None => return }
+    if conn.connecting { cl_conn_put(mut io.conns, idx, move conn); return }
+    let fd_opt = std.mem.take(mut conn.fd)
+    let fd = match move fd_opt { .Some(f) => f, .None => { cl_conn_drop(move conn); return } }
+    let ok = true
+    while conn.tx_off < conn.tx.len() {
+        let wrote = try { std.sys.Net.send_from(fd, conn.tx, conn.tx_off)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock { ok = false }
+                break
+            }
+        }
+        if wrote == 0 { ok = false; break }
+        conn.tx_off += wrote
+    }
+    if conn.tx_off == conn.tx.len() {
+        conn.tx.clear(); conn.tx_off = 0
+    } else if conn.tx_off >= 65_536 {
+        let off = conn.tx_off
+        conn.tx.consume(off)
+        conn.tx_off = 0
+    }
+    if ok {
+        let need_w = conn.tx_off < conn.tx.len()
+        if need_w != conn.want_writable {
+            let interest = if need_w { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+            let tok = std.sys.Token { raw: MRS_TOKEN_CLUSTER_BASE + idx }
+            try { std.sys.Poll.modify(mut poller, fd.borrow().raw_fd(), tok, interest)? } catch {
+                std.sys.IoError { .. } => { ok = false }
+            }
+            if ok { conn.want_writable = need_w }
+        }
+    }
+    if std.mem.replace(mut conn.fd, .Some(move fd)) is .Some(old_fd) { std.sys.Net.close_quiet(move old_fd) }
+    cl_conn_put(mut io.conns, idx, move conn)
+    if !ok { cl_close_idx(mut io, idx, mut sig, mut poller, now_ns) }
+}
+
+priv fn cl_queue_link(
+    mut io: ClusterIo, link: p2p_relay.LinkId, bytes: [u8], control: bool,
+    mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(idx) = cl_find_link(io.conns, link) else { return }
+    let taken = std.mem.replace(mut io.conns[idx], .None)
+    let .Some(conn) = taken else { return }
+    let pending = conn.tx.len() - conn.tx_off
+    let cap = if control { MRS_CL_MAX_TX_BYTES } else { MRS_CL_MAX_DATA_TX_BYTES }
+    if p2p_core.mc_sat_add(pending, bytes.len()) > cap {
+        cl_conn_put(mut io.conns, idx, move conn)
+        if control {
+            cl_close_idx(mut io, idx, mut sig, mut poller, now_ns)
+        } else {
+            io.dropped_tx = io.dropped_tx.saturating_add(1)
+        }
+        return
+    }
+    conn.tx.push_bytes(bytes)
+    cl_conn_put(mut io.conns, idx, move conn)
+    cl_flush_idx(mut io, idx, mut sig, mut poller, now_ns)
+}
+
+priv fn cl_apply_outs(
+    mut io: ClusterIo, move outs: Vec<p2p_relay.ClusterOut>, mut sig: p2p_relay.SigServer,
+    mut poller: std.sys.Poller, now_ns: u64, mut deliver: Vec<p2p_relay.SigOut>,
+) needs { std.sys.Net, std.sys.Poll } {
+    for item in move outs {
+        match move item {
+            .Send { link, bytes, control } => cl_queue_link(mut io, link, bytes, control, mut sig, mut poller, now_ns)
+            .Close { link, .. } => {
+                if cl_find_link(io.conns, link) is .Some(idx) {
+                    cl_close_idx(mut io, idx, mut sig, mut poller, now_ns)
+                }
+            }
+            .Authed { link, advertise, .. } => {
+                if cl_find_link(io.conns, link) is .Some(idx) {
+                    let taken = std.mem.replace(mut io.conns[idx], .None)
+                    match move taken {
+                        .Some(conn) => {
+                            conn.authed = true
+                            if conn.target_key.is_empty() { conn.target_key = advertise.clone() }
+                            let key = conn.target_key.clone()
+                            cl_conn_put(mut io.conns, idx, move conn)
+                            cl_reset_backoff(mut io.targets, key)
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            .Deliver { out } => deliver.push(move out)
+        }
+    }
+}
+
+priv fn cl_start_handshake(
+    mut io: ClusterIo, idx: u64, mut sig: p2p_relay.SigServer,
+    mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let taken = std.mem.replace(mut io.conns[idx], .None)
+    let .Some(conn) = taken else { return }
+    let outbound = conn.outbound
+    let res = p2p_relay.mr_cl_open_link(mut io.state, outbound, now_ns)
+    let .Ok((link, outs)) = res else {
+        cl_conn_put(mut io.conns, idx, move conn)
+        cl_close_idx(mut io, idx, mut sig, mut poller, now_ns)
+        return
+    }
+    conn.link = link
+    conn.connecting = false
+    cl_conn_put(mut io.conns, idx, move conn)
+    let unused: Vec<p2p_relay.SigOut> = []
+    cl_apply_outs(mut io, outs, mut sig, mut poller, now_ns, mut unused)
+}
+
+priv fn cl_finish_connect(
+    mut io: ClusterIo, idx: u64, mut sig: p2p_relay.SigServer,
+    mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if idx >= io.conns.len() { return }
+    let taken = std.mem.replace(mut io.conns[idx], .None)
+    let conn = match move taken { .Some(c) => c, .None => return }
+    if !conn.connecting { cl_conn_put(mut io.conns, idx, move conn); return }
+    let fd_opt = std.mem.take(mut conn.fd)
+    let fd = match move fd_opt { .Some(f) => f, .None => { cl_conn_drop(move conn); return } }
+    let ok = try { std.sys.Net.connect_finish(fd)?; true } catch { std.sys.IoError { .. } => false }
+    if std.mem.replace(mut conn.fd, .Some(move fd)) is .Some(old_fd) { std.sys.Net.close_quiet(move old_fd) }
+    cl_conn_put(mut io.conns, idx, move conn)
+    if !ok {
+        cl_close_idx(mut io, idx, mut sig, mut poller, now_ns)
+        return
+    }
+    cl_start_handshake(mut io, idx, mut sig, mut poller, now_ns)
+}
+
+priv fn cl_on_readable(
+    mut io: ClusterIo, idx: u64, mut sig: p2p_relay.SigServer,
+    mut poller: std.sys.Poller, now_ns: u64, mut deliver: Vec<p2p_relay.SigOut>,
+) needs { std.sys.Net, std.sys.Poll } {
+    if idx >= io.conns.len() { return }
+    let taken = std.mem.replace(mut io.conns[idx], .None)
+    let conn = match move taken { .Some(c) => c, .None => return }
+    if conn.connecting { cl_conn_put(mut io.conns, idx, move conn); return }
+    let fd_opt = std.mem.take(mut conn.fd)
+    let fd = match move fd_opt { .Some(f) => f, .None => { cl_conn_drop(move conn); return } }
+    let eof = false
+    for _ in 0u64..32 {
+        if conn.rx.len() >= MRS_CL_MAX_RX_BYTES { break }
+        let room = std.num.min(16_384u64, MRS_CL_MAX_RX_BYTES - conn.rx.len())
+        let n = try { std.sys.Net.recv_upto(fd, mut conn.rx, room)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock { eof = true }
+                break
+            }
+        }
+        if n == 0 { eof = true; break }
+    }
+    let link = conn.link
+    if std.mem.replace(mut conn.fd, .Some(move fd)) is .Some(old_fd) { std.sys.Net.close_quiet(move old_fd) }
+    cl_conn_put(mut io.conns, idx, move conn)
+
+    for _ in 0u64..64 {
+        if idx >= io.conns.len() { return }
+        let t2 = std.mem.replace(mut io.conns[idx], .None)
+        let .Some(c2) = t2 else { return }
+        if c2.link != link { cl_conn_put(mut io.conns, idx, move c2); return }
+        let dec = p2p_relay.mr_cl_decode_frame(c2.rx.view_of())
+        match dec {
+            .NeedMore => { cl_conn_put(mut io.conns, idx, move c2); break }
+            .ProtocolError => {
+                cl_conn_put(mut io.conns, idx, move c2)
+                cl_close_idx(mut io, idx, mut sig, mut poller, now_ns)
+                return
+            }
+            .Frame { frame, consumed } => {
+                c2.rx.consume(consumed)
+                cl_conn_put(mut io.conns, idx, move c2)
+                let outs = p2p_relay.mr_cl_on_frame(mut io.state, mut sig, link, frame, now_ns)
+                if !outs.is_empty() {
+                    cl_apply_outs(mut io, outs, mut sig, mut poller, now_ns, mut deliver)
+                }
+            }
+        }
+    }
+    if eof { cl_close_idx(mut io, idx, mut sig, mut poller, now_ns) }
+}
+
+priv fn cl_accept(
+    mut io: ClusterIo, mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let lopt = std.mem.take(mut io.listen_fd)
+    let listener = match move lopt { .Some(f) => f, .None => return }
+    for _ in 0u64..32 {
+        let fd = try { std.sys.Net.accept_nonblocking(listener)? } catch { std.sys.IoError { .. } => break }
+        try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+            std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd); continue }
+        }
+        let .Some(idx) = cl_alloc_slot(mut io.conns) else {
+            std.sys.Net.close_quiet(move fd); continue
+        }
+        let tok = std.sys.Token { raw: MRS_TOKEN_CLUSTER_BASE + idx }
+        try { std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), tok, std.sys.Interest.of(.Readable))? } catch {
+            std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd); continue }
+        }
+        cl_conn_put(mut io.conns, idx, ClusterConn {
+            fd: .Some(move fd), link: p2p_relay.mr_cl_null_link(), connecting: false,
+            outbound: false, authed: false, target_key: "", started_ns: now_ns,
+            rx: std.bytes.Bytes.with_capacity(4096), tx: std.bytes.Bytes.with_capacity(4096),
+            tx_off: 0, want_writable: false,
+        })
+        cl_start_handshake(mut io, idx, mut sig, mut poller, now_ns)
+    }
+    if std.mem.replace(mut io.listen_fd, .Some(move listener)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+}
+
+priv fn cl_refresh_targets(mut io: ClusterIo, now_ns: u64) needs { std.sys.Fs } {
+    let desired: Vec<std.sys.SocketAddr> = io.static_peers.clone()
+    let keep_old = false
+    if !io.peers_file.is_empty() {
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(io.peers_file)?) } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        match text_opt {
+            .Some(text) => {
+                let found = mrs_parse_peers_hosts(text, io.peers_host, io.bind_addr.port())
+                for a in found { desired.push(a) }
+            }
+            .None => { keep_old = true }
+        }
+    }
+    if keep_old {
+        for t in io.targets { desired.push(t.addr) }
+    }
+    let next: Vec<ClusterTarget> = []
+    for addr in desired {
+        let key = addr.text()
+        if key == io.advertise { continue }
+        let dup = for n in next { if n.key == key { break true } } else { false }
+        if dup { continue }
+        let next_dial = now_ns
+        let backoff = MRS_CL_BACKOFF_MIN_NS
+        for old in io.targets {
+            if old.key == key { next_dial = old.next_dial_ns; backoff = old.backoff_ns; break }
+        }
+        next.push(ClusterTarget { key, addr, next_dial_ns: next_dial, backoff_ns: backoff })
+    }
+    io.targets = next
+    io.next_refresh_ns = p2p_core.mc_sat_add(now_ns, MRS_CL_REFRESH_NS)
+}
+
+priv fn cl_dial_target(
+    mut io: ClusterIo, addr: std.sys.SocketAddr, key: str,
+    mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(idx) = cl_alloc_slot(mut io.conns) else {
+        cl_bump_backoff(mut io.targets, key, now_ns); return
+    }
+    let started = std.sys.Net.connect_start(addr) catch {
+        std.sys.IoError { .. } => { cl_bump_backoff(mut io.targets, key, now_ns); return }
+    }
+    let (fd, connected) = match move started {
+        .Connected { fd: f } => (move f, true)
+        .InProgress { fd: f } => (move f, false)
+    }
+    let interest = if connected { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Readable).with(.Writable) }
+    let tok = std.sys.Token { raw: MRS_TOKEN_CLUSTER_BASE + idx }
+    try { std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), tok, interest)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            cl_bump_backoff(mut io.targets, key, now_ns)
+            return
+        }
+    }
+    cl_conn_put(mut io.conns, idx, ClusterConn {
+        fd: .Some(move fd), link: p2p_relay.mr_cl_null_link(), connecting: !connected,
+        outbound: true, authed: false, target_key: key.clone(), started_ns: now_ns,
+        rx: std.bytes.Bytes.with_capacity(4096), tx: std.bytes.Bytes.with_capacity(4096),
+        tx_off: 0, want_writable: !connected,
+    })
+    if connected { cl_start_handshake(mut io, idx, mut sig, mut poller, now_ns) }
+}
+
+/// Returns `true` when `tok` belongs to the cluster listener or a cluster TCP connection.
+pub fn cluster_io_owns_token(tok: u64) -> bool {
+    tok == MRS_TOKEN_CLUSTER_LISTEN || (tok >= MRS_TOKEN_CLUSTER_BASE && tok < MRS_TOKEN_CLUSTER_END)
+}
+
+/// Handles one `PollEvent` owned by `ClusterIo`, returning any local `SigOut`s to deliver.
+pub fn cluster_io_on_event(
+    mut io: ClusterIo, ev: std.sys.PollEvent, mut sig: p2p_relay.SigServer,
+    mut poller: std.sys.Poller, now_ns: u64,
+) -> Vec<p2p_relay.SigOut> needs { std.sys.Net, std.sys.Poll } {
+    let deliver: Vec<p2p_relay.SigOut> = []
+    if !io.enabled { return deliver }
+    let tok = ev.token.raw
+    if tok == MRS_TOKEN_CLUSTER_LISTEN {
+        cl_accept(mut io, mut sig, mut poller, now_ns)
+        return deliver
+    }
+    if tok < MRS_TOKEN_CLUSTER_BASE || tok >= MRS_TOKEN_CLUSTER_END { return deliver }
+    let idx = tok - MRS_TOKEN_CLUSTER_BASE
+    let is_connecting = idx < io.conns.len() && (io.conns[idx] is .Some(c) && c.connecting)
+    if is_connecting {
+        if ev.writable || ev.error || ev.hangup {
+            cl_finish_connect(mut io, idx, mut sig, mut poller, now_ns)
+        }
+        return deliver
+    }
+    if ev.readable { cl_on_readable(mut io, idx, mut sig, mut poller, now_ns, mut deliver) }
+    if ev.writable { cl_flush_idx(mut io, idx, mut sig, mut poller, now_ns) }
+    if ev.hangup || ev.error { cl_close_idx(mut io, idx, mut sig, mut poller, now_ns) }
+    deliver
+}
+
+/// Queues a 1-hop forwarded data frame (`FwdJson` or `FwdBin`) on `link`, dropping on TX overflow.
+pub fn cluster_io_send_data(
+    mut io: ClusterIo, link: p2p_relay.LinkId, frame: [u8],
+    mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if !io.enabled { return }
+    cl_queue_link(mut io, link, frame, false, mut sig, mut poller, now_ns)
+}
+
+/// Broadcasts any pending local `SigServer` presence deltas to all authenticated cluster links.
+pub fn cluster_io_sync_presence(
+    mut io: ClusterIo, mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if !io.enabled { return }
+    let outs = p2p_relay.mr_cl_flush_presence(mut io.state, mut sig, now_ns)
+    if outs.is_empty() { return }
+    let unused: Vec<p2p_relay.SigOut> = []
+    cl_apply_outs(mut io, outs, mut sig, mut poller, now_ns, mut unused)
+}
+
+/// Runs periodic peer discovery, reconnect dials, connect timeouts, and cluster keepalives.
+pub fn cluster_io_on_timer(
+    mut io: ClusterIo, mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if !io.enabled { return }
+    if now_ns >= io.next_refresh_ns { cl_refresh_targets(mut io, now_ns) }
+    for idx in 0u64..io.conns.len() {
+        let expired = io.conns[idx] is .Some(c) && c.connecting && now_ns >= p2p_core.mc_sat_add(c.started_ns, MRS_CL_CONNECT_TIMEOUT_NS)
+        if expired { cl_close_idx(mut io, idx, mut sig, mut poller, now_ns) }
+    }
+    let to_dial: Vec<(std.sys.SocketAddr, str)> = []
+    for t in io.targets {
+        if now_ns >= t.next_dial_ns && !cl_has_conn_for(io.conns, t.key) {
+            to_dial.push((t.addr, t.key.clone()))
+        }
+    }
+    for (addr, key) in to_dial {
+        cl_dial_target(mut io, addr, key, mut sig, mut poller, now_ns)
+    }
+    let outs = p2p_relay.mr_cl_on_timer(mut io.state, mut sig, now_ns)
+    if !outs.is_empty() {
+        let unused: Vec<p2p_relay.SigOut> = []
+        cl_apply_outs(mut io, outs, mut sig, mut poller, now_ns, mut unused)
+    }
+}
+
+/// Returns the earliest monotonic deadline in nanoseconds for `cluster_io_on_timer`.
+pub fn cluster_io_next_deadline_ns(io: ClusterIo) -> Option<u64> {
+    if !io.enabled { return .None }
+    let best = io.next_refresh_ns
+    if p2p_relay.mr_cl_next_deadline_ns(io.state) is .Some(dl) && dl < best { best = dl }
+    for opt in io.conns {
+        if opt is .Some(c) && c.connecting {
+            let dl = p2p_core.mc_sat_add(c.started_ns, MRS_CL_CONNECT_TIMEOUT_NS)
+            if dl < best { best = dl }
+        }
+    }
+    for t in io.targets {
+        if !cl_has_conn_for(io.conns, t.key) && t.next_dial_ns < best { best = t.next_dial_ns }
+    }
+    .Some(best)
+}
+
+/// Closes all cluster sockets, deregisters them from `poller`, and wipes secrets.
+pub fn cluster_io_close(move io: ClusterIo, mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0u64..io.conns.len() { cl_close_idx(mut io, i, mut sig, mut poller, 0) }
+    let ClusterIo { listen_fd, state, conns, .. } = move io
+    conns.drain_with(|move opt| { match move opt { .Some(c) => cl_conn_drop(move c), .None => () } })
+    match move listen_fd {
+        .Some(f) => {
+            let _ = try { std.sys.Poll.deregister(mut poller, f.borrow().raw_fd())?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move f)
+        }
+        .None => ()
+    }
+    p2p_relay.mr_cl_wipe(mut state)
+}
