@@ -36,6 +36,7 @@ const hexSecret = {
 }
 const turnAuthSecret = random.Password("turn-auth-secret", hexSecret)
 const turnNonceSecret = random.Password("turn-nonce-secret", hexSecret)
+const clusterSecret = random.Password("cluster-secret", hexSecret)
 
 const host = thermite.stage === "production" ? "p2p.anoma.ly" : "p2p.dev.anoma.ly"
 
@@ -47,6 +48,7 @@ const relay = inferno.App("p2p-relay", {
     TURN_REALM: host,
     TURN_AUTH_SECRET: turnAuthSecret.result,
     TURN_NONCE_SECRET: turnNonceSecret.result,
+    CLUSTER_SECRET: clusterSecret.result,
   },
 })
 

@@ -63,7 +63,7 @@ priv fn mrt_expect_json(outs: Vec<SigOut>, idx: u64, want_peer: p2p_core.PeerId)
             assert peer == want_peer
             mrt_decode_sig(json)?
         }
-        SigOut.Disconnect { .. } => {
+        _ => {
             assert false
             mr_sig_msg("")
         }
@@ -200,24 +200,44 @@ test "signaling challenge-auth happy path and anti-spoof from overwrite" {
     assert fwd_cand.kind == "candidate" && fwd_cand.sdp_mid == .Some("0")
     assert fwd_cand.from_peer == .Some(ka.clone())
 
-    // relay_data valid and oversized (> 65536 decoded bytes).
-    let rd = mr_sig_msg("relay_data")
-    rd.to = .Some(kb.clone())
-    rd.payload_hex = .Some("deadbeef")
-    let o4 = mr_sig_on_text(mut s, pa, std.json.encode(rd), 330 * T_MS)
-    let fwd_rd = mrt_expect_json(o4, 0, pb)?
-    assert fwd_rd.kind == "relay_data" && fwd_rd.payload_hex == .Some("deadbeef")
-    assert fwd_rd.from_peer == .Some(ka.clone())
+    // Legacy JSON relay_data is removed (returns unknown_type).
+    let rd_json = mr_sig_msg("relay_data")
+    rd_json.to = .Some(kb.clone())
+    let o_rdj = mr_sig_on_text(mut s, pa, std.json.encode(rd_json), 325 * T_MS)
+    assert mrt_expect_json(o_rdj, 0, pa)?.code == .Some("unknown_type")
 
-    let big_hex = std.bytes.Bytes.with_capacity((MR_SIG_MAX_RELAY_DATA + 1) * 2)
-    for _i in 0u64..(MR_SIG_MAX_RELAY_DATA + 1) { big_hex.push_str("aa") }
-    let big_str = std.bytes.to_str(big_hex.view_of())?
-    let rd_big = mr_sig_msg("relay_data")
-    rd_big.to = .Some(kb.clone())
-    rd_big.payload_hex = .Some(big_str)
-    let o5 = mr_sig_on_text(mut s, pa, std.json.encode(rd_big), 340 * T_MS)
+    // Binary relay_data: small, empty, exact 64 KiB, oversized (> 65536), short, bad tag, unknown dst.
+    let pk_a = p2p_core.mc_ed25519_public([0x10; 32])
+    let pk_b = p2p_core.mc_ed25519_public([0x20; 32])
+    let sample: [u8; 4] = [0xde, 0xad, 0xbe, 0xef]
+    let o4 = mr_sig_on_binary(mut s, pa, mr_sig_encode_relay_bin(pk_b, sample), 330 * T_MS)
+    assert o4.len() == 1
+    let .SendBinary { peer: bp4, data: bd4 } = o4[0] else { assert false; return }
+    assert bp4 == pb
+    let .Ok((src4, pl4)) = mr_sig_decode_relay_bin(bd4) else { assert false; return }
+    assert src4 == pk_a && mrt_bytes_eq(pl4, sample)
+
+    let o_empty = mr_sig_on_binary(mut s, pa, mr_sig_encode_relay_bin(pk_b, []), 332 * T_MS)
+    assert o_empty.len() == 1 && (o_empty[0] is SigOut.SendBinary { data: de, .. } && de.len() == MR_SIG_BIN_HDR_BYTES)
+
+    let max_pl = std.bytes.Bytes.with_capacity(MR_SIG_MAX_RELAY_DATA)
+    for _i in 0u64..MR_SIG_MAX_RELAY_DATA { max_pl.push_byte(0x5a) }
+    let o_max = mr_sig_on_binary(mut s, pa, mr_sig_encode_relay_bin(pk_b, max_pl.view_of()), 335 * T_MS)
+    assert o_max.len() == 1 && (o_max[0] is SigOut.SendBinary { data: dm, .. } && dm.len() == MR_SIG_MAX_BIN_BYTES)
+
+    max_pl.push_byte(0x5a)
+    let o5 = mr_sig_on_binary(mut s, pa, mr_sig_encode_relay_bin(pk_b, max_pl.view_of()), 340 * T_MS)
     let e5 = mrt_expect_json(o5, 0, pa)?
     assert e5.kind == "error" && e5.code == .Some("too_large")
+
+    let o_short = mr_sig_on_binary(mut s, pa, [0x01u8, 0x02u8], 341 * T_MS)
+    assert mrt_expect_json(o_short, 0, pa)?.code == .Some("invalid_message")
+    let bad_tag = mr_sig_encode_relay_bin(pk_b, sample)
+    bad_tag[0] = 0x02
+    let o_tag = mr_sig_on_binary(mut s, pa, bad_tag, 342 * T_MS)
+    assert mrt_expect_json(o_tag, 0, pa)?.code == .Some("unknown_type")
+    let o_miss = mr_sig_on_binary(mut s, pa, mr_sig_encode_relay_bin([0x99u8; 32], sample), 343 * T_MS)
+    assert mrt_expect_json(o_miss, 0, pa)?.code == .Some("peer_not_found")
 
     // ice_restart forwarding with spoofed from.
     let rst = mr_sig_msg("ice_restart")
@@ -1121,4 +1141,352 @@ test "TURN 401 challenge fits 3x anti-amplification for standard 28-byte RFC 865
     let stolen_outs = mr_turn_on_client_packet(mut srv, other_cli, stolen, now + 3 * T_MS)
     let stolen_msg = p2p_stun.ms_decode(mrt_srv_client_pkt(stolen_outs)) catch { e => { let _ = e; assert false; return } }
     assert p2p_stun.ms_find_error(stolen_msg) is .Some(p2p_stun.StunError { code: 438, .. })
+}
+
+priv fn mrt_cl_pump_pair(
+    mut ca: Cluster, mut sa: SigServer, la: LinkId,
+    mut cb: Cluster, mut sb: SigServer, lb: LinkId,
+    move init_a: Vec<ClusterOut>, move init_b: Vec<ClusterOut>,
+    now_ns: u64,
+    mut del_a: Vec<SigOut>, mut del_b: Vec<SigOut>,
+    mut closed_a: Vec<str>, mut closed_b: Vec<str>,
+) {
+    let qa: Vec<Vec<u8>> = []
+    let qb: Vec<Vec<u8>> = []
+    for o in move init_a {
+        match move o {
+            .Send { link, bytes, .. } => if link == la { qb.push(move bytes) }
+            .Close { link, reason } => if link == la { closed_a.push(move reason) }
+            .Deliver { out } => del_a.push(move out)
+            .Authed { .. } => ()
+        }
+    }
+    for o in move init_b {
+        match move o {
+            .Send { link, bytes, .. } => if link == lb { qa.push(move bytes) }
+            .Close { link, reason } => if link == lb { closed_b.push(move reason) }
+            .Deliver { out } => del_b.push(move out)
+            .Authed { .. } => ()
+        }
+    }
+    for _ in 0u64..16 {
+        if qa.is_empty() && qb.is_empty() { break }
+        let cur_a = std.mem.replace(mut qa, [])
+        let cur_b = std.mem.replace(mut qb, [])
+        for raw in cur_a {
+            let .Frame { frame, .. } = mr_cl_decode_frame(raw) else { assert false; return }
+            let outs = mr_cl_on_frame(mut ca, mut sa, la, frame, now_ns)
+            for o in move outs {
+                match move o {
+                    .Send { link, bytes, .. } => if link == la { qb.push(move bytes) }
+                    .Close { link, reason } => if link == la { closed_a.push(move reason) }
+                    .Deliver { out } => del_a.push(move out)
+                    .Authed { .. } => ()
+                }
+            }
+        }
+        for raw in cur_b {
+            let .Frame { frame, .. } = mr_cl_decode_frame(raw) else { assert false; return }
+            let outs = mr_cl_on_frame(mut cb, mut sb, lb, frame, now_ns)
+            for o in move outs {
+                match move o {
+                    .Send { link, bytes, .. } => if link == lb { qa.push(move bytes) }
+                    .Close { link, reason } => if link == lb { closed_b.push(move reason) }
+                    .Deliver { out } => del_b.push(move out)
+                    .Authed { .. } => ()
+                }
+            }
+        }
+    }
+}
+
+priv fn mrt_cl_connect(
+    mut ca: Cluster, mut sa: SigServer,
+    mut cb: Cluster, mut sb: SigServer,
+    now_ns: u64,
+) -> (LinkId, LinkId) {
+    let .Ok((la, oa)) = mr_cl_open_link(mut ca, true, now_ns) else { assert false; return (mr_cl_null_link(), mr_cl_null_link()) }
+    let .Ok((lb, ob)) = mr_cl_open_link(mut cb, false, now_ns) else { assert false; return (mr_cl_null_link(), mr_cl_null_link()) }
+    let da: Vec<SigOut> = []; let db: Vec<SigOut> = []
+    let xa: Vec<str> = []; let xb: Vec<str> = []
+    mrt_cl_pump_pair(mut ca, mut sa, la, mut cb, mut sb, lb, oa, ob, now_ns, mut da, mut db, mut xa, mut xb)
+    assert xa.is_empty() && xb.is_empty()
+    (la, lb)
+}
+
+priv fn mrt_cl_feed_raw(mut cl: Cluster, mut sig: SigServer, link: LinkId, raw: [u8], now_ns: u64) -> Vec<ClusterOut> {
+    let .Frame { frame, consumed } = mr_cl_decode_frame(raw) else { assert false; return [] }
+    assert consumed == raw.len()
+    mr_cl_on_frame(mut cl, mut sig, link, frame, now_ns)
+}
+
+test "signaling binary frame rejects unauthenticated peer and enforces rate limit" {
+    let cfg = SigConfig {
+        max_peers: 4, max_queue_per_peer: 8, rate_burst: 2, rate_per_sec: 1,
+        auth_timeout_ms: 1_000, idle_timeout_ms: 5_000,
+    }
+    let s = mr_sig_new(cfg, [0x09; 32])
+    defer mr_sig_wipe(mut s)
+    let .Ok((pu, _)) = mr_sig_accept(mut s, 0) else { assert false; return }
+    let frame = mr_sig_encode_relay_bin([0x77u8; 32], [1u8, 2u8, 3u8])
+    let uo = mr_sig_on_binary(mut s, pu, frame, 10 * T_MS)
+    assert uo.len() == 2
+    assert mrt_expect_json(uo, 0, pu)?.code == .Some("unauthenticated")
+    assert uo[1] is SigOut.Disconnect { peer: dp, .. } && dp == pu
+    // Stale PeerId ignored.
+    assert mr_sig_on_binary(mut s, pu, frame, 20 * T_MS).is_empty()
+
+    // Rate limit: burst=2, 1 spent on auth -> 1 binary frame succeeds, 2nd is rate_limited, refills after 1s.
+    let (pa, _) = mrt_auth_peer(mut s, [0x11; 32], 100 * T_MS)?
+    let (pb, _) = mrt_auth_peer(mut s, [0x22; 32], 100 * T_MS)?
+    let pk_b = p2p_core.mc_ed25519_public([0x22; 32])
+    let f = mr_sig_encode_relay_bin(pk_b, [0xaa])
+    let r1 = mr_sig_on_binary(mut s, pa, f, 105 * T_MS)
+    assert r1.len() == 1 && (r1[0] is SigOut.SendBinary { peer: tp, .. } && tp == pb)
+    let r2 = mr_sig_on_binary(mut s, pa, f, 105 * T_MS)
+    assert mrt_expect_json(r2, 0, pa)?.code == .Some("rate_limited")
+    let r3 = mr_sig_on_binary(mut s, pa, f, 1_105 * T_MS)
+    assert r3.len() == 1 && (r3[0] is SigOut.SendBinary { peer: tp2, .. } && tp2 == pb)
+}
+
+test "cluster 3-node handshake, snapshot, signaling + binary relay, and strict 1-hop no-loop" {
+    let secret: [u8; 32] = [0x42; 32]
+    let sa = mr_sig_new(mrt_sig_cfg(), [0x01; 32]); defer mr_sig_wipe(mut sa)
+    let sb = mr_sig_new(mrt_sig_cfg(), [0x02; 32]); defer mr_sig_wipe(mut sb)
+    let sc = mr_sig_new(mrt_sig_cfg(), [0x03; 32]); defer mr_sig_wipe(mut sc)
+    mr_sig_enable_cluster(mut sa, [0x01; 16])
+    mr_sig_enable_cluster(mut sb, [0x02; 16])
+    mr_sig_enable_cluster(mut sc, [0x03; 16])
+    let ca = mr_cl_new([0x01; 16], "10.22.1.1:7946", secret, [0x11; 32]); defer mr_cl_wipe(mut ca)
+    let cb = mr_cl_new([0x02; 16], "10.22.2.1:7946", secret, [0x22; 32]); defer mr_cl_wipe(mut cb)
+    let cc = mr_cl_new([0x03; 16], "10.22.3.1:7946", secret, [0x33; 32]); defer mr_cl_wipe(mut cc)
+
+    // Alice auths on A BEFORE A<->B opens (verifies Snapshot on link open).
+    let (pa, ka) = mrt_auth_peer(mut sa, [0x51; 32], 10 * T_MS)?
+    let pk_a = p2p_core.mc_ed25519_public([0x51; 32])
+    let _ = mr_cl_flush_presence(mut ca, mut sa, 11 * T_MS)
+
+    let (lab, lba) = mrt_cl_connect(mut ca, mut sa, mut cb, mut sb, 20 * T_MS)
+    assert mr_cl_authed_count(ca) == 1 && mr_cl_authed_count(cb) == 1
+    assert mr_sig_remote_count(sb) == 1
+
+    // Connect B<->C only (line topology A-B-C, no A-C link yet).
+    let (lbc, lcb) = mrt_cl_connect(mut cb, mut sb, mut cc, mut sc, 30 * T_MS)
+    assert mr_cl_authed_count(cb) == 2 && mr_cl_authed_count(cc) == 1
+
+    // Bob auths on B, Carol auths on C; broadcast presence to direct neighbors.
+    let (pb, kb) = mrt_auth_peer(mut sb, [0x52; 32], 40 * T_MS)?
+    let pk_b = p2p_core.mc_ed25519_public([0x52; 32])
+    let pb_outs = mr_cl_flush_presence(mut cb, mut sb, 41 * T_MS)
+    for o in pb_outs {
+        if o is .Send { link, bytes, .. } {
+            if link == lba { let _ = mrt_cl_feed_raw(mut ca, mut sa, lab, bytes, 42 * T_MS) }
+            if link == lbc { let _ = mrt_cl_feed_raw(mut cc, mut sc, lcb, bytes, 42 * T_MS) }
+        }
+    }
+    let (pc, kc) = mrt_auth_peer(mut sc, [0x53; 32], 50 * T_MS)?
+    let pk_c = p2p_core.mc_ed25519_public([0x53; 32])
+    for o in mr_cl_flush_presence(mut cc, mut sc, 51 * T_MS) {
+        if o is .Send { link, bytes, .. } && link == lcb {
+            let _ = mrt_cl_feed_raw(mut cb, mut sb, lbc, bytes, 52 * T_MS)
+        }
+    }
+    assert mr_sig_remote_count(sa) == 1 && mr_sig_remote_count(sb) == 2
+
+    // Alice (A) -> Bob (B): offer with spoofed `from` is stamped with Alice's key.
+    let offer = mr_sig_msg("offer")
+    offer.from_peer = .Some(kc.clone())
+    offer.to = .Some(kb.clone())
+    offer.sdp = .Some("v=0\r\n")
+    let ao = mr_sig_on_text(mut sa, pa, std.json.encode(offer), 60 * T_MS)
+    assert ao.len() == 1
+    let .ClusterSend { link: fl, frame: ff } = ao[0] else { assert false; return }
+    assert fl == lab
+    let bo = mrt_cl_feed_raw(mut cb, mut sb, lba, ff, 61 * T_MS)
+    assert bo.len() == 1
+    let .Deliver { out: bd } = bo[0] else { assert false; return }
+    let .SendJson { peer: btp, json: bjson } = bd else { assert false; return }
+    assert btp == pb
+    let bmsg = mrt_decode_sig(bjson)?
+    assert bmsg.kind == "offer" && bmsg.from_peer == .Some(ka.clone()) && bmsg.to == .Some(kb.clone())
+
+    // Alice (A) -> Bob (B): 64 KiB binary relay_data.
+    let big = std.bytes.Bytes.with_capacity(MR_SIG_MAX_RELAY_DATA)
+    for i in 0u64..MR_SIG_MAX_RELAY_DATA { big.push_byte((i & 0xFF).to_u8()) }
+    let ab = mr_sig_on_binary(mut sa, pa, mr_sig_encode_relay_bin(pk_b, big.view_of()), 70 * T_MS)
+    assert ab.len() == 1
+    let .ClusterSend { link: bl, frame: bf } = ab[0] else { assert false; return }
+    assert bl == lab
+    let bb = mrt_cl_feed_raw(mut cb, mut sb, lba, bf, 71 * T_MS)
+    assert bb.len() == 1
+    let .Deliver { out: bbd } = bb[0] else { assert false; return }
+    let .SendBinary { peer: bbp, data: bbdata } = bbd else { assert false; return }
+    assert bbp == pb
+    let .Ok((bsrc, bpl)) = mr_sig_decode_relay_bin(bbdata) else { assert false; return }
+    assert bsrc == pk_a && mrt_bytes_eq(bpl, big.view_of())
+
+    // Strict 1-hop: A sends FwdJson/FwdBin to B addressed to Carol (remote on C). B MUST NOT re-forward!
+    let hop_j = mr_cl_encode_fwd_json(pk_a, pk_c, "{\"type\":\"offer\",\"sdp\":\"v=0\"}")
+    assert mrt_cl_feed_raw(mut cb, mut sb, lba, hop_j, 80 * T_MS).is_empty()
+    let hop_b = mr_cl_encode_fwd_bin(pk_a, pk_c, [0x01, 0x02])
+    assert mrt_cl_feed_raw(mut cb, mut sb, lba, hop_b, 81 * T_MS).is_empty()
+
+    // Disallowed kind in FwdJson is dropped; spoofed inner `from` is overwritten with envelope `from_key`.
+    let bad_kind = mr_cl_encode_fwd_json(pk_a, pk_b, "{\"type\":\"authed\"}")
+    assert mrt_cl_feed_raw(mut cb, mut sb, lba, bad_kind, 82 * T_MS).is_empty()
+    let spoof_inner = mr_cl_encode_fwd_json(pk_a, pk_b, "{\"type\":\"answer\",\"from\":\"${kc}\",\"sdp\":\"v=0\"}")
+    let si_out = mrt_cl_feed_raw(mut cb, mut sb, lba, spoof_inner, 83 * T_MS)
+    assert si_out.len() == 1
+    let .Deliver { out: .SendJson { json: si_json, .. } } = si_out[0] else { assert false; return }
+    assert mrt_decode_sig(si_json)?.from_peer == .Some(ka.clone())
+
+    // Complete full mesh A<->C: A learns Carol via Snapshot and forwards directly to C.
+    let (lac, lca) = mrt_cl_connect(mut ca, mut sa, mut cc, mut sc, 90 * T_MS)
+    let ac = mr_sig_on_binary(mut sa, pa, mr_sig_encode_relay_bin(pk_c, [0x7f]), 95 * T_MS)
+    let .ClusterSend { link: acl, frame: acf } = ac[0] else { assert false; return }
+    assert acl == lac
+    let co = mrt_cl_feed_raw(mut cc, mut sc, lca, acf, 96 * T_MS)
+    assert co.len() == 1 && (co[0] is .Deliver { out: .SendBinary { peer: cp, .. } } && cp == pc)
+}
+
+test "cluster rejects bad secret, self-connect, unauthed frames, malformed wire, and enforces timers" {
+    let sa = mr_sig_new(mrt_sig_cfg(), [0x01; 32]); defer mr_sig_wipe(mut sa)
+    let sb = mr_sig_new(mrt_sig_cfg(), [0x02; 32]); defer mr_sig_wipe(mut sb)
+    mr_sig_enable_cluster(mut sa, [0x01; 16])
+    mr_sig_enable_cluster(mut sb, [0x02; 16])
+    let ca = mr_cl_new([0x01; 16], "10.22.1.1:7946", [0xAA; 32], [0x11; 32]); defer mr_cl_wipe(mut ca)
+    let cb = mr_cl_new([0x02; 16], "10.22.2.1:7946", [0xBB; 32], [0x22; 32]); defer mr_cl_wipe(mut cb)
+
+    // Mismatched CLUSTER_SECRET rejected on both sides.
+    let .Ok((la, oa)) = mr_cl_open_link(mut ca, true, 0) else { assert false; return }
+    let .Ok((lb, ob)) = mr_cl_open_link(mut cb, false, 0) else { assert false; return }
+    let da: Vec<SigOut> = []; let db: Vec<SigOut> = []
+    let xa: Vec<str> = []; let xb: Vec<str> = []
+    mrt_cl_pump_pair(mut ca, mut sa, la, mut cb, mut sb, lb, oa, ob, 0, mut da, mut db, mut xa, mut xb)
+    assert xa.len() == 1 && xa[0] == "auth_failed"
+    assert xb.len() == 1 && xb[0] == "auth_failed"
+    assert mr_cl_authed_count(ca) == 0 && mr_cl_authed_count(cb) == 0
+
+    // Self-connect rejected.
+    let .Ok((ls, _)) = mr_cl_open_link(mut ca, false, 10) else { assert false; return }
+    let self_hello = mr_cl_encode_hello([0x01; 16], [0x00; 32], "10.22.1.1:7946")
+    let so = mrt_cl_feed_raw(mut ca, mut sa, ls, self_hello, 11)
+    assert so.len() == 1 && (so[0] is .Close { reason: r, .. } && r == "self_connect")
+
+    // Unauthenticated data frame rejected.
+    let .Ok((lu, _)) = mr_cl_open_link(mut ca, false, 20) else { assert false; return }
+    let uo = mrt_cl_feed_raw(mut ca, mut sa, lu, mr_cl_encode_fwd_bin([1u8; 32], [2u8; 32], [9u8]), 21)
+    assert uo.len() == 1 && (uo[0] is .Close { reason: r2, .. } && r2 == "unauthenticated")
+
+    // Wire decoder negative checks.
+    assert mr_cl_decode_frame([0u8, 0, 0]) == .NeedMore
+    assert mr_cl_decode_frame([0u8, 0, 0, 0]) == .ProtocolError
+    assert mr_cl_decode_frame([0x00u8, 0x04, 0x00, 0x00]) == .ProtocolError
+    assert mr_cl_decode_frame([0u8, 0, 0, 1, 0x99]) == .ProtocolError
+    let bad_pres = mr_cl_encode_presence(true, [0u8; 32], 1)
+    bad_pres[5] = 2
+    assert mr_cl_decode_frame(bad_pres) == .ProtocolError
+    let over_pl = std.bytes.Bytes.zeroed(MR_SIG_MAX_RELAY_DATA + 1)
+    assert mr_cl_decode_frame(mr_cl_encode_fwd_bin([1u8; 32], [2u8; 32], over_pl.view_of())) == .ProtocolError
+
+    // Auth timeout (10s).
+    let .Ok((lt, _)) = mr_cl_open_link(mut ca, true, 100) else { assert false; return }
+    assert mr_cl_next_deadline_ns(ca) == .Some(100 + MR_CL_AUTH_TIMEOUT_NS)
+    let to = mr_cl_on_timer(mut ca, mut sa, 100 + MR_CL_AUTH_TIMEOUT_NS)
+    assert to.len() == 1 && (to[0] is .Close { link: tl, reason: tr } && tl == lt && tr == "auth_timeout")
+
+    // Keepalive ping (15s), pong reply, idle timeout (45s), and route cleanup on close.
+    let cb2 = mr_cl_new([0x02; 16], "10.22.2.1:7946", [0xAA; 32], [0x33; 32]); defer mr_cl_wipe(mut cb2)
+    let _ = mrt_auth_peer(mut sb, [0x66; 32], 0)?
+    let (l1, l2) = mrt_cl_connect(mut ca, mut sa, mut cb2, mut sb, 1_000)
+    assert mr_sig_remote_count(sa) == 1
+    let po = mr_cl_on_timer(mut ca, mut sa, 1_000 + MR_CL_PING_INTERVAL_NS)
+    assert po.len() == 1 && (po[0] is .Send { link: pl, .. } && pl == l1)
+    let .Send { bytes: ping_b, .. } = po[0] else { assert false; return }
+    let p_rep = mrt_cl_feed_raw(mut cb2, mut sb, l2, ping_b, 1_000 + MR_CL_PING_INTERVAL_NS)
+    assert p_rep.len() == 1 && (p_rep[0] is .Send { .. })
+    let io = mr_cl_on_timer(mut ca, mut sa, 1_000 + MR_CL_IDLE_TIMEOUT_NS)
+    assert io.len() == 1 && (io[0] is .Close { reason: ir, .. } && ir == "idle_timeout")
+    assert mr_sig_remote_count(sa) == 0 && mr_cl_authed_count(ca) == 0
+}
+
+test "cluster peer move between nodes, stale gone ignored, and simultaneous-dial tie-break" {
+    let secret: [u8; 32] = [0x77; 32]
+    let sa = mr_sig_new(mrt_sig_cfg(), [0x01; 32]); defer mr_sig_wipe(mut sa)
+    let sb = mr_sig_new(mrt_sig_cfg(), [0x02; 32]); defer mr_sig_wipe(mut sb)
+    let sc = mr_sig_new(mrt_sig_cfg(), [0x03; 32]); defer mr_sig_wipe(mut sc)
+    mr_sig_enable_cluster(mut sa, [0x01; 16])
+    mr_sig_enable_cluster(mut sb, [0x02; 16])
+    mr_sig_enable_cluster(mut sc, [0x03; 16])
+    let ca = mr_cl_new([0x01; 16], "10.22.1.1:7946", secret, [0x11; 32]); defer mr_cl_wipe(mut ca)
+    let cb = mr_cl_new([0x02; 16], "10.22.2.1:7946", secret, [0x22; 32]); defer mr_cl_wipe(mut cb)
+    let cc = mr_cl_new([0x03; 16], "10.22.3.1:7946", secret, [0x33; 32]); defer mr_cl_wipe(mut cc)
+
+    let (lab, lba) = mrt_cl_connect(mut ca, mut sa, mut cb, mut sb, 10)
+    let (lbc, lcb) = mrt_cl_connect(mut cb, mut sb, mut cc, mut sc, 10)
+    let (lac, lca) = mrt_cl_connect(mut ca, mut sa, mut cc, mut sc, 10)
+
+    // Peer P auths on A; sender S auths on C.
+    let (pa, _) = mrt_auth_peer(mut sa, [0x81; 32], 100)?
+    let pk_p = p2p_core.mc_ed25519_public([0x81; 32])
+    for o in mr_cl_flush_presence(mut ca, mut sa, 101) {
+        if o is .Send { link, bytes, .. } {
+            if link == lab { let _ = mrt_cl_feed_raw(mut cb, mut sb, lba, bytes, 102) }
+            if link == lac { let _ = mrt_cl_feed_raw(mut cc, mut sc, lca, bytes, 102) }
+        }
+    }
+    let (ps, _) = mrt_auth_peer(mut sc, [0x82; 32], 110)?
+
+    // P reconnects on B (gets higher Lamport epoch).
+    let (pb, _) = mrt_auth_peer(mut sb, [0x81; 32], 200)?
+    let kicked_a = false
+    for o in mr_cl_flush_presence(mut cb, mut sb, 201) {
+        if o is .Send { link, bytes, .. } {
+            if link == lba {
+                let ao = mrt_cl_feed_raw(mut ca, mut sa, lab, bytes, 202)
+                for x in ao {
+                    if x is .Deliver { out: .Disconnect { peer: kp, reason: kr } } && kp == pa && kr == "duplicate_login" {
+                        kicked_a = true
+                    }
+                }
+            }
+            if link == lbc { let _ = mrt_cl_feed_raw(mut cc, mut sc, lcb, bytes, 202) }
+        }
+    }
+    assert kicked_a && mr_sig_authed_count(sa) == 0
+    // Eviction by remote must NOT emit a Gone delta from A.
+    assert mr_cl_flush_presence(mut ca, mut sa, 203).is_empty()
+
+    // Even a forged/stale Gone from old owner A must NOT delete B's route on C.
+    let stale_gone = mr_cl_encode_presence(false, pk_p, 999)
+    let _ = mrt_cl_feed_raw(mut cc, mut sc, lca, stale_gone, 210)
+    assert mr_sig_remote_count(sc) == 1
+
+    // C now routes P to B (not A).
+    let send_c = mr_sig_on_binary(mut sc, ps, mr_sig_encode_relay_bin(pk_p, [0x42]), 220)
+    let .ClusterSend { link: cl_to, frame: cf } = send_c[0] else { assert false; return }
+    assert cl_to == lcb
+    let b_del = mrt_cl_feed_raw(mut cb, mut sb, lbc, cf, 221)
+    assert b_del.len() == 1 && (b_del[0] is .Deliver { out: .SendBinary { peer: dp, .. } } && dp == pb)
+
+    // P disconnects from B -> Gone removes route on A and C.
+    mr_sig_disconnect(mut sb, pb)
+    for o in mr_cl_flush_presence(mut cb, mut sb, 300) {
+        if o is .Send { link, bytes, .. } {
+            if link == lba { let _ = mrt_cl_feed_raw(mut ca, mut sa, lab, bytes, 301) }
+            if link == lbc { let _ = mrt_cl_feed_raw(mut cc, mut sc, lcb, bytes, 301) }
+        }
+    }
+    assert mr_sig_remote_count(sa) == 0 && mr_sig_remote_count(sc) == 0
+
+    // Simultaneous dial tie-break: B (0x02) also dials A (0x01) while A->B (lab/lba) is active.
+    // Smaller node_id (A) wins, so the B->A link is closed on both sides and authed_count stays 2.
+    let .Ok((lb2, ob2)) = mr_cl_open_link(mut cb, true, 400) else { assert false; return }
+    let .Ok((la2, oa2)) = mr_cl_open_link(mut ca, false, 400) else { assert false; return }
+    let da: Vec<SigOut> = []; let db: Vec<SigOut> = []
+    let xa: Vec<str> = []; let xb: Vec<str> = []
+    mrt_cl_pump_pair(mut ca, mut sa, la2, mut cb, mut sb, lb2, oa2, ob2, 400, mut da, mut db, mut xa, mut xb)
+    assert xa.len() == 1 && xa[0] == "dup_tiebreak"
+    assert xb.len() == 1 && xb[0] == "dup_tiebreak"
+    assert mr_cl_authed_count(ca) == 2 && mr_cl_authed_count(cb) == 2
 }

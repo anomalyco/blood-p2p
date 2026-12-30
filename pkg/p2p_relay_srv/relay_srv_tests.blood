@@ -87,6 +87,7 @@ test "turn_io wildcard bind uses IP_PKTINFO for exact source IP, resists hijack,
             listen_fds: false,
             socket_path: "",
             http_listen_addr: .None,
+            cluster: .None,
         }
         let io = match turn_io_new(cfg, mut poller) {
             .Ok(t) => t
@@ -227,5 +228,208 @@ test "turn_io_bind_relay_fd widens to 0.0.0.0 only on EADDRNOTAVAIL when wildcar
             .Err(msg) => { let _ = msg; assert false; return }
         }
         std.sys.Net.close_quiet(move wild_fd)
+    }
+}
+
+test "ws_decode_frame and ws_encode_frame handle binary frames including >65535-byte 64-bit length" {
+    let raw: [u8; 8] = [0x82, 0x82, 0x11, 0x22, 0x33, 0x44, 0x10, 0x20]
+    let res = ws_decode_frame(raw, 1024)
+    assert res == (.Frame { frame: .Binary { payload: [0x01u8, 0x02u8], fin: true }, consumed: 8 })
+
+    let big = std.bytes.Bytes.zeroed(p2p_relay.MR_SIG_MAX_BIN_BYTES)
+    let enc = ws_encode_frame(WS_OP_BINARY, big.view_of())
+    assert enc.len() == p2p_relay.MR_SIG_MAX_BIN_BYTES + 10
+    assert enc[0] == 0x82 && enc[1] == 127
+}
+
+test "cluster config fails closed without CLUSTER_SECRET and parses peers.hosts" {
+    let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    // Disabled when both CLUSTER_BIND_ADDR and INFERNO_MESH_IP are unset.
+    assert mrs_parse_cluster_config(ClusterEnv {}) is .Ok(.None)
+    // Fail closed when enabled without secret or with bad secret.
+    assert mrs_parse_cluster_config(ClusterEnv { mesh_ip: "10.23.1.2" }) is .Err(_)
+    assert mrs_parse_cluster_config(ClusterEnv { bind_addr: "127.0.0.1:7946", secret: "deadbeef" }) is .Err(_)
+    // Defaults to INFERNO_MESH_IP:7946 + /run/inferno/peers.hosts + global.p2p-relay.app.internal.
+    let .Ok(.Some(c1)) = mrs_parse_cluster_config(ClusterEnv {
+        mesh_ip: "10.23.1.2", secret: secret.clone(), peers: "10.23.2.2:7946, 10.23.3.2:7946",
+    }) else {
+        assert false; return
+    }
+    assert c1.bind_addr.text() == "10.23.1.2:7946"
+    assert c1.peers_file == MRS_DEFAULT_PEERS_FILE
+    assert c1.peers_host == "global.p2p-relay.app.internal"
+    assert c1.static_peers.len() == 2
+    // Explicit CLUSTER_BIND_ADDR without INFERNO_MESH_IP leaves peers_file empty.
+    let .Ok(.Some(c2)) = mrs_parse_cluster_config(ClusterEnv {
+        bind_addr: "127.0.0.1:0", secret: secret.clone(), app_name: "custom-relay",
+    }) else {
+        assert false; return
+    }
+    assert c2.peers_file.is_empty() && c2.peers_host == "global.custom-relay.app.internal"
+    // Port 0 in CLUSTER_PEERS is rejected.
+    assert mrs_parse_cluster_config(ClusterEnv { bind_addr: "127.0.0.1:7946", secret, peers: "127.0.0.1:0" }) is .Err(_)
+
+    let hosts = "# Rendered by infernod.\n127.0.0.1 p2p-relay.app.internal\n10.23.1.2 vultr-ewr-0001.node.internal\n10.23.1.2\tglobal.p2p-relay.app.internal # self\n10.23.2.5 global.p2p-relay.app.internal\n10.23.9.9 global.other.app.internal\n"
+    let parsed = mrs_parse_peers_hosts(hosts, "global.p2p-relay.app.internal", 7946)
+    assert parsed.len() == 2
+    assert parsed[0].text() == "10.23.1.2:7946" && parsed[1].text() == "10.23.2.5:7946"
+}
+
+priv fn mrst_sig_cfg() -> p2p_relay.SigConfig {
+    p2p_relay.SigConfig {
+        max_peers: 16, max_queue_per_peer: 16, rate_burst: 64, rate_per_sec: 64,
+        auth_timeout_ms: 15_000, idle_timeout_ms: 60_000,
+    }
+}
+
+priv fn mrst_auth(mut s: p2p_relay.SigServer, seed: [u8; 32], now_ns: u64) -> (p2p_core.PeerId, [u8; 32], str) {
+    let .Ok((peer, outs)) = p2p_relay.mr_sig_accept(mut s, now_ns) else { assert false; return (p2p_core.PeerId { slot: 0, gen: 0 }, [0u8; 32], "") }
+    let .SendJson { json, .. } = outs[0] else { assert false; return (peer, [0u8; 32], "") }
+    let ch = std.json.decode<p2p_relay.SigMsg>(json) catch { std.json.Bad { .. } => { assert false; return (peer, [0u8; 32], "") } }
+    let .Some(nhex) = ch.nonce_hex else { assert false; return (peer, [0u8; 32], "") }
+    let nv = p2p_core.mc_hex_decode(nhex) catch { _ => { assert false; return (peer, [0u8; 32], "") } }
+    let nonce: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut nonce, nv)
+    let pk = p2p_core.mc_ed25519_public(seed)
+    let pk_hex = p2p_core.mc_hex_encode(pk)
+    let req = p2p_relay.mr_sig_msg("auth")
+    req.peer_key_hex = .Some(pk_hex.clone())
+    req.sig_hex = .Some(p2p_core.mc_hex_encode(p2p_relay.mr_sig_sign_challenge(seed, nonce)))
+    let _ = p2p_relay.mr_sig_on_text(mut s, peer, std.json.encode(req), now_ns + 1)
+    (peer, pk, pk_hex)
+}
+
+priv fn mrst_step(
+    mut io: ClusterIo, mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller,
+    mut inbox: Vec<p2p_relay.SigOut>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let now = std.sys.Clock.now()
+    cluster_io_sync_presence(mut io, mut sig, mut poller, now)
+    cluster_io_on_timer(mut io, mut sig, mut poller, now)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16)
+    let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(2_000_000))? } catch { std.sys.IoError { .. } => 0u64 }
+    let now2 = std.sys.Clock.now()
+    for ev in events {
+        if cluster_io_owns_token(ev.token.raw) {
+            let outs = cluster_io_on_event(mut io, ev, mut sig, mut poller, now2)
+            for o in move outs { inbox.push(move o) }
+        }
+    }
+}
+
+test "cluster_io 3-node TCP loopback forwards signaling + 64 KiB binary, moves peer, and rejects bad secret" {
+    provide { std.sys.Host } {
+        let secret: [u8; 32] = [0x33; 32]
+        let p1 = std.sys.Poll.open() catch { _ => { assert false; return } }
+        defer { let _ = try { std.sys.Poll.close(mut p1)?; true } catch { std.sys.IoError { .. } => false } }
+        let p2 = std.sys.Poll.open() catch { _ => { assert false; return } }
+        defer { let _ = try { std.sys.Poll.close(mut p2)?; true } catch { std.sys.IoError { .. } => false } }
+        let p3 = std.sys.Poll.open() catch { _ => { assert false; return } }
+        defer { let _ = try { std.sys.Poll.close(mut p3)?; true } catch { std.sys.IoError { .. } => false } }
+        let p4 = std.sys.Poll.open() catch { _ => { assert false; return } }
+        defer { let _ = try { std.sys.Poll.close(mut p4)?; true } catch { std.sys.IoError { .. } => false } }
+
+        let s1 = p2p_relay.mr_sig_new(mrst_sig_cfg(), [1u8; 32]); defer p2p_relay.mr_sig_wipe(mut s1)
+        let s2 = p2p_relay.mr_sig_new(mrst_sig_cfg(), [2u8; 32]); defer p2p_relay.mr_sig_wipe(mut s2)
+        let s3 = p2p_relay.mr_sig_new(mrst_sig_cfg(), [3u8; 32]); defer p2p_relay.mr_sig_wipe(mut s3)
+        let s4 = p2p_relay.mr_sig_new(mrst_sig_cfg(), [4u8; 32]); defer p2p_relay.mr_sig_wipe(mut s4)
+
+        let now0 = std.sys.Clock.now()
+        let wall0: u64 = 1_700_000_000_000_000_000
+        let lo = std.sys.SocketAddr.localhost(0)
+        let .Ok(c1) = cluster_io_new(.Some(ClusterConfig { bind_addr: lo, secret, static_peers: [], peers_file: "", peers_host: "" }), mut s1, mut p1, now0, wall0) else { assert false; return }
+        defer cluster_io_close(move c1, mut s1, mut p1)
+        let .Ok(c2) = cluster_io_new(.Some(ClusterConfig { bind_addr: lo, secret, static_peers: [c1.bind_addr], peers_file: "", peers_host: "" }), mut s2, mut p2, now0, wall0) else { assert false; return }
+        defer cluster_io_close(move c2, mut s2, mut p2)
+        // Also have c1 dial c2 (simultaneous dial).
+        c1.static_peers.push(c2.bind_addr)
+        let .Ok(c3) = cluster_io_new(.Some(ClusterConfig { bind_addr: lo, secret, static_peers: [c1.bind_addr, c2.bind_addr], peers_file: "", peers_host: "" }), mut s3, mut p3, now0, wall0) else { assert false; return }
+        defer cluster_io_close(move c3, mut s3, mut p3)
+        // Node 4 uses the wrong CLUSTER_SECRET.
+        let .Ok(c4) = cluster_io_new(.Some(ClusterConfig { bind_addr: lo, secret: [0x99; 32], static_peers: [c1.bind_addr], peers_file: "", peers_host: "" }), mut s4, mut p4, now0, wall0) else { assert false; return }
+        defer cluster_io_close(move c4, mut s4, mut p4)
+
+        let in1: Vec<p2p_relay.SigOut> = []; let in2: Vec<p2p_relay.SigOut> = []
+        let in3: Vec<p2p_relay.SigOut> = []; let in4: Vec<p2p_relay.SigOut> = []
+        for _ in 0u64..200 {
+            mrst_step(mut c1, mut s1, mut p1, mut in1)
+            mrst_step(mut c2, mut s2, mut p2, mut in2)
+            mrst_step(mut c3, mut s3, mut p3, mut in3)
+            mrst_step(mut c4, mut s4, mut p4, mut in4)
+            if p2p_relay.mr_cl_authed_count(c1.state) == 2 && p2p_relay.mr_cl_authed_count(c2.state) == 2 && p2p_relay.mr_cl_authed_count(c3.state) == 2 {
+                break
+            }
+        }
+        assert p2p_relay.mr_cl_authed_count(c1.state) == 2 && p2p_relay.mr_cl_authed_count(c2.state) == 2 && p2p_relay.mr_cl_authed_count(c3.state) == 2
+        assert p2p_relay.mr_cl_authed_count(c4.state) == 0
+
+        // Auth Alice on node 1, Bob on node 2; wait for presence propagation.
+        let (pa, pk_a, ka) = mrst_auth(mut s1, [0xA1; 32], std.sys.Clock.now())
+        let (pb2, pk_b, kb) = mrst_auth(mut s2, [0xB2; 32], std.sys.Clock.now())
+        for _ in 0u64..100 {
+            mrst_step(mut c1, mut s1, mut p1, mut in1)
+            mrst_step(mut c2, mut s2, mut p2, mut in2)
+            mrst_step(mut c3, mut s3, mut p3, mut in3)
+            if p2p_relay.mr_sig_remote_count(s1) == 1 && p2p_relay.mr_sig_remote_count(s2) == 1 && p2p_relay.mr_sig_remote_count(s3) == 2 {
+                break
+            }
+        }
+        assert p2p_relay.mr_sig_remote_count(s1) == 1 && p2p_relay.mr_sig_remote_count(s3) == 2
+
+        // Forward offer (with spoofed from) and 64 KiB binary relay_data from Alice (1) -> Bob (2).
+        let offer = p2p_relay.mr_sig_msg("offer")
+        offer.from_peer = .Some(kb.clone())
+        offer.to = .Some(kb.clone())
+        offer.sdp = .Some("v=0\r\n")
+        let t_send = std.sys.Clock.now()
+        for o in p2p_relay.mr_sig_on_text(mut s1, pa, std.json.encode(offer), t_send) {
+            if o is .ClusterSend { link, frame } { cluster_io_send_data(mut c1, link, frame, mut s1, mut p1, t_send) }
+        }
+        let big = std.bytes.Bytes.with_capacity(p2p_relay.MR_SIG_MAX_RELAY_DATA)
+        for i in 0u64..p2p_relay.MR_SIG_MAX_RELAY_DATA { big.push_byte(((i * 7) & 0xFF).to_u8()) }
+        for o in p2p_relay.mr_sig_on_binary(mut s1, pa, p2p_relay.mr_sig_encode_relay_bin(pk_b, big.view_of()), t_send + 1) {
+            if o is .ClusterSend { link, frame } { cluster_io_send_data(mut c1, link, frame, mut s1, mut p1, t_send + 1) }
+        }
+        for _ in 0u64..150 {
+            mrst_step(mut c1, mut s1, mut p1, mut in1)
+            mrst_step(mut c2, mut s2, mut p2, mut in2)
+            if in2.len() >= 2 { break }
+        }
+        assert in2.len() == 2
+        let .SendJson { peer: jp, json: jj } = in2[0] else { assert false; return }
+        assert jp == pb2
+        let jm = std.json.decode<p2p_relay.SigMsg>(jj) catch { std.json.Bad { .. } => { assert false; return } }
+        assert jm.kind == "offer" && jm.from_peer == .Some(ka.clone())
+        let .SendBinary { peer: bp, data: bd } = in2[1] else { assert false; return }
+        assert bp == pb2
+        let .Ok((bsrc, bpl)) = p2p_relay.mr_sig_decode_relay_bin(bd) else { assert false; return }
+        assert bsrc == pk_a && bpl.len() == p2p_relay.MR_SIG_MAX_RELAY_DATA && bpl[1234] == ((1234u64 * 7) & 0xFF).to_u8()
+
+        // Move Bob to node 3; old Bob on node 2 is kicked and Alice's next binary frame lands on node 3.
+        in2 = []
+        let (pb3, _, _) = mrst_auth(mut s3, [0xB2; 32], std.sys.Clock.now())
+        for _ in 0u64..100 {
+            mrst_step(mut c3, mut s3, mut p3, mut in3)
+            mrst_step(mut c2, mut s2, mut p2, mut in2)
+            mrst_step(mut c1, mut s1, mut p1, mut in1)
+            if !in2.is_empty() && p2p_relay.mr_sig_authed_count(s2) == 0 { break }
+        }
+        assert in2.len() == 1 && (in2[0] is .Disconnect { peer: kp, .. } && kp == pb2)
+        // One extra pump to be sure node 1 processed node 3's Presence.
+        for _ in 0u64..5 {
+            mrst_step(mut c3, mut s3, mut p3, mut in3)
+            mrst_step(mut c1, mut s1, mut p1, mut in1)
+        }
+        let t2 = std.sys.Clock.now()
+        for o in p2p_relay.mr_sig_on_binary(mut s1, pa, p2p_relay.mr_sig_encode_relay_bin(pk_b, [0xCA, 0xFE]), t2) {
+            if o is .ClusterSend { link, frame } { cluster_io_send_data(mut c1, link, frame, mut s1, mut p1, t2) }
+        }
+        for _ in 0u64..100 {
+            mrst_step(mut c1, mut s1, mut p1, mut in1)
+            mrst_step(mut c3, mut s3, mut p3, mut in3)
+            if !in3.is_empty() { break }
+        }
+        assert in3.len() == 1 && (in3[0] is .SendBinary { peer: dp3, .. } && dp3 == pb3)
+        assert p2p_relay.mr_cl_authed_count(c4.state) == 0 && c1.dropped_tx == 0
     }
 }

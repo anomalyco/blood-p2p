@@ -29,6 +29,7 @@ pub enum HttpAction {
 @derive(Eq)
 pub enum WsFrame {
     Text { payload: Vec<u8>, fin: bool }
+    Binary { payload: Vec<u8>, fin: bool }
     Continuation { payload: Vec<u8>, fin: bool }
     Ping { payload: Vec<u8> }
     Pong
@@ -163,6 +164,8 @@ pub fn ws_decode_frame(buf: [u8], max_payload: u64) -> WsDecodeResult {
     }
     if opcode == WS_OP_TEXT {
         .Frame { frame: .Text { payload, fin }, consumed: need }
+    } else if opcode == WS_OP_BINARY {
+        .Frame { frame: .Binary { payload, fin }, consumed: need }
     } else if opcode == WS_OP_CONT {
         .Frame { frame: .Continuation { payload, fin }, consumed: need }
     } else if opcode == WS_OP_PING {
