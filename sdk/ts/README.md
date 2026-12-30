@@ -1,29 +1,46 @@
-# `@anomalyco/blood-p2p` (TypeScript SDK)
+# `@anomaly/p2p`
 
 Minimal, zero-dependency TypeScript SDK for `blood-p2p`:
 
-- `src/signal.ts` — shared WebSocket signaling + binary `relay_data` client (`0x01 || peer_key[32] || payload[..<=65536]`) with WebCrypto Ed25519 challenge auth (`blood-p2p.v1.sig-auth || nonce[32]`), keepalive pings, and equal-jittered exponential backoff. Runs in Bun, Node, and modern browsers.
-- `src/ffi.ts` + `src/bun.ts` — native Bun endpoint over `libblood_p2p.{so,dylib,dll}` via `bun:ffi`, using reused caller-owned scratch buffers for `bp_conn_send_batch` and `bp_conn_poll_batch`, `Bun.udpSocket` (`sendMany`), a single timer driven by `bp_conn_next_deadline_ns`, and RFC 5389 STUN `srflx` discovery (`src/stun.ts`).
-- `src/browser.ts` — thin `RTCPeerConnection` wrapper (DataChannel `"p2p"`, default `stun:p2p.anoma.ly:3478`, optional TURN `iceServers`, 60 KiB chunking, trickle ICE, ICE restart, optional raw binary WS `relayFallback`).
+- `@anomaly/p2p` / `@anomaly/p2p/signal` — shared WebSocket signaling + binary `relay_data` client (`0x01 || peer_key[32] || payload[..<=65536]`) with WebCrypto Ed25519 challenge auth (`blood-p2p.v1.sig-auth || nonce[32]`), keepalive pings, and equal-jittered exponential backoff. Runs in Bun, Node, and modern browsers (no `bun:ffi` or `node:*` imports).
+- `@anomaly/p2p/ffi` + `@anomaly/p2p/bun` — native Bun endpoint over `libblood_p2p.{so,dylib,dll}` via `bun:ffi`, using reused caller-owned scratch buffers for `bp_conn_send_batch` and `bp_conn_poll_batch`, `Bun.udpSocket` (`sendMany`), a single timer driven by `bp_conn_next_deadline_ns`, and RFC 5389 STUN `srflx` discovery (`@anomaly/p2p/stun`).
+- `@anomaly/p2p/browser` — thin `RTCPeerConnection` wrapper (DataChannel `"p2p"`, default `stun:p2p.anoma.ly:3478`, optional TURN `iceServers`, 60 KiB chunking, trickle ICE, ICE restart, optional raw binary WS `relayFallback`).
+
+## Install
+
+```sh
+bun add @anomaly/p2p
+```
+
+Prebuilt native libraries (plus `blood_p2p.h`) are installed automatically via `optionalDependencies`:
+
+- `@anomaly/p2p-linux-x64` (glibc)
+- `@anomaly/p2p-linux-arm64` (glibc)
+- `@anomaly/p2p-darwin-arm64`
+- `@anomaly/p2p-darwin-x64`
+- `@anomaly/p2p-win32-x64`
+
+Native library resolution order: explicit `libPath` argument, `BLOOD_P2P_LIB`, `@anomaly/p2p-<platform>-<arch>`, then the in-repo `.build/` directory. Set `BLOOD_P2P_LIB` (or pass `libPath` to `bind()`) to load a custom build.
+
+`blood_p2p.wasm`, `BloodP2P.xcframework.zip`, and `libblood_p2p-android-arm64.so` are attached to GitHub Releases rather than bundled into `@anomaly/p2p` (browsers use `RTCPeerConnection`).
 
 ## Build native library & run tests
 
 ```sh
-blood build p2p_ffi.main --cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.so
+blood build p2p_ffi.main --emit cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.so
 cd sdk/ts
 bun install
 bun run typecheck
-bun test
+bun run build
+bun test test/sdk.test.ts
 LIVE=1 bun test test/live.test.ts
 ```
-
-Set `BLOOD_P2P_LIB` (or pass `libPath` to `bind()`) to override the default `.build/libblood_p2p.{so,dylib}` / `blood_p2p.dll` lookup.
 
 ## OpenCode `Link.Carrier` integration
 
 ```ts
 import { Effect } from "effect"
-import { bind, toCarrier } from "@anomalyco/blood-p2p/bun"
+import { bind, toCarrier } from "@anomaly/p2p/bun"
 import { Link } from "./link.js"
 
 const ep = await bind({ secretKey: seed, relayUrl: "wss://p2p.anoma.ly/ws" })
