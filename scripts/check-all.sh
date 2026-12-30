@@ -4,7 +4,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BLOOD="${BLOOD:-blood}"
 cd "$ROOT"
 
-CORE_PKGS=(pkg/p2p_core pkg/p2p_stun pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_relay pkg/p2p_conn)
+CORE_PKGS=(pkg/p2p_core pkg/p2p_stun pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_relay pkg/p2p_conn pkg/p2p_pair)
 
 echo "==> check --all-errors"
 "$BLOOD" --no-color check --all-errors

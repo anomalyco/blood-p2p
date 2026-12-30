@@ -1,0 +1,14 @@
+/// `p2p_pair`: pure sans-I/O four-word BIP-39 pairing, RFC 9106 Argon2id lookup key derivation,
+/// RFC 9382 SPAKE2 over edwards25519, single-guess claim-before-answer state machine, and
+/// MAC-authenticated device enrollment (`opencode-pair/1`).
+/// Zero caps, zero test_caps, zero external deps, zero unsafe, zero FFI.
+Package {
+    name: "p2p_pair"
+    caps: []
+    test_caps: []
+    deps: []
+    batches: [
+        Batch { name: "p2p_pair", include: ["pkg/p2p_pair/*.blood"], exclude: ["pkg/p2p_pair/*_tests.blood"] }
+        Batch { name: "p2p_pair-tests", marks: [.Leaf], include: ["pkg/p2p_pair/*_tests.blood"] }
+    ]
+}

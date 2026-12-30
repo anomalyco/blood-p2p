@@ -1,0 +1,619 @@
+/// Pure, constant-time `edwards25519` (RFC 8032) group and scalar arithmetic for RFC 9382 SPAKE2.
+///
+/// Field arithmetic uses 4x64-bit limbs over `GF(2^255 - 19)` (`2^256 == 38 mod p`) and 512-bit
+/// scalar reduction modulo `L = 2^252 + 27742317777372353535851937790883648493`, adapted from
+/// Blood `std.crypto.ed25519` (which keeps its curve primitives private).
+/// Group elements use extended twisted Edwards coordinates `(X, Y, Z, T)` with `X * Y = Z * T`
+/// and complete addition (Hisil-Wong-Carter-Dawson, `a = -1`, `d = -121665 / 121666`).
+namespace p2p_pair
+
+/// Prime-order subgroup order `L = 2^252 + 27742317777372353535851937790883648493` (little-endian).
+pub const MP_ED_L_LE: [u8; 32] = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+    0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+]
+
+/// Cofactor `h` of `edwards25519`.
+pub const MP_ED_COFACTOR: u64 = 8
+
+priv const FE_ZERO: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+priv const FE_ONE: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+priv const ED_D: [u64; 4] = [
+    0x75eb4dca135978a3u64, 0x00700a4d4141d8abu64, 0x8cc740797779e898u64, 0x52036cee2b6ffe73u64,
+]
+priv const ED_D2: [u64; 4] = [
+    0xebd69b9426b2f159u64, 0x00e0149a8283b156u64, 0x198e80f2eef3d130u64, 0x2406d9dc56dffce7u64,
+]
+priv const ED_SQRT_M1: [u64; 4] = [
+    0xc4ee1b274a0ea0b0u64, 0x2f431806ad2fe478u64, 0x2b4d00993dfbd7a7u64, 0x2b8324804fc1df0bu64,
+]
+priv const ED_BASE_X: [u64; 4] = [
+    0xc9562d608f25d51au64, 0x692cc7609525a7b2u64, 0xc0a4e231fdd6dc5cu64, 0x216936d3cd6e53feu64,
+]
+priv const ED_BASE_Y: [u64; 4] = [
+    0x6666666666666658u64, 0x6666666666666666u64, 0x6666666666666666u64, 0x6666666666666666u64,
+]
+priv const ED_BASE_T: [u64; 4] = [
+    0x6dde8ab3a5b7dda3u64, 0x20f09f80775152f5u64, 0x66ea4e8e64abe37du64, 0x67875f0fd78b7665u64,
+]
+priv const ED_L0: u64 = 0x5812631a5cf5d3edu64
+priv const ED_L1: u64 = 0x14def9dea2f79cd6u64
+priv const ED_L3: u64 = 0x1000000000000000u64
+
+/// Point on `edwards25519` in extended twisted Edwards coordinates `(X, Y, Z, T)`.
+pub struct EdPoint {
+    priv x: [u64; 4]
+    priv y: [u64; 4]
+    priv z: [u64; 4]
+    priv t: [u64; 4]
+}
+
+/// Volatile-zeroes all four coordinate limb arrays of `p`.
+pub fn EdPoint.wipe(mut p: EdPoint) {
+    std.mem.volatile_zero_slice(mut p.x)
+    std.mem.volatile_zero_slice(mut p.y)
+    std.mem.volatile_zero_slice(mut p.z)
+    std.mem.volatile_zero_slice(mut p.t)
+}
+
+@inline @overflow(wrap)
+priv fn fe_b38(bw: u64) -> u64 {
+    let (m, _) = std.u64.sub_borrow(0u64, 0u64, bw)
+    m.black_box() & 38u64
+}
+
+@inline @overflow(wrap)
+priv fn fe_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (r0, c) = std.u64.add_carry(a[0], b[0], 0u64)
+    let (r1, c) = std.u64.add_carry(a[1], b[1], c)
+    let (r2, c) = std.u64.add_carry(a[2], b[2], c)
+    let (r3, c) = std.u64.add_carry(a[3], b[3], c)
+    let (r4, _) = std.u64.add_carry(0u64, 0u64, c)
+    let h: u64 = ((r4 << 1) + (r3 >> 63)) * 19u64
+    let (r0, c) = std.u64.add_carry(r0, h, 0u64)
+    let (r1, c) = std.u64.add_carry(r1, 0u64, c)
+    let (r2, c) = std.u64.add_carry(r2, 0u64, c)
+    [r0, r1, r2, (r3 & 0x7fffffffffffffffu64) + c]
+}
+
+@inline @overflow(wrap)
+priv fn fe_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (r0, bw) = std.u64.sub_borrow(a[0], b[0], 0u64)
+    let (r1, bw) = std.u64.sub_borrow(a[1], b[1], bw)
+    let (r2, bw) = std.u64.sub_borrow(a[2], b[2], bw)
+    let (r3, bw) = std.u64.sub_borrow(a[3], b[3], bw)
+    let (r0, bw) = std.u64.sub_borrow(r0, fe_b38(bw), 0u64)
+    let (r1, bw) = std.u64.sub_borrow(r1, 0u64, bw)
+    let (r2, bw) = std.u64.sub_borrow(r2, 0u64, bw)
+    let (r3, bw) = std.u64.sub_borrow(r3, 0u64, bw)
+    [r0 - fe_b38(bw), r1, r2, r3]
+}
+
+@inline
+priv fn fe_neg(a: [u64; 4]) -> [u64; 4] { fe_sub(FE_ZERO, a) }
+
+/// Returns `b` when `m == !0`, `a` when `m == 0` (constant-time).
+@inline @overflow(wrap)
+priv fn fe_cmov(a: [u64; 4], b: [u64; 4], m: u64) -> [u64; 4] {
+    [
+        a[0] ^ (m & (a[0] ^ b[0])),
+        a[1] ^ (m & (a[1] ^ b[1])),
+        a[2] ^ (m & (a[2] ^ b[2])),
+        a[3] ^ (m & (a[3] ^ b[3])),
+    ]
+}
+
+@inline @overflow(wrap)
+priv fn fe_mul_row(
+    s0: u64, s1: u64, s2: u64, s3: u64,
+    ai: u64, b0: u64, b1: u64, b2: u64, b3: u64,
+) -> (u64, u64, u64, u64, u64) {
+    let p0 = ai.mul_wide(b0)
+    let p1 = ai.mul_wide(b1)
+    let p2 = ai.mul_wide(b2)
+    let p3 = ai.mul_wide(b3)
+    let (r0, c) = std.u64.add_carry(s0, p0.lo, 0u64)
+    let (r1, c) = std.u64.add_carry(s1, p1.lo, c)
+    let (r2, c) = std.u64.add_carry(s2, p2.lo, c)
+    let (r3, c) = std.u64.add_carry(s3, p3.lo, c)
+    let r4: u64 = p3.hi + c
+    let (r1, c) = std.u64.add_carry(r1, p0.hi, 0u64)
+    let (r2, c) = std.u64.add_carry(r2, p1.hi, c)
+    let (r3, c) = std.u64.add_carry(r3, p2.hi, c)
+    (r0, r1, r2, r3, r4 + c)
+}
+
+@inline @overflow(wrap)
+priv fn fe_reduce8(l0: u64, l1: u64, l2: u64, l3: u64, l4: u64, l5: u64, l6: u64, l7: u64) -> [u64; 4] {
+    let q0 = 38u64.mul_wide(l4)
+    let q1 = 38u64.mul_wide(l5)
+    let q2 = 38u64.mul_wide(l6)
+    let q3 = 38u64.mul_wide(l7)
+    let (r0, k) = std.u64.add_carry(l0, q0.lo, 0u64)
+    let (r1, k) = std.u64.add_carry(l1, q1.lo, k)
+    let (r2, k) = std.u64.add_carry(l2, q2.lo, k)
+    let (r3, k) = std.u64.add_carry(l3, q3.lo, k)
+    let (r1, c) = std.u64.add_carry(r1, q0.hi, 0u64)
+    let (r2, c) = std.u64.add_carry(r2, q1.hi, c)
+    let (r3, c) = std.u64.add_carry(r3, q2.hi, c)
+    let top: u64 = (((q3.hi + k + c) << 1) + (r3 >> 63)) * 19u64
+    let (r0, c) = std.u64.add_carry(r0, top, 0u64)
+    let (r1, c) = std.u64.add_carry(r1, 0u64, c)
+    let (r2, c) = std.u64.add_carry(r2, 0u64, c)
+    [r0, r1, r2, (r3 & 0x7fffffffffffffffu64) + c]
+}
+
+@overflow(wrap)
+priv fn fe_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let b0: u64 = b[0]; let b1: u64 = b[1]; let b2: u64 = b[2]; let b3: u64 = b[3]
+    let a0: u64 = a[0]
+    let p0 = a0.mul_wide(b0); let p1 = a0.mul_wide(b1); let p2 = a0.mul_wide(b2); let p3 = a0.mul_wide(b3)
+    let r0: u64 = p0.lo
+    let (r1, c) = std.u64.add_carry(p1.lo, p0.hi, 0u64)
+    let (r2, c) = std.u64.add_carry(p2.lo, p1.hi, c)
+    let (r3, c) = std.u64.add_carry(p3.lo, p2.hi, c)
+    let r4: u64 = p3.hi + c
+    let (r1, r2, r3, r4, r5) = fe_mul_row(r1, r2, r3, r4, a[1], b0, b1, b2, b3)
+    let (r2, r3, r4, r5, r6) = fe_mul_row(r2, r3, r4, r5, a[2], b0, b1, b2, b3)
+    let (r3, r4, r5, r6, r7) = fe_mul_row(r3, r4, r5, r6, a[3], b0, b1, b2, b3)
+    fe_reduce8(r0, r1, r2, r3, r4, r5, r6, r7)
+}
+
+@overflow(wrap)
+priv fn fe_sq(z: [u64; 4]) -> [u64; 4] {
+    let a0: u64 = z[0]; let a1: u64 = z[1]; let a2: u64 = z[2]; let a3: u64 = z[3]
+    let p01 = a0.mul_wide(a1); let p02 = a0.mul_wide(a2); let p03 = a0.mul_wide(a3)
+    let p12 = a1.mul_wide(a2); let p13 = a1.mul_wide(a3); let p23 = a2.mul_wide(a3)
+    let t1: u64 = p01.lo
+    let (t2, c) = std.u64.add_carry(p02.lo, p01.hi, 0u64)
+    let (t3, c) = std.u64.add_carry(p03.lo, p02.hi, c)
+    let (t4, c) = std.u64.add_carry(p13.lo, p03.hi, c)
+    let (t5, c) = std.u64.add_carry(p23.lo, p13.hi, c)
+    let (t6, _) = std.u64.add_carry(p23.hi, 0u64, c)
+    let (t3, c) = std.u64.add_carry(t3, p12.lo, 0u64)
+    let (t4, c) = std.u64.add_carry(t4, p12.hi, c)
+    let (t5, c) = std.u64.add_carry(t5, 0u64, c)
+    let (t6, _) = std.u64.add_carry(t6, 0u64, c)
+    let (r1, c) = std.u64.add_carry(t1, t1, 0u64)
+    let (r2, c) = std.u64.add_carry(t2, t2, c)
+    let (r3, c) = std.u64.add_carry(t3, t3, c)
+    let (r4, c) = std.u64.add_carry(t4, t4, c)
+    let (r5, c) = std.u64.add_carry(t5, t5, c)
+    let (r6, c) = std.u64.add_carry(t6, t6, c)
+    let r7: u64 = c
+    let d0 = a0.mul_wide(a0); let d1 = a1.mul_wide(a1); let d2 = a2.mul_wide(a2); let d3 = a3.mul_wide(a3)
+    let r0: u64 = d0.lo
+    let (r1, c) = std.u64.add_carry(r1, d0.hi, 0u64)
+    let (r2, c) = std.u64.add_carry(r2, d1.lo, c)
+    let (r3, c) = std.u64.add_carry(r3, d1.hi, c)
+    let (r4, c) = std.u64.add_carry(r4, d2.lo, c)
+    let (r5, c) = std.u64.add_carry(r5, d2.hi, c)
+    let (r6, c) = std.u64.add_carry(r6, d3.lo, c)
+    let (r7, _) = std.u64.add_carry(r7, d3.hi, c)
+    fe_reduce8(r0, r1, r2, r3, r4, r5, r6, r7)
+}
+
+priv fn fe_sqn(z: [u64; 4], n: u64) -> [u64; 4] {
+    let r: [u64; 4] = z
+    for _i in 0u64..n { r = fe_sq(r) }
+    r
+}
+
+@inline @overflow(wrap)
+priv fn fe_sub_p_ct(a: [u64; 4]) -> [u64; 4] {
+    let (d0, bw) = std.u64.sub_borrow(a[0], 0xffffffffffffffedu64, 0u64)
+    let (d1, bw) = std.u64.sub_borrow(a[1], 0xffffffffffffffffu64, bw)
+    let (d2, bw) = std.u64.sub_borrow(a[2], 0xffffffffffffffffu64, bw)
+    let (d3, bw) = std.u64.sub_borrow(a[3], 0x7fffffffffffffffu64, bw)
+    let m: u64 = std.crypto.ct_mask_u64(1u64 - bw)
+    fe_cmov(a, [d0, d1, d2, d3], m)
+}
+
+/// Constant-time canonical reduction from `[0, 2^256)` into `[0, p)`.
+@inline
+priv fn fe_canon(a: [u64; 4]) -> [u64; 4] { fe_sub_p_ct(fe_sub_p_ct(a)) }
+
+/// Constant-time equality of two field elements modulo `p` (returns `1` or `0`).
+priv fn fe_ct_eq(a: [u64; 4], b: [u64; 4]) -> u64 {
+    let ca: [u64; 4] = fe_canon(a)
+    defer std.mem.volatile_zero_slice(mut ca)
+    let cb: [u64; 4] = fe_canon(b)
+    defer std.mem.volatile_zero_slice(mut cb)
+    let diff: u64 = (ca[0] ^ cb[0]) | (ca[1] ^ cb[1]) | (ca[2] ^ cb[2]) | (ca[3] ^ cb[3])
+    std.crypto.ct_is_zero_u64(diff)
+}
+
+/// Shared addition chain returning `(z^(2^250 - 1), z^11)` with scratch wiped.
+priv fn fe_pow22501(z: [u64; 4]) -> ([u64; 4], [u64; 4]) {
+    let t0: [u64; 4] = fe_sq(z)
+    defer std.mem.volatile_zero_slice(mut t0)
+    let t1: [u64; 4] = fe_sq(fe_sq(t0))
+    defer std.mem.volatile_zero_slice(mut t1)
+    t1 = fe_mul(z, t1)
+    t0 = fe_mul(t0, t1)
+    let t2: [u64; 4] = fe_sq(t0)
+    defer std.mem.volatile_zero_slice(mut t2)
+    t1 = fe_mul(t1, t2)
+    t2 = fe_sqn(t1, 5); t1 = fe_mul(t2, t1)
+    t2 = fe_sqn(t1, 10); t2 = fe_mul(t2, t1)
+    let t3: [u64; 4] = fe_sqn(t2, 20)
+    defer std.mem.volatile_zero_slice(mut t3)
+    t2 = fe_mul(t3, t2)
+    t2 = fe_sqn(t2, 10); t1 = fe_mul(t2, t1)
+    t2 = fe_sqn(t1, 50); t2 = fe_mul(t2, t1)
+    t3 = fe_sqn(t2, 100); t2 = fe_mul(t3, t2)
+    t2 = fe_sqn(t2, 50)
+    let r250: [u64; 4] = fe_mul(t2, t1)
+    let r11: [u64; 4] = t0
+    (r250, r11)
+}
+
+/// Constant-time inversion `z^(p - 2) = z^(2^255 - 21) mod p`.
+priv fn fe_invert(z: [u64; 4]) -> [u64; 4] {
+    let (t19, t3) = fe_pow22501(z)
+    defer std.mem.volatile_zero_slice(mut t19)
+    defer std.mem.volatile_zero_slice(mut t3)
+    let sq: [u64; 4] = fe_sqn(t19, 5)
+    defer std.mem.volatile_zero_slice(mut sq)
+    fe_mul(sq, t3)
+}
+
+/// Constant-time `z^((p - 5) / 8) = z^(2^252 - 3) mod p`.
+priv fn fe_pow2523(z: [u64; 4]) -> [u64; 4] {
+    let (t19, t3) = fe_pow22501(z)
+    defer std.mem.volatile_zero_slice(mut t19)
+    defer std.mem.volatile_zero_slice(mut t3)
+    let sq: [u64; 4] = fe_sq(fe_sq(t19))
+    defer std.mem.volatile_zero_slice(mut sq)
+    fe_mul(sq, z)
+}
+
+@inline
+priv fn ed_y_canonical(y0: u64, y1: u64, y2: u64, y3: u64) -> bool {
+    let (_, bw) = std.u64.sub_borrow(y0, 0xffffffffffffffedu64, 0u64)
+    let (_, bw) = std.u64.sub_borrow(y1, 0xffffffffffffffffu64, bw)
+    let (_, bw) = std.u64.sub_borrow(y2, 0xffffffffffffffffu64, bw)
+    let (_, bw) = std.u64.sub_borrow(y3, 0x7fffffffffffffffu64, bw)
+    bw == 1u64
+}
+
+/// Returns the `edwards25519` identity element `(0, 1, 1, 0)`.
+@inline
+pub fn mp_ed_identity() -> EdPoint {
+    EdPoint { x: FE_ZERO, y: FE_ONE, z: FE_ONE, t: FE_ZERO }
+}
+
+/// Returns the RFC 8032 `edwards25519` basepoint `B` of prime order `L`.
+@inline
+pub fn mp_ed_basepoint() -> EdPoint {
+    EdPoint { x: ED_BASE_X, y: ED_BASE_Y, z: FE_ONE, t: ED_BASE_T }
+}
+
+/// Constant-time check whether `p` is the identity element (`X == 0 && Y == Z`).
+pub fn mp_ed_is_identity(p: EdPoint) -> bool {
+    (fe_ct_eq(p.x, FE_ZERO) & fe_ct_eq(p.y, p.z)) == 1u64
+}
+
+/// Constant-time projective equality `a == b`.
+pub fn mp_ed_eq(a: EdPoint, b: EdPoint) -> bool {
+    let xz: [u64; 4] = fe_mul(a.x, b.z)
+    defer std.mem.volatile_zero_slice(mut xz)
+    let zx: [u64; 4] = fe_mul(b.x, a.z)
+    defer std.mem.volatile_zero_slice(mut zx)
+    let yz: [u64; 4] = fe_mul(a.y, b.z)
+    defer std.mem.volatile_zero_slice(mut yz)
+    let zy: [u64; 4] = fe_mul(b.y, a.z)
+    defer std.mem.volatile_zero_slice(mut zy)
+    (fe_ct_eq(xz, zx) & fe_ct_eq(yz, zy)) == 1u64
+}
+
+/// Complete, branchless extended twisted Edwards addition `a + b` (RFC 8032 §5.1.4 / HWCD).
+pub fn mp_ed_add(a: EdPoint, b: EdPoint) -> EdPoint {
+    let ma: [u64; 4] = fe_mul(fe_sub(a.y, a.x), fe_sub(b.y, b.x))
+    let mb: [u64; 4] = fe_mul(fe_add(a.y, a.x), fe_add(b.y, b.x))
+    let mc: [u64; 4] = fe_mul(fe_mul(a.t, ED_D2), b.t)
+    let md: [u64; 4] = fe_mul(fe_add(a.z, a.z), b.z)
+    let e: [u64; 4] = fe_sub(mb, ma)
+    let f: [u64; 4] = fe_sub(md, mc)
+    let g: [u64; 4] = fe_add(md, mc)
+    let h: [u64; 4] = fe_add(mb, ma)
+    EdPoint {
+        x: fe_mul(e, f),
+        y: fe_mul(g, h),
+        z: fe_mul(f, g),
+        t: fe_mul(e, h),
+    }
+}
+
+/// Point doubling `2 * a` in extended twisted Edwards coordinates (HWCD dedicated doubling).
+pub fn mp_ed_dbl(a: EdPoint) -> EdPoint {
+    let ma: [u64; 4] = fe_sq(a.x)
+    let mb: [u64; 4] = fe_sq(a.y)
+    let z2: [u64; 4] = fe_sq(a.z)
+    let mc: [u64; 4] = fe_add(z2, z2)
+    let md: [u64; 4] = fe_neg(ma)
+    let xy: [u64; 4] = fe_add(a.x, a.y)
+    let e: [u64; 4] = fe_sub(fe_sq(xy), fe_add(ma, mb))
+    let g: [u64; 4] = fe_add(md, mb)
+    let f: [u64; 4] = fe_sub(g, mc)
+    let h: [u64; 4] = fe_sub(md, mb)
+    EdPoint {
+        x: fe_mul(e, f),
+        y: fe_mul(g, h),
+        z: fe_mul(f, g),
+        t: fe_mul(e, h),
+    }
+}
+
+/// Point negation `-a = (-X, Y, Z, -T)`.
+@inline
+pub fn mp_ed_neg(a: EdPoint) -> EdPoint {
+    EdPoint { x: fe_neg(a.x), y: a.y, z: a.z, t: fe_neg(a.t) }
+}
+
+/// Complete point subtraction `a - b`.
+@inline
+pub fn mp_ed_sub(a: EdPoint, b: EdPoint) -> EdPoint {
+    mp_ed_add(a, mp_ed_neg(b))
+}
+
+/// Clears the `edwards25519` cofactor `h = 8` (`8 * p` via three doublings).
+pub fn mp_ed_mul_cofactor(p: EdPoint) -> EdPoint {
+    let p2: EdPoint = mp_ed_dbl(p)
+    defer p2.wipe()
+    let p4: EdPoint = mp_ed_dbl(p2)
+    defer p4.wipe()
+    mp_ed_dbl(p4)
+}
+
+@inline
+priv fn ed_ct_select(bit: u64, if_one: EdPoint, if_zero: EdPoint) -> EdPoint {
+    let m: u64 = std.crypto.ct_mask_u64(bit)
+    EdPoint {
+        x: fe_cmov(if_zero.x, if_one.x, m),
+        y: fe_cmov(if_zero.y, if_one.y, m),
+        z: fe_cmov(if_zero.z, if_one.z, m),
+        t: fe_cmov(if_zero.t, if_one.t, m),
+    }
+}
+
+/// Constant-time scalar multiplication `scalar_le * p` over all 256 little-endian bits
+/// (double-and-always-add with branchless conditional move and complete addition).
+pub fn mp_ed_scalar_mul(p: EdPoint, scalar_le: [u8; 32]) -> EdPoint {
+    let acc: EdPoint = mp_ed_identity()
+    defer acc.wipe()
+    let dbl: EdPoint = mp_ed_identity()
+    defer dbl.wipe()
+    let sum: EdPoint = mp_ed_identity()
+    defer sum.wipe()
+    for step in 0u64..256 {
+        let idx: u64 = 255 - step
+        let bit: u64 = (scalar_le[idx >> 3].to_u64() >> (idx & 7)) & 1u64
+        dbl = mp_ed_dbl(acc)
+        sum = mp_ed_add(dbl, p)
+        acc = ed_ct_select(bit, sum, dbl)
+    }
+    EdPoint { x: acc.x, y: acc.y, z: acc.z, t: acc.t }
+}
+
+/// Constant-time basepoint scalar multiplication `scalar_le * B`.
+@inline
+pub fn mp_ed_scalar_mul_base(scalar_le: [u8; 32]) -> EdPoint {
+    mp_ed_scalar_mul(mp_ed_basepoint(), scalar_le)
+}
+
+/// Encodes `p` as a canonical 32-byte compressed RFC 8032 §5.1.2 point (constant-time).
+pub fn mp_ed_encode(p: EdPoint) -> [u8; 32] {
+    let zi: [u64; 4] = fe_invert(p.z)
+    defer std.mem.volatile_zero_slice(mut zi)
+    let ax: [u64; 4] = fe_canon(fe_mul(p.x, zi))
+    defer std.mem.volatile_zero_slice(mut ax)
+    let ay: [u64; 4] = fe_canon(fe_mul(p.y, zi))
+    defer std.mem.volatile_zero_slice(mut ay)
+    let out: [u8; 32] = [0u8; 32]
+    std.bytes.store_u64_le_slice(mut out, 0, ay[0])
+    std.bytes.store_u64_le_slice(mut out, 8, ay[1])
+    std.bytes.store_u64_le_slice(mut out, 16, ay[2])
+    std.bytes.store_u64_le_slice(mut out, 24, ay[3] | ((ax[0] & 1u64) << 63))
+    out
+}
+
+/// Decodes a canonical 32-byte RFC 8032 §5.1.3 compressed point.
+/// Rejects `y >= p`, off-curve `y`, and non-canonical `-0` (`x == 0 && sign == 1`).
+/// Does NOT check subgroup order; prefer `mp_ed_decode_strict` for untrusted peer points/keys.
+pub fn mp_ed_decode_canonical(bytes: [u8; 32]) -> EdPoint fails { PairErr } {
+    let y0: u64 = std.bytes.load_u64_le(bytes, 0)
+    let y1: u64 = std.bytes.load_u64_le(bytes, 8)
+    let y2: u64 = std.bytes.load_u64_le(bytes, 16)
+    let raw3: u64 = std.bytes.load_u64_le(bytes, 24)
+    let y3: u64 = raw3 & 0x7fffffffffffffffu64
+    let sign: u64 = raw3 >> 63
+    if !ed_y_canonical(y0, y1, y2, y3) { fail .InvalidPoint }
+    let y: [u64; 4] = [y0, y1, y2, y3]
+    let yy: [u64; 4] = fe_sq(y)
+    let u: [u64; 4] = fe_sub(yy, FE_ONE)
+    let v: [u64; 4] = fe_add(fe_mul(yy, ED_D), FE_ONE)
+    let v2: [u64; 4] = fe_sq(v)
+    let v3: [u64; 4] = fe_mul(v2, v)
+    let v7: [u64; 4] = fe_mul(fe_sq(v2), v3)
+    let x0: [u64; 4] = fe_mul(fe_mul(u, v3), fe_pow2523(fe_mul(u, v7)))
+    let vx2: [u64; 4] = fe_mul(v, fe_sq(x0))
+    let eq_pos: u64 = fe_ct_eq(vx2, u)
+    let eq_neg: u64 = fe_ct_eq(vx2, fe_neg(u))
+    if (eq_pos | eq_neg) == 0u64 { fail .InvalidPoint }
+    let x_rot: [u64; 4] = fe_mul(x0, ED_SQRT_M1)
+    let x1: [u64; 4] = fe_cmov(x0, x_rot, std.crypto.ct_mask_u64(eq_neg & (1u64 - eq_pos)))
+    let xc: [u64; 4] = fe_canon(x1)
+    let x_is_zero: u64 = std.crypto.ct_is_zero_u64(xc[0] | xc[1] | xc[2] | xc[3])
+    if x_is_zero == 1u64 && sign == 1u64 { fail .InvalidPoint }
+    let flip: u64 = (xc[0] & 1u64) ^ sign
+    let x: [u64; 4] = fe_cmov(x1, fe_neg(x1), std.crypto.ct_mask_u64(flip))
+    EdPoint { x, y, z: FE_ONE, t: fe_mul(x, y) }
+}
+
+/// Strictly decodes a 32-byte compressed `edwards25519` point and verifies it lies in the
+/// non-identity prime-order subgroup of order `L`.
+/// Rejects `y >= p`, non-canonical `-0`, off-curve points, identity, all 8 torsion/small-order
+/// points (`8 * P == I`), and mixed-order points with a non-zero torsion component (`L * P != I`).
+pub fn mp_ed_decode_strict(bytes: [u8; 32]) -> EdPoint fails { PairErr } {
+    let p: EdPoint = mp_ed_decode_canonical(bytes)?
+    let cleared: EdPoint = mp_ed_mul_cofactor(p)
+    defer cleared.wipe()
+    if mp_ed_is_identity(cleared) { fail .InvalidPoint }
+    let lp: EdPoint = mp_ed_scalar_mul(p, MP_ED_L_LE)
+    defer lp.wipe()
+    if !mp_ed_is_identity(lp) { fail .InvalidPoint }
+    p
+}
+
+/// Returns true iff `bytes` is a strictly valid, canonical, non-identity prime-order Ed25519 key.
+pub fn mp_ed_validate_pubkey(bytes: [u8; 32]) -> bool {
+    (try mp_ed_decode_strict(bytes)) is .Ok(_)
+}
+
+@inline @overflow(wrap)
+priv fn ed_mac(acc: u64, x: u64, y: u64, c: u64) -> (u64, u64) {
+    let m = x.mul_wide(y)
+    let (s0, c0) = std.u64.add_carry(acc, m.lo, 0u64)
+    let (s1, c1) = std.u64.add_carry(s0, c, 0u64)
+    (s1, m.hi + c0 + c1)
+}
+
+/// Constant-time 512-bit little-endian reduction modulo `L` into `[0, L)`. Wipes all scratch limbs.
+@overflow(wrap)
+pub fn mp_ed_scalar_reduce_64_le(wide: [u8; 64]) -> [u8; 32] {
+    let x: [u64; 8] = [0u64; 8]
+    defer std.mem.volatile_zero_slice(mut x)
+    for i in 0u64..8 { x[i] = std.bytes.load_u64_le(wide, i * 8) }
+    let mask60: u64 = 0x0fffffffffffffffu64
+
+    // Step 1: Y = 2^136 * L + (x & (2^252 - 1)) - (x >> 252) * C  in [0, 2^389)
+    let q1: [u64; 5] = [
+        (x[3] >> 60) | (x[4] << 4),
+        (x[4] >> 60) | (x[5] << 4),
+        (x[5] >> 60) | (x[6] << 4),
+        (x[6] >> 60) | (x[7] << 4),
+        x[7] >> 60,
+    ]
+    defer std.mem.volatile_zero_slice(mut q1)
+    let p1: [u64; 7] = [0u64; 7]
+    defer std.mem.volatile_zero_slice(mut p1)
+    for i in 0u64..5 {
+        let (s0, k0) = ed_mac(p1[i], q1[i], ED_L0, 0u64)
+        p1[i] = s0
+        let (s1, k1) = ed_mac(p1[i + 1], q1[i], ED_L1, k0)
+        p1[i + 1] = s1
+        p1[i + 2] = p1[i + 2] + k1
+    }
+    let (y0, b) = std.u64.sub_borrow(x[0], p1[0], 0u64)
+    let (y1, b) = std.u64.sub_borrow(x[1], p1[1], b)
+    let (s2, k2) = std.u64.add_carry(x[2], 0x12631a5cf5d3ed00u64, 0u64)
+    let (s3, k3) = std.u64.add_carry(x[3] & mask60, 0xdef9dea2f79cd658u64, k2)
+    let (y2, b) = std.u64.sub_borrow(s2, p1[2], b)
+    let (y3, b) = std.u64.sub_borrow(s3, p1[3], b)
+    let (y4, b) = std.u64.sub_borrow(0x14u64 + k3, p1[4], b)
+    let (y5, b) = std.u64.sub_borrow(0u64, p1[5], b)
+    let y6: u64 = 0x10u64 - p1[6] - b
+
+    // Step 2: Z = 2^12 * L + (Y & (2^252 - 1)) - (Y >> 252) * C  in [0, 2^265)
+    let q2: [u64; 3] = [(y3 >> 60) | (y4 << 4), (y4 >> 60) | (y5 << 4), (y5 >> 60) | (y6 << 4)]
+    defer std.mem.volatile_zero_slice(mut q2)
+    let p2: [u64; 5] = [0u64; 5]
+    defer std.mem.volatile_zero_slice(mut p2)
+    for i in 0u64..3 {
+        let (s0, k0) = ed_mac(p2[i], q2[i], ED_L0, 0u64)
+        p2[i] = s0
+        let (s1, k1) = ed_mac(p2[i + 1], q2[i], ED_L1, k0)
+        p2[i + 1] = s1
+        p2[i + 2] = p2[i + 2] + k1
+    }
+    let (z0, k) = std.u64.add_carry(y0, 0x2631a5cf5d3ed000u64, 0u64)
+    let (z1, k) = std.u64.add_carry(y1, 0xef9dea2f79cd6581u64, k)
+    let (z2, k) = std.u64.add_carry(y2, 0x14du64, k)
+    let (z3, k) = std.u64.add_carry(y3 & mask60, 0u64, k)
+    let (z0, b) = std.u64.sub_borrow(z0, p2[0], 0u64)
+    let (z1, b) = std.u64.sub_borrow(z1, p2[1], b)
+    let (z2, b) = std.u64.sub_borrow(z2, p2[2], b)
+    let (z3, b) = std.u64.sub_borrow(z3, p2[3], b)
+    let z4: u64 = 0x100u64 + k - p2[4] - b
+
+    // Step 3: W = L + (Z & (2^252 - 1)) - (Z >> 252) * C  in [0, 2 * L)
+    let q3: u64 = (z3 >> 60) | (z4 << 4)
+    let (p30, k0) = ed_mac(0u64, q3, ED_L0, 0u64)
+    let (p31, p32) = ed_mac(0u64, q3, ED_L1, k0)
+    let (w0, k) = std.u64.add_carry(z0, ED_L0, 0u64)
+    let (w1, k) = std.u64.add_carry(z1, ED_L1, k)
+    let (w2, k) = std.u64.add_carry(z2, 0u64, k)
+    let w3: u64 = (z3 & mask60) + ED_L3 + k
+    let (w0, b) = std.u64.sub_borrow(w0, p30, 0u64)
+    let (w1, b) = std.u64.sub_borrow(w1, p31, b)
+    let (w2, b) = std.u64.sub_borrow(w2, p32, b)
+    let w3: u64 = w3 - b
+
+    let (d0, bw) = std.u64.sub_borrow(w0, ED_L0, 0u64)
+    let (d1, bw) = std.u64.sub_borrow(w1, ED_L1, bw)
+    let (d2, bw) = std.u64.sub_borrow(w2, 0u64, bw)
+    let (d3, bw) = std.u64.sub_borrow(w3, ED_L3, bw)
+    let mask: u64 = std.crypto.ct_mask_u64(1u64 - bw)
+    let r: [u64; 4] = [
+        w0 ^ (mask & (w0 ^ d0)),
+        w1 ^ (mask & (w1 ^ d1)),
+        w2 ^ (mask & (w2 ^ d2)),
+        w3 ^ (mask & (w3 ^ d3)),
+    ]
+    defer std.mem.volatile_zero_slice(mut r)
+    let out: [u8; 32] = [0u8; 32]
+    std.bytes.store_u64_le_slice(mut out, 0, r[0])
+    std.bytes.store_u64_le_slice(mut out, 8, r[1])
+    std.bytes.store_u64_le_slice(mut out, 16, r[2])
+    std.bytes.store_u64_le_slice(mut out, 24, r[3])
+    out
+}
+
+/// Constant-time 512-bit big-endian reduction modulo `L`, returning a canonical 32-byte LE scalar.
+pub fn mp_ed_scalar_reduce_64_be(wide_be: [u8; 64]) -> [u8; 32] {
+    let le: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut le)
+    for i in 0u64..64 { le[i] = wide_be[63 - i] }
+    mp_ed_scalar_reduce_64_le(le)
+}
+
+/// Constant-time check that a 32-byte little-endian scalar satisfies `s < L`.
+pub fn mp_ed_scalar_is_canonical(s_le: [u8; 32]) -> bool {
+    let s0: u64 = std.bytes.load_u64_le(s_le, 0)
+    let s1: u64 = std.bytes.load_u64_le(s_le, 8)
+    let s2: u64 = std.bytes.load_u64_le(s_le, 16)
+    let s3: u64 = std.bytes.load_u64_le(s_le, 24)
+    let (_, bw) = std.u64.sub_borrow(s0, ED_L0, 0u64)
+    let (_, bw) = std.u64.sub_borrow(s1, ED_L1, bw)
+    let (_, bw) = std.u64.sub_borrow(s2, 0u64, bw)
+    let (_, bw) = std.u64.sub_borrow(s3, ED_L3, bw)
+    bw == 1u64
+}
+
+/// Constant-time check that a 32-byte scalar is all zero.
+pub fn mp_ed_scalar_is_zero(s: [u8; 32]) -> bool {
+    let acc: u64 = 0
+    for i in 0u64..32 { acc = acc | s[i].to_u64() }
+    std.crypto.ct_is_zero_u64(acc) == 1u64
+}
+
+/// Reverses a 32-byte little-endian scalar into 32-byte big-endian (for RFC 9382 §3.3 `TT`).
+pub fn mp_ed_scalar_le_to_be(s_le: [u8; 32]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32 { out[i] = s_le[31 - i] }
+    out
+}
+
+/// Reduces 64 uniform random bytes (little-endian) modulo `L` into a non-zero scalar in `[1, L)`.
+/// Statistical bias is `< 2^-252` (well within RFC 9382 §3.2 / NIST SP 800-56Ar3).
+pub fn mp_ed_scalar_from_uniform(rand64: [u8; 64]) -> [u8; 32] fails { PairErr } {
+    let s: [u8; 32] = mp_ed_scalar_reduce_64_le(rand64)
+    if mp_ed_scalar_is_zero(s) {
+        std.mem.volatile_zero(mut s)
+        fail .InvalidScalar
+    }
+    s
+}
