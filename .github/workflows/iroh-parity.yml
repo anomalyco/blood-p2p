@@ -1,0 +1,87 @@
+name: Iroh Parity
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly on Monday at 09:00 UTC.
+    - cron: "0 9 * * 1"
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - "interop/patchbay-runner/**"
+      - "pkg/p2p_conn/**"
+      - "pkg/p2p_ice/**"
+      - "pkg/p2p_dtls/**"
+      - "pkg/p2p_sctp/**"
+      - "pkg/p2p_stun/**"
+      - "pkg/p2p_io/**"
+      - ".github/workflows/iroh-parity.yml"
+
+concurrency:
+  group: iroh-parity-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  iroh-parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nftables and iproute2 and enable netem/userns
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nftables iproute2 >/dev/null
+          sudo modprobe sch_netem 2>/dev/null && echo "sch_netem=available" || echo "sch_netem=unavailable"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
+
+      - name: Cache patchbay-runner (iroh-compare) Rust build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            interop/patchbay-runner/target
+          key: ${{ runner.os }}-iroh-parity-${{ hashFiles('interop/patchbay-runner/Cargo.toml', 'interop/patchbay-runner/src/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-iroh-parity-
+
+      - name: Build patchbay-runner with iroh-compare
+        working-directory: interop/patchbay-runner
+        run: cargo build --release --features iroh-compare
+
+      - name: Install pinned Blood toolchain and build p2p-peer
+        run: |
+          bash scripts/install-toolchain.sh >> "$GITHUB_PATH"
+          export PATH="$(tail -n 1 "$GITHUB_PATH"):$PATH"
+          mkdir -p .build
+          blood --no-color build p2p_io.main --release -o .build/p2p-peer
+
+      - name: Run head-to-head blood-p2p vs iroh 1.7 parity suite
+        run: |
+          set -euo pipefail
+          EXTRA=""
+          if ! lsmod | grep -q '^sch_netem'; then
+            echo "warning: sch_netem unavailable; passing --no-netem"
+            EXTRA="--no-netem"
+          fi
+          ./interop/patchbay-runner/target/release/patchbay-runner \
+            --bin "$PWD/.build/p2p-peer" \
+            --suite nat,relay,switch,degrade,extended,bench \
+            --compare-iroh \
+            --gate-parity \
+            --json .build/iroh-parity.json \
+            $EXTRA
+
+      - name: Upload parity JSON report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iroh-parity-report
+          path: .build/iroh-parity.json
+          if-no-files-found: ignore

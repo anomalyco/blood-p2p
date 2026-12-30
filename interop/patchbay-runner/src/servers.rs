@@ -52,23 +52,44 @@ pub async fn spawn_stun(dev: &Device, bind: SocketAddr) -> Result<StunGuard> {
             if n < 20 || buf[4..8] != STUN_MAGIC {
                 continue;
             }
-            let SocketAddr::V4(v4) = src else { continue };
-            let xport = v4.port() ^ 0x2112;
-            let ip = v4.ip().octets();
-            let mut resp = [0u8; 32];
-            resp[0..2].copy_from_slice(&0x0101u16.to_be_bytes());
-            resp[2..4].copy_from_slice(&12u16.to_be_bytes());
-            resp[4..8].copy_from_slice(&STUN_MAGIC);
-            resp[8..20].copy_from_slice(&buf[8..20]);
-            resp[20..22].copy_from_slice(&0x0020u16.to_be_bytes());
-            resp[22..24].copy_from_slice(&8u16.to_be_bytes());
-            resp[24] = 0;
-            resp[25] = 1;
-            resp[26..28].copy_from_slice(&xport.to_be_bytes());
-            for i in 0..4 {
-                resp[28 + i] = ip[i] ^ STUN_MAGIC[i];
+            match src {
+                SocketAddr::V4(v4) => {
+                    let xport = v4.port() ^ 0x2112;
+                    let ip = v4.ip().octets();
+                    let mut resp = [0u8; 32];
+                    resp[0..2].copy_from_slice(&0x0101u16.to_be_bytes());
+                    resp[2..4].copy_from_slice(&12u16.to_be_bytes());
+                    resp[4..8].copy_from_slice(&STUN_MAGIC);
+                    resp[8..20].copy_from_slice(&buf[8..20]);
+                    resp[20..22].copy_from_slice(&0x0020u16.to_be_bytes());
+                    resp[22..24].copy_from_slice(&8u16.to_be_bytes());
+                    resp[24] = 0;
+                    resp[25] = 1;
+                    resp[26..28].copy_from_slice(&xport.to_be_bytes());
+                    for i in 0..4 {
+                        resp[28 + i] = ip[i] ^ STUN_MAGIC[i];
+                    }
+                    let _ = sock.send_to(&resp, src).await;
+                }
+                SocketAddr::V6(v6) => {
+                    let xport = v6.port() ^ 0x2112;
+                    let ip = v6.ip().octets();
+                    let mut resp = [0u8; 44];
+                    resp[0..2].copy_from_slice(&0x0101u16.to_be_bytes());
+                    resp[2..4].copy_from_slice(&24u16.to_be_bytes());
+                    resp[4..8].copy_from_slice(&STUN_MAGIC);
+                    resp[8..20].copy_from_slice(&buf[8..20]);
+                    resp[20..22].copy_from_slice(&0x0020u16.to_be_bytes());
+                    resp[22..24].copy_from_slice(&20u16.to_be_bytes());
+                    resp[24] = 0;
+                    resp[25] = 2;
+                    resp[26..28].copy_from_slice(&xport.to_be_bytes());
+                    for i in 0..16 {
+                        resp[28 + i] = ip[i] ^ buf[4 + i];
+                    }
+                    let _ = sock.send_to(&resp, src).await;
+                }
             }
-            let _ = sock.send_to(&resp, src).await;
         }
     })?;
     let local = rx.await??;

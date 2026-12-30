@@ -7,6 +7,7 @@
 /pkg/http/
 /pkg/tlsio/
 /interop/str0m-peer/target/
+/interop/patchbay-runner/target/
 /out/
 /.thermite/
 .DS_Store

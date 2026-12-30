@@ -336,12 +336,14 @@ priv fn mn_dtls_out(mut c: P2pConn, move events: Vec<p2p_dtls.DtlsOut>, now: u64
                     mn_transport_failed(mut c, .DtlsFailed, now, mut out)
                     return
                 }
+                c.path.last_rx_ns = .Some(now)
                 mn_start_sctp(mut c, now, mut out)
             }
             .AppData { bytes } => {
                 if std.mem.take(mut c.sctp) is .Some(s) {
                     let mode = c.path.direct_mode
                     if c.raw { mn_path_on_rx(mut c.path, mode, now) }
+                    else { c.path.last_rx_ns = .Some(now) }
                     let actions = p2p_sctp.sc_on_packet(mut s, bytes, now)
                     c.sctp = .Some(move s)
                     mn_sctp_out(mut c, move actions, now, mut out)
@@ -381,6 +383,7 @@ priv fn mn_ice_out(mut c: P2pConn, move events: Vec<p2p_ice.IceOut>, now: u64, m
             .SelectedPair { local, remote, mode, rtt_ms } => {
                 c.local_addr = .Some(local)
                 c.remote_addr = .Some(remote)
+                c.path.last_rx_ns = .Some(now)
                 mn_path_set_direct(mut c.path, false, mode, rtt_ms)
                 if c.channel is .Some(_) { mn_channel_ready(mut c, now, mut out) }
                 else { mn_start_dtls(mut c, now, mut out) }

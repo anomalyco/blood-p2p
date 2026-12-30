@@ -43,8 +43,9 @@ pub fn ctl_relay_retry_params(fails: u32, has_active_path: bool) -> (u64, u64) {
     let timeout_ms: u64 = if has_active_path { 200 }
         else if fails == 0 { 250 }
         else if fails == 1 { 800 }
-        else { 1500 }
-    let shift: u64 = if fails >= 4 { 4 } else { fails.to_u64() }
+        else { 2000 }
+    let max_shift: u64 = if has_active_path { 4 } else { 1 }
+    let shift: u64 = if fails.to_u64() >= max_shift { max_shift } else { fails.to_u64() }
     (timeout_ms, 250u64 << shift)
 }
 
@@ -97,13 +98,12 @@ pub fn ctl_relay_try_connect(
 ) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     if rt.fd is .Some(_) || now_ns < rt.next_retry_ns { return false }
     let .Some(addr) = rt.target else { return false }
-    let .Some(ip_u32) = addr.ip.to_v4_u32() else { return false }
     let (timeout_ms, backoff_ms) = ctl_relay_retry_params(rt.fail_count, has_active_path)
     let timeout = std.os.Timespec {
         sec: (timeout_ms / 1000).to_i64(),
         nsec: ((timeout_ms % 1000) * 1000000).to_i64(),
     }
-    let fd = std.sys.Net.connect(mio_to_sys_v4(ip_u32, addr.port), .Some(timeout)) catch {
+    let fd = std.sys.Net.connect(mio_to_sys_addr(addr), .Some(timeout)) catch {
         std.sys.IoError { .. } => {
             ctl_relay_mark_failed(mut rt, backoff_ms)
             return false

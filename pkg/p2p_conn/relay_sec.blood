@@ -230,6 +230,10 @@ priv fn mn_peer_init(mut c: P2pConn, hello: [u8], now: u64, mut out: Vec<P2pActi
     if !mn_relay_keys(mut c.relay, initiator) { mn_relay_fail(mut c, mut out); return }
     let auth = mn_make_auth(c) catch { e => { let _ = e; mn_relay_fail(mut c, mut out); return } }
     c.relay.auth = auth
+    // A late-joining peer may have missed our earlier Init; reset backoff so
+    // our next Init+Auth retransmit fires promptly instead of waiting up to 8s.
+    c.relay.retry_ms = MN_RTO_MS
+    c.relay.retry = .Some(mn_after_ms(now, MN_RTO_MS))
     out.push(.SendRelay { bytes: c.relay.auth.clone() })
     if !c.relay.early_auth.is_empty() {
         let early = std.mem.take(mut c.relay.early_auth)
