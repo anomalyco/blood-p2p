@@ -498,6 +498,7 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
     }
 
     let deadline_ns = p2p_core.mc_sat_add(now_ns, args.timeout_secs.saturating_mul(1000000000))
+    let last_relay_rx_ns: u64 = now_ns
     let rx_udp = std.bytes.Bytes.with_capacity(MIO_MAX_UDP_BYTES)
     let pevs: Vec<std.sys.PollEvent> = []
     while !st.quit {
@@ -510,6 +511,7 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
             let connected = ctl_relay_try_connect(mut rt, mut poller, now, has_path)
             now = std.sys.Clock.now()
             if connected {
+                last_relay_rx_ns = now
                 st.relay_up_reported = true
                 ctl_emit("RELAY_UP")
                 let acts = p2p_conn.mn_set_relay_ready(mut conn, true, now)
@@ -533,15 +535,18 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
             }
         }
 
-        // 3. Drain Relay RX
+        // 3. Drain Relay RX (and recycle a TCP relay socket stalled in RTO backoff)
         if ctl_relay_is_connected(rt) {
             let frames: Vec<Vec<u8>> = []
             let alive = ctl_relay_recv(mut rt, mut frames)
+            if !frames.is_empty() { last_relay_rx_ns = now }
             for f in frames {
                 let acts = p2p_conn.mn_on_relay_data(mut conn, f, now)
                 ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
             }
-            if !alive {
+            let rd = p2p_conn.mn_describe(conn)
+            let stalled = (rd.mode == .None || (rd.mode == .Relay && rd.unacked_bytes > 0)) && p2p_core.mc_sat_sub(now, last_relay_rx_ns) >= 12000000000
+            if !alive || stalled {
                 ctl_relay_close(mut rt, mut poller, true)
                 if st.relay_up_reported { st.relay_up_reported = false; ctl_emit("RELAY_DOWN") }
                 let acts = p2p_conn.mn_set_relay_ready(mut conn, false, now)

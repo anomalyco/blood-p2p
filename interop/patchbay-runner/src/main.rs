@@ -367,11 +367,11 @@ async fn run_degrade_rung(
     for seq in 1..=8u64 {
         if let Err(e) = pb.wait_recv_verified(seq, 2048, recv_wait).await {
             let a_info = match pa.stats().await {
-                Ok(s) => format!("{s:?}"),
+                Ok(s) => format!("{s:?} [{}]", pa.diagnostics()),
                 Err(_) => pa.diagnostics(),
             };
             let b_info = match pb.stats().await {
-                Ok(s) => format!("{s:?}"),
+                Ok(s) => format!("{s:?} [{}]", pb.diagnostics()),
                 Err(_) => pb.diagnostics(),
             };
             pa.kill().await;
