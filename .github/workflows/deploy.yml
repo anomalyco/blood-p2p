@@ -128,9 +128,9 @@ jobs:
     name: verify ${{ inputs.stage || 'dev' }}
     needs: deploy
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 6
     env:
-      HOST: ${{ (inputs.stage || 'dev') == 'production' && 'p2p.anoma.ly' || 'dev.p2p.anoma.ly' }}
+      HOST: ${{ (inputs.stage || 'dev') == 'production' && 'p2p.anoma.ly' || 'p2p.dev.anoma.ly' }}
     steps:
       - name: Probe /health, /ws, STUN, and TURN
         run: |
@@ -171,7 +171,8 @@ jobs:
               return ips
 
           last_err = None
-          for attempt in range(1, 13):
+          # Cover Inferno's 3-wave rollout (60s soak per wave) when hitting a later-wave region.
+          for attempt in range(1, 37):
               try:
                   ips = check_once()
                   print(f"ok: {host} ({ips}) /health, STUN, and TURN 401 verified on attempt {attempt}")
