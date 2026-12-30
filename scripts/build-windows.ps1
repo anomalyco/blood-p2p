@@ -266,6 +266,7 @@ $AllPkgs = @(
     'pkg/p2p_ice',
     'pkg/p2p_relay',
     'pkg/p2p_conn',
+    'pkg/p2p_pair',
     'pkg/p2p_verify',
     'pkg/p2p_io',
     'pkg/p2p_ffi',
@@ -283,7 +284,7 @@ try {
     }
 
     if (-not $SkipLint) {
-        Write-Host '==> lint (all 11 packages)'
+        Write-Host '==> lint (all 12 packages)'
         foreach ($p in $AllPkgs) {
             Invoke-Native -Exe $BloodBin -Arguments @('--db', $DbDir, '--no-color', 'lint', $p) -Label "blood lint $p"
         }

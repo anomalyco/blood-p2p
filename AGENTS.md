@@ -1,16 +1,18 @@
 # blood-p2p
 
 Standalone, pure-Blood P2P transport replacing `iroh` with first-class browser WebRTC peers
-(STUN/TURN, ICE + Trickle + Restart + Consent, DTLS 1.2, SCTP + DCEP + 64 KiB chunking,
-relay-first -> direct path migration, Ed25519 identity pinning, `Link.Carrier` contract).
+(STUN/TURN, ICE + Trickle + Restart + Consent, DTLS 1.2, SCTP + DCEP + 60 KiB chunking,
+relay-first -> direct path migration, Ed25519 identity pinning, four-word SPAKE2 pairing,
+`Link.Carrier` contract).
 
 ## Hard invariants
 - **Pure sans-IO core:** `p2p_core`, `p2p_stun`, `p2p_dtls`, `p2p_sctp`,
-  `p2p_ice`, `p2p_relay`, and `p2p_conn` have `test_caps: []`, zero `unsafe`,
-  zero `@intrinsic`, zero `std.rt.*`, zero C FFI (`allow_ffi` forbidden), and zero
-  `std.sys.Fs` / `std.sys.TlsRoots` / `TrustStore` usage. They currently declare `caps: [.Fs]`
-  solely because Blood `v0.0.23`'s `pkg/tls` widens `std.sys.TlsRoots` from `.Fs`.
-- **Verified Blood `v0.0.23` discipline:**
+  `p2p_ice`, `p2p_relay`, `p2p_conn`, and `p2p_pair` (8 of 12 workspace packages) have
+  `test_caps: []`, zero `unsafe`, zero `@intrinsic`, zero `std.rt.*`, zero C FFI (`allow_ffi`
+  forbidden), and zero `std.sys.Fs` / `std.sys.TlsRoots` / `TrustStore` usage. `p2p_pair` declares
+  `caps: []` and `deps: []`; the other 7 core packages currently declare `caps: [.Fs]` solely
+  because Blood `v0.0.27`'s `pkg/tls` widens `std.sys.TlsRoots` from `.Fs`.
+- **Verified Blood `v0.0.27` discipline:**
   - Never call `str.clear()` in pure code (taints `Pure` to `HostEffectful`); use `Bytes` or `""`.
   - Never put `@budget(max_heap_allocs: 0)` on production hot leaves (only on `priv fn` test wrappers).
   - Never use `/* */` comments (Blood uses `//` and `///` only).
@@ -18,7 +20,7 @@ relay-first -> direct path migration, Ed25519 identity pinning, `Link.Carrier` c
   - Zero `blood lint` findings (0 errors, 0 warnings, 0 advice, 0 `unused_needs`).
   - Keep every production `.blood` file `<= 680` lines.
   - Saturate every deadline (`now_ns + ttl_ns`); never wrap.
-  - Generation-stamp every slot/handle ID (`ConnId`, `PeerId`, `StreamId`, `AllocId`); never bare indices.
+  - Generation-stamp every slot/handle ID (`ConnId`, `PeerId`, `StreamId`, `AllocId`, `PairId`); never bare indices.
   - Zeroize all secret keys, nonces, and handshake/master secrets via `defer` / `errdefer`.
   - Keep tracked files free of private hostnames, home paths, accounts, and secrets.
 - **No external network/clock in core tests:** all `p2p_*` core tests run under `TestTier.Pure`
