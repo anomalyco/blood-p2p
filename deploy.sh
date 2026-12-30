@@ -57,11 +57,4 @@ else
   fi
 fi
 
-# On a fresh checkout/CI runner, out/p2p-relay is absent even when build.Build inputs
-# match state (e.g. a route/env-only change in thermite.js). Refresh so Thermite
-# rebuilds the artifact before inferno.App tries to read it.
-if [[ ! -f "$DIR/out/p2p-relay" ]]; then
-  thermite refresh --write --stage "$STAGE" --dir "$DIR"
-fi
-
 exec thermite apply --stage "$STAGE" --dir "$DIR" --yes "$@"

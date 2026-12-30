@@ -37,14 +37,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  THERMITE_VERSION: "0.0.6"
-  THERMITE_SHA256: "dbc559c2c3b11aa2522235a22ae660dd5a069b0cf624a8c04204fe17e551cde8"
-  # SHA-256-pinned mirror of private github.com/anomalyco/inferno/thermite at
-  # the commit locked in thermite.lock, hosted as a private prerelease on this
-  # repo so CI only needs GITHUB_TOKEN.
-  INFERNO_PLUGIN_TAG: "inferno-plugin-2b32a75f"
-  INFERNO_PLUGIN_ASSET: "inferno-thermite-2b32a75f.tar.gz"
-  INFERNO_PLUGIN_SHA256: "71e9c695540f332057849e42eb836dc65410ff85aa240b024cdb2ac11e507f8a"
+  THERMITE_VERSION: "0.0.7"
+  THERMITE_SHA256: "bf7acb442f743f5ea8040ac7525b4f660af12f13437eac268d9e4c0cc311e3ea"
 
 jobs:
   deploy:
@@ -95,28 +89,22 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/bin/thermite" --version
 
-      - name: Restore pinned Inferno Thermite plugin
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/${INFERNO_PLUGIN_ASSET}"
-          gh release download "${INFERNO_PLUGIN_TAG}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --pattern "${INFERNO_PLUGIN_ASSET}" \
-            --output "$archive"
-          echo "${INFERNO_PLUGIN_SHA256}  ${archive}" | sha256sum -c -
-          mkdir -p .thermite/packs
-          tar -xzf "$archive" -C .thermite/packs
-          env -u GH_TOKEN -u GITHUB_TOKEN thermite lock
-          git diff --exit-code thermite.lock
-
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: ${{ (inputs.stage || 'dev') == 'production' && 'arn:aws:iam::161170470658:role/inferno-production-deploy-p2p-relay' || 'arn:aws:iam::438095551154:role/inferno-dev-deploy-p2p-relay' }}
           role-session-name: p2p-relay-${{ github.run_id }}
           aws-region: us-east-1
+
+      - name: Fetch pinned Inferno Thermite plugin from S3
+        run: |
+          set -euo pipefail
+          hash="$(jq -r '.plugins["github.com/anomalyco/inferno/thermite"].hash' thermite.lock)"
+          pack="sha256-${hash#sha256:}"
+          mkdir -p .thermite/packs
+          aws s3 cp "s3://anomaly-inferno-${STAGE}/platform/thermite-plugin/${pack}.tar.gz" - | tar -xz -C .thermite/packs
+          env -u GH_TOKEN -u GITHUB_TOKEN thermite lock
+          git diff --exit-code thermite.lock
 
       - name: Deploy to ${{ inputs.stage || 'dev' }}
         run: |

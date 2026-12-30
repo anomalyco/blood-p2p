@@ -1,22 +1,22 @@
 {
   "id": "prj_700ca1a4",
   "name": "p2p-relay",
-  "thermite": "0.0.6",
+  "thermite": "0.0.7",
   "backend": "s3://anomaly-thermite-dev/p2p-relay?region=us-east-1&kms=alias/thermite/inferno",
   "plugins": {
     "github.com/anomalyco/inferno/thermite": {
       "name": "inferno",
-      "hash": "sha256:db67cebfc9004a5ec8c3b932635732b2cc456426968bfb67c58ef16d96b37d97",
-      "commit": "2b32a75fdef0a4d94fbb22f5eeebacaf16779b4e"
+      "hash": "sha256:9b19f1937afb2d05893f8b7de498e0110d8470c77b33e5b61a34b5aedb7ec800",
+      "commit": "b4d8b7440d54493c3ccfb1032d69a3bdbceaaeb6"
     },
     "thermite:build": {
       "name": "build",
-      "version": "0.0.6",
+      "version": "0.0.7",
       "hash": "sha256:b7ce7627e7fbd57300998173af1a92334a6b58f427ff9994dd682e1f236efd34"
     },
     "thermite:random": {
       "name": "random",
-      "version": "0.0.6",
+      "version": "0.0.7",
       "hash": "sha256:3460af1b43329627ad9e4ee1d15d7a1d24eb1cb63dc7918795d0b09199aff35c"
     }
   }
