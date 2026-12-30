@@ -301,7 +301,7 @@ priv fn md_kind_ok(s: DtlsSession, number: u16, kind: u8) -> bool {
     }
 }
 
-priv fn md_receive_handshake(mut s: DtlsSession, tag: [u8], seq: u64, data: [u8], now: u64, mut out: Vec<DtlsOut>) fails { p2p_core.P2pErr } {
+priv fn md_receive_handshake(mut s: DtlsSession, tag: [u8], data: [u8], now: u64, mut out: Vec<DtlsOut>) fails { p2p_core.P2pErr } {
     let r = p2p_core.mc_reader(data)
     while p2p_core.mc_rem(r) > 0 {
         let f = if s.epoch == 0 {
@@ -337,7 +337,7 @@ priv fn md_receive_handshake(mut s: DtlsSession, tag: [u8], seq: u64, data: [u8]
             return
         }
         if s.phase == DtlsPhase.ClientHello && s.cookie_required && !s.cookie_verified {
-            if !md_cookie_check(mut s, tag, seq, f, body, now, mut out)? { return }
+            if !md_cookie_check(mut s, tag, f, body, now, mut out)? { return }
         }
         if !s.server && s.phase == DtlsPhase.ServerHello && f.kind == 3 && f.number == 0 {
             if s.hvr_count < 4 && f.offset == 0 && f.size == f.len {
@@ -378,12 +378,12 @@ priv fn md_receive_handshake(mut s: DtlsSession, tag: [u8], seq: u64, data: [u8]
     }
 }
 
-priv fn md_clear_record(mut s: DtlsSession, tag: [u8], seq: u64, kind: u8, data: [u8], now: u64, mut out: Vec<DtlsOut>) fails { p2p_core.P2pErr } {
+priv fn md_clear_record(mut s: DtlsSession, tag: [u8], kind: u8, data: [u8], now: u64, mut out: Vec<DtlsOut>) fails { p2p_core.P2pErr } {
     if data.len() > 16384 { return }
     // Epoch-0 records are unauthenticated (RFC 6347 §4.1.2.7): never gate or
     // advance a record replay window here, and discard plaintext alerts.
     if kind == 22 {
-        md_receive_handshake(mut s, tag, seq, data, now, mut out)?
+        md_receive_handshake(mut s, tag, data, now, mut out)?
     } else if kind == 20 {
         if data.len() != 1 || data[0] != 1 { return }
         if s.phase == DtlsPhase.Change {
@@ -429,7 +429,7 @@ priv fn md_sealed_record(mut s: DtlsSession, seq: u64, kind: u8, data: [u8], now
     }
     defer p2p_core.mc_wipe_vec(mut plain)
     if kind == 22 {
-        md_receive_handshake(mut s, "", seq, plain, now, mut out)?
+        md_receive_handshake(mut s, "", plain, now, mut out)?
     } else if kind == 21 && plain.len() == 2 {
         if plain[1] == 0 || plain[0] == 2 { md_shutdown(mut s, plain[1], mut out) }
     }
@@ -461,7 +461,7 @@ priv fn md_records(mut s: DtlsSession, tag: [u8], raw: [u8], now: u64, mut out: 
         if version != MD_VERSION && !(version == 0xfeff && epoch == 0 && kind == 22
             && data.len() > 0 && (data[0] == 1 || data[0] == 3)) { continue }
         if epoch == 0 {
-            md_clear_record(mut s, tag, seq, kind, data, now, mut out)?
+            md_clear_record(mut s, tag, kind, data, now, mut out)?
         } else {
             md_sealed_record(mut s, seq, kind, data, now, mut out)?
         }

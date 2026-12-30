@@ -28,7 +28,30 @@ Pinned toolchain: Blood `v0.0.12` (`0b543387`).
 | Brave (Chromium) headless | `p2p` offer (`--cookie`) ↔ Brave answer (no-mDNS flag) | 15 B, 18 B, 16,384 B | Pass | Stateless HVR over Chromium's 2-fragment 1,463 B `ClientHello` |
 | Brave (Chromium) headless | Brave offer ↔ `p2p` answer (**default mDNS, no flags**) | 18 B, 20 B, 16,384 B | Pass | `mdns: 2` `.local` candidates; discovered via inbound `prflx` during 5 s grace window |
 | Brave (Chromium) headless | `p2p` offer ↔ Brave answer (**default mDNS, no flags**) | 15 B, 18 B, 16,384 B | Pass | `mdns: 2` `.local` candidates; discovered via inbound `prflx` during 5 s grace window |
-| Safari / WebKit | — | — | Pending | Requires `safaridriver` Remote Automation or CI WebKit host |
+| Safari 26.2 / WebKit `21623.1.14.11.9` (`WKWebView`) | WebKit offer ↔ `p2p` answer (**default mDNS, no flags**) | 18 B (text), 20 B, 16,384 B | Pass | `interop/webkit-interop.py`; `mdns: 2` `.local` candidates, `prflx` on loopback (`host` on LAN IP); text echoed as binary |
+| Safari 26.2 / WebKit `21623.1.14.11.9` (`WKWebView`) | `p2p` offer ↔ WebKit answer (**default mDNS, no flags**) | 14 B, 18 B, 16,384 B | Pass | `mdns: 2` `.local` candidates; WebKit DTLS client (`a=setup:active`), `p2p` opens DCEP `"p2p"` |
+| Safari 26.2 / WebKit `21623.1.14.11.9` (`WKWebView`) | WebKit offer ↔ `p2p` answer (`--cookie`) | 18 B, 20 B, 16,384 B | Pass | `p2p` answers `a=setup:active` (DTLS client) |
+| Safari 26.2 / WebKit `21623.1.14.11.9` (`WKWebView`) | `p2p` offer (`--cookie`) ↔ WebKit answer | 14 B, 18 B, 16,384 B | Pass | Stateless DTLS `HelloVerifyRequest` at epoch-0 record `seq=0` (no `ServerHello` collision) |
+| Safari 26.2 / WebKit `21623.1.14.11.9` (`WKWebView`) | WebKit offer ↔ `p2p` answer (large/edge payloads) | 0 B, 60 KiB, 64 KiB, 200 KiB, 256 KiB | Pass | Byte-for-byte echo in both directions; both sides advertise `a=max-message-size:262144` |
+| Safari 26.2 / WebKit `21623.1.14.11.9` (`WKWebView`) | `p2p` offer ↔ WebKit answer (+60 KiB, +200 KiB) | 14 B, 18 B, 16 KiB + 61,440 B / 204,800 B | Pass | WebKit → `p2p` extra frames after echo burst |
+| Safari 26.2 / WebKit `21623.1.14.11.9` (`WKWebView`) | WebKit offer ↔ `p2p` answer (+2 extra DataChannels) | 18 B, 20 B, 16,384 B on `"p2p"` | Pass | `extra-1` and `extra-2` open via DCEP; `p2p-peer` binds only the first primary channel and ignores extra-channel frames |
+
+### Safari / WebKit (`interop/webkit-interop.py`)
+
+Verified on macOS 26.2 (`25C56`, arm64), Safari 26.2, `WebKit.framework` `21623.1.14.11.9` (`AppleWebKit/605.1.15`), built with Blood `v0.0.23` (`f3fc22cb`). The harness compiles a headless `WKWebView` driver via `swiftc` (`NSApplication.ActivationPolicy.prohibited`), so it runs against the system's real WebKit + libwebrtc with no GUI, `safaridriver --enable`, or Playwright download:
+
+```sh
+blood build p2p_io.main --release -o .build/p2p-peer
+python3 interop/webkit-interop.py --p2p-bin .build/p2p-peer --mode matrix --timeout 15
+```
+
+Observed results (10/10 matrix cases passed, plus non-loopback LAN `--bind` in both roles and the 256 KiB + 1 negative check):
+
+- **DTLS / SDP:** DTLS 1.2 (`FEFD`), `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, `a=sctp-port:5000`, `a=max-message-size:262144` (`pc.sctp.maxMessageSize === 262144`, `maxChannels === 65535`). In `p2p-offer`, WebKit sends a single 153 B `ClientHello` (record version `0xfeff`, `a=setup:active`); in `browser-offer`, `p2p-peer` answers `a=setup:active`.
+- **ICE / mDNS:** Default mDNS emits 2 `.local` UUID host candidates. Against `--bind 127.0.0.1:0`, WebKit pairs via a `prflx` local candidate; against a LAN IPv4 `--bind`, it pairs as `host`/`host`.
+- **Message-size limit:** `262144` B (256 KiB) succeeds byte-for-byte in `raw_datachannel_mode` (carrier mode advertises `65511`). Sending `262145` B does not throw synchronously in WebKit; it buffers and asynchronously fires `data-channel-failure` and closes the channel.
+- **Multiple DataChannels:** `p2p_conn` in `raw_datachannel_mode` binds a single primary DataChannel (`"p2p"`, `"opencode"`, or `"data"`) and drops frames on other stream IDs; extra channels still complete DCEP open without disrupting `"p2p"`.
+- **HVR record sequence number:** In `p2p-offer`, WebKit sends its first `ClientHello` (`seq=0`) immediately after receiving the STUN Binding Response, slightly before `p2p-peer` finishes ICE nomination and starts DTLS, then retransmits `ClientHello` (`seq=1`) ~220–250 ms later. Stateless `HelloVerifyRequest` now always uses epoch-0 record `seq=0` (instead of echoing the client's `seq`) so it cannot collide with `ServerHello` (`seq=1`) in WebKit's epoch-0 replay window and trigger a 500 ms retransmit stall.
 
 ## Linux `ip netns` + `nftables` NAT Matrix (`interop/netns-matrix.sh`)
 
