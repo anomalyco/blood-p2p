@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   blood-linux:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     env:
       GH_TOKEN: ${{ github.token }}
       BLOOD_DEV_JIT: "0"
@@ -89,7 +89,7 @@ jobs:
 
   linux-relay-release:
     # Matches deploy.yml's build environment (Ubuntu 24.04 / glibc 2.39 <= Inferno's Debian 13 / glibc 2.41).
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -118,7 +118,7 @@ jobs:
           ls -lh .build/p2p-relay
 
   sdk-ts:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     env:
       BLOOD_DEV_JIT: "0"
     steps:
@@ -183,7 +183,7 @@ jobs:
           env -u BLOOD_P2P_LIB bash scripts/smoke-npm.sh .build/npm-out "$ver" linux-x64
 
   linux-interop-netns:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -244,7 +244,7 @@ jobs:
           done
 
   android-arm64:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     env:
       GH_TOKEN: ${{ github.token }}
       BLOOD_DEV_JIT: "0"
@@ -322,7 +322,7 @@ jobs:
           fi
 
   macos-apple-slices:
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -364,7 +364,7 @@ jobs:
           ls -la .build/xcf/BloodP2P.xcframework
 
   webkit-interop:
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 15
     env:
       GH_TOKEN: ${{ github.token }}
@@ -384,7 +384,7 @@ jobs:
         run: python3 interop/webkit-interop.py --p2p-bin .build/p2p-peer --mode matrix --timeout 15
 
   linux-patchbay:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
