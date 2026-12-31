@@ -187,7 +187,7 @@ test "awslc: p2p_pair RFC 9106 Argon2id 16 MiB vector and full SPAKE2 session" {
         assert std.enc.hex_str(f_er.view_of()) == "0105d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370006776f726b657200076770752d626f78000c6c696e75782d7838365f36345f4d69b02c0da56753a3b32d2371907a81494973eb189d9f234ebd269c121059"
         let got_req = p2p_pair.mp_host_recv_enroll(mut host, joiner_pub, f_er.view_of(), 4_000_000_000u64)?
         assert got_req.role == "worker" && got_req.name == "gpu-box"
-        let resp = p2p_pair.EnrollResp { server_pub: host_pub, device_id: "gpu-box", assigned_name: "gpu-box", relay_urls: ["wss://relay-us.example/ws", "wss://relay-eu.example/ws"] }
+        let resp = p2p_pair.EnrollResp { server_pub: host_pub, device_id: "gpu-box", assigned_name: "gpu-box", relay_urls: ["wss://relay-us.example/ws", "wss://relay-eu.example/ws"], server_name: "", ext: [] }
         let f_es = p2p_pair.mp_host_send_enroll_resp(mut host, resp, 5_000_000_000u64)?
         let got_resp = p2p_pair.mp_joiner_recv_enroll_resp(mut joiner, host_pub, f_es.view_of())?
         assert got_resp.device_id == "gpu-box" && got_resp.relay_urls.len() == 2u64

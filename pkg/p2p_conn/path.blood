@@ -188,6 +188,7 @@ priv fn mn_switched(mut c: P2pConn, mode: p2p_core.PathMode, now: u64, mut out: 
         return
     }
     if c.raw { return }
+    mn_fc_emit_on_switch(mut c, now, mut out)
     let frames = mn_car_flush_unacked(mut c.carrier, now)
     mn_replay(mut c, move frames, now, mut out)
 }

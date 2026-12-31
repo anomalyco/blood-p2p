@@ -389,20 +389,7 @@ pub fn mr_sig_deliver_remote_json(sig: SigServer, from_key: [u8; 32], to_key: [u
     let .Some(target) = mr_sig_lookup_local_key(sig, mr_key32(to_key)) else { return }
     let to_hex = p2p_core.mc_hex_encode(to_key)
     let msg: SigMsg = std.json.decode<SigMsg>(json) catch { std.json.Bad { .. } => return }
-    let fwd = if msg.kind == "offer" || msg.kind == "answer" || msg.kind == "ice_restart" {
-        let .Some(sdp) = msg.sdp else { return }
-        let m = mr_sig_msg(msg.kind)
-        m.sdp = .Some(sdp.clone())
-        m
-    } else if msg.kind == "candidate" {
-        let .Some(cand) = msg.candidate else { return }
-        let m = mr_sig_msg("candidate")
-        m.candidate = .Some(cand.clone())
-        m.sdp_mid = match msg.sdp_mid { .Some(v) => .Some(v.clone()), .None => .None }
-        m
-    } else {
-        return
-    }
+    let .Ok(fwd) = mr_sig_build_fwd(msg) else { return }
     fwd.from_peer = .Some(p2p_core.mc_hex_encode(from_key))
     fwd.to = .Some(to_hex)
     out.push(.Deliver { out: SigOut.SendJson { peer: target, json: std.json.encode(fwd) } })

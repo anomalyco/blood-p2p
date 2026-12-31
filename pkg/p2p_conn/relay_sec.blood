@@ -148,11 +148,16 @@ priv fn mn_relay_keys(mut r: MnRelay, initiator: bool) -> bool needs { crypto.Cr
     true
 }
 
-priv fn mn_relay_identity(r: MnRelay, initiator: bool) -> std.bytes.Bytes {
-    let msg = std.bytes.Bytes.with_capacity(64)
+priv fn mn_relay_identity(r: MnRelay, initiator: bool, protocol: str) -> std.bytes.Bytes {
+    let msg = std.bytes.Bytes.with_capacity(64 + protocol.len())
     msg.push_str("blood-p2p.v1.relay-id")
     msg.push_bytes(r.transcript)
     msg.push_byte(if initiator { 1 } else { 2 })
+    if !protocol.is_empty() {
+        msg.push_byte(0)
+        msg.push_byte(protocol.len().to_u8())
+        msg.push_str(protocol)
+    }
     msg
 }
 
@@ -165,7 +170,7 @@ priv fn mn_auth_aad(r: MnRelay, initiator: bool) -> [u8; 34] {
 }
 
 priv fn mn_make_auth(c: P2pConn) -> Vec<u8> needs { crypto.Crypto } fails { p2p_core.P2pErr } {
-    let msg = mn_relay_identity(c.relay, c.initiator)
+    let msg = mn_relay_identity(c.relay, c.initiator, c.protocol)
     let aad = mn_auth_aad(c.relay, c.initiator)
     let id = std.bytes.Bytes.with_capacity(96)
     defer id.zeroize()
@@ -188,7 +193,7 @@ priv fn mn_open_auth(c: P2pConn, raw: [u8]) -> Option<[u8; 32]> needs { crypto.C
     let sig = [0u8; 64]
     let _ = std.slice.copy_bytes(mut pk, id.view_of()[..32])
     let _ = std.slice.copy_bytes(mut sig, id.view_of()[32..])
-    let msg = mn_relay_identity(c.relay, !c.initiator)
+    let msg = mn_relay_identity(c.relay, !c.initiator, c.protocol)
     if !mn_key_allowed(c, pk) || !p2p_core.mc_ed25519_verify(pk, msg, sig) { return .None }
     .Some(pk)
 }

@@ -1,0 +1,76 @@
+/// FFI tests for `bp_accept_*`, `BP_CFG_PROTOCOL`, `BP_CFG_MANUAL_RX_CREDIT`,
+/// `bp_conn_stream_rx_consumed`, and `CloseReason` `12..=14`.
+namespace p2p_ffi
+
+test "bp_accept_* defaults, custom config, admission, release, eviction, and pending" {
+    // Default OpenCode pool (empty cfg).
+    let def = bp_accept_new([])
+    assert def != 0u64
+    let tok_buf = [0u8; 8]
+    assert bp_accept_admit(def, "opencode-pair/1", 1u64, 100u64, mut tok_buf) == 0i32
+    let t1 = std.bytes.load_u64_le(tok_buf, 0u64)
+    assert t1 != 0u64
+    assert bp_accept_admit(def, "unknown/1", 1u64, 100u64, mut tok_buf) == 10i32 // PolicyDenied
+    assert bp_accept_pending(def, "opencode-pair/1") == 1i32
+    assert bp_accept_pending(def, []) == 1i32
+    assert bp_accept_release(def, t1) == 0i32
+    assert bp_accept_release(def, t1) == -11i32 // BP_ERR_NOT_FOUND
+    assert bp_accept_pending(def, []) == 0i32
+    assert bp_accept_free(def) == 0i32
+    assert bp_accept_free(def) == -1i32
+
+    // Custom config: max_total=2, max_per_source=1, ttl_ms=10, 1 budget ("opencode-http/1", 2).
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_u64_le(2u64)
+    b.push_u64_le(1u64)
+    b.push_u64_le(10u64)
+    b.push_u16_le(1u16)
+    let proto = "opencode-http/1"
+    b.push_u16_le(proto.len().to_u16())
+    b.push_str(proto)
+    b.push_u64_le(2u64)
+    let pool = bp_accept_new(b.into_vec())
+    assert pool != 0u64
+    assert bp_accept_admit(pool, proto, 42u64, 0u64, mut tok_buf) == 0i32
+    // Same source hits max_per_source=1 -> Transient (11).
+    assert bp_accept_admit(pool, proto, 42u64, 0u64, mut tok_buf) == 11i32
+    // Different source succeeds, 3rd hits max_total=2 -> Transient (11).
+    assert bp_accept_admit(pool, proto, 43u64, 0u64, mut tok_buf) == 0i32
+    assert bp_accept_admit(pool, proto, 44u64, 0u64, mut tok_buf) == 11i32
+    // Evict after 10 ms.
+    assert bp_accept_evict(pool, 10_000_000u64) == 2i32
+    assert bp_accept_pending(pool, []) == 0i32
+    assert bp_accept_free(pool) == 0i32
+
+    // Invalid (truncated) config returns 0.
+    assert bp_accept_new([1u8, 2u8, 3u8]) == 0u64
+}
+
+test "bp_conn_new_ex accepts BP_CFG_PROTOCOL and BP_CFG_MANUAL_RX_CREDIT and abort codes 12..=14" {
+    let eng = bp_engine_new(8u32)
+    assert eng != 0u64
+    defer { let _ = bp_engine_free(eng) }
+    let seed = [5u8; 32]
+
+    let tlv = std.bytes.Bytes.with_capacity(32)
+    let proto = "opencode-http/1"
+    tlv.push_byte(p2p_ffi_core.BP_CFG_PROTOCOL)
+    tlv.push_u16_le(proto.len().to_u16())
+    tlv.push_str(proto)
+    tlv.push_byte(p2p_ffi_core.BP_CFG_MANUAL_RX_CREDIT)
+    tlv.push_u16_le(1u16)
+    tlv.push_byte(1u8)
+    let c = bp_conn_new_ex(eng, 1u32, 0u32, seed, [], tlv.into_vec(), 1700000000u64, 1u64)
+    assert c != 0u64
+    assert bp_conn_stream_rx_consumed(eng, c, 0u16, 128u64, 2u64) == 0i32
+    assert bp_conn_abort(eng, c, 15u8) == -1i32
+    assert bp_conn_abort(eng, c, 12u8) == 0i32
+    assert bp_conn_free(eng, c) == 0i32
+
+    // Invalid protocol (contains space) rejected.
+    let bad = std.bytes.Bytes.with_capacity(16)
+    bad.push_byte(p2p_ffi_core.BP_CFG_PROTOCOL)
+    bad.push_u16_le(3u16)
+    bad.push_str("a b")
+    assert bp_conn_new_ex(eng, 1u32, 0u32, seed, [], bad.into_vec(), 1700000000u64, 1u64) == 0u64
+}

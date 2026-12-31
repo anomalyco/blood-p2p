@@ -50,6 +50,10 @@ pub struct SigMsg {
     status: Option<str>
     @std.Json(omit_empty: true)
     ttl_secs: Option<u64>
+    @std.Json(omit_empty: true)
+    protocol: Option<str>
+    @std.Json(omit_empty: true)
+    reason: Option<u64>
 }
 
 /// Configuration for `SigServer`.
@@ -130,6 +134,8 @@ pub fn mr_sig_msg(kind: str) -> SigMsg {
         seq: .None,
         status: .None,
         ttl_secs: .None,
+        protocol: .None,
+        reason: .None,
     }
 }
 
@@ -512,19 +518,12 @@ priv fn mr_sig_handle_authed(mut s: SigServer, idx: u64, peer: p2p_core.PeerId, 
         mr_sig_handle_pair_publish(mut s, peer, sender_key, msg, now_ns, mut out)
     } else if msg.kind == "pair_lookup" {
         mr_sig_handle_pair_lookup(mut s, peer, msg, now_ns, mut out)
-    } else if msg.kind == "offer" || msg.kind == "answer" || msg.kind == "ice_restart" {
+    } else if mr_sig_is_fwd_kind(msg.kind) {
         let .Some(to_raw) = msg.to else { mr_sig_send_err(mut out, peer, "invalid_message", "missing to"); return }
-        let .Some(sdp) = msg.sdp else { mr_sig_send_err(mut out, peer, "invalid_message", "missing sdp"); return }
-        let fwd = mr_sig_msg(msg.kind)
-        fwd.sdp = .Some(sdp.clone())
-        mr_sig_forward(s, peer, sender_key, to_raw, mut fwd, mut out)
-    } else if msg.kind == "candidate" {
-        let .Some(to_raw) = msg.to else { mr_sig_send_err(mut out, peer, "invalid_message", "missing to"); return }
-        let .Some(cand) = msg.candidate else { mr_sig_send_err(mut out, peer, "invalid_message", "missing candidate"); return }
-        let fwd = mr_sig_msg("candidate")
-        fwd.candidate = .Some(cand.clone())
-        fwd.sdp_mid = match msg.sdp_mid { .Some(m) => .Some(m.clone()), .None => .None }
-        mr_sig_forward(s, peer, sender_key, to_raw, mut fwd, mut out)
+        match mr_sig_build_fwd(msg) {
+            .Ok(fwd) => mr_sig_forward(s, peer, sender_key, to_raw, mut fwd, mut out)
+            .Err(why) => mr_sig_send_err(mut out, peer, "invalid_message", why)
+        }
     } else {
         mr_sig_send_err(mut out, peer, "unknown_type", "unsupported message type")
     }

@@ -1,0 +1,294 @@
+/// Protocol/ALPN identity binding, `CloseReason` wire codec, carrier `ABORT` (kind 9),
+/// and cumulative `MAX_STREAM_DATA` per-stream RX flow control (`WINDOW_UPDATE`, kind 10).
+namespace p2p_conn
+
+/// Maximum byte length of an optional authenticated `protocol` (ALPN) identifier.
+pub const MN_MAX_PROTOCOL_BYTES: u64 = 64
+
+/// Carrier frame kind for immediate abort with a 1-byte `CloseReason` body.
+priv const MN_KIND_ABORT: u8 = 9u8
+/// Carrier frame kind for cumulative per-stream RX credit (`u64_be` `max_data`).
+priv const MN_KIND_WINDOW_UPDATE: u8 = 10u8
+/// Flag on `WINDOW_UPDATE` indicating `max_data` is the peer's initial per-stream RX window.
+priv const MN_WIN_INITIAL: u8 = 1u8
+/// Max single-frame headroom below which a fully drained receiver replenishes credit immediately.
+priv const MN_WIN_MIN_HEADROOM: u64 = 65536u64
+
+/// Returns `true` iff `p` is empty (unset/legacy) or `1..=64` printable non-whitespace ASCII (`0x21..=0x7e`).
+pub fn mn_valid_protocol(p: str) -> bool {
+    let n = p.len()
+    if n == 0 { return true }
+    if n > MN_MAX_PROTOCOL_BYTES { return false }
+    for i in 0u64..n {
+        let b = p.byte(i)
+        if b < 0x21u8 || b > 0x7eu8 { return false }
+    }
+    true
+}
+
+/// Returns `true` when a `CloseReason` represents a transient/retryable failure.
+pub fn mn_close_reason_retryable(r: CloseReason) -> bool {
+    r == .IdleTimeout || r == .IceFailed || r == .DtlsFailed || r == .SctpFailed
+        || r == .Transient || r == .Busy || r == .Shutdown
+}
+
+/// Maps a `CloseReason` to its stable 1-byte wire/ABI discriminant (`0..=14`).
+pub fn mn_close_reason_code(r: CloseReason) -> u8 {
+    match r {
+        .LocalClose => 0u8
+        .RemoteClose => 1u8
+        .DrainTimeout => 2u8
+        .IdleTimeout => 3u8
+        .IceFailed => 4u8
+        .DtlsFailed => 5u8
+        .SctpFailed => 6u8
+        .IdentityMismatch => 7u8
+        .Aborted => 8u8
+        .Revoked => 9u8
+        .PolicyDenied => 10u8
+        .Transient => 11u8
+        .WrongRole => 12u8
+        .Busy => 13u8
+        .Shutdown => 14u8
+    }
+}
+
+/// Decodes a 1-byte wire/ABI discriminant into `CloseReason`, or `.None` if unknown.
+pub fn mn_close_reason_from_code(code: u8) -> Option<CloseReason> {
+    match code {
+        0u8 => .Some(.LocalClose)
+        1u8 => .Some(.RemoteClose)
+        2u8 => .Some(.DrainTimeout)
+        3u8 => .Some(.IdleTimeout)
+        4u8 => .Some(.IceFailed)
+        5u8 => .Some(.DtlsFailed)
+        6u8 => .Some(.SctpFailed)
+        7u8 => .Some(.IdentityMismatch)
+        8u8 => .Some(.Aborted)
+        9u8 => .Some(.Revoked)
+        10u8 => .Some(.PolicyDenied)
+        11u8 => .Some(.Transient)
+        12u8 => .Some(.WrongRole)
+        13u8 => .Some(.Busy)
+        14u8 => .Some(.Shutdown)
+        _ => .None
+    }
+}
+
+priv fn mn_car_encode_abort(reason: CloseReason) -> Vec<u8> {
+    let b = mn_car_header(MN_KIND_ABORT, 0, 0, 0, 1)
+    b.push_byte(mn_close_reason_code(reason))
+    b.into_vec()
+}
+
+/// Best-effort direct-path emit of a carrier `ABORT` frame without invoking
+/// `mn_transport_failed`, so `mn_abort` always finishes with the caller's `reason`.
+priv fn mn_emit_abort_direct(mut c: P2pConn, frame: [u8], mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+    if !c.direct_verified { return }
+    let .Some(ctrl) = c.channel else { return }
+    if c.remote_addr is .None { return }
+    let .Some(s) = std.mem.take(mut c.sctp) else { return }
+    let (_, packets) = p2p_sctp.sc_send(mut s, ctrl, p2p_sctp.PPID_BINARY, frame, true, 0)
+    c.sctp = .Some(move s)
+    if packets.is_empty() { return }
+    let .Some(d) = std.mem.take(mut c.dtls) else { return }
+    for pkt in packets {
+        if p2p_dtls.md_send_app(mut d, pkt) is .Ok(bytes) {
+            mn_udp(c, move bytes, mut out)
+        }
+    }
+    c.dtls = .Some(move d)
+}
+
+/// Emits carrier `ABORT` (kind 9) on both the verified direct and verified relay paths.
+priv fn mn_emit_abort(mut c: P2pConn, reason: CloseReason, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+    if c.raw { return }
+    let frame = mn_car_encode_abort(reason)
+    mn_emit_abort_direct(mut c, frame, mut out)
+    if c.relay_verified {
+        let _ = mn_relay_write(mut c, frame, mut out)
+    }
+}
+
+priv fn mn_direct_id_msg(role: u8, fp_local: [u8; 32], fp_remote: [u8; 32], protocol: str) -> std.bytes.Bytes {
+    let msg = std.bytes.Bytes.with_capacity(89 + protocol.len())
+    msg.push_str("blood-p2p.v1.dtls-bind")
+    msg.push_byte(role)
+    msg.push_bytes(fp_local)
+    msg.push_bytes(fp_remote)
+    msg.push_byte(0)
+    msg.push_byte(protocol.len().to_u8())
+    msg.push_str(protocol)
+    msg
+}
+
+priv fn mn_prove(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+    let .Some(remote) = c.remote_fp else { return }
+    let role: u8 = if c.initiator { 0 } else { 1 }
+    let sig: [u8; 64] = if c.protocol.is_empty() {
+        p2p_core.mc_sign_identity(c.ed_seed, role, c.cert.fingerprint, remote).sig
+    } else {
+        let msg = mn_direct_id_msg(role, c.cert.fingerprint, remote, c.protocol)
+        p2p_core.mc_ed25519_sign(c.ed_seed, msg)
+    }
+    let frame = mn_car_encode_id_proof(p2p_core.mc_ed25519_public(c.ed_seed), sig)
+    let _ = mn_write(mut c, true, move frame, now, mut out)
+}
+
+priv fn mn_key_allowed(c: P2pConn, key: [u8; 32]) -> bool {
+    if c.expected_peer_key is .Some(pin) && !p2p_core.mc_ct_eq(key, pin) { return false }
+    if c.peer_key is .Some(prev) && !p2p_core.mc_ct_eq(key, prev) { return false }
+    !p2p_core.mc_ct_eq(key, [0u8; 32])
+}
+
+priv fn mn_verify(c: P2pConn, key: [u8; 32], sig: [u8; 64]) -> bool needs { crypto.Crypto } {
+    let .Some(remote) = c.remote_fp else { return false }
+    if !mn_key_allowed(c, key) { return false }
+    let role: u8 = if c.initiator { 1 } else { 0 }
+    if c.protocol.is_empty() {
+        p2p_core.mc_verify_identity(key, role, remote, c.cert.fingerprint, p2p_core.McIdentityProof { sig })
+    } else {
+        let msg = mn_direct_id_msg(role, remote, c.cert.fingerprint, c.protocol)
+        p2p_core.mc_ed25519_verify(key, msg, sig)
+    }
+}
+
+priv fn mn_st_rx_window(cs: CarrierState) -> u64 {
+    mn_st_cap(cs.max_rx_bytes, cs.max_stream_rx_bytes)
+}
+
+priv fn mn_car_encode_window_update(stream_id: u16, max_data: u64, initial: bool) -> Vec<u8> {
+    let b = mn_car_header(MN_KIND_WINDOW_UPDATE, stream_id, 0, 0, 8)
+    b.push_u64_be(max_data)
+    let v = b.into_vec()
+    if initial { v[3] = MN_WIN_INITIAL }
+    v
+}
+
+/// Initializes flow-control fields on a newly created `CarrierStream`.
+priv fn mn_fc_init_stream(cs: CarrierState, mut st: CarrierStream) {
+    let win = mn_st_rx_window(cs)
+    st.rx_max_data = win
+    if cs.peer_init_rx_win is .Some(pw) {
+        st.tx_fc_active = true
+        st.tx_max_data = pw
+    } else if cs.manual_rx_credit {
+        st.tx_fc_active = true
+        st.tx_max_data = win
+    }
+}
+
+/// Returns `true` iff `payload_len` fits within the peer's advertised stream RX window.
+priv fn mn_fc_can_send(cs: CarrierState, existing: Option<u64>, payload_len: u64) -> bool {
+    if payload_len == 0 { return true }
+    match existing {
+        .Some(i) => {
+            let st = cs.streams[i]
+            !st.tx_fc_active || payload_len <= p2p_core.mc_sat_sub(st.tx_max_data, st.tx_sent_bytes)
+        }
+        .None => {
+            if cs.peer_init_rx_win is .Some(pw) { payload_len <= pw }
+            else if cs.manual_rx_credit { payload_len <= mn_st_rx_window(cs) }
+            else { true }
+        }
+    }
+}
+
+/// Applies an inbound `WINDOW_UPDATE` (kind 10) frame. Idempotent under reordering/duplication.
+priv fn mn_fc_on_window_update(mut cs: CarrierState, flags: u8, sid: u16, max_data: u64) {
+    if (flags & MN_WIN_INITIAL) != 0 {
+        cs.peer_wants_fc = true
+        cs.peer_init_rx_win = .Some(max_data)
+        for st in mut cs.streams {
+            if !st.tx_win_seen {
+                st.tx_fc_active = true
+                st.tx_max_data = max_data
+            }
+        }
+        return
+    }
+    if mn_st_find(cs, sid) is .Some(i) {
+        if !cs.streams[i].tx_win_seen {
+            cs.streams[i].tx_fc_active = true
+            cs.streams[i].tx_win_seen = true
+            cs.streams[i].tx_max_data = max_data
+        } else if max_data > cs.streams[i].tx_max_data {
+            cs.streams[i].tx_max_data = max_data
+        }
+    }
+}
+
+/// Checks whether `streams[i]` should emit a `WINDOW_UPDATE` after `rx_consumed_bytes` advances.
+priv fn mn_fc_maybe_update(mut cs: CarrierState, i: u64) -> Option<Vec<u8>> {
+    if !cs.manual_rx_credit && !cs.peer_wants_fc { return .None }
+    if cs.streams[i].remote_fin || cs.streams[i].remote_reset { return .None }
+    let win = mn_st_rx_window(cs)
+    let consumed = cs.streams[i].rx_consumed_bytes
+    let delivered = cs.streams[i].rx_delivered_bytes
+    let cur = cs.streams[i].rx_max_data
+    let next = p2p_core.mc_sat_add(consumed, win)
+    if next <= cur { return .None }
+    let step = std.num.max(1u64, win / 4)
+    let rem = p2p_core.mc_sat_sub(cur, delivered)
+    let low_and_drained = consumed == delivered && rem < std.num.min(win, MN_WIN_MIN_HEADROOM)
+    if next - cur >= step || low_and_drained {
+        cs.streams[i].rx_max_data = next
+        cs.streams[i].rx_win_sent = true
+        return .Some(mn_car_encode_window_update(cs.streams[i].id, next, false))
+    }
+    .None
+}
+
+/// Accounts for `delivered_bytes` newly delivered in-order on `sid`.
+/// Auto-credits when `manual_rx_credit` is `false` (only emitting when `peer_wants_fc`).
+priv fn mn_fc_on_delivered(mut cs: CarrierState, sid: u16, delivered_bytes: u64) -> Option<Vec<u8>> {
+    if delivered_bytes == 0 { return .None }
+    let .Some(i) = mn_st_find(cs, sid) else { return .None }
+    cs.streams[i].rx_delivered_bytes = p2p_core.mc_sat_add(cs.streams[i].rx_delivered_bytes, delivered_bytes)
+    if !cs.manual_rx_credit {
+        cs.streams[i].rx_consumed_bytes = cs.streams[i].rx_delivered_bytes
+        return mn_fc_maybe_update(mut cs, i)
+    }
+    if !cs.streams[i].rx_win_sent && !cs.streams[i].remote_fin && !cs.streams[i].remote_reset {
+        cs.streams[i].rx_win_sent = true
+        return .Some(mn_car_encode_window_update(sid, cs.streams[i].rx_max_data, false))
+    }
+    .None
+}
+
+/// Collects idempotent `WINDOW_UPDATE` frames to send on path activation / switch.
+priv fn mn_fc_emit_on_switch(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+    if !c.carrier.manual_rx_credit && !c.carrier.peer_wants_fc { return }
+    let via = c.path.via_channel
+    if c.carrier.manual_rx_credit {
+        let init = mn_car_encode_window_update(0, mn_st_rx_window(c.carrier), true)
+        let _ = mn_write(mut c, via, move init, now, mut out)
+    }
+    let updates: Vec<Vec<u8>> = []
+    for st in c.carrier.streams {
+        if !st.remote_fin && !st.remote_reset && st.rx_delivered_bytes > 0 {
+            updates.push(mn_car_encode_window_update(st.id, st.rx_max_data, false))
+        }
+    }
+    for u in mut updates {
+        let _ = mn_write(mut c, via, std.mem.take(mut u), now, mut out)
+    }
+}
+
+/// Reports `bytes` of application-consumed RX payload on `stream_id` (used with
+/// `P2pConfig.manual_rx_credit = true`), emitting a `WINDOW_UPDATE` when the
+/// replenishment threshold is reached.
+pub fn mn_stream_rx_consumed(mut c: P2pConn, stream_id: u16, bytes: u64, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
+    let out: Vec<P2pAction> = []
+    if c.phase == .Closed || c.raw || bytes == 0 || !c.carrier.manual_rx_credit { return out }
+    let .Some(i) = mn_st_find(c.carrier, stream_id) else { return out }
+    let delivered = c.carrier.streams[i].rx_delivered_bytes
+    let next = std.num.min(delivered, p2p_core.mc_sat_add(c.carrier.streams[i].rx_consumed_bytes, bytes))
+    c.carrier.streams[i].rx_consumed_bytes = next
+    if mn_fc_maybe_update(mut c.carrier, i) is .Some(frame) {
+        if c.path.active != .None {
+            let _ = mn_write(mut c, c.path.via_channel, move frame, now_ns, mut out)
+        }
+    }
+    out
+}

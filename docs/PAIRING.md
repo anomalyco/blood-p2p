@@ -107,13 +107,16 @@ Every frame starts with `version (0x01) || msg_type (1B)`. `u16_str(s)` is `u16_
 | `0x03` | `JoinerConfirm` | 34 B | `confirm_joiner(32)` |
 | `0x04` | `HostConfirm` | 34 B | `confirm_host(32)` |
 | `0x05` | `EnrollReq` | var | `ed25519_pub(32) \|\| u16_str(role) \|\| u16_str(name) \|\| u16_str(platform) \|\| mac(32)` |
-| `0x06` | `EnrollResp` | var | `server_pub(32) \|\| u16_str(device_id) \|\| u16_str(assigned_name) \|\| u16_be(n) \|\| u16_str(url)*n \|\| mac(32)` |
+| `0x06` | `EnrollResp` | var | `server_pub(32) \|\| u16_str(device_id) \|\| u16_str(assigned_name) \|\| u16_be(n) \|\| u16_str(url)*n \|\| [u16_str(server_name) \|\| [u16_bytes(ext)]] \|\| mac(32)` |
 
 - `mac = HMAC-SHA256(k_enroll_*, version || msg_type || body)`, verified in constant time before
-  parsing body fields.
+  parsing body fields (covering optional trailing `server_name` and `ext`).
+- Trailing `EnrollResp` fields are omitted when both `server_name` and `ext` are empty (preserving
+  byte-for-byte compatibility with v1 vectors); `u16_bytes(ext)` (`u16_be(len) || bytes`) is omitted
+  when `ext` is empty. Decoders accept frames with 0, 1, or both trailing fields present.
 - Bounds: `role` `1..=64` (open string, e.g. `"worker"` or `"client"`), `name` `0..=128`,
   `platform` `0..=128`, `device_id` `1..=128`, `assigned_name` `0..=128`, `relay_urls` `0..=16`
-  entries of `1..=512` bytes each.
+  entries of `1..=512` bytes each, `server_name` `0..=128` (UTF-8), `ext` `0..=1024` bytes.
 
 ## 5. Single-guess state machine (`pair.blood`, `table.blood`)
 

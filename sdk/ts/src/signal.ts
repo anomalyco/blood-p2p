@@ -1,4 +1,13 @@
-import { DEFAULT_RELAY_URL, MAX_RELAY_DATA_BYTES, fromHex, normalizePeerKey, toHex } from "./types.ts"
+import {
+  DEFAULT_RELAY_URL,
+  MAX_RELAY_DATA_BYTES,
+  closeReasonFromCode,
+  fromHex,
+  isValidProtocol,
+  normalizePeerKey,
+  toHex,
+  type CloseReasonCode,
+} from "./types.ts"
 
 export const SIG_AUTH_DOMAIN = "blood-p2p.v1.sig-auth"
 export const PAIR_PUB_DOMAIN = "blood-p2p.v1.pair-pub"
@@ -240,12 +249,16 @@ export function decodeRelayFrame(
 }
 
 export type InboundSignal =
-  | { readonly type: "offer" | "answer" | "ice_restart"; readonly from: string; readonly sdp: string }
+  | { readonly type: "offer"; readonly from: string; readonly sdp: string; readonly protocol?: string }
+  | { readonly type: "answer" | "ice_restart"; readonly from: string; readonly sdp: string }
   | { readonly type: "candidate"; readonly from: string; readonly candidate: string; readonly sdpMid?: string }
+  | { readonly type: "reject"; readonly from: string; readonly reason: CloseReasonCode; readonly protocol?: string }
 
 export type OutboundSignal =
-  | { readonly type: "offer" | "answer" | "ice_restart"; readonly to: string; readonly sdp: string }
+  | { readonly type: "offer"; readonly to: string; readonly sdp: string; readonly protocol?: string }
+  | { readonly type: "answer" | "ice_restart"; readonly to: string; readonly sdp: string }
   | { readonly type: "candidate"; readonly to: string; readonly candidate: string; readonly sdpMid?: string }
+  | { readonly type: "reject"; readonly to: string; readonly reason: CloseReasonCode; readonly protocol?: string }
 
 export interface SignalError {
   readonly code: string
@@ -253,7 +266,10 @@ export interface SignalError {
 }
 
 export interface SignalClientOptions {
-  readonly url?: string
+  /** Single relay WebSocket URL, or `false` for offline mode (default `wss://p2p.anoma.ly/ws`). */
+  readonly url?: string | false
+  /** Ordered list of relay WebSocket URLs tried with failover (`[]` = offline mode). */
+  readonly urls?: readonly string[]
   readonly identity: Identity
   /** Interval for JSON `ping` keepalives while authenticated (default 30s; server idle timeout is 120s). */
   readonly keepaliveMs?: number
@@ -282,6 +298,8 @@ interface RawSigMsg {
   sdp?: unknown
   candidate?: unknown
   sdp_mid?: unknown
+  protocol?: unknown
+  reason?: unknown
   code?: unknown
   message?: unknown
 }
@@ -316,8 +334,9 @@ export function jitteredBackoffMs(
 }
 
 export class SignalClient {
-  readonly url: string
   readonly identity: Identity
+  private _urls: string[]
+  private urlIndex = 0
 
   private readonly keepaliveMs: number
   private readonly shouldReconnect: boolean
@@ -341,7 +360,10 @@ export class SignalClient {
   private pendingPair: PendingPairReq[] = []
 
   constructor(options: SignalClientOptions) {
-    this.url = options.url ?? DEFAULT_RELAY_URL
+    if (options.url === false) this._urls = []
+    else if (options.urls !== undefined) this._urls = [...options.urls]
+    else if (options.url !== undefined) this._urls = [options.url]
+    else this._urls = [DEFAULT_RELAY_URL]
     this.identity = options.identity
     this.keepaliveMs = options.keepaliveMs ?? 30_000
     this.shouldReconnect = options.reconnect ?? true
@@ -353,6 +375,16 @@ export class SignalClient {
     this.onError = options.onError
     this.onStateChange = options.onStateChange
     this.open()
+  }
+
+  /** Currently selected relay URL, or `""` when offline. */
+  get url(): string {
+    return this._urls[this.urlIndex] ?? ""
+  }
+
+  /** Configured relay URLs in failover order (empty when offline). */
+  get urls(): readonly string[] {
+    return this._urls
   }
 
   get authed(): boolean {
@@ -367,6 +399,7 @@ export class SignalClient {
   ready(timeoutMs = 15_000): Promise<void> {
     if (this._authed) return Promise.resolve()
     if (this.closed || this.fatal) return Promise.reject(new Error("signal client closed"))
+    if (this._urls.length === 0) return Promise.reject(new Error("signal client is offline"))
     return new Promise<void>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | null = null
       const waiter = {
@@ -400,6 +433,28 @@ export class SignalClient {
           msg.sdpMid !== undefined
             ? { type: "candidate", to: msg.to, candidate: msg.candidate, sdp_mid: msg.sdpMid }
             : { type: "candidate", to: msg.to, candidate: msg.candidate },
+        ),
+      )
+    } else if (msg.type === "reject") {
+      if (msg.protocol !== undefined && !isValidProtocol(msg.protocol)) {
+        throw new RangeError("invalid protocol identifier")
+      }
+      ws.send(
+        JSON.stringify(
+          msg.protocol !== undefined
+            ? { type: "reject", to: msg.to, reason: msg.reason, protocol: msg.protocol }
+            : { type: "reject", to: msg.to, reason: msg.reason },
+        ),
+      )
+    } else if (msg.type === "offer") {
+      if (msg.protocol !== undefined && !isValidProtocol(msg.protocol)) {
+        throw new RangeError("invalid protocol identifier")
+      }
+      ws.send(
+        JSON.stringify(
+          msg.protocol !== undefined
+            ? { type: "offer", to: msg.to, sdp: msg.sdp, protocol: msg.protocol }
+            : { type: "offer", to: msg.to, sdp: msg.sdp },
         ),
       )
     } else {
@@ -522,6 +577,36 @@ export class SignalClient {
     return found
   }
 
+  /** Replaces the relay URL list and immediately reconnects (or goes offline if empty). */
+  updateUrls(urls: readonly string[]): void {
+    if (this.closed) return
+    this._urls = [...urls]
+    this.urlIndex = 0
+    this.attempt = 0
+    this.fatal = false
+    this.clearTimers()
+    const wasAuthed = this._authed
+    this._authed = false
+    const ws = this.ws
+    this.ws = null
+    if (ws) {
+      ws.onmessage = null
+      ws.onclose = null
+      ws.onerror = null
+      try {
+        ws.close(1000, "relay_update")
+      } catch {
+        // Ignore close errors on half-open sockets.
+      }
+    }
+    this.rejectPendingPair(new Error("signal relay updated"))
+    if (this._urls.length === 0) {
+      this.rejectWaiters(new Error("signal client is offline"))
+    }
+    if (wasAuthed) this.onStateChange?.(false)
+    if (this._urls.length > 0) this.open()
+  }
+
   close(): void {
     if (this.closed) return
     this.closed = true
@@ -547,10 +632,11 @@ export class SignalClient {
   }
 
   private open(): void {
-    if (this.closed || this.fatal) return
+    if (this.closed || this.fatal || this._urls.length === 0) return
+    const target = this._urls[this.urlIndex % this._urls.length]!
     let ws: WebSocket
     try {
-      ws = this.createWs(this.url)
+      ws = this.createWs(target)
     } catch {
       this.scheduleReconnect()
       return
@@ -637,11 +723,44 @@ export class SignalClient {
         this.onStateChange?.(true)
         return
       }
-      case "offer":
+      case "offer": {
+        if (typeof parsed.from !== "string" || typeof parsed.sdp !== "string") return
+        if (parsed.protocol !== undefined && (typeof parsed.protocol !== "string" || !isValidProtocol(parsed.protocol))) {
+          return
+        }
+        this.onSignal?.({
+          type: "offer",
+          from: parsed.from.toLowerCase(),
+          sdp: parsed.sdp,
+          ...(parsed.protocol !== undefined ? { protocol: parsed.protocol } : {}),
+        })
+        return
+      }
       case "answer":
       case "ice_restart": {
         if (typeof parsed.from !== "string" || typeof parsed.sdp !== "string") return
         this.onSignal?.({ type: parsed.type, from: parsed.from.toLowerCase(), sdp: parsed.sdp })
+        return
+      }
+      case "reject": {
+        if (
+          typeof parsed.from !== "string" ||
+          typeof parsed.reason !== "number" ||
+          !Number.isInteger(parsed.reason) ||
+          parsed.reason < 0 ||
+          parsed.reason > 255
+        ) {
+          return
+        }
+        if (parsed.protocol !== undefined && (typeof parsed.protocol !== "string" || !isValidProtocol(parsed.protocol))) {
+          return
+        }
+        this.onSignal?.({
+          type: "reject",
+          from: parsed.from.toLowerCase(),
+          reason: closeReasonFromCode(parsed.reason),
+          ...(parsed.protocol !== undefined ? { protocol: parsed.protocol } : {}),
+        })
         return
       }
       case "candidate": {
@@ -775,8 +894,15 @@ export class SignalClient {
   }
 
   private scheduleReconnect(): void {
-    if (this.closed || this.fatal || this.reconnectTimer !== null) return
-    const delay = jitteredBackoffMs(this.attempt++, this.minBackoffMs, this.maxBackoffMs)
+    if (this.closed || this.fatal || this.reconnectTimer !== null || this._urls.length === 0) return
+    let delay: number
+    if (this._urls.length > 1) {
+      this.urlIndex = (this.urlIndex + 1) % this._urls.length
+      // Fail over to the next relay immediately; back off only after cycling through all URLs.
+      delay = this.urlIndex === 0 ? jitteredBackoffMs(this.attempt++, this.minBackoffMs, this.maxBackoffMs) : 0
+    } else {
+      delay = jitteredBackoffMs(this.attempt++, this.minBackoffMs, this.maxBackoffMs)
+    }
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
       this.open()

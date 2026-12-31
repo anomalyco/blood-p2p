@@ -5,12 +5,13 @@ import { fileURLToPath } from "node:url"
 import {
   CONN_PHASES,
   PATH_MODES,
+  isValidProtocol,
   type CloseReasonCode,
   type ConnPhase,
   type PathMode,
 } from "./types.ts"
 
-export const BP_VERSION = 0x0001_0100
+export const BP_VERSION = 0x0001_0200
 export const BP_NO_DEADLINE = 0xffff_ffff_ffff_ffffn
 
 export const BP_OK = 0
@@ -52,6 +53,8 @@ export const BP_CFG_FAILOVER_MISSES = 13
 export const BP_CFG_CLOCK_JUMP_THRESHOLD_MS = 14
 export const BP_CFG_HYSTERESIS_MS = 15
 export const BP_CFG_LAN_PREFER_MS = 16
+export const BP_CFG_PROTOCOL = 17
+export const BP_CFG_MANUAL_RX_CREDIT = 18
 
 export const BP_STATS_LEN = 82
 export const BP_DESCRIBE_MAX_LEN = 97
@@ -102,6 +105,7 @@ const SYMBOLS = {
   bp_conn_open_stream: { args: [U64, U64], returns: I32 },
   bp_conn_close_stream: { args: [U64, U64, U16, U64], returns: I32 },
   bp_conn_reset_stream: { args: [U64, U64, U16, U16, U64], returns: I32 },
+  bp_conn_stream_rx_consumed: { args: [U64, U64, U16, U64, U64], returns: I32 },
   bp_conn_send: { args: [U64, U64, U16, PTR, U64, U64], returns: I32 },
   bp_conn_send_batch: { args: [U64, U64, PTR, U64, U64], returns: I32 },
   bp_conn_poll_batch: { args: [U64, U64, PTR, U64], returns: I32 },
@@ -134,6 +138,12 @@ const SYMBOLS = {
   bp_pair_table_state: { args: [U64, U64], returns: I32 },
   bp_pair_table_cancel: { args: [U64, U64], returns: I32 },
   bp_pair_table_prune: { args: [U64, U64], returns: I32 },
+  bp_accept_new: { args: [PTR, U64], returns: U64 },
+  bp_accept_free: { args: [U64], returns: I32 },
+  bp_accept_admit: { args: [U64, PTR, U64, U64, U64, PTR, U64], returns: I32 },
+  bp_accept_release: { args: [U64, U64], returns: I32 },
+  bp_accept_evict: { args: [U64, U64], returns: I32 },
+  bp_accept_pending: { args: [U64, PTR, U64], returns: I32 },
   blood_thread_enter: { args: [], returns: I32 },
 } as const
 
@@ -335,6 +345,58 @@ export interface ConnConfig {
   readonly clockJumpThresholdMs?: number
   readonly hysteresisMs?: number
   readonly lanPreferMs?: number
+  /** Optional authenticated protocol/ALPN identifier (`1..=64` printable ASCII `0x21..=0x7e`). */
+  readonly protocol?: string
+  /** Enable explicit per-stream RX credit replenishment via `bp_conn_stream_rx_consumed`. */
+  readonly manualRxCredit?: boolean
+}
+
+/** Configuration for `bp_accept_new` (mirrors `p2p_conn.AcceptConfig`). */
+export interface AcceptPoolConfig {
+  /** Per-protocol pending handshake caps (e.g. `{ "opencode-pair/1": 16, "opencode-http/1": 128 }`). */
+  readonly budgets: Readonly<Record<string, number>>
+  /** Global pending handshake cap across all protocols (default `256`). */
+  readonly maxTotal?: number
+  /** Per-source (peer Ed25519 key) pending cap; `0` disables (default `8`). */
+  readonly maxPerSource?: number
+  /** Pre-handshake reservation TTL in milliseconds (default `15000`). */
+  readonly ttlMs?: number
+}
+
+/** Encodes `AcceptPoolConfig` into `bp_accept_new`'s binary format (empty = OpenCode defaults). */
+export function encodeAcceptConfig(cfg?: AcceptPoolConfig | true | "opencode"): Uint8Array {
+  if (!cfg || cfg === true || cfg === "opencode") return EMPTY
+  const maxTotal = cfg.maxTotal ?? 256
+  const maxPerSource = cfg.maxPerSource ?? 8
+  const ttlMs = cfg.ttlMs ?? 15_000
+  for (const [name, v] of [["maxTotal", maxTotal], ["maxPerSource", maxPerSource], ["ttlMs", ttlMs]] as const) {
+    if (!Number.isSafeInteger(v) || v < 0) throw new RangeError(`invalid acceptPool.${name}`)
+  }
+  const entries = Object.entries(cfg.budgets)
+  if (entries.length > 1024) throw new RangeError("acceptPool.budgets exceeds 1024 entries")
+  const encoded: Array<[Uint8Array, number]> = []
+  let total = 26
+  for (const [proto, cap] of entries) {
+    if (!isValidProtocol(proto)) throw new RangeError(`invalid protocol "${proto}" in acceptPool.budgets`)
+    if (!Number.isSafeInteger(cap) || cap < 0) throw new RangeError(`invalid budget for "${proto}"`)
+    const b = textEncoder.encode(proto)
+    encoded.push([b, cap])
+    total += 2 + b.byteLength + 8
+  }
+  const out = new Uint8Array(total)
+  const view = new DataView(out.buffer)
+  view.setBigUint64(0, BigInt(maxTotal), true)
+  view.setBigUint64(8, BigInt(maxPerSource), true)
+  view.setBigUint64(16, BigInt(ttlMs), true)
+  view.setUint16(24, encoded.length, true)
+  let pos = 26
+  for (const [b, cap] of encoded) {
+    view.setUint16(pos, b.byteLength, true)
+    out.set(b, pos + 2)
+    view.setBigUint64(pos + 2 + b.byteLength, BigInt(cap), true)
+    pos += 2 + b.byteLength + 8
+  }
+  return out
 }
 
 /** Encodes `ConnConfig` into `bp_conn_new_ex`'s `[tag: u8][len: u16_le][val]*` TLV buffer. */
@@ -389,6 +451,20 @@ export function encodeConnConfig(cfg?: ConnConfig): Uint8Array {
   pushU64(BP_CFG_CLOCK_JUMP_THRESHOLD_MS, cfg.clockJumpThresholdMs)
   pushU64(BP_CFG_HYSTERESIS_MS, cfg.hysteresisMs)
   pushU64(BP_CFG_LAN_PREFER_MS, cfg.lanPreferMs)
+  if (cfg.protocol !== undefined && cfg.protocol.length > 0) {
+    if (!isValidProtocol(cfg.protocol)) {
+      throw new RangeError("protocol must be 1..=64 printable non-whitespace ASCII bytes")
+    }
+    const raw = textEncoder.encode(cfg.protocol)
+    const b = new Uint8Array(3 + raw.byteLength)
+    b[0] = BP_CFG_PROTOCOL
+    new DataView(b.buffer).setUint16(1, raw.byteLength, true)
+    b.set(raw, 3)
+    parts.push(b)
+  }
+  if (cfg.manualRxCredit !== undefined) {
+    parts.push(new Uint8Array([BP_CFG_MANUAL_RX_CREDIT, 1, 0, cfg.manualRxCredit ? 1 : 0]))
+  }
   if (parts.length === 0) return EMPTY
   let total = 0
   for (const p of parts) total += p.byteLength

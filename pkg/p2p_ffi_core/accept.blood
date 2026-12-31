@@ -1,0 +1,123 @@
+/// Backend-agnostic FFI bindings for `p2p_conn.AcceptPool` (bounded pre-handshake
+/// per-protocol, per-source, and global admission control) using generation-stamped
+/// `std.hot` handles.
+namespace p2p_ffi_core
+
+priv const BP_ACCEPT_MAX_BUDGETS: u64 = 1024u64
+priv const BP_ACCEPT_HDR_LEN: u64 = 26u64 // max_total(8) + max_per_source(8) + ttl_ms(8) + count(2)
+
+priv struct BmAcceptPool {
+    pool: p2p_conn.AcceptPool
+}
+
+/// Decodes `[max_total: u64_le][max_per_source: u64_le][ttl_ms: u64_le][count: u16_le]`
+/// followed by `([proto_len: u16_le][proto: ascii][max_pending: u64_le])*count`.
+priv fn bp_decode_accept_cfg(src: [u8]) -> Option<p2p_conn.AcceptConfig> {
+    if src.len() < BP_ACCEPT_HDR_LEN { return .None }
+    let max_total = bp_get_u64_le(src, 0u64)
+    let max_per_source = bp_get_u64_le(src, 8u64)
+    let ttl_ms = bp_get_u64_le(src, 16u64)
+    let count: u64 = bp_get_u16_le(src, 24u64).to_u64()
+    if count > BP_ACCEPT_MAX_BUDGETS { return .None }
+    let pos: u64 = BP_ACCEPT_HDR_LEN
+    let budgets: Vec<p2p_conn.ProtoBudget> = []
+    for _ in 0u64..count {
+        let .Some((proto, next)) = bp_read_u16_str(src, pos) else { return .None }
+        if proto.is_empty() || !p2p_conn.mn_valid_protocol(proto) { return .None }
+        for b in budgets { if b.protocol == proto { return .None } }
+        if src.len() - next < 8u64 { return .None }
+        let max_pending = bp_get_u64_le(src, next)
+        budgets.push(p2p_conn.ProtoBudget { protocol: proto, max_pending })
+        pos = next + 8u64
+    }
+    if pos != src.len() { return .None }
+    .Some(p2p_conn.AcceptConfig {
+        budgets,
+        max_total,
+        ttl_ns: ttl_ms.saturating_mul(1_000_000u64),
+        max_per_source,
+    })
+}
+
+pub fn bp_accept_new_impl(cfg_buf: [u8]) -> u64 {
+    let cfg = if cfg_buf.is_empty() {
+        p2p_conn.mn_accept_opencode_defaults()
+    } else {
+        let .Some(c) = bp_decode_accept_cfg(cfg_buf) else { return 0u64 }
+        c
+    }
+    let b = BmAcceptPool { pool: p2p_conn.mn_accept_new(cfg) }
+    match std.hot.try_box_new_shared<BmAcceptPool>(move b) {
+        .Ok(h) => h
+        .Err(_) => 0u64
+    }
+}
+
+pub fn bp_accept_free_impl(pool: u64) -> i32 {
+    let .Some(_b) = std.hot.try_box_into_inner<BmAcceptPool>(pool) else { return BP_ERR_INVALID }
+    BP_OK
+}
+
+/// Returns `0` (`BP_OK`) and writes `[token: u64_le]` into `out_token` on admission,
+/// a positive `CloseReason` code (`10=PolicyDenied`, `11=Transient`) on rejection,
+/// or a negative `BP_ERR_*` code on caller/handle error.
+pub fn bp_accept_admit_impl(
+    pool: u64,
+    protocol: [u8],
+    source_tag: u64,
+    now_ns: u64,
+    mut out_token: [u8],
+) -> i32 {
+    if out_token.len() < 8u64 { return BP_ERR_BUF_TOO_SMALL }
+    let proto = std.bytes.to_str(protocol) catch { std.Malformed { .. } => return BP_ERR_INVALID_FORMAT }
+    let b = match std.hot.try_box_claim<BmAcceptPool>(pool) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BmAcceptPool>(pool, move b) }
+    match p2p_conn.mn_accept_admit(mut b.pool, proto, source_tag, now_ns) {
+        .Accepted { token } => {
+            bp_put_u64_le(mut out_token, 0u64, token)
+            BP_OK
+        }
+        .Rejected { reason } => bp_close_reason_code(reason).to_u64().to_i32()
+    }
+}
+
+pub fn bp_accept_release_impl(pool: u64, token: u64) -> i32 {
+    let b = match std.hot.try_box_claim<BmAcceptPool>(pool) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BmAcceptPool>(pool, move b) }
+    if p2p_conn.mn_accept_release(mut b.pool, token) { BP_OK } else { BP_ERR_NOT_FOUND }
+}
+
+pub fn bp_accept_evict_impl(pool: u64, now_ns: u64) -> i32 {
+    let b = match std.hot.try_box_claim<BmAcceptPool>(pool) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BmAcceptPool>(pool, move b) }
+    let n = p2p_conn.mn_accept_evict(mut b.pool, now_ns)
+    if n > std.i32.MAX.to_u64() { BP_ERR_OVERFLOW } else { n.to_i32() }
+}
+
+pub fn bp_accept_pending_impl(pool: u64, protocol: [u8]) -> i32 {
+    let proto = std.bytes.to_str(protocol) catch { std.Malformed { .. } => return BP_ERR_INVALID_FORMAT }
+    let b = match std.hot.try_box_claim<BmAcceptPool>(pool) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BmAcceptPool>(pool, move b) }
+    let n = if proto.is_empty() {
+        p2p_conn.mn_accept_total(b.pool)
+    } else {
+        p2p_conn.mn_accept_pending(b.pool, proto)
+    }
+    if n > std.i32.MAX.to_u64() { BP_ERR_OVERFLOW } else { n.to_i32() }
+}

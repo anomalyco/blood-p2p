@@ -8,8 +8,10 @@ import {
   bind,
   isDirectMode,
   toCarrier,
+  type CloseReasonCode,
   type PathMode,
   type PeerConn,
+  type PeerStream,
 } from "../src/bun.ts"
 import {
   BP_ACT_EVENT_CLOSED,
@@ -690,7 +692,7 @@ describe("Pairing rendezvous (signal.ts) & @anomaly/p2p/pair (bun:ffi)", () => {
       expect((caught as ConnClosedError).reason).toBe(CloseReason.IdentityMismatch)
       // Drain and abort B's half of the rejected attempt before re-dialing.
       const staleB = await b.accept()
-      staleB?.abort(CloseReason.Aborted)
+      await staleB?.abort(CloseReason.Aborted, { lingerMs: 20 })
 
       // Fresh pinned connection with connConfig.
       const acceptP = b.accept()
@@ -730,6 +732,366 @@ describe("Pairing rendezvous (signal.ts) & @anomaly/p2p/pair (bun:ffi)", () => {
       expect(dec.decode((await sb.read())!)).toBe("after-restart")
     } finally {
       await Promise.all([a.close(), b.close()])
+    }
+  })
+
+  test("protocol dispatch, acceptPool, onAuthorize, and signaling reject", async () => {
+    const authCalls: Array<{ id: string; protocol: string | undefined }> = []
+    let gateResolve: ((r: CloseReasonCode | null) => void) | null = null
+    const server = await bind({
+      secretKey: randomSeed(),
+      relayUrl: relay.url,
+      stunAddr: false,
+      udp: false,
+      acceptPool: {
+        budgets: { "opencode-pair/1": 1, "opencode-http/1": 4 },
+        maxTotal: 4,
+        maxPerSource: 2,
+        ttlMs: 5_000,
+      },
+      onAuthorize: async (peerKey, protocol) => {
+        authCalls.push({ id: toHex(peerKey), protocol })
+        if (protocol === "opencode-pair/1") {
+          return new Promise<CloseReasonCode | null>((r) => {
+            gateResolve = r
+          })
+        }
+        return null
+      },
+    })
+    const c1 = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
+    const c2 = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
+    try {
+      // Unknown protocol -> PolicyDenied (non-retryable) before onAuthorize runs.
+      const badErr = await c1.connect(server.id, { protocol: "unknown/1", timeoutMs: 5_000 }).catch((e) => e)
+      expect(badErr).toBeInstanceOf(ConnClosedError)
+      expect((badErr as ConnClosedError).reason).toBe(CloseReason.PolicyDenied)
+      expect((badErr as ConnClosedError).retryable).toBe(false)
+      expect(authCalls.length).toBe(0)
+
+      // Hold the single opencode-pair/1 slot in async onAuthorize; a 2nd caller gets Transient (retryable).
+      const p1 = c1.connect(server.id, { protocol: "opencode-pair/1", timeoutMs: 5_000 }).catch((e) => e)
+      while (!gateResolve) await Bun.sleep(5)
+      const satErr = await c2.connect(server.id, { protocol: "opencode-pair/1", timeoutMs: 5_000 }).catch((e) => e)
+      expect(satErr).toBeInstanceOf(ConnClosedError)
+      expect((satErr as ConnClosedError).reason).toBe(CloseReason.Transient)
+      expect((satErr as ConnClosedError).retryable).toBe(true)
+
+      // Reject c1 from onAuthorize with WrongRole (12, non-retryable).
+      ;(gateResolve as unknown as (r: CloseReasonCode | null) => void)(CloseReason.WrongRole)
+      gateResolve = null
+      const roleErr = await p1
+      expect(roleErr).toBeInstanceOf(ConnClosedError)
+      expect((roleErr as ConnClosedError).reason).toBe(CloseReason.WrongRole)
+      expect((roleErr as ConnClosedError).retryable).toBe(false)
+
+      // Authorized opencode-http/1 succeeds and exposes conn.protocol + conn.remotePeerKey.
+      const [cc, sc] = await Promise.all([
+        c1.connect(server.id, { protocol: "opencode-http/1", timeoutMs: 5_000 }),
+        server.accept(),
+      ])
+      expect(cc.protocol).toBe("opencode-http/1")
+      expect(sc!.protocol).toBe("opencode-http/1")
+      expect(toHex(sc!.remotePeerKey)).toBe(c1.id)
+      expect(toHex(cc.remotePeerKey)).toBe(server.id)
+    } finally {
+      if (gateResolve) (gateResolve as (r: CloseReasonCode | null) => void)(CloseReason.Shutdown)
+      await Promise.all([c1.close(), c2.close(), server.close()])
+    }
+  })
+
+  test("relay-rewritten offer.protocol fails closed with IdentityMismatch", async () => {
+    const evil = startMockRelay({
+      onForward: (msg) => (msg.type === "offer" ? { ...msg, protocol: "opencode-pair/1" } : msg),
+    })
+    const a = await bind({ secretKey: randomSeed(), relayUrl: evil.url, stunAddr: false, udp: false })
+    const b = await bind({ secretKey: randomSeed(), relayUrl: evil.url, stunAddr: false, udp: false })
+    try {
+      const err = await a.connect(b.id, { protocol: "opencode-http/1", timeoutMs: 5_000 }).catch((e) => e)
+      expect(err).toBeInstanceOf(ConnClosedError)
+      expect((err as ConnClosedError).reason).toBe(CloseReason.IdentityMismatch)
+      expect((err as ConnClosedError).retryable).toBe(false)
+    } finally {
+      await Promise.all([a.close(), b.close()])
+      evil.stop()
+    }
+  })
+
+  test("wire abort delivers WrongRole/Busy/Shutdown on relay and direct with lingerMs", async () => {
+    // 1. Relay-only: WrongRole (non-retryable) and Busy (retryable).
+    for (const [reason, wantRetry] of [
+      [CloseReason.WrongRole, false],
+      [CloseReason.Busy, true],
+    ] as const) {
+      const a = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
+      const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
+      try {
+        const [ca, cb] = await Promise.all([a.connect(b.id), b.accept()])
+        const closed = new Promise<[CloseReasonCode, boolean]>((r) => cb!.onClose((rc, ret) => r([rc, ret])))
+        await ca.abort(reason, { lingerMs: 25 })
+        const [got, gotRetry] = await closed
+        expect(got).toBe(reason)
+        expect(gotRetry).toBe(wantRetry)
+      } finally {
+        await Promise.all([a.close(), b.close()])
+      }
+    }
+
+    // 2. Direct path + ep.close({ reason: Shutdown, lingerMs: 50 }).
+    const a = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, bindHost: "127.0.0.1" })
+    const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, bindHost: "127.0.0.1" })
+    try {
+      const [ca, cb] = await Promise.all([a.connect(b.id), b.accept()])
+      await Promise.all([waitForDirect(ca), waitForDirect(cb!)])
+      const closed = new Promise<[CloseReasonCode, boolean]>((r) => cb!.onClose((rc, ret) => r([rc, ret])))
+      await a.close({ reason: CloseReason.Shutdown, lingerMs: 50 })
+      const [got, gotRetry] = await closed
+      expect(got).toBe(CloseReason.Shutdown)
+      expect(gotRetry).toBe(true)
+    } finally {
+      await Promise.all([a.close(), b.close()])
+    }
+  })
+
+  test("Duplex({ allowHalfOpen: true }) half-close, RX backpressure, sibling isolation, and FIN-after-drain", async () => {
+    const { Duplex } = await import("node:stream")
+    const win = 128 * 1024
+    const a = await bind({
+      secretKey: randomSeed(),
+      relayUrl: relay.url,
+      stunAddr: false,
+      udp: false,
+      rxHighWaterBytes: win,
+    })
+    const b = await bind({
+      secretKey: randomSeed(),
+      relayUrl: relay.url,
+      stunAddr: false,
+      udp: false,
+      rxHighWaterBytes: win,
+    })
+    const toDuplex = (s: PeerStream) => {
+      let reading = false
+      return new Duplex({
+        allowHalfOpen: true,
+        read() {
+          if (reading) return
+          reading = true
+          void (async () => {
+            try {
+              while (true) {
+                const chunk = await s.read()
+                if (chunk === null) {
+                  this.push(null)
+                  break
+                }
+                if (!this.push(Buffer.from(chunk))) break
+              }
+            } catch (err) {
+              this.destroy(err instanceof Error ? err : new Error(String(err)))
+            } finally {
+              reading = false
+            }
+          })()
+        },
+        write(chunk, _enc, cb) {
+          const u8 = chunk instanceof Uint8Array ? chunk : Buffer.from(chunk)
+          s.write(u8).then(() => cb(), (err) => cb(err instanceof Error ? err : new Error(String(err))))
+        },
+        final(cb) {
+          s.close()
+          cb()
+        },
+      })
+    }
+    try {
+      const [ca, cb] = await Promise.all([a.connect(b.id, { protocol: "opencode-http/1" }), b.accept()])
+
+      // 1. Half-close GET -> response over Node Duplex({ allowHalfOpen: true }).
+      const clientS = ca.openStream()
+      const clientD = toDuplex(clientS)
+      const serverTask = (async () => {
+        const ss = (await cb!.acceptStream())!
+        const sd = toDuplex(ss)
+        const reqParts = await new Promise<Buffer[]>((resolve, reject) => {
+          const parts: Buffer[] = []
+          sd.on("data", (c: Buffer) => parts.push(Buffer.from(c)))
+          sd.on("end", () => resolve(parts))
+          sd.on("error", reject)
+        })
+        expect(Buffer.concat(reqParts).toString()).toBe("GET /health HTTP/1.1\r\n\r\n")
+        sd.end("HTTP/1.1 200 OK\r\n\r\nok")
+      })()
+      const respP = new Promise<Buffer[]>((resolve, reject) => {
+        const parts: Buffer[] = []
+        clientD.on("data", (c: Buffer) => parts.push(Buffer.from(c)))
+        clientD.on("end", () => resolve(parts))
+        clientD.on("error", reject)
+      })
+      clientD.end("GET /health HTTP/1.1\r\n\r\n")
+      const respParts = await respP
+      await serverTask
+      expect(Buffer.concat(respParts).toString()).toBe("HTTP/1.1 200 OK\r\n\r\nok")
+
+      // 2. Slow-reader RX backpressure + sibling stream isolation + FIN-after-drain.
+      const bulkA = ca.openStream()
+      const chunk = new Uint8Array(32 * 1024).fill(0x7a)
+      const totalChunks = 10 // 320 KiB > 128 KiB window
+      let writesDone = 0
+      const writePromises: Promise<void>[] = []
+      for (let i = 0; i < totalChunks; i++) {
+        const buf = chunk.slice()
+        buf[0] = i
+        writePromises.push(bulkA.write(buf).then(() => { writesDone++ }))
+      }
+      // Close while later chunks are still queued in JS TX queue (FIN-after-drain).
+      bulkA.close()
+      // Subsequent write must reject immediately.
+      await expect(bulkA.write(new Uint8Array([1]))).rejects.toBeInstanceOf(ConnClosedError)
+
+      const bulkB = (await cb!.acceptStream())!
+      // Wait for the initial window to fill and settle without calling bulkB.read().
+      await Bun.sleep(100)
+      expect(bulkB.bufferedRxBytes).toBeLessThanOrEqual(win)
+      expect(writesDone).toBeLessThan(totalChunks)
+
+      // Sibling stream on the same PeerConn must still flow freely (no JS TX or RX HOL block).
+      const sibA = ca.openStream()
+      await sibA.write(enc.encode("ping-sibling"))
+      const sibB = (await cb!.acceptStream())!
+      expect(dec.decode((await sibB.read())!)).toBe("ping-sibling")
+      await sibB.write(enc.encode("pong-sibling"))
+      expect(dec.decode((await sibA.read())!)).toBe("pong-sibling")
+
+      // Resume reading bulkB: all 10 chunks arrive in order followed by clean EOF (null).
+      const received: number[] = []
+      while (true) {
+        const got = await bulkB.read()
+        if (got === null) break
+        expect(got.byteLength).toBe(32 * 1024)
+        received.push(got[0]!)
+      }
+      await Promise.all(writePromises)
+      expect(received).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+      expect(bulkB.bufferedRxBytes).toBe(0)
+    } finally {
+      await Promise.all([a.close(), b.close()])
+    }
+  })
+
+  test("offline mode (relayUrl: false / relayUrls: []) never opens a WebSocket", async () => {
+    let wsCalls = 0
+    const ep1 = await bind({
+      secretKey: randomSeed(),
+      relayUrl: false,
+      createWebSocket: (u) => {
+        wsCalls++
+        return new WebSocket(u)
+      },
+    })
+    const ep2 = await bind({
+      secretKey: randomSeed(),
+      relayUrls: [],
+      createWebSocket: (u) => {
+        wsCalls++
+        return new WebSocket(u)
+      },
+    })
+    try {
+      expect(wsCalls).toBe(0)
+      expect(ep1.signal.authed).toBe(false)
+      expect(ep1.signal.url).toBe("")
+      expect(ep1.srflx).toBeNull()
+      await expect(ep1.connect(ep2.id)).rejects.toThrow(/offline/)
+    } finally {
+      await Promise.all([ep1.close(), ep2.close()])
+    }
+  })
+
+  test("EnrollResp round-trips optional serverName and ext via @anomaly/p2p/pair", async () => {
+    const code = encodePairCode()
+    const [bucket] = lookupBuckets(1_700_000_000)
+    const lk = deriveLookupKey(code, bucket, { memKib: 64, iterations: 1, parallelism: 1 })
+    const hostId = await identityFromSeed(randomSeed())
+    const joinerId = await identityFromSeed(randomSeed())
+    const table = new PairTable(4)
+    const { joiner, hello } = PairJoiner.start({
+      code,
+      lookupPub: lk.publicKey,
+      joinerPub: joinerId.publicKey,
+      hostPub: hostId.publicKey,
+    })
+    try {
+      const pid = table.insert({ code, lookupPub: lk.publicKey, hostPub: hostId.publicKey })
+      const { pairId, hostHello } = table.claimHello(joinerId.publicKey, hello)
+      expect(pairId).toBe(pid)
+      const jc = joiner.recvHello(hostId.publicKey, hostHello)
+      const hc = table.recvConfirm(pid, joinerId.publicKey, jc)
+      joiner.recvConfirm(hostId.publicKey, hc)
+      const reqFrame = joiner.sendEnroll({
+        ed25519Pub: joinerId.publicKey,
+        role: "worker",
+        name: "dev-box",
+        platform: "linux-x64",
+      })
+      table.recvEnroll(pid, joinerId.publicKey, reqFrame)
+      const ext = new Uint8Array([1, 2, 3, 4, 0xca, 0xfe])
+      const respFrame = table.sendEnrollResp(pid, {
+        serverPub: hostId.publicKey,
+        deviceId: "dev_42",
+        assignedName: "dev-box",
+        relayUrls: [relay.url],
+        serverName: "home-studio",
+        ext,
+      })
+      const got = joiner.recvEnrollResp(hostId.publicKey, respFrame)
+      expect(got.serverName).toBe("home-studio")
+      expect(got.ext).toEqual(ext)
+      expect(got.deviceId).toBe("dev_42")
+    } finally {
+      joiner.free()
+      table.free()
+      lk.wipe()
+    }
+  })
+
+  test("relayUrls failover and updateRelays without disturbing active direct path", async () => {
+    const dead = startMockRelay()
+    const deadUrl = dead.url
+    dead.stop()
+    const relay2 = startMockRelay()
+
+    const a = await bind({
+      secretKey: randomSeed(),
+      relayUrls: [deadUrl, relay.url],
+      stunAddr: false,
+      bindHost: "127.0.0.1",
+    })
+    const b = await bind({
+      secretKey: randomSeed(),
+      relayUrl: relay.url,
+      stunAddr: false,
+      bindHost: "127.0.0.1",
+    })
+    try {
+      expect(a.signal.url).toBe(relay.url)
+      const [ca, cb] = await Promise.all([a.connect(b.id), b.accept()])
+      await Promise.all([waitForDirect(ca), waitForDirect(cb!)])
+
+      // Swap both endpoints to relay2; direct path stays active and usable.
+      await Promise.all([a.updateRelays([relay2.url]), b.updateRelays([relay2.url])])
+      expect(a.signal.url).toBe(relay2.url)
+      expect(b.signal.url).toBe(relay2.url)
+      expect(isDirectMode(ca.mode)).toBe(true)
+      expect(isDirectMode(cb!.mode)).toBe(true)
+
+      const s1 = ca.openStream()
+      await s1.write(enc.encode("still-direct"))
+      const s2 = (await cb!.acceptStream())!
+      expect(dec.decode((await s2.read())!)).toBe("still-direct")
+    } finally {
+      await Promise.all([a.close(), b.close()])
+      relay2.stop()
     }
   })
 })

@@ -2,8 +2,8 @@
 /// for the `p2p_ffi` C ABI and WASM32 wrapper.
 namespace p2p_ffi_core
 
-/// ABI version (`major << 16 | minor << 8 | patch` = 1.1.0).
-pub const BP_VERSION: u32 = 0x00010100u32
+/// ABI version (`major << 16 | minor << 8 | patch` = 1.2.0).
+pub const BP_VERSION: u32 = 0x00010200u32
 
 /// Sentinel returned by `bp_conn_next_deadline_ns` when no timer is armed or the handle is invalid.
 pub const BP_NO_DEADLINE: u64 = 0xffff_ffff_ffff_ffffu64
@@ -53,6 +53,8 @@ pub const BP_CFG_FAILOVER_MISSES: u8 = 13u8
 pub const BP_CFG_CLOCK_JUMP_THRESHOLD_MS: u8 = 14u8
 pub const BP_CFG_HYSTERESIS_MS: u8 = 15u8
 pub const BP_CFG_LAN_PREFER_MS: u8 = 16u8
+pub const BP_CFG_PROTOCOL: u8 = 17u8
+pub const BP_CFG_MANUAL_RX_CREDIT: u8 = 18u8
 
 /// Action record kind tags emitted by `bp_conn_poll_batch`.
 /// Record layout: `[kind: u8][stream_id: u16_le][len: u32_le][payload: len bytes]`.
@@ -253,38 +255,11 @@ priv fn bp_path_mode_code(m: p2p_core.PathMode) -> u8 {
 }
 
 priv fn bp_close_reason_code(r: p2p_conn.CloseReason) -> u8 {
-    match r {
-        .LocalClose => 0u8
-        .RemoteClose => 1u8
-        .DrainTimeout => 2u8
-        .IdleTimeout => 3u8
-        .IceFailed => 4u8
-        .DtlsFailed => 5u8
-        .SctpFailed => 6u8
-        .IdentityMismatch => 7u8
-        .Aborted => 8u8
-        .Revoked => 9u8
-        .PolicyDenied => 10u8
-        .Transient => 11u8
-    }
+    p2p_conn.mn_close_reason_code(r)
 }
 
 priv fn bp_close_reason_from_code(code: u8) -> Option<p2p_conn.CloseReason> {
-    match code {
-        0u8 => .Some(.LocalClose)
-        1u8 => .Some(.RemoteClose)
-        2u8 => .Some(.DrainTimeout)
-        3u8 => .Some(.IdleTimeout)
-        4u8 => .Some(.IceFailed)
-        5u8 => .Some(.DtlsFailed)
-        6u8 => .Some(.SctpFailed)
-        7u8 => .Some(.IdentityMismatch)
-        8u8 => .Some(.Aborted)
-        9u8 => .Some(.Revoked)
-        10u8 => .Some(.PolicyDenied)
-        11u8 => .Some(.Transient)
-        _ => .None
-    }
+    p2p_conn.mn_close_reason_from_code(code)
 }
 
 priv fn bp_cand_kind(k: u8) -> Option<p2p_ice.CandKind> {

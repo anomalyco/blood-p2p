@@ -149,7 +149,7 @@
         "pos": 1
       },
       {
-        "input": "violin-garden-tiger-l\u00e4mp",
+        "input": "violin-garden-tiger-lämp",
         "error": "NonAscii"
       }
     ]
@@ -441,5 +441,21 @@
       "attempt_ns": 301000000000,
       "expected_error": "Expired"
     }
-  }
+  },
+  "enroll_resp_ext": [
+    {
+      "name": "worker-server-name-and-ext",
+      "k_enroll_resp_hex": "154211a1b2352fa6a2a597ecc8e3cae0e65b91d57cda290aa286489a75c8d886",
+      "server_pub_hex": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+      "device_id": "gpu-box",
+      "assigned_name": "gpu-box",
+      "relay_urls": [
+        "wss://relay-us.example/ws"
+      ],
+      "server_name": "home-studio",
+      "ext_hex": "01020304cafebabe",
+      "mac_hex": "4e26c6a15883b083fdbf2f72d42a1b3f5a38ab90f542405f6d2fdf91eacd8971",
+      "frame_hex": "0106a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f000076770752d626f7800076770752d626f78000100197773733a2f2f72656c61792d75732e6578616d706c652f7773000b686f6d652d73747564696f000801020304cafebabe4e26c6a15883b083fdbf2f72d42a1b3f5a38ab90f542405f6d2fdf91eacd8971"
+    }
+  ]
 }

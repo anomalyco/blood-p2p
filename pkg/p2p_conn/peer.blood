@@ -19,6 +19,9 @@ pub enum CloseReason {
     Revoked
     PolicyDenied
     Transient
+    WrongRole
+    Busy
+    Shutdown
 }
 
 @derive(Eq)
@@ -73,6 +76,8 @@ pub struct P2pConfig {
     require_dtls_cookie: bool
     dtls_mtu: u64
     data_channel_label: str
+    protocol: str
+    manual_rx_credit: bool
     path: PathConfig
 }
 
@@ -84,7 +89,7 @@ pub fn mn_config(id: p2p_core.ConnId, ed25519_seed: [u8; 32], is_initiator: bool
         max_stream_tx_bytes: MN_DEFAULT_MAX_STREAM_TX, max_stream_rx_bytes: MN_DEFAULT_MAX_STREAM_RX,
         max_streams: MN_DEFAULT_MAX_STREAMS, drain_timeout_ms: 10000,
         idle_timeout_ms: 30000, raw_datachannel_mode: false, require_dtls_cookie: true,
-        dtls_mtu: 1200, data_channel_label: "p2p", path: mn_path_config(),
+        dtls_mtu: 1200, data_channel_label: "p2p", protocol: "", manual_rx_credit: false, path: mn_path_config(),
     }
 }
 
@@ -102,6 +107,7 @@ pub struct P2pConn {
     priv initiator: bool
     priv raw: bool
     priv label: str
+    priv protocol: str
     priv drain_ms: u64
     priv drain_deadline: Option<u64>
     priv announced: bool
@@ -169,12 +175,14 @@ pub fn mn_new(cfg: P2pConfig, seed: [u8; 32], now_secs: u64, now_ns: u64) -> P2p
     carrier.max_stream_tx_msgs = MN_DEFAULT_MAX_STREAM_MSGS
     carrier.max_stream_rx_msgs = MN_DEFAULT_MAX_STREAM_MSGS
     carrier.max_streams = cfg.max_streams
+    carrier.manual_rx_credit = cfg.manual_rx_credit
     carrier.next_local_stream = if cfg.is_initiator { 0u16 } else { 1u16 }
+    let proto_ok = mn_valid_protocol(cfg.protocol)
     let c = P2pConn {
         id: cfg.id, phase: .Init, path, carrier,
         ice: p2p_ice.mi_new(ic, ice_seed), cert, rng, ed_seed: cfg.ed25519_seed,
         expected_peer_key: cfg.expected_peer_key, peer_key: .None, initiator: cfg.is_initiator,
-        raw: cfg.raw_datachannel_mode, label, drain_ms: cfg.drain_timeout_ms,
+        raw: cfg.raw_datachannel_mode, label, protocol: cfg.protocol.clone(), drain_ms: cfg.drain_timeout_ms,
         drain_deadline: .None, announced: false, local_pwd: std.bytes.of_str(cfg.ice_pwd),
         session_id, version: 0, mid: "0", awaiting_answer: false, ice_paused: false,
         remote_fp: .None, client: false, cookie: cfg.require_dtls_cookie, mtu: cfg.dtls_mtu,
@@ -183,7 +191,7 @@ pub fn mn_new(cfg: P2pConfig, seed: [u8; 32], now_secs: u64, now_ns: u64) -> P2p
         relay: mn_empty_relay(), stats: std.Default.default(), was_direct: false,
         relay_verified: false, direct_probe: .None, relay_probe: .None,
     }
-    if c.cert.cert_der.is_empty() { mn_wipe(mut c) }
+    if c.cert.cert_der.is_empty() || !proto_ok { mn_wipe(mut c) }
     c
 }
 
@@ -232,7 +240,7 @@ priv fn mn_event(mut out: Vec<P2pAction>, move ev: ConnEvent) { out.push(.Event 
 
 priv fn mn_finish(mut c: P2pConn, reason: CloseReason, mut out: Vec<P2pAction>) {
     if c.phase == .Closed { return }
-    let retryable = reason == .IdleTimeout || reason == .IceFailed || reason == .DtlsFailed || reason == .SctpFailed || reason == .Transient
+    let retryable = mn_close_reason_retryable(reason)
     mn_wipe(mut c)
     mn_event(mut out, .Closed { reason, retryable })
 }
@@ -482,8 +490,10 @@ priv fn mn_try_send(mut c: P2pConn, stream_id: u16, bytes: [u8], now_ns: u64) ->
     }
 }
 
-pub fn mn_abort(mut c: P2pConn, reason: CloseReason) -> Vec<P2pAction> {
+pub fn mn_abort(mut c: P2pConn, reason: CloseReason) -> Vec<P2pAction> needs { crypto.Crypto } {
     let out: Vec<P2pAction> = []
+    if c.phase == .Closed { return out }
+    mn_emit_abort(mut c, reason, mut out)
     mn_finish(mut c, reason, mut out)
     out
 }

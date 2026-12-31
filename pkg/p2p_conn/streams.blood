@@ -47,6 +47,14 @@ pub struct CarrierStream {
     next_rtx_ns: Option<u64>
     done: bool
     done_seq: u64
+    priv tx_sent_bytes: u64
+    priv tx_max_data: u64
+    priv tx_fc_active: bool
+    priv tx_win_seen: bool
+    priv rx_delivered_bytes: u64
+    priv rx_consumed_bytes: u64
+    priv rx_max_data: u64
+    priv rx_win_sent: bool
 }
 
 priv fn mn_st_new(id: u16, local: bool) -> CarrierStream {
@@ -57,6 +65,8 @@ priv fn mn_st_new(id: u16, local: bool) -> CarrierStream {
         remote_end: .None, remote_fin: false, remote_reset: false,
         local_opened: local, rx_announced: local, rto_ms: MN_RTO_MS, next_rtx_ns: .None,
         done: false, done_seq: 0,
+        tx_sent_bytes: 0, tx_max_data: 0, tx_fc_active: false, tx_win_seen: false,
+        rx_delivered_bytes: 0, rx_consumed_bytes: 0, rx_max_data: 0, rx_win_sent: false,
     }
 }
 
@@ -156,7 +166,9 @@ priv fn mn_st_create(mut cs: CarrierState, sid: u16, local: bool) -> Option<u64>
     let used = if local { cs.local_active } else { cs.remote_active }
     if used >= cs.max_streams || !mn_st_ensure_room(mut cs) { return .None }
     let idx = cs.streams.len()
-    cs.streams.push(mn_st_new(sid, local))
+    let st = mn_st_new(sid, local)
+    mn_fc_init_stream(cs, mut st)
+    cs.streams.push(move st)
     cs.stream_index.insert(sid, idx)
     if local { cs.local_active += 1 } else { cs.remote_active += 1 }
     cs.active_streams += 1

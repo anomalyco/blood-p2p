@@ -3,7 +3,7 @@
 ## 1. WebSocket client protocol (`/` or `/ws`, RFC 6455)
 
 - **Text frames (`WS_OP_TEXT = 0x1`):** JSON signaling envelopes (`challenge`, `auth`, `authed`,
-  `offer`, `answer`, `ice_restart`, `candidate`, `pair_publish`, `pair_published`, `pair_lookup`,
+  `offer`, `answer`, `ice_restart`, `candidate`, `reject`, `pair_publish`, `pair_published`, `pair_lookup`,
   `pair_found`, `ping`, `pong`, `error`), capped at 192 KiB
   (`MR_SIG_MAX_JSON_BYTES = 196_608`). Legacy JSON `relay_data` / `payload_hex` is removed and
   returns `error` with `code: "unknown_type"`.
@@ -18,6 +18,21 @@ server -> client:  tag: u8 (0x01) || src_pub: [u8; 32] || payload: [u8; 0..=6553
 The server rejects unauthenticated binary frames (`error` `unauthenticated` + close), applies the
 per-peer token-bucket rate limit, enforces the 64 KiB payload cap (`MR_SIG_MAX_RELAY_DATA = 65_536`,
 total frame `<= 65_569` bytes), and always stamps `src_pub` from the sender's verified Ed25519 key.
+
+### Protocol/ALPN on `offer` and pre-handshake `reject`
+
+- **`offer`**: `{ type: "offer", to, sdp, protocol? }` — optional `protocol` is `1..=64` printable
+  non-whitespace ASCII bytes (`0x21..=0x7e`, `MR_SIG_MAX_PROTOCOL_BYTES = 64`). Invalid values return
+  `error` (`code: "invalid_message"`). Forwarded verbatim (with `from`/`to` stamped) both locally
+  and across cluster `FwdJson`. Note that `p2p_conn` also binds a non-empty `protocol` into both
+  the relay (`blood-p2p.v1.relay-id`) and direct DTLS (`blood-p2p.v1.dtls-bind`) Ed25519 identity
+  signatures (`|| 0x00 || len:u8 || protocol`), so a relay rewriting `offer.protocol` fails closed
+  with `CloseReason.IdentityMismatch` (`7`, non-retryable).
+- **`reject`**: `{ type: "reject", to, reason, protocol? }` — lets a peer refuse an inbound `offer`
+  pre-handshake with an exact numeric `CloseReason` code (`reason`: integer `0..=255`, matching
+  `p2p_conn.CloseReason` `0..=14`; unknown future codes map to `Aborted` on receivers) and optional
+  `protocol` (`1..=64` bytes, `0x21..=0x7e`). Forwarded with verified `from`/`to` both locally and
+  across cluster `FwdJson`. Receivers only honor signaling `reject` pre-handshake.
 
 ### Pairing rendezvous (`pair_publish` / `pair_lookup`)
 
@@ -105,7 +120,8 @@ nodes are deterministically broken by keeping the link initiated by the lexicogr
   if it comes from the owning `node_id` with `epoch >= cur.epoch`.
 - **Strict 1-hop:** `FwdJson` and `FwdBin` received from a cluster link are delivered to a locally
   connected peer only and are never re-forwarded to another cluster link. `FwdJson` re-validates
-  `type` (`offer`, `answer`, `ice_restart`, `candidate`) and re-stamps `from`/`to` from the envelope.
+  `type` (`offer`, `answer`, `ice_restart`, `candidate`, `reject`), `protocol` (on `offer`/`reject`),
+  and `reason` (on `reject`), and re-stamps `from`/`to` from the envelope.
 - **`PairPub` replication (strict 1-hop):** accepted local `pair_publish` records are broadcast as
   `PairPub` deltas to every authenticated link. Receivers re-verify `sig`, enforce `seq > prev_seq`
   and table/per-peer caps, and never re-forward.

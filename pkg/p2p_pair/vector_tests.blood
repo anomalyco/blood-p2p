@@ -211,7 +211,7 @@ test "vectors: full opencode-pair/1 session (worker-default)" { provide { crypto
     let got_req = mp_host_recv_enroll(mut host, joiner_pub, f_er.view_of(), 4_000_000_000u64)?
     assert host.state() is .EnrollReceived
     assert got_req.role == "worker" && got_req.name == "gpu-box" && got_req.platform == "linux-x86_64"
-    let resp = EnrollResp { server_pub: host_pub, device_id: "gpu-box", assigned_name: "gpu-box", relay_urls: ["wss://relay-us.example/ws", "wss://relay-eu.example/ws"] }
+    let resp = EnrollResp { server_pub: host_pub, device_id: "gpu-box", assigned_name: "gpu-box", relay_urls: ["wss://relay-us.example/ws", "wss://relay-eu.example/ws"], server_name: "", ext: [] }
     let f_es = mp_host_send_enroll_resp(mut host, resp, 5_000_000_000u64)?
     assert host.state() is .Completed
     assert std.enc.hex_str(f_es.view_of()) == "0106a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f000076770752d626f7800076770752d626f78000200197773733a2f2f72656c61792d75732e6578616d706c652f777300197773733a2f2f72656c61792d65752e6578616d706c652f7773ed2e20e78ba14faf2657bba76f7105e987d092e065180d863109191bf33d7831"
@@ -306,7 +306,7 @@ test "vectors: full opencode-pair/1 session (client-empty-name)" { provide { cry
     let got_req = mp_host_recv_enroll(mut host, joiner_pub, f_er.view_of(), 4_000_000_000u64)?
     assert host.state() is .EnrollReceived
     assert got_req.role == "client" && got_req.name == "" && got_req.platform == "ios-arm64"
-    let resp = EnrollResp { server_pub: host_pub, device_id: "dev_01j9x7k2m4p6q8r0", assigned_name: "", relay_urls: [] }
+    let resp = EnrollResp { server_pub: host_pub, device_id: "dev_01j9x7k2m4p6q8r0", assigned_name: "", relay_urls: [], server_name: "", ext: [] }
     let f_es = mp_host_send_enroll_resp(mut host, resp, 5_000_000_000u64)?
     assert host.state() is .Completed
     assert std.enc.hex_str(f_es.view_of()) == "0106d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c4800146465765f30316a3978376b326d3470367138723000000000001c072739bf15bf60e8a6c9b9a78dcc1142345c367c9cf31f638b6edd872dea"
@@ -514,4 +514,57 @@ test "vectors: negative protocol cases (wrong word, tampered pA/pB/confirm/MAC, 
     defer h11.wipe()
     assert (try mp_host_accept_hello(mut h11, joiner_pub, valid_jh.view_of(), y_rand, nonce_b, 301000000000u64)) is .Err(PairErr.Expired)
     assert h11.state() is .Expired
+}}
+
+test "vectors: EnrollResp optional server_name and ext (authenticated, backward-compatible)" { provide { crypto.Unaudited } {
+    let key = mvt_hex32("154211a1b2352fa6a2a597ecc8e3cae0e65b91d57cda290aa286489a75c8d886")?
+    let host_pub = mvt_hex32("a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0")?
+    let resp = EnrollResp {
+        server_pub: host_pub,
+        device_id: "gpu-box",
+        assigned_name: "gpu-box",
+        relay_urls: ["wss://relay-us.example/ws"],
+        server_name: "home-studio",
+        ext: [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0xcau8, 0xfeu8, 0xbau8, 0xbeu8],
+    }
+    let frame = mp_encode_enroll_resp(resp, key)?
+    assert std.enc.hex_str(frame.view_of()) == "0106a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f000076770752d626f7800076770752d626f78000100197773733a2f2f72656c61792d75732e6578616d706c652f7773000b686f6d652d73747564696f000801020304cafebabe4e26c6a15883b083fdbf2f72d42a1b3f5a38ab90f542405f6d2fdf91eacd8971"
+    let got = mp_decode_enroll_resp(frame.view_of(), key)?
+    assert got.server_name == "home-studio"
+    assert got.ext.len() == 8u64 && got.ext[0] == 0x01u8 && got.ext[7] == 0xbeu8
+
+    // Tampering with ext byte fails MAC verification.
+    let bad = frame.clone()
+    bad[bad.len() - 33u64] ^= 0x01u8
+    assert (try mp_decode_enroll_resp(bad.view_of(), key)) is .Err(PairErr.BadMac)
+
+    // server_name only (no ext) and ext only (empty server_name).
+    let sn_only = mp_encode_enroll_resp(EnrollResp {
+        server_pub: host_pub, device_id: "d1", assigned_name: "", relay_urls: [],
+        server_name: "box", ext: [],
+    }, key)?
+    let g1 = mp_decode_enroll_resp(sn_only.view_of(), key)?
+    assert g1.server_name == "box" && g1.ext.is_empty()
+
+    let ext_only = mp_encode_enroll_resp(EnrollResp {
+        server_pub: host_pub, device_id: "d1", assigned_name: "", relay_urls: [],
+        server_name: "", ext: [0x01u8, 0x00u8],
+    }, key)?
+    let g2 = mp_decode_enroll_resp(ext_only.view_of(), key)?
+    assert g2.server_name.is_empty() && g2.ext.len() == 2u64
+
+    // Oversized server_name (> 128) and ext (> 1024) fail with TooLarge.
+    let big_sn = std.bytes.Bytes.with_capacity(129)
+    for _ in 0u64..129 { big_sn.push_byte(0x61u8) }
+    assert (try mp_encode_enroll_resp(EnrollResp {
+        server_pub: host_pub, device_id: "d1", assigned_name: "", relay_urls: [],
+        server_name: std.text.from_utf8_lossy(big_sn.into_vec()), ext: [],
+    }, key)) is .Err(PairErr.TooLarge)
+
+    let big_ext = std.bytes.Bytes.with_capacity(1025)
+    for _ in 0u64..1025 { big_ext.push_byte(0x00u8) }
+    assert (try mp_encode_enroll_resp(EnrollResp {
+        server_pub: host_pub, device_id: "d1", assigned_name: "", relay_urls: [],
+        server_name: "", ext: big_ext.into_vec(),
+    }, key)) is .Err(PairErr.TooLarge)
 }}

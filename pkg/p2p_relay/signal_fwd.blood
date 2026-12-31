@@ -1,0 +1,60 @@
+/// Shared signaling envelope validation and forwarding builder used by both local
+/// `SigServer` dispatch and 1-hop cross-node `Cluster` `FwdJson` delivery.
+namespace p2p_relay
+
+/// Maximum byte length of an optional signaling `protocol` (ALPN) identifier.
+pub const MR_SIG_MAX_PROTOCOL_BYTES: u64 = 64
+/// Maximum numeric `CloseReason` wire code accepted on a signaling `reject` message.
+pub const MR_SIG_MAX_CLOSE_REASON: u64 = 255
+
+/// Returns `true` iff `p` is `1..=64` printable non-whitespace ASCII bytes (`0x21..=0x7e`).
+pub fn mr_sig_valid_protocol(p: str) -> bool {
+    let n = p.len()
+    if n == 0 || n > MR_SIG_MAX_PROTOCOL_BYTES { return false }
+    for i in 0u64..n {
+        let b = p.byte(i)
+        if b < 0x21u8 || b > 0x7eu8 { return false }
+    }
+    true
+}
+
+/// Returns `true` if `kind` is a peer-to-peer forwardable signaling message type.
+priv fn mr_sig_is_fwd_kind(kind: str) -> bool {
+    kind == "offer" || kind == "answer" || kind == "ice_restart" || kind == "candidate" || kind == "reject"
+}
+
+/// Validates and copies the forwardable fields of `msg` into a fresh `SigMsg`
+/// (caller stamps `from_peer` and `to`). Returns `.Err(message)` on invalid fields.
+priv fn mr_sig_build_fwd(msg: SigMsg) -> Result<SigMsg, str> {
+    if msg.kind == "offer" || msg.kind == "answer" || msg.kind == "ice_restart" {
+        let .Some(sdp) = msg.sdp else { return .Err("missing sdp") }
+        let fwd = mr_sig_msg(msg.kind)
+        fwd.sdp = .Some(sdp.clone())
+        if msg.kind == "offer" {
+            if msg.protocol is .Some(p) {
+                if !mr_sig_valid_protocol(p) { return .Err("invalid protocol") }
+                fwd.protocol = .Some(p.clone())
+            }
+        }
+        return .Ok(fwd)
+    }
+    if msg.kind == "candidate" {
+        let .Some(cand) = msg.candidate else { return .Err("missing candidate") }
+        let fwd = mr_sig_msg("candidate")
+        fwd.candidate = .Some(cand.clone())
+        fwd.sdp_mid = match msg.sdp_mid { .Some(m) => .Some(m.clone()), .None => .None }
+        return .Ok(fwd)
+    }
+    if msg.kind == "reject" {
+        let .Some(reason) = msg.reason else { return .Err("missing reason") }
+        if reason > MR_SIG_MAX_CLOSE_REASON { return .Err("invalid reason") }
+        let fwd = mr_sig_msg("reject")
+        fwd.reason = .Some(reason)
+        if msg.protocol is .Some(p) {
+            if !mr_sig_valid_protocol(p) { return .Err("invalid protocol") }
+            fwd.protocol = .Some(p.clone())
+        }
+        return .Ok(fwd)
+    }
+    .Err("unsupported message type")
+}

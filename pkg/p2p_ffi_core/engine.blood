@@ -479,7 +479,7 @@ pub fn bp_conn_close_impl(engine: u64, conn: u64, now_ns: u64) -> i32 needs { cr
     BP_OK
 }
 
-pub fn bp_conn_abort_impl(engine: u64, conn: u64, reason_code: u8) -> i32 {
+pub fn bp_conn_abort_impl(engine: u64, conn: u64, reason_code: u8) -> i32 needs { crypto.Crypto } {
     let .Some(reason) = bp_close_reason_from_code(reason_code) else { return BP_ERR_INVALID }
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
