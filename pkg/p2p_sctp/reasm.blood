@@ -159,10 +159,6 @@ priv fn sc_deliver(mut rx: ScRx, mut ready: Vec<ScData>) {
             rx.invalid = true
             return
         }
-        let sid = rx.parts[i].stream_id
-        let ssn = rx.parts[i].ssn
-        let ordered = (rx.parts[i].flags & 4) == 0
-        let want = sc_expected(rx, sid)
         if end == 0 {
             while i + 1 < rx.parts.len()
                 && rx.parts[i + 1].tsn == rx.parts[i].tsn.wrapping_add(1) {
@@ -171,6 +167,10 @@ priv fn sc_deliver(mut rx: ScRx, mut ready: Vec<ScData>) {
             i += 1
             continue
         }
+        let sid = rx.parts[i].stream_id
+        let ssn = rx.parts[i].ssn
+        let ordered = (rx.parts[i].flags & 4) == 0
+        let want = sc_expected(rx, sid)
         if ordered && !p2p_core.mc_seq16_le(ssn, want) {
             i = end
             continue
@@ -193,15 +193,33 @@ priv fn sc_receive_owned(mut rx: ScRx, move d: ScData, mut ready: Vec<ScData>) {
     if !sc_note_tsn(mut rx, d.tsn, n) { return }
     if (d.flags & 8) != 0 { rx.immediate = true }
     let len = rx.parts.len()
-    if len == 0 || p2p_core.mc_seq32_lt(rx.parts[len - 1].tsn, d.tsn) {
+    let flags = d.flags
+    let tsn = d.tsn
+    let sid = d.stream_id
+    let ssn = d.ssn
+    let fast_skip = false
+    if len == 0 || p2p_core.mc_seq32_lt(rx.parts[len - 1].tsn, tsn) {
+        if rx.seen.is_empty() && (flags & 1) == 0 && rx.buffered + n < rx.max_message_size {
+            if len == 0 {
+                fast_skip = (flags & 2) != 0
+            } else if (flags & 2) == 0 && (rx.parts[len - 1].flags & 1) == 0 && tsn == rx.parts[len - 1].tsn.wrapping_add(1) {
+                let first = rx.parts[0]
+                let unord = (first.flags & 4) != 0
+                fast_skip = (first.flags & 2) != 0
+                    && first.tsn.wrapping_add(len.to_u32()) == tsn
+                    && sid == first.stream_id
+                    && (flags & 4) == (first.flags & 4)
+                    && (unord || ssn == first.ssn)
+            }
+        }
         rx.parts.push(move d)
     } else {
         let pos: u64 = 0
-        while pos < len && p2p_core.mc_seq32_lt(rx.parts[pos].tsn, d.tsn) { pos += 1 }
+        while pos < len && p2p_core.mc_seq32_lt(rx.parts[pos].tsn, tsn) { pos += 1 }
         rx.parts.insert(pos, move d) catch { std.NotFound {} => return }
     }
     rx.buffered += n
-    sc_deliver(mut rx, mut ready)
+    if !fast_skip { sc_deliver(mut rx, mut ready) }
 }
 
 pub fn sc_receive(mut rx: ScRx, d: ScData, mut ready: Vec<ScData>) {

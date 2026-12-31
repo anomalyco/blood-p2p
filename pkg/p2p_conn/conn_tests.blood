@@ -836,7 +836,7 @@ test "default MTU bounds every UDP datagram of a 16 KiB transfer" { provide { cr
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_upgrade(mut p)
-    assert p.a.sctp is .Some(s) && s.tx.cc.mtu == 1104
+    assert p.a.sctp is .Some(s) && s.tx.cc.mtu == 1160
     let payload = [37u8; 16384]
     let (result, sent) = mn_send(mut p.a, 8, payload, p.now)
     assert result == .Sent && !sent.is_empty()

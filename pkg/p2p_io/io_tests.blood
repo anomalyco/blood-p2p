@@ -201,8 +201,8 @@ test "loopback UDP bind, ephemeral port, WouldBlock, send, recv, and close" {
     }
 }
 
-test "mio_next_wait_ms clamps deadlines and mio_step_udp drives loopback handshake" {
-    provide { std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+test "mio_next_wait_ms clamps deadlines and mio_step_udp_batch drives loopback handshake" {
+    provide { std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, UdpBatch.Fallback, crypto.awslc.Sys, crypto.awslc.Live } {
         let lo = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: 0 }
         let sa = mio_bind_udp(lo)?
         defer mio_close(move sa)
@@ -248,24 +248,26 @@ test "mio_next_wait_ms clamps deadlines and mio_step_udp drives loopback handsha
         let .Ok(ana) = p2p_conn.mn_on_answer(mut ca, answer, t0) else { assert false; return }
         mio_dispatch_actions(sa, mut qa, move ana, mut ev_a)?
 
-        let rx = std.bytes.Bytes.with_capacity(MIO_MAX_UDP_BYTES)
+        let uba = mio_batch_new()
+        let ubb = mio_batch_new()
         let a_up = false
         let b_got = false
         let sent = false
         let deadline = p2p_core.mc_sat_add(t0, 5000000000)
         while std.sys.Clock.now() < deadline {
             let now = std.sys.Clock.now()
-            for ev in mio_step_udp(mut ca, sa, mut qa, now, mut rx)? {
+            for ev in mio_step_udp_batch(mut ca, sa, mut uba, mut qa, now)? {
                 if ev is .Connected { .. } { a_up = true }
             }
             if a_up && !sent {
                 let (res, acts) = p2p_conn.mn_send(mut ca, 0, "loopback-ok", now)
                 if res == .Sent {
                     sent = true
-                    mio_dispatch_actions(sa, mut qa, move acts, mut ev_a)?
+                    mio_batch_stage_actions(sa, mut uba, mut qa, move acts, mut ev_a)?
+                    mio_batch_flush(sa, mut uba, mut qa, false)?
                 }
             }
-            for ev in mio_step_udp(mut cb, sb, mut qb, now, mut rx)? {
+            for ev in mio_step_udp_batch(mut cb, sb, mut ubb, mut qb, now)? {
                 if ev is .Frame { bytes, .. } {
                     let s = std.bytes.to_str(bytes)?
                     if s == "loopback-ok" { b_got = true }
@@ -492,5 +494,253 @@ test "mio_check_recv_err handles Windows ECONNRESET and preserves POSIX behavior
         assert res is .None
     } else {
         assert res == .Some(.Closed)
+    }
+}
+
+priv fn mio_test_pkt(tag: u8, len: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len { b.push_byte(if i == 0 { tag } else { ((tag.to_u64() + i) & 0xff).to_u8() }) }
+    b.into_vec()
+}
+
+priv fn mio_test_recv_n(
+    sock: UdpSocket,
+    mut ub: UdpBatchIo,
+    mut poller: std.sys.Poller,
+    want: u64,
+) -> Vec<(p2p_core.SocketAddr, Vec<u8>)> needs { std.sys.Net, std.sys.Poll, UdpBatch } fails { p2p_core.P2pErr } {
+    let out: Vec<(p2p_core.SocketAddr, Vec<u8>)> = []
+    let pevs: Vec<std.sys.PollEvent> = []
+    let ranges: Vec<(u64, u64)> = []
+    for _ in 0u64..100 {
+        if out.len() >= want { break }
+        if UdpBatch.available() {
+            let nmsgs = mio_batch_recv_raw(sock, mut ub)?
+            if nmsgs == 0 {
+                let _ = mio_poll_wait(mut poller, mut pevs, 20000000)?
+                continue
+            }
+            for i in 0u64..nmsgs {
+                let m = ub.rx_metas[i]
+                if (m.flags & MIO_RX_FLAG_SKIP) != 0 || m.len == 0 { continue }
+                let .Some(src) = mio_meta_to_addr(m) else { continue }
+                mio_gro_ranges(m.off.to_u64(), m.len.to_u64(), m.gro_size.to_u64(), mut ranges)
+                for (lo, hi) in ranges {
+                    out.push((src, mio_copy_slice(ub.rx_buf.view_range(lo, hi))))
+                }
+            }
+        } else {
+            let .Some((src, n)) = mio_recv_from(sock, mut ub.rx_fallback)? else {
+                let _ = mio_poll_wait(mut poller, mut pevs, 20000000)?
+                continue
+            }
+            out.push((src, mio_copy_slice(ub.rx_fallback.view_range(0, n))))
+        }
+    }
+    out
+}
+
+priv fn mio_test_batch_roundtrip(bind_addr: p2p_core.SocketAddr, use_gso: bool) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.os.Libc, UdpBatch } fails { p2p_core.P2pErr } {
+    let a = mio_bind_udp(bind_addr)?
+    defer mio_close(move a)
+    let b = mio_bind_udp(bind_addr)?
+    defer mio_close(move b)
+    let c = mio_bind_udp(bind_addr)?
+    defer mio_close(move c)
+
+    let uba = mio_batch_new()
+    let ubb = mio_batch_new()
+    let ubc = mio_batch_new()
+    mio_batch_init_sock(a, mut uba)
+    mio_batch_init_sock(b, mut ubb)
+    mio_batch_init_sock(c, mut ubc)
+    uba.gso_enabled = use_gso
+
+    let qa = mio_out_queue_new(256)
+    defer mio_out_queue_clear(mut qa)
+
+    let poller = std.sys.Poll.open() catch { e => fail mio_map_io_err(e) }
+    defer mio_test_close_poller(mut poller)
+    let r = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register(mut poller, mio_raw_fd(b), std.sys.Token { raw: 1 }, r) catch { e => fail mio_map_io_err(e) }
+    std.sys.Poll.register(mut poller, mio_raw_fd(c), std.sys.Token { raw: 2 }, r) catch { e => fail mio_map_io_err(e) }
+
+    // 1. Equal-size GSO run (5 x 1197 B) + shorter tail (413 B) to b.
+    let exp_b: Vec<Vec<u8>> = []
+    for i in 0u64..5 {
+        let p = mio_test_pkt((i + 1).to_u8(), 1197)
+        exp_b.push(p.clone())
+        mio_batch_queue(a, mut uba, mut qa, b.local, move p, false)?
+    }
+    let tail = mio_test_pkt(6, 413)
+    exp_b.push(tail.clone())
+    mio_batch_queue(a, mut uba, mut qa, b.local, move tail, false)?
+
+    // 2. Mixed-destination and mixed-size packets interleaved to c and b, plus >64 small packets to c.
+    let exp_c: Vec<Vec<u8>> = []
+    let p_c0 = mio_test_pkt(10, 300)
+    exp_c.push(p_c0.clone())
+    mio_batch_queue(a, mut uba, mut qa, c.local, move p_c0, false)?
+    let p_b6 = mio_test_pkt(11, 800)
+    exp_b.push(p_b6.clone())
+    mio_batch_queue(a, mut uba, mut qa, b.local, move p_b6, false)?
+    for i in 0u64..70 {
+        let p = mio_test_pkt((20 + i).to_u8(), 65)
+        exp_c.push(p.clone())
+        mio_batch_queue(a, mut uba, mut qa, c.local, move p, false)?
+    }
+
+    mio_batch_flush(a, mut uba, mut qa, false)?
+    assert mio_out_queue_is_empty(qa)
+
+    let got_b = mio_test_recv_n(b, mut ubb, mut poller, exp_b.len())?
+    let got_c = mio_test_recv_n(c, mut ubc, mut poller, exp_c.len())?
+    assert got_b.len() == exp_b.len()
+    assert got_c.len() == exp_c.len()
+    for i in 0u64..exp_b.len() {
+        let (src, data) = got_b[i]
+        assert src == a.local && data == exp_b[i]
+    }
+    for i in 0u64..exp_c.len() {
+        let (src, data) = got_c[i]
+        assert src == a.local && data == exp_c[i]
+    }
+}
+
+test "batched UDP GSO/GRO, shorter tail, mixed-size/dest, GSO-disabled, and IPv6" {
+    provide { std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc } {
+        let lo4 = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: 0 }
+        provide { UdpBatch.Fallback } {
+            mio_test_batch_roundtrip(lo4, false)?
+        }
+        if std.os.target() is .Linux {
+            provide { UdpBatchSys } {
+                provide { LinuxUdpBatch } {
+                    mio_test_batch_roundtrip(lo4, true)?
+                    mio_test_batch_roundtrip(lo4, false)?
+                    if mio_test_ipv6_loopback_available() {
+                        let .Some(lo6) = mio_parse_sockaddr("[::1]:0") else { assert false; return }
+                        mio_test_batch_roundtrip(lo6, true)?
+                        mio_test_batch_roundtrip(lo6, false)?
+                    }
+                    // MSG_TRUNC marks oversized datagrams with MIO_RX_FLAG_SKIP instead of corrupting.
+                    let tx = mio_bind_udp(lo4)?
+                    defer mio_close(move tx)
+                    let rx = mio_bind_udp(lo4)?
+                    defer mio_close(move rx)
+                    let big = mio_test_pkt(0xaa, 200)
+                    assert mio_send_to(tx, rx.local, big) == .Sent
+                    let small = std.bytes.Bytes.zeroed(64)
+                    let metas: Vec<MioPktMeta> = [mio_empty_meta()]
+                    let dst = small.slice_mut(0, 64)
+                    let n = UdpBatch.recv_batch(mio_raw_fd(rx), mut dst, 64, mut metas, 1)
+                    assert n == 1 && (metas[0].flags & MIO_RX_FLAG_SKIP) != 0 && metas[0].len == 0
+                }
+            }
+        }
+    }
+}
+
+test "mio_gro_ranges splits coalesced buffers and handles tail, zero, and non-GRO" {
+    let r: Vec<(u64, u64)> = []
+    mio_gro_ranges(100, 340, 100, mut r)
+    assert r == [(100u64, 200u64), (200u64, 300u64), (300u64, 400u64), (400u64, 440u64)]
+    mio_gro_ranges(0, 200, 100, mut r)
+    assert r == [(0u64, 100u64), (100u64, 200u64)]
+    mio_gro_ranges(64, 100, 0, mut r)
+    assert r == [(64u64, 164u64)]
+    mio_gro_ranges(64, 100, 100, mut r)
+    assert r == [(64u64, 164u64)]
+    mio_gro_ranges(64, 100, 500, mut r)
+    assert r == [(64u64, 164u64)]
+    mio_gro_ranges(0, 0, 100, mut r)
+    assert r.is_empty()
+}
+
+/// Mock `UdpBatch` returning a partial send of 2 packets + `EAGAIN` and latching `gso_disabled`.
+priv layer MockPartialEagainBatch: UdpBatch {
+    fn available() -> bool { true }
+    fn enable_gro(fd: i32) -> bool { let _ = fd; false }
+    fn send_batch(fd: i32, buf: [u8], metas: [MioPktMeta], count: u32, use_gso: bool) -> MioSendRes {
+        let _ = fd; let _ = buf; let _ = metas
+        let sent = if count > 2 { 2u32 } else { count }
+        let err = if count > 2 { std.os.EAGAIN } else { 0 }
+        MioSendRes { sent, err, gso_disabled: if use_gso { 1 } else { 0 }, pad: 0 }
+    }
+    fn recv_batch(fd: i32, mut buf: [u8], slot_stride: u32, mut metas: [MioPktMeta], max_msgs: u32) -> i32 {
+        let _ = fd; let _ = buf; let _ = slot_stride; let _ = metas; let _ = max_msgs
+        0
+    }
+}
+
+/// Mock `UdpBatch` returning a hard error on the first packet (tests soft skip vs strict `.Closed`).
+priv layer MockHardErrBatch: UdpBatch {
+    fn available() -> bool { true }
+    fn enable_gro(fd: i32) -> bool { let _ = fd; false }
+    fn send_batch(fd: i32, buf: [u8], metas: [MioPktMeta], count: u32, use_gso: bool) -> MioSendRes {
+        let _ = fd; let _ = buf; let _ = metas; let _ = count; let _ = use_gso
+        MioSendRes { sent: 0, err: std.os.EPERM, gso_disabled: 0, pad: 0 }
+    }
+    fn recv_batch(fd: i32, mut buf: [u8], slot_stride: u32, mut metas: [MioPktMeta], max_msgs: u32) -> i32 {
+        let _ = fd; let _ = buf; let _ = slot_stride; let _ = metas; let _ = max_msgs
+        0
+    }
+}
+
+test "mio_batch_flush preserves FIFO on partial EAGAIN, latches gso_disabled, and handles errors" {
+    provide { std.sys.Net.Live } {
+        let lo4 = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: 0 }
+        let s = mio_bind_udp(lo4)?
+        defer mio_close(move s)
+        let dst = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: 9999 }
+        let q = mio_out_queue_new(16)
+        defer mio_out_queue_clear(mut q)
+
+        provide { MockPartialEagainBatch } {
+            let ub = mio_batch_new()
+            assert ub.gso_enabled
+            for i in 0u64..5 {
+                mio_batch_queue(s, mut ub, mut q, dst, mio_test_pkt((i + 1).to_u8(), 16), false)?
+            }
+            mio_batch_flush(s, mut ub, mut q, false)?
+            // 2 sent, 3..5 spilled to out_q in FIFO order, and gso_enabled latched off.
+            assert !ub.gso_enabled
+            assert ub.tx_metas.is_empty() && mio_out_queue_len(q) == 3
+            // Queueing packet 6 while out_q is non-empty appends behind 3..5.
+            mio_batch_queue(s, mut ub, mut q, dst, mio_test_pkt(6, 16), false)?
+            assert mio_out_queue_len(q) == 4
+            // Next flush sends 3 and 4, leaving 5 and 6 at the front in FIFO order.
+            mio_batch_flush(s, mut ub, mut q, false)?
+            assert mio_out_queue_len(q) == 2
+            let .Some(f5) = q.items.pop_front() else { assert false; return }
+            let .Some(f6) = q.items.pop_front() else { assert false; return }
+            assert f5.bytes[0] == 5 && f6.bytes[0] == 6
+        }
+
+        provide { MockHardErrBatch } {
+            let ub = mio_batch_new()
+            mio_batch_queue(s, mut ub, mut q, dst, mio_test_pkt(1, 8), true)?
+            mio_batch_queue(s, mut ub, mut q, dst, mio_test_pkt(2, 8), true)?
+            mio_batch_flush(s, mut ub, mut q, true)?
+            assert ub.tx_metas.is_empty() && mio_out_queue_is_empty(q)
+
+            mio_batch_queue(s, mut ub, mut q, dst, mio_test_pkt(3, 8), false)?
+            let err: Option<p2p_core.P2pErr> = try {
+                mio_batch_flush(s, mut ub, mut q, false)?
+                .None
+            } catch { e => .Some(e) }
+            assert err == .Some(.Closed)
+            assert ub.tx_metas.is_empty()
+
+            // Cross-family send: ignored in soft mode, .Closed in strict mode.
+            let .Some(v6dst) = mio_parse_sockaddr("[::1]:9999") else { assert false; return }
+            mio_batch_queue(s, mut ub, mut q, v6dst, mio_test_pkt(4, 8), true)?
+            assert ub.tx_metas.is_empty()
+            let cf: Option<p2p_core.P2pErr> = try {
+                mio_batch_queue(s, mut ub, mut q, v6dst, mio_test_pkt(5, 8), false)?
+                .None
+            } catch { e => .Some(e) }
+            assert cf == .Some(.Closed)
+        }
     }
 }

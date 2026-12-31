@@ -250,7 +250,7 @@ test "T3 backs off, Karn excludes retransmissions, recovery and retransmission l
     assert sc_on_timer(mut a, 1000000009).len() == 0
     let first = sc_test_packet(sc_on_timer(mut a, 1000000010))
     assert p2p_core.mc_ct_eq(first, p[0])
-    assert a.tx.cc.rto == 2000000000 && a.tx.cc.cwnd == 1160 && a.tx.cc.ssthresh == 4640
+    assert a.tx.cc.rto == 2000000000 && a.tx.cc.cwnd == 1160 && a.tx.cc.ssthresh == 5800
     let retry = sc_test_packet(sc_on_timer(mut a, 3000000010))
     assert a.tx.cc.rto == 4000000000
     assert sc_test_message(sc_on_packet(mut b, retry, 3000000020), 51, "lost")
@@ -268,9 +268,9 @@ test "T3 backs off, Karn excludes retransmissions, recovery and retransmission l
 
 test "shutdown pending drains the entire send queue including unsent fragments" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
-    let data = sc_test_data(8200)
+    let data = sc_test_data(17500)
     let (_, first) = sc_send(mut a, 0, 53, data, false, 10)
-    assert first.len() == 4 && a.tx.queue.len() == 8
+    assert first.len() == 10 && a.tx.queue.len() == 16
     assert sc_close(mut a, 11).len() == 0 && a.state == .ShutdownPending
     let (closed, _) = sc_send(mut a, 0, 53, "late", false, 12)
     assert closed == .Closed
@@ -278,7 +278,7 @@ test "shutdown pending drains the entire send queue including unsent fragments" 
     let shutdown: Vec<u8> = []
     let delivered = false
     let i: u64 = 0
-    while i < queue.len() && i < 12 {
+    while i < queue.len() && i < 24 {
         let ev = sc_on_packet(mut b, queue[i], 20 + i * 2)
         if sc_test_message(ev, 53, data) { delivered = true }
         for sack in sc_test_packets(ev) {
@@ -294,7 +294,7 @@ test "shutdown pending drains the entire send queue including unsent fragments" 
         }
         i += 1
     }
-    assert i == 8 && a.state == .ShutdownSent && delivered
+    assert i == 16 && a.state == .ShutdownSent && delivered
     let ack = sc_test_packet(sc_on_packet(mut b, shutdown, 60))
     assert ack[12] == 8 && b.state == .ShutdownAckSent
     let complete = sc_test_packet(sc_on_packet(mut a, ack, 61))
@@ -465,14 +465,14 @@ test "full receive window can withdraw a late gap and admit the missing TSN" { p
 
 test "first and second RTT samples, congestion avoidance, saturating handshake timer" {
     let cc = sc_cong(1160, 262144)
-    assert cc.cwnd == 4380 && cc.ssthresh == 262144
-    sc_increase(mut cc, 2320, 4640)
-    assert cc.cwnd == 5540
-    cc.ssthresh = 4640
-    sc_increase(mut cc, 2320, 5800)
-    assert cc.cwnd == 5540 && cc.partial_bytes_acked == 2320
-    sc_increase(mut cc, 3480, 5800)
-    assert cc.cwnd == 6700 && cc.partial_bytes_acked == 260
+    assert cc.cwnd == 11600 && cc.ssthresh == 262144
+    sc_increase(mut cc, 3480, 11600)
+    assert cc.cwnd == 13920
+    cc.ssthresh = 11600
+    sc_increase(mut cc, 2320, 13920)
+    assert cc.cwnd == 13920 && cc.partial_bytes_acked == 2320
+    sc_increase(mut cc, 11860, 13920)
+    assert cc.cwnd == 15080 && cc.partial_bytes_acked == 260
     sc_sample(mut cc, 100000000)
     assert cc.srtt == 100000000 && cc.rttvar == 50000000 && cc.rto == 300000000
     sc_sample(mut cc, 140000000)
@@ -525,7 +525,7 @@ test "default cwnd drains four Safari frames through DATA fragmentation using SA
         assert result == .Sent
         for p in burst { queue.push(p.clone()) }
     }
-    assert queue.len() == 4
+    assert queue.len() == 10
     let complete = false
     let i: u64 = 0
     while i < queue.len() && i < 256 {

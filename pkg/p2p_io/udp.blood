@@ -84,7 +84,7 @@ pub fn mio_bind_udp(addr: p2p_core.SocketAddr) -> UdpSocket needs { std.sys.Net 
 /// that reject values above `maxsockbuf` instead of clamping.
 priv fn mio_tune_udp_bufs(sock: UdpSocket) needs { std.os.Libc } {
     if std.os.target() is .Wasm { return }
-    let sizes: [i32; 3] = [4194304, 2097152, 1048576]
+    let sizes: [i32; 4] = [8388608, 4194304, 2097152, 1048576]
     for sz in sizes {
         let ok = try { std.os.set_option(sock.fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, sz)?; true } catch { std.os.Errno { .. } => false }
         if ok { break }
@@ -180,7 +180,7 @@ pub fn mio_out_queue_push(mut q: UdpOutQueue, to: p2p_core.SocketAddr, move byte
 /// Applies the result of attempting to send the popped front datagram `pkt`.
 /// Returns `true` to continue flushing, `false` to stop after restoring `pkt` to the front,
 /// or fails `.Closed` on a terminal send error.
-pub fn mio_out_queue_apply_front(
+priv fn mio_out_queue_apply_front(
     mut q: UdpOutQueue,
     move pkt: QueuedDatagram,
     res: p2p_core.SendResult,
@@ -237,15 +237,6 @@ pub fn mio_out_queue_clear(mut q: UdpOutQueue) {
     }
 }
 
-/// Flushes queued outbound datagrams on `sock` in FIFO order, stopping on `WouldBlock`/`Full`
-/// and failing cleanly on terminal `.Closed`.
-pub fn mio_flush_udp(sock: UdpSocket, mut q: UdpOutQueue) needs { std.sys.Net } fails { p2p_core.P2pErr } {
-    while q.items.pop_front() is .Some(pkt) {
-        let res = mio_send_to(sock, pkt.to, pkt.bytes)
-        if !mio_out_queue_apply_front(mut q, move pkt, res)? { break }
-    }
-}
-
 /// Sends a datagram immediately if `q` is empty, otherwise appends to preserve FIFO order.
 /// Queues blocked writes up to `q.max_len` and fails cleanly on terminal `.Closed`.
 pub fn mio_send_or_queue(
@@ -292,27 +283,6 @@ pub fn mio_dispatch_actions(
             .SendSignal { .. } => ()
         }
     }
-}
-
-/// Flushes queued outbound datagrams, drains pending inbound UDP datagrams into `conn`,
-/// advances `mn_on_timer`, sends/queues outbound datagrams, and returns emitted events.
-pub fn mio_step_udp(
-    mut conn: p2p_conn.P2pConn,
-    sock: UdpSocket,
-    mut out_q: UdpOutQueue,
-    now_ns: u64,
-    mut rx_buf: std.bytes.Bytes,
-) -> Vec<p2p_conn.ConnEvent> needs { std.sys.Net, crypto.Crypto } fails { p2p_core.P2pErr } {
-    mio_flush_udp(sock, mut out_q)?
-    let events: Vec<p2p_conn.ConnEvent> = []
-    for _ in 0u64..MIO_MAX_DRAIN_PER_STEP {
-        let .Some((remote, n)) = mio_recv_from(sock, mut rx_buf)? else { break }
-        let actions = p2p_conn.mn_on_udp(mut conn, sock.local, remote, rx_buf.view_range(0, n), now_ns)
-        mio_dispatch_actions(sock, mut out_q, move actions, mut events)?
-    }
-    let timer_actions = p2p_conn.mn_on_timer(mut conn, now_ns)
-    mio_dispatch_actions(sock, mut out_q, move timer_actions, mut events)?
-    events
 }
 
 /// Computes the next wait interval in milliseconds, rounded up to avoid sub-millisecond spins
