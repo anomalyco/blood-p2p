@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { bind, isDirectMode, type PathMode, type PeerConn } from "../src/bun.ts"
+import { deriveLookupKey, encodePairCode, lookupBuckets } from "../src/pair.ts"
 
 const LIVE = process.env.LIVE === "1"
 const RELAY_HOST = process.env.P2P_RELAY_HOST ?? "p2p.dev.anoma.ly"
@@ -146,6 +147,34 @@ describe.skipIf(!LIVE)("live p2p.dev.anoma.ly e2e", () => {
       console.log(`[live:xregion-relay] 48 KiB ok relayTx=${cEwr.stats().relayFramesTx} relayRx=${cLhr.stats().relayFramesRx}`)
     } finally {
       await Promise.all([ewr.close(), lhr.close()])
+    }
+  }, 30_000)
+
+  test("pair_publish + pair_lookup rendezvous lifecycle", async () => {
+    const host = await bind({ secretKey: randomSeed(), relayUrl: RELAY_URL, stunAddr: false, udp: false })
+    const joiner = await bind({ secretKey: randomSeed(), relayUrl: RELAY_URL, stunAddr: false, udp: false })
+    const code = encodePairCode()
+    const [bucket] = lookupBuckets()
+    const lk = deriveLookupKey(code, bucket)
+    try {
+      expect(await joiner.signal.pairLookup(lk.publicKey)).toBeNull()
+      const pub = await host.signal.pairPublish({ lookupKey: lk.seed, seq: 1, status: "open", ttlSecs: 30 })
+      expect(pub.status).toBe("open")
+      expect(pub.seq).toBe(1)
+      expect(pub.ttlSecs).toBe(30)
+
+      const found = await joiner.signal.pairLookup(lk.publicKey)
+      expect(found).not.toBeNull()
+      expect(found!.peerKeyHex).toBe(host.id)
+      expect(found!.status).toBe("open")
+      expect(found!.seq).toBe(1)
+
+      const closed = await host.signal.pairPublish({ lookupKey: lk.seed, seq: 2, status: "closed", ttlSecs: 5 })
+      expect(closed.status).toBe("closed")
+      expect((await joiner.signal.pairLookup(lk.publicKey))?.status).toBe("closed")
+    } finally {
+      lk.wipe()
+      await Promise.all([host.close(), joiner.close()])
     }
   }, 30_000)
 })

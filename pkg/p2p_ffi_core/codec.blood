@@ -2,14 +2,20 @@
 /// for the `p2p_ffi` C ABI and WASM32 wrapper.
 namespace p2p_ffi_core
 
-/// ABI version (`major << 16 | minor << 8 | patch` = 1.0.0).
-pub const BP_VERSION: u32 = 0x00010000u32
+/// ABI version (`major << 16 | minor << 8 | patch` = 1.1.0).
+pub const BP_VERSION: u32 = 0x00010100u32
 
 /// Sentinel returned by `bp_conn_next_deadline_ns` when no timer is armed or the handle is invalid.
 pub const BP_NO_DEADLINE: u64 = 0xffff_ffff_ffff_ffffu64
 
 /// Maximum connections allowed per engine instance (16-bit slot index).
 pub const BP_MAX_CONNS: u32 = 65535u32
+
+/// Fixed encoded byte length of `bp_conn_stats`.
+pub const BP_STATS_LEN: u64 = 82u64
+
+/// Maximum encoded byte length of `bp_conn_describe` (with peer key + two IPv6 endpoints).
+pub const BP_DESCRIBE_MAX_LEN: u64 = 97u64
 
 /// Status and error codes returned by `bp_*` entrypoints.
 pub const BP_OK: i32 = 0i32
@@ -23,9 +29,36 @@ pub const BP_ERR_BAD_STATE: i32 = -7i32
 pub const BP_ERR_INVALID_FORMAT: i32 = -8i32
 pub const BP_ERR_OVERFLOW: i32 = -9i32
 pub const BP_ERR_INTERNAL: i32 = -10i32
+pub const BP_ERR_NOT_FOUND: i32 = -11i32
+pub const BP_ERR_AUTH: i32 = -12i32
+pub const BP_ERR_IDENTITY: i32 = -13i32
+pub const BP_ERR_EXPIRED: i32 = -14i32
+pub const BP_ERR_BURNED: i32 = -15i32
+pub const BP_ERR_CLAIMED: i32 = -16i32
+
+/// TLV tags for `bp_conn_new_ex`'s `cfg_tlv` (`[tag: u8][len: u16_le][val: len bytes]*`).
+pub const BP_CFG_MAX_TX_BYTES: u8 = 1u8
+pub const BP_CFG_MAX_RX_BYTES: u8 = 2u8
+pub const BP_CFG_MAX_STREAM_TX_BYTES: u8 = 3u8
+pub const BP_CFG_MAX_STREAM_RX_BYTES: u8 = 4u8
+pub const BP_CFG_MAX_STREAMS: u8 = 5u8
+pub const BP_CFG_DRAIN_TIMEOUT_MS: u8 = 6u8
+pub const BP_CFG_IDLE_TIMEOUT_MS: u8 = 7u8
+pub const BP_CFG_REQUIRE_DTLS_COOKIE: u8 = 8u8
+pub const BP_CFG_DTLS_MTU: u8 = 9u8
+pub const BP_CFG_DATA_CHANNEL_LABEL: u8 = 10u8
+pub const BP_CFG_PROBE_INTERVAL_MS: u8 = 11u8
+pub const BP_CFG_MIN_SWITCH_DWELL_MS: u8 = 12u8
+pub const BP_CFG_FAILOVER_MISSES: u8 = 13u8
+pub const BP_CFG_CLOCK_JUMP_THRESHOLD_MS: u8 = 14u8
+pub const BP_CFG_HYSTERESIS_MS: u8 = 15u8
+pub const BP_CFG_LAN_PREFER_MS: u8 = 16u8
 
 /// Action record kind tags emitted by `bp_conn_poll_batch`.
 /// Record layout: `[kind: u8][stream_id: u16_le][len: u32_le][payload: len bytes]`.
+/// `BP_ACT_SEND_UDP` payload (ABI 1.1+): `[to: sockaddr][from: opt_sockaddr][bytes]`,
+/// where `sockaddr` is `[4][ip:4][port:u16_be]` or `[6][ip:16][port:u16_be]`, and
+/// `opt_sockaddr` is `[0]` (absent) or `sockaddr`.
 pub const BP_ACT_SEND_UDP: u8 = 1u8
 pub const BP_ACT_SEND_RELAY: u8 = 2u8
 pub const BP_ACT_EVENT_CONNECTED: u8 = 3u8
@@ -81,12 +114,26 @@ priv fn bp_get_u16_le(src: [u8], at: u64) -> u16 {
 }
 
 @inline
+priv fn bp_get_u16_be(src: [u8], at: u64) -> u16 {
+    if at + 2u64 > src.len() { return 0u16 }
+    (src[at].to_u16() << 8u16) | src[at + 1u64].to_u16()
+}
+
+@inline
 priv fn bp_get_u32_le(src: [u8], at: u64) -> u32 {
     if at + 4u64 > src.len() { return 0u32 }
     src[at].to_u32()
         | (src[at + 1u64].to_u32() << 8u32)
         | (src[at + 2u64].to_u32() << 16u32)
         | (src[at + 3u64].to_u32() << 24u32)
+}
+
+@inline
+priv fn bp_get_u64_le(src: [u8], at: u64) -> u64 {
+    if at + 8u64 > src.len() { return 0u64 }
+    let v: u64 = 0u64
+    for i in 0u64..8u64 { v |= src[at + i].to_u64() << (i * 8u64) }
+    v
 }
 
 priv fn bp_copy_str_at(mut out: [u8], at: u64, s: str) {
@@ -107,6 +154,81 @@ priv fn bp_copy_bytes_at(mut out: [u8], at: u64, src: [u8]) {
     let n = src.len()
     if at > out.len() || n > out.len() - at { return }
     let _ = std.slice.copy_bytes(mut out[at..at + n], src)
+}
+
+priv fn bp_ip_from_slice(ip: [u8]) -> Option<p2p_core.IpAddr> {
+    if ip.len() == 4u64 {
+        let o: [u8; 4] = [ip[0], ip[1], ip[2], ip[3]]
+        return .Some(p2p_core.IpAddr.V4 { octets: o })
+    }
+    if ip.len() == 16u64 {
+        let o: [u8; 16] = [0u8; 16]
+        let _ = std.slice.copy_bytes(mut o, ip)
+        return .Some(p2p_core.IpAddr.V6 { octets: o })
+    }
+    .None
+}
+
+@inline
+priv fn bp_sockaddr_len(a: p2p_core.SocketAddr) -> u64 {
+    match a.ip {
+        .V4 { .. } => 7u64
+        .V6 { .. } => 19u64
+    }
+}
+
+@inline
+priv fn bp_opt_sockaddr_len(a: Option<p2p_core.SocketAddr>) -> u64 {
+    match a {
+        .Some(sa) => bp_sockaddr_len(sa)
+        .None => 1u64
+    }
+}
+
+priv fn bp_put_sockaddr(mut out: [u8], at: u64, a: p2p_core.SocketAddr) -> u64 {
+    let off: u64 = match a.ip {
+        .V4 { octets } => {
+            out[at] = 4u8
+            bp_copy_bytes_at(mut out, at + 1u64, octets)
+            5u64
+        }
+        .V6 { octets } => {
+            out[at] = 6u8
+            bp_copy_bytes_at(mut out, at + 1u64, octets)
+            17u64
+        }
+    }
+    bp_put_u16_be(mut out, at + off, a.port)
+    off + 2u64
+}
+
+priv fn bp_put_opt_sockaddr(mut out: [u8], at: u64, a: Option<p2p_core.SocketAddr>) -> u64 {
+    match a {
+        .Some(sa) => bp_put_sockaddr(mut out, at, sa)
+        .None => {
+            out[at] = 0u8
+            1u64
+        }
+    }
+}
+
+priv fn bp_read_sockaddr(src: [u8], at: u64) -> Option<(p2p_core.SocketAddr, u64)> {
+    if at >= src.len() { return .None }
+    let fam = src[at]
+    if fam == 4u8 {
+        if src.len() - at < 7u64 { return .None }
+        let o: [u8; 4] = [src[at + 1u64], src[at + 2u64], src[at + 3u64], src[at + 4u64]]
+        let port = bp_get_u16_be(src, at + 5u64)
+        return .Some((p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: o }, port }, 7u64))
+    }
+    if fam == 6u8 {
+        if src.len() - at < 19u64 { return .None }
+        let o: [u8; 16] = [0u8; 16]
+        let _ = std.slice.copy_bytes(mut o, src[at + 1u64..at + 17u64])
+        let port = bp_get_u16_be(src, at + 17u64)
+        return .Some((p2p_core.SocketAddr { ip: p2p_core.IpAddr.V6 { octets: o }, port }, 19u64))
+    }
+    .None
 }
 
 priv fn bp_phase_code(p: p2p_conn.ConnPhase) -> i32 {
@@ -191,6 +313,7 @@ priv fn bp_map_send_result(r: p2p_core.SendResult) -> i32 {
         .Full => BP_ERR_FULL
         .WouldBlock => BP_ERR_WOULD_BLOCK
         .Closed => BP_ERR_CLOSED
+        .InvalidFormat => BP_ERR_INVALID_FORMAT
     }
 }
 
@@ -214,11 +337,8 @@ priv fn bp_validate_send_batch(batch: [u8]) -> bool {
 /// Returns the encoded payload byte length for `a`, or `std.u64.MAX` on overflow.
 priv fn bp_action_payload_len(a: p2p_conn.P2pAction) -> u64 {
     match a {
-        .SendUdp { to, bytes, .. } => {
-            let hdr: u64 = match to.ip {
-                .V4 { .. } => 7u64
-                .V6 { .. } => 19u64
-            }
+        .SendUdp { from, to, bytes } => {
+            let hdr: u64 = bp_sockaddr_len(to) + bp_opt_sockaddr_len(from)
             p2p_core.mc_sat_add(hdr, bytes.len())
         }
         .SendRelay { bytes } => bytes.len()
@@ -252,22 +372,11 @@ priv fn bp_put_header(mut out: [u8], at: u64, kind: u8, stream_id: u16, payload_
 priv fn bp_encode_action_at(mut out: [u8], at: u64, move a: p2p_conn.P2pAction, payload_len: u32) {
     let p = at + BP_POLL_HDR_LEN
     match move a {
-        .SendUdp { to, bytes, .. } => {
+        .SendUdp { from, to, bytes } => {
             bp_put_header(mut out, at, BP_ACT_SEND_UDP, 0u16, payload_len)
-            let off: u64 = match to.ip {
-                .V4 { octets } => {
-                    out[p] = 4u8
-                    bp_copy_bytes_at(mut out, p + 1u64, octets)
-                    5u64
-                }
-                .V6 { octets } => {
-                    out[p] = 6u8
-                    bp_copy_bytes_at(mut out, p + 1u64, octets)
-                    17u64
-                }
-            }
-            bp_put_u16_be(mut out, p + off, to.port)
-            bp_copy_bytes_at(mut out, p + off + 2u64, bytes)
+            let to_len = bp_put_sockaddr(mut out, p, to)
+            let from_len = bp_put_opt_sockaddr(mut out, p + to_len, from)
+            bp_copy_bytes_at(mut out, p + to_len + from_len, bytes)
             p2p_core.mc_wipe_vec(mut bytes)
         }
         .SendRelay { bytes } => {

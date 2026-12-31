@@ -1,15 +1,36 @@
-import { DEFAULT_RELAY_URL, MAX_RELAY_DATA_BYTES, fromHex, toHex } from "./types.ts"
+import { DEFAULT_RELAY_URL, MAX_RELAY_DATA_BYTES, fromHex, normalizePeerKey, toHex } from "./types.ts"
 
 export const SIG_AUTH_DOMAIN = "blood-p2p.v1.sig-auth"
+export const PAIR_PUB_DOMAIN = "blood-p2p.v1.pair-pub"
+export const PAIR_MAX_TTL_SECS = 300
 export const RELAY_BIN_TAG = 0x01
 export const RELAY_BIN_HDR_BYTES = 33
 export const MAX_RELAY_BIN_BYTES = RELAY_BIN_HDR_BYTES + MAX_RELAY_DATA_BYTES
 
-const AUTH_DOMAIN_BYTES = new TextEncoder().encode(SIG_AUTH_DOMAIN)
+export type PairStatus = "open" | "used" | "closed"
+
+/** Wire `status_byte` values matching `pkg/p2p_relay/rendezvous.blood`. */
+export const PAIR_STATUS_BYTE: Readonly<Record<PairStatus, number>> = {
+  open: 0x01,
+  used: 0x02,
+  closed: 0x03,
+}
+
+const textEncoder = new TextEncoder()
+const AUTH_DOMAIN_BYTES = textEncoder.encode(SIG_AUTH_DOMAIN)
+const PAIR_PUB_DOMAIN_BYTES = textEncoder.encode(PAIR_PUB_DOMAIN)
 // ASN.1 DER prefix for an RFC 8410 Ed25519 PKCS#8 private key wrapping a 32-byte seed.
 const ED25519_PKCS8_PREFIX = new Uint8Array([
   0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
   0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+])
+
+const PAIR_PUBLISH_ERR_CODES = new Set([
+  "peer_mismatch",
+  "invalid_signature",
+  "stale_seq",
+  "table_full",
+  "quota_exceeded",
 ])
 
 export interface Identity {
@@ -17,6 +38,57 @@ export interface Identity {
   /** Lowercase 64-char hex Ed25519 public key. */
   readonly id: string
   sign(data: Uint8Array): Promise<Uint8Array>
+}
+
+export interface PairPublishOptions {
+  /** Lookup Ed25519 `Identity` or raw 32-byte `LookupKey.seed`. */
+  readonly lookupKey: Identity | Uint8Array
+  /** Monotonic sequence number (`0..=Number.MAX_SAFE_INTEGER`). */
+  readonly seq: number
+  readonly status: PairStatus
+  /** TTL in seconds (`>= 1`, clamped to `300` by the relay; default `300`). */
+  readonly ttlSecs?: number
+  /** Request timeout in ms (default `10000`). */
+  readonly timeoutMs?: number
+}
+
+export interface PairPublished {
+  readonly lookupPubHex: string
+  readonly seq: number
+  readonly status: PairStatus
+  readonly ttlSecs: number
+}
+
+export interface PairFound {
+  readonly lookupPubHex: string
+  readonly lookupPub: Uint8Array
+  readonly peerKeyHex: string
+  readonly peerKey: Uint8Array
+  readonly status: PairStatus
+  readonly seq: number
+  readonly sigHex: string
+  readonly sig: Uint8Array
+}
+
+export interface PairLookupOptions {
+  /** Verify the host's Ed25519 signature under `lookup_pub` (default `true`). */
+  readonly verify?: boolean
+  /** Request timeout in ms (default `10000`). */
+  readonly timeoutMs?: number
+}
+
+export class SignalRequestError extends Error {
+  readonly code: string
+
+  constructor(code: string, message: string) {
+    super(message ? `signal ${code}: ${message}` : `signal ${code}`)
+    this.name = "SignalRequestError"
+    this.code = code
+  }
+}
+
+function isPairStatus(v: unknown): v is PairStatus {
+  return v === "open" || v === "used" || v === "closed"
 }
 
 function base64UrlToBytes(s: string): Uint8Array {
@@ -66,6 +138,59 @@ export function buildAuthMessage(nonce: Uint8Array): Uint8Array {
   return msg
 }
 
+/**
+ * Builds the 63-byte `pair_publish` signing preimage:
+ * `"blood-p2p.v1.pair-pub" || 0x00 || u64_be(seq) || status_byte || host_pub(32)`.
+ */
+export function buildPairPublishMessage(
+  seq: bigint | number,
+  status: PairStatus,
+  hostPub: Uint8Array,
+): Uint8Array {
+  if (hostPub.byteLength !== 32) throw new RangeError("hostPub must be 32 bytes")
+  const statusByte = PAIR_STATUS_BYTE[status]
+  if (statusByte === undefined) throw new RangeError(`invalid pair status "${String(status)}"`)
+  let seqU64: bigint
+  if (typeof seq === "bigint") {
+    if (seq < 0n || seq > 0xffff_ffff_ffff_ffffn) throw new RangeError("seq must fit in u64")
+    seqU64 = seq
+  } else {
+    if (!Number.isSafeInteger(seq) || seq < 0) throw new RangeError("seq must be a non-negative safe integer")
+    seqU64 = BigInt(seq)
+  }
+  const msg = new Uint8Array(63)
+  msg.set(PAIR_PUB_DOMAIN_BYTES, 0) // 21 bytes
+  msg[21] = 0x00
+  new DataView(msg.buffer).setBigUint64(22, seqU64, false)
+  msg[30] = statusByte
+  msg.set(hostPub, 31)
+  return msg
+}
+
+/** Signs a `pair_publish` record under the lookup Ed25519 key (WebCrypto). */
+export async function signPairPublish(
+  lookupKey: Identity | Uint8Array,
+  seq: bigint | number,
+  status: PairStatus,
+  hostPub: Uint8Array,
+): Promise<Uint8Array> {
+  const id = lookupKey instanceof Uint8Array ? await identityFromSeed(lookupKey) : lookupKey
+  const msg = buildPairPublishMessage(seq, status, hostPub)
+  return id.sign(msg)
+}
+
+/** Verifies a `pair_found` / `pair_publish` record's Ed25519 signature under `lookupPub`. */
+export async function verifyPairRecord(record: {
+  readonly lookupPub: Uint8Array
+  readonly peerKey: Uint8Array
+  readonly seq: bigint | number
+  readonly status: PairStatus
+  readonly sig: Uint8Array
+}): Promise<boolean> {
+  const msg = buildPairPublishMessage(record.seq, record.status, record.peerKey)
+  return verifyEd25519(record.lookupPub, msg, record.sig)
+}
+
 /** Verifies an Ed25519 signature using WebCrypto. */
 export async function verifyEd25519(
   publicKey: Uint8Array,
@@ -73,8 +198,12 @@ export async function verifyEd25519(
   signature: Uint8Array,
 ): Promise<boolean> {
   if (publicKey.byteLength !== 32 || signature.byteLength !== 64) return false
-  const key = await crypto.subtle.importKey("raw", publicKey as BufferSource, { name: "Ed25519" }, false, ["verify"])
-  return crypto.subtle.verify("Ed25519", key, signature as BufferSource, data as BufferSource)
+  try {
+    const key = await crypto.subtle.importKey("raw", publicKey as BufferSource, { name: "Ed25519" }, false, ["verify"])
+    return await crypto.subtle.verify("Ed25519", key, signature as BufferSource, data as BufferSource)
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -144,6 +273,11 @@ interface RawSigMsg {
   type?: unknown
   nonce_hex?: unknown
   peer_key_hex?: unknown
+  lookup_pub_hex?: unknown
+  sig_hex?: unknown
+  seq?: unknown
+  status?: unknown
+  ttl_secs?: unknown
   from?: unknown
   sdp?: unknown
   candidate?: unknown
@@ -151,6 +285,20 @@ interface RawSigMsg {
   code?: unknown
   message?: unknown
 }
+
+type PendingPairReq =
+  | {
+      readonly kind: "publish"
+      readonly lookupPubHex: string
+      readonly resolve: (val: PairPublished) => void
+      readonly reject: (err: Error) => void
+    }
+  | {
+      readonly kind: "lookup"
+      readonly lookupPubHex: string
+      readonly resolve: (val: PairFound | null) => void
+      readonly reject: (err: Error) => void
+    }
 
 /**
  * Computes equal-jittered exponential backoff in `[cap/2, cap]` to avoid
@@ -190,6 +338,7 @@ export class SignalClient {
   private pingTimer: ReturnType<typeof setInterval> | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private readyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = []
+  private pendingPair: PendingPairReq[] = []
 
   constructor(options: SignalClientOptions) {
     this.url = options.url ?? DEFAULT_RELAY_URL
@@ -268,6 +417,111 @@ export class SignalClient {
     return true
   }
 
+  /**
+   * Signs and publishes a pairing rendezvous record (`pair_publish`) for this
+   * authenticated host identity, resolving with the relay's `pair_published` ack.
+   */
+  async pairPublish(options: PairPublishOptions): Promise<PairPublished> {
+    if (!Number.isSafeInteger(options.seq) || options.seq < 0) {
+      throw new RangeError("seq must be a non-negative safe integer")
+    }
+    const ttlSecs = options.ttlSecs ?? PAIR_MAX_TTL_SECS
+    if (!Number.isInteger(ttlSecs) || ttlSecs < 1) {
+      throw new RangeError("ttlSecs must be an integer >= 1")
+    }
+    const lookupId =
+      options.lookupKey instanceof Uint8Array
+        ? await identityFromSeed(options.lookupKey)
+        : options.lookupKey
+    const sig = await signPairPublish(lookupId, options.seq, options.status, this.identity.publicKey)
+    const ws = this.ws
+    if (!this._authed || !ws || ws.readyState !== WebSocket.OPEN) {
+      throw new Error("signal client not authenticated")
+    }
+    const timeoutMs = options.timeoutMs ?? 10_000
+    const lookupPubHex = lookupId.id
+    return new Promise<PairPublished>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const entry: PendingPairReq = {
+        kind: "publish",
+        lookupPubHex,
+        resolve: (val) => {
+          if (timer !== null) clearTimeout(timer)
+          resolve(val)
+        },
+        reject: (err) => {
+          if (timer !== null) clearTimeout(timer)
+          reject(err)
+        },
+      }
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          const idx = this.pendingPair.indexOf(entry)
+          if (idx >= 0) this.pendingPair.splice(idx, 1)
+          reject(new Error(`pair_publish timed out after ${timeoutMs}ms`))
+        }, timeoutMs)
+      }
+      this.pendingPair.push(entry)
+      ws.send(
+        JSON.stringify({
+          type: "pair_publish",
+          lookup_pub_hex: lookupPubHex,
+          seq: options.seq,
+          status: options.status,
+          peer_key_hex: this.identity.id,
+          ttl_secs: ttlSecs,
+          sig_hex: toHex(sig),
+        }),
+      )
+    })
+  }
+
+  /**
+   * Queries a pairing rendezvous record (`pair_lookup`). Returns `null` when the
+   * relay responds with `not_found`. Verifies the host's Ed25519 signature under
+   * `lookupPub` unless `options.verify === false`.
+   */
+  async pairLookup(
+    lookupPub: Uint8Array | string,
+    options?: PairLookupOptions,
+  ): Promise<PairFound | null> {
+    const { hex: lookupPubHex } = normalizePeerKey(lookupPub)
+    const ws = this.ws
+    if (!this._authed || !ws || ws.readyState !== WebSocket.OPEN) {
+      throw new Error("signal client not authenticated")
+    }
+    const timeoutMs = options?.timeoutMs ?? 10_000
+    const found = await new Promise<PairFound | null>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const entry: PendingPairReq = {
+        kind: "lookup",
+        lookupPubHex,
+        resolve: (val) => {
+          if (timer !== null) clearTimeout(timer)
+          resolve(val)
+        },
+        reject: (err) => {
+          if (timer !== null) clearTimeout(timer)
+          reject(err)
+        },
+      }
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          const idx = this.pendingPair.indexOf(entry)
+          if (idx >= 0) this.pendingPair.splice(idx, 1)
+          reject(new Error(`pair_lookup timed out after ${timeoutMs}ms`))
+        }, timeoutMs)
+      }
+      this.pendingPair.push(entry)
+      ws.send(JSON.stringify({ type: "pair_lookup", lookup_pub_hex: lookupPubHex }))
+    })
+    if (found && options?.verify !== false) {
+      const ok = await verifyPairRecord(found)
+      if (!ok) throw new SignalRequestError("invalid_signature", "pair_found signature verification failed")
+    }
+    return found
+  }
+
   close(): void {
     if (this.closed) return
     this.closed = true
@@ -286,7 +540,9 @@ export class SignalClient {
         // Ignore close errors on half-open sockets.
       }
     }
-    this.rejectWaiters(new Error("signal client closed"))
+    const err = new Error("signal client closed")
+    this.rejectWaiters(err)
+    this.rejectPendingPair(err)
     if (wasAuthed) this.onStateChange?.(false)
   }
 
@@ -326,6 +582,7 @@ export class SignalClient {
       this.stopPing()
       const wasAuthed = this._authed
       this._authed = false
+      this.rejectPendingPair(new Error(`signal closed (${ev.code})`))
       if (ev.reason === "duplicate_login" || ev.reason === "auth_failed") {
         this.fatal = true
         this.rejectWaiters(new Error(`signal rejected: ${ev.reason}`))
@@ -398,12 +655,71 @@ export class SignalClient {
         })
         return
       }
+      case "pair_published": {
+        if (
+          typeof parsed.lookup_pub_hex !== "string" ||
+          typeof parsed.seq !== "number" ||
+          !isPairStatus(parsed.status) ||
+          typeof parsed.ttl_secs !== "number"
+        ) {
+          return
+        }
+        const lookupPubHex = parsed.lookup_pub_hex.toLowerCase()
+        const idx = this.pendingPair.findIndex((p) => p.kind === "publish" && p.lookupPubHex === lookupPubHex)
+        if (idx >= 0) {
+          const entry = this.pendingPair.splice(idx, 1)[0]!
+          if (entry.kind === "publish") {
+            entry.resolve({ lookupPubHex, seq: parsed.seq, status: parsed.status, ttlSecs: parsed.ttl_secs })
+          }
+        }
+        return
+      }
+      case "pair_found": {
+        if (
+          typeof parsed.lookup_pub_hex !== "string" ||
+          parsed.lookup_pub_hex.length !== 64 ||
+          typeof parsed.peer_key_hex !== "string" ||
+          parsed.peer_key_hex.length !== 64 ||
+          typeof parsed.sig_hex !== "string" ||
+          parsed.sig_hex.length !== 128 ||
+          typeof parsed.seq !== "number" ||
+          !isPairStatus(parsed.status)
+        ) {
+          return
+        }
+        const lookupPubHex = parsed.lookup_pub_hex.toLowerCase()
+        const idx = this.pendingPair.findIndex((p) => p.kind === "lookup" && p.lookupPubHex === lookupPubHex)
+        if (idx < 0) return
+        const entry = this.pendingPair.splice(idx, 1)[0]!
+        if (entry.kind !== "lookup") return
+        try {
+          const peerKeyHex = parsed.peer_key_hex.toLowerCase()
+          const sigHex = parsed.sig_hex.toLowerCase()
+          entry.resolve({
+            lookupPubHex,
+            lookupPub: fromHex(lookupPubHex),
+            peerKeyHex,
+            peerKey: fromHex(peerKeyHex),
+            status: parsed.status,
+            seq: parsed.seq,
+            sigHex,
+            sig: fromHex(sigHex),
+          })
+        } catch (err) {
+          entry.reject(err instanceof Error ? err : new Error(String(err)))
+        }
+        return
+      }
       case "error": {
         const code = typeof parsed.code === "string" ? parsed.code : "unknown"
         const message = typeof parsed.message === "string" ? parsed.message : ""
         if (code === "auth_failed" || code === "duplicate_login") {
           this.fatal = true
-          this.rejectWaiters(new Error(`signal ${code}: ${message}`))
+          const err = new SignalRequestError(code, message)
+          this.rejectWaiters(err)
+          this.rejectPendingPair(err)
+        } else if (this.settlePairError(code, message)) {
+          return
         }
         this.onError?.({ code, message })
         return
@@ -411,6 +727,34 @@ export class SignalClient {
       case "pong":
         return
     }
+  }
+
+  private settlePairError(code: string, message: string): boolean {
+    if (this.pendingPair.length === 0) return false
+    if (code === "not_found") {
+      const idx = this.pendingPair.findIndex((p) => p.kind === "lookup")
+      if (idx >= 0) {
+        const entry = this.pendingPair.splice(idx, 1)[0]!
+        if (entry.kind === "lookup") entry.resolve(null)
+        return true
+      }
+      return false
+    }
+    if (PAIR_PUBLISH_ERR_CODES.has(code)) {
+      const idx = this.pendingPair.findIndex((p) => p.kind === "publish")
+      if (idx >= 0) {
+        const entry = this.pendingPair.splice(idx, 1)[0]!
+        entry.reject(new SignalRequestError(code, message))
+        return true
+      }
+      return false
+    }
+    if (code === "invalid_message" || code === "rate_limited") {
+      const entry = this.pendingPair.shift()!
+      entry.reject(new SignalRequestError(code, message))
+      return true
+    }
+    return false
   }
 
   private startPing(ws: WebSocket): void {
@@ -451,5 +795,11 @@ export class SignalClient {
     const waiters = this.readyWaiters
     this.readyWaiters = []
     for (const w of waiters) w.reject(err)
+  }
+
+  private rejectPendingPair(err: Error): void {
+    const pending = this.pendingPair
+    this.pendingPair = []
+    for (const p of pending) p.reject(err)
   }
 }

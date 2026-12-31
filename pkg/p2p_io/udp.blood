@@ -198,6 +198,10 @@ pub fn mio_out_queue_apply_front(
             p2p_core.mc_wipe_vec(mut pkt.bytes)
             fail .Closed
         }
+        .InvalidFormat => {
+            p2p_core.mc_wipe_vec(mut pkt.bytes)
+            fail .InvalidFormat
+        }
     }
 }
 
@@ -218,6 +222,10 @@ pub fn mio_out_queue_record_send(
         .Closed => {
             p2p_core.mc_wipe_vec(mut bytes)
             fail .Closed
+        }
+        .InvalidFormat => {
+            p2p_core.mc_wipe_vec(mut bytes)
+            fail .InvalidFormat
         }
     }
 }

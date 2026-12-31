@@ -9,7 +9,7 @@ namespace p2p_ffi
 /// Placeholder root for `blood build p2p_ffi.main --cdylib`.
 pub fn main() -> i32 { 0i32 }
 
-/// Returns the ABI version (`0x00010000`).
+/// Returns the ABI version (`0x00010100`, 1.1.0).
 @export("bp_version")
 pub fn bp_version() -> u32 { p2p_ffi_core.BP_VERSION }
 
@@ -29,7 +29,18 @@ pub fn bp_engine_free(engine: u64) -> i32 { p2p_ffi_core.bp_engine_free_impl(eng
 pub fn bp_conn_new(
     engine: u64, is_initiator: u32, raw_dc: u32, seed: [u8], now_secs: u64, now_ns: u64,
 ) -> u64 {
-    provide { crypto.awslc.Sys, crypto.awslc.Live } { p2p_ffi_core.bp_conn_new_impl(engine, is_initiator, raw_dc, seed, now_secs, now_ns) }
+    p2p_ffi_core.bp_conn_new_impl(engine, is_initiator, raw_dc, seed, now_secs, now_ns)
+}
+
+/// Allocates a new connection with optional 32-byte `expected_peer_key` (empty = unpinned)
+/// and optional `cfg_tlv` (`[tag: u8][len: u16_le][val: len bytes]*`, `BP_CFG_*`).
+/// Returns `0` on invalid arguments, unknown TLV tag, or when full.
+@export("bp_conn_new_ex")
+pub fn bp_conn_new_ex(
+    engine: u64, is_initiator: u32, raw_dc: u32, seed: [u8],
+    expected_peer_key: [u8], cfg_tlv: [u8], now_secs: u64, now_ns: u64,
+) -> u64 {
+    p2p_ffi_core.bp_conn_new_ex_impl(engine, is_initiator, raw_dc, seed, expected_peer_key, cfg_tlv, now_secs, now_ns)
 }
 
 /// Wipes and removes `conn` from `engine`. Returns `0` on success or negative error.
@@ -42,14 +53,31 @@ pub fn bp_conn_free(engine: u64, conn: u64) -> i32 { p2p_ffi_core.bp_conn_free_i
 pub fn bp_conn_add_candidate(
     engine: u64, conn: u64, ip_v4_be: u32, port: u16, kind: u8, now_ns: u64,
 ) -> i32 {
-    provide { crypto.awslc.Sys, crypto.awslc.Live } { p2p_ffi_core.bp_conn_add_candidate_impl(engine, conn, ip_v4_be, port, kind, now_ns) }
+    p2p_ffi_core.bp_conn_add_candidate_impl(engine, conn, ip_v4_be, port, kind, now_ns)
+}
+
+/// Adds a local IPv4 (4-byte `ip`) or IPv6 (16-byte `ip`) UDP ICE candidate with an
+/// optional `related` base address (`rel_ip` empty + `rel_port == 0` when absent).
+@export("bp_conn_add_candidate_ex")
+pub fn bp_conn_add_candidate_ex(
+    engine: u64, conn: u64, ip: [u8], port: u16, kind: u8,
+    rel_ip: [u8], rel_port: u16, now_ns: u64,
+) -> i32 {
+    p2p_ffi_core.bp_conn_add_candidate_ex_impl(engine, conn, ip, port, kind, rel_ip, rel_port, now_ns)
+}
+
+/// Replaces all local ICE candidates from packed `[kind: u8][addr: sockaddr][related: opt_sockaddr]*`
+/// records (empty clears all) and queues any resulting actions.
+@export("bp_conn_replace_local_candidates")
+pub fn bp_conn_replace_local_candidates(engine: u64, conn: u64, cands: [u8], now_ns: u64) -> i32 {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } { p2p_ffi_core.bp_conn_replace_local_candidates_impl(engine, conn, cands, now_ns) }
 }
 
 /// Creates an SDP offer, writes its UTF-8 bytes into `out`, and queues any resulting actions.
 /// Returns bytes written, `-2` if `out` is too small, or another negative error code.
 @export("bp_conn_create_offer")
 pub fn bp_conn_create_offer(engine: u64, conn: u64, now_ns: u64, mut out: [u8]) -> i32 {
-    provide { crypto.awslc.Sys, crypto.awslc.Live } { p2p_ffi_core.bp_conn_create_offer_impl(engine, conn, now_ns, mut out) }
+    p2p_ffi_core.bp_conn_create_offer_impl(engine, conn, now_ns, mut out)
 }
 
 /// Applies a remote SDP offer, writes the UTF-8 answer into `out`, and queues any actions.
@@ -63,6 +91,24 @@ pub fn bp_conn_on_offer(engine: u64, conn: u64, sdp: [u8], now_ns: u64, mut out:
 @export("bp_conn_on_answer")
 pub fn bp_conn_on_answer(engine: u64, conn: u64, sdp: [u8], now_ns: u64) -> i32 {
     provide { crypto.awslc.Sys, crypto.awslc.Live } { p2p_ffi_core.bp_conn_on_answer_impl(engine, conn, sdp, now_ns) }
+}
+
+/// Applies a remote trickle ICE candidate line (UTF-8; empty or `a=end-of-candidates`
+/// marks end-of-candidates) and queues any resulting actions.
+@export("bp_conn_on_remote_candidate")
+pub fn bp_conn_on_remote_candidate(engine: u64, conn: u64, cand: [u8], now_ns: u64) -> i32 {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } { p2p_ffi_core.bp_conn_on_remote_candidate_impl(engine, conn, cand, now_ns) }
+}
+
+/// Starts a local ICE restart with fresh `new_ufrag`, `new_pwd`, and `new_tie`, writes the
+/// UTF-8 `ice_restart` SDP offer into `out`, and queues any resulting actions.
+/// Returns bytes written, `-2` if `out` is too small (retry with the same credentials), or negative error.
+@export("bp_conn_on_network_change")
+pub fn bp_conn_on_network_change(
+    engine: u64, conn: u64, new_ufrag: [u8], new_pwd: [u8],
+    new_tie: u64, now_ns: u64, mut out: [u8],
+) -> i32 {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } { p2p_ffi_core.bp_conn_on_network_change_impl(engine, conn, new_ufrag, new_pwd, new_tie, now_ns, mut out) }
 }
 
 /// Toggles relay path availability (`ready != 0`) and queues any resulting actions.
@@ -85,6 +131,16 @@ pub fn bp_conn_on_udp_v4(
     remote_ip: u32, remote_port: u16, data: [u8], now_ns: u64,
 ) -> i32 {
     provide { crypto.awslc.Sys, crypto.awslc.Live } { p2p_ffi_core.bp_conn_on_udp_v4_impl(engine, conn, local_ip, local_port, remote_ip, remote_port, data, now_ns) }
+}
+
+/// Delivers an inbound IPv6 UDP datagram (`local_ip` and `remote_ip` must be 16 bytes)
+/// and queues any resulting actions.
+@export("bp_conn_on_udp_v6")
+pub fn bp_conn_on_udp_v6(
+    engine: u64, conn: u64, local_ip: [u8], local_port: u16,
+    remote_ip: [u8], remote_port: u16, data: [u8], now_ns: u64,
+) -> i32 {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } { p2p_ffi_core.bp_conn_on_udp_v6_impl(engine, conn, local_ip, local_port, remote_ip, remote_port, data, now_ns) }
 }
 
 /// Delivers inbound decoded relay payload bytes and queues any resulting actions.
@@ -113,7 +169,8 @@ pub fn bp_conn_reset_stream(engine: u64, conn: u64, stream_id: u16, code: u16, n
 }
 
 /// Sends a single frame on `stream_id`. Returns `0` (`Sent`), `-4` (`Full`),
-/// `-5` (`WouldBlock`), `-6` (`Closed`), or another negative error code.
+/// `-5` (`WouldBlock`), `-6` (`Closed`), `-8` (`InvalidFormat`, e.g. oversized frame),
+/// or another negative error code.
 @export("bp_conn_send")
 pub fn bp_conn_send(engine: u64, conn: u64, stream_id: u16, data: [u8], now_ns: u64) -> i32 {
     provide { crypto.awslc.Sys, crypto.awslc.Live } { p2p_ffi_core.bp_conn_send_impl(engine, conn, stream_id, data, now_ns) }
@@ -164,3 +221,17 @@ pub fn bp_conn_abort(engine: u64, conn: u64, reason_code: u8) -> i32 {
 /// 5=Closed`) or a negative error code.
 @export("bp_conn_phase")
 pub fn bp_conn_phase(engine: u64, conn: u64) -> i32 { p2p_ffi_core.bp_conn_phase_impl(engine, conn) }
+
+/// Writes the fixed 82-byte little-endian `ConnStats` snapshot into `out`.
+/// Returns `82`, `-2` if `out` is smaller than 82 bytes, or another negative error code.
+@export("bp_conn_stats")
+pub fn bp_conn_stats(engine: u64, conn: u64, mut out: [u8]) -> i32 {
+    p2p_ffi_core.bp_conn_stats_impl(engine, conn, mut out)
+}
+
+/// Writes the encoded `PathInfo` snapshot (`29..=97` bytes) into `out`.
+/// Returns bytes written, `-2` if `out` is too small, or another negative error code.
+@export("bp_conn_describe")
+pub fn bp_conn_describe(engine: u64, conn: u64, mut out: [u8]) -> i32 {
+    p2p_ffi_core.bp_conn_describe_impl(engine, conn, mut out)
+}

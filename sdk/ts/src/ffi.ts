@@ -3,12 +3,14 @@ import { existsSync } from "node:fs"
 import { createRequire } from "node:module"
 import { fileURLToPath } from "node:url"
 import {
+  CONN_PHASES,
   PATH_MODES,
   type CloseReasonCode,
+  type ConnPhase,
   type PathMode,
 } from "./types.ts"
 
-export const BP_VERSION = 0x0001_0000
+export const BP_VERSION = 0x0001_0100
 export const BP_NO_DEADLINE = 0xffff_ffff_ffff_ffffn
 
 export const BP_OK = 0
@@ -22,11 +24,37 @@ export const BP_ERR_BAD_STATE = -7
 export const BP_ERR_INVALID_FORMAT = -8
 export const BP_ERR_OVERFLOW = -9
 export const BP_ERR_INTERNAL = -10
+export const BP_ERR_NOT_FOUND = -11
+export const BP_ERR_AUTH = -12
+export const BP_ERR_IDENTITY = -13
+export const BP_ERR_EXPIRED = -14
+export const BP_ERR_BURNED = -15
+export const BP_ERR_CLAIMED = -16
 
 export const BP_CAND_HOST = 0
 export const BP_CAND_SRFLX = 1
 export const BP_CAND_PRFLX = 2
 export const BP_CAND_RELAY = 3
+
+export const BP_CFG_MAX_TX_BYTES = 1
+export const BP_CFG_MAX_RX_BYTES = 2
+export const BP_CFG_MAX_STREAM_TX_BYTES = 3
+export const BP_CFG_MAX_STREAM_RX_BYTES = 4
+export const BP_CFG_MAX_STREAMS = 5
+export const BP_CFG_DRAIN_TIMEOUT_MS = 6
+export const BP_CFG_IDLE_TIMEOUT_MS = 7
+export const BP_CFG_REQUIRE_DTLS_COOKIE = 8
+export const BP_CFG_DTLS_MTU = 9
+export const BP_CFG_DATA_CHANNEL_LABEL = 10
+export const BP_CFG_PROBE_INTERVAL_MS = 11
+export const BP_CFG_MIN_SWITCH_DWELL_MS = 12
+export const BP_CFG_FAILOVER_MISSES = 13
+export const BP_CFG_CLOCK_JUMP_THRESHOLD_MS = 14
+export const BP_CFG_HYSTERESIS_MS = 15
+export const BP_CFG_LAN_PREFER_MS = 16
+
+export const BP_STATS_LEN = 82
+export const BP_DESCRIBE_MAX_LEN = 97
 
 export const BP_ACT_SEND_UDP = 1
 export const BP_ACT_SEND_RELAY = 2
@@ -44,87 +72,78 @@ export const BP_ACT_EVENT_STREAM_RESET = 12
 export const BP_POLL_HDR_LEN = 7
 export const BP_SEND_HDR_LEN = 6
 
+const U64 = FFIType.u64
+const U32 = FFIType.u32
+const U16 = FFIType.u16
+const U8 = FFIType.u8
+const I32 = FFIType.i32
+const PTR = FFIType.ptr
+
 const SYMBOLS = {
-  bp_version: { args: [], returns: FFIType.u32 },
-  bp_engine_new: { args: [FFIType.u32], returns: FFIType.u64 },
-  bp_engine_free: { args: [FFIType.u64], returns: FFIType.i32 },
-  bp_conn_new: {
-    args: [FFIType.u64, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.u64],
-    returns: FFIType.u64,
-  },
-  bp_conn_free: { args: [FFIType.u64, FFIType.u64], returns: FFIType.i32 },
-  bp_conn_add_candidate: {
-    args: [FFIType.u64, FFIType.u64, FFIType.u32, FFIType.u16, FFIType.u8, FFIType.u64],
-    returns: FFIType.i32,
-  },
-  bp_conn_create_offer: {
-    args: [FFIType.u64, FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u64],
-    returns: FFIType.i32,
-  },
-  bp_conn_on_offer: {
-    args: [FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u64],
-    returns: FFIType.i32,
-  },
-  bp_conn_on_answer: {
-    args: [FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.u64],
-    returns: FFIType.i32,
-  },
-  bp_conn_set_relay_ready: {
-    args: [FFIType.u64, FFIType.u64, FFIType.u32, FFIType.u64],
-    returns: FFIType.i32,
-  },
-  bp_conn_update_relay: {
-    args: [FFIType.u64, FFIType.u64, FFIType.u32, FFIType.u64],
-    returns: FFIType.i32,
-  },
-  bp_conn_on_udp_v4: {
-    args: [
-      FFIType.u64, FFIType.u64,
-      FFIType.u32, FFIType.u16,
-      FFIType.u32, FFIType.u16,
-      FFIType.ptr, FFIType.u64,
-      FFIType.u64,
-    ],
-    returns: FFIType.i32,
-  },
-  bp_conn_on_relay: {
-    args: [FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.u64],
-    returns: FFIType.i32,
-  },
-  bp_conn_open_stream: { args: [FFIType.u64, FFIType.u64], returns: FFIType.i32 },
-  bp_conn_close_stream: {
-    args: [FFIType.u64, FFIType.u64, FFIType.u16, FFIType.u64],
-    returns: FFIType.i32,
-  },
-  bp_conn_reset_stream: {
-    args: [FFIType.u64, FFIType.u64, FFIType.u16, FFIType.u16, FFIType.u64],
-    returns: FFIType.i32,
-  },
-  bp_conn_send: {
-    args: [FFIType.u64, FFIType.u64, FFIType.u16, FFIType.ptr, FFIType.u64, FFIType.u64],
-    returns: FFIType.i32,
-  },
-  bp_conn_send_batch: {
-    args: [FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.u64],
-    returns: FFIType.i32,
-  },
-  bp_conn_poll_batch: {
-    args: [FFIType.u64, FFIType.u64, FFIType.ptr, FFIType.u64],
-    returns: FFIType.i32,
-  },
-  bp_conn_on_timer: { args: [FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
-  bp_conn_next_deadline_ns: { args: [FFIType.u64, FFIType.u64], returns: FFIType.u64 },
-  bp_conn_close: { args: [FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
-  bp_conn_abort: { args: [FFIType.u64, FFIType.u64, FFIType.u8], returns: FFIType.i32 },
-  bp_conn_phase: { args: [FFIType.u64, FFIType.u64], returns: FFIType.i32 },
-  blood_thread_enter: { args: [], returns: FFIType.i32 },
+  bp_version: { args: [], returns: U32 },
+  bp_engine_new: { args: [U32], returns: U64 },
+  bp_engine_free: { args: [U64], returns: I32 },
+  bp_conn_new: { args: [U64, U32, U32, PTR, U64, U64, U64], returns: U64 },
+  bp_conn_new_ex: { args: [U64, U32, U32, PTR, U64, PTR, U64, PTR, U64, U64, U64], returns: U64 },
+  bp_conn_free: { args: [U64, U64], returns: I32 },
+  bp_conn_add_candidate: { args: [U64, U64, U32, U16, U8, U64], returns: I32 },
+  bp_conn_add_candidate_ex: { args: [U64, U64, PTR, U64, U16, U8, PTR, U64, U16, U64], returns: I32 },
+  bp_conn_replace_local_candidates: { args: [U64, U64, PTR, U64, U64], returns: I32 },
+  bp_conn_create_offer: { args: [U64, U64, U64, PTR, U64], returns: I32 },
+  bp_conn_on_offer: { args: [U64, U64, PTR, U64, U64, PTR, U64], returns: I32 },
+  bp_conn_on_answer: { args: [U64, U64, PTR, U64, U64], returns: I32 },
+  bp_conn_on_remote_candidate: { args: [U64, U64, PTR, U64, U64], returns: I32 },
+  bp_conn_on_network_change: { args: [U64, U64, PTR, U64, PTR, U64, U64, U64, PTR, U64], returns: I32 },
+  bp_conn_set_relay_ready: { args: [U64, U64, U32, U64], returns: I32 },
+  bp_conn_update_relay: { args: [U64, U64, U32, U64], returns: I32 },
+  bp_conn_on_udp_v4: { args: [U64, U64, U32, U16, U32, U16, PTR, U64, U64], returns: I32 },
+  bp_conn_on_udp_v6: { args: [U64, U64, PTR, U64, U16, PTR, U64, U16, PTR, U64, U64], returns: I32 },
+  bp_conn_on_relay: { args: [U64, U64, PTR, U64, U64], returns: I32 },
+  bp_conn_open_stream: { args: [U64, U64], returns: I32 },
+  bp_conn_close_stream: { args: [U64, U64, U16, U64], returns: I32 },
+  bp_conn_reset_stream: { args: [U64, U64, U16, U16, U64], returns: I32 },
+  bp_conn_send: { args: [U64, U64, U16, PTR, U64, U64], returns: I32 },
+  bp_conn_send_batch: { args: [U64, U64, PTR, U64, U64], returns: I32 },
+  bp_conn_poll_batch: { args: [U64, U64, PTR, U64], returns: I32 },
+  bp_conn_on_timer: { args: [U64, U64, U64], returns: I32 },
+  bp_conn_next_deadline_ns: { args: [U64, U64], returns: U64 },
+  bp_conn_close: { args: [U64, U64, U64], returns: I32 },
+  bp_conn_abort: { args: [U64, U64, U8], returns: I32 },
+  bp_conn_phase: { args: [U64, U64], returns: I32 },
+  bp_conn_stats: { args: [U64, U64, PTR, U64], returns: I32 },
+  bp_conn_describe: { args: [U64, U64, PTR, U64], returns: I32 },
+  bp_pair_code_encode: { args: [PTR, U64, PTR, U64], returns: I32 },
+  bp_pair_code_parse: { args: [PTR, U64, PTR, U64], returns: I32 },
+  bp_pair_code_hash: { args: [PTR, U64, PTR, U64], returns: I32 },
+  bp_pair_lookup_buckets: { args: [U64, U64, PTR, U64], returns: I32 },
+  bp_pair_derive_lookup_key: { args: [PTR, U64, U64, U32, U32, U32, PTR, U64], returns: I32 },
+  bp_pair_joiner_start: { args: [PTR, U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64], returns: I32 },
+  bp_pair_joiner_recv_hello: { args: [U64, PTR, U64, PTR, U64, PTR, U64], returns: I32 },
+  bp_pair_joiner_recv_confirm: { args: [U64, PTR, U64, PTR, U64], returns: I32 },
+  bp_pair_joiner_send_enroll: { args: [U64, PTR, U64, PTR, U64], returns: I32 },
+  bp_pair_joiner_recv_enroll_resp: { args: [U64, PTR, U64, PTR, U64, PTR, U64], returns: I32 },
+  bp_pair_joiner_state: { args: [U64], returns: I32 },
+  bp_pair_joiner_free: { args: [U64], returns: I32 },
+  bp_pair_table_new: { args: [U32], returns: U64 },
+  bp_pair_table_free: { args: [U64], returns: I32 },
+  bp_pair_table_insert: { args: [U64, PTR, U64, PTR, U64, PTR, U64, U64, U64, PTR, U64], returns: I32 },
+  bp_pair_table_claim_hello: { args: [U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64, U64, PTR, U64], returns: I32 },
+  bp_pair_table_recv_confirm: { args: [U64, U64, PTR, U64, PTR, U64, U64, PTR, U64], returns: I32 },
+  bp_pair_table_recv_enroll: { args: [U64, U64, PTR, U64, PTR, U64, U64, PTR, U64], returns: I32 },
+  bp_pair_table_send_enroll_resp: { args: [U64, U64, PTR, U64, U64, PTR, U64], returns: I32 },
+  bp_pair_table_state: { args: [U64, U64], returns: I32 },
+  bp_pair_table_cancel: { args: [U64, U64], returns: I32 },
+  bp_pair_table_prune: { args: [U64, U64], returns: I32 },
+  blood_thread_enter: { args: [], returns: I32 },
 } as const
 
 export type BloodP2pSymbols = ReturnType<typeof dlopen<typeof SYMBOLS>>["symbols"]
 
 const libCache = new Map<string, BloodP2pSymbols>()
-
 const require = createRequire(import.meta.url)
+const textEncoder = new TextEncoder()
+const textDecoder = new TextDecoder()
+const EMPTY = new Uint8Array(0)
 
 /**
  * Resolves `libblood_p2p.{so,dylib}` / `blood_p2p.dll` from the matching
@@ -204,6 +223,12 @@ export function parseIpv4Be(ip: string): number | null {
   return parts === 4 ? acc >>> 0 : null
 }
 
+/** Converts a big-endian IPv4 `u32` into a 4-byte `Uint8Array`. */
+export function ipv4BeToBytes(ipBe: number): Uint8Array {
+  const u = ipBe >>> 0
+  return new Uint8Array([(u >>> 24) & 0xff, (u >>> 16) & 0xff, (u >>> 8) & 0xff, u & 0xff])
+}
+
 let lastIpBe = -1
 let lastIpStr = ""
 
@@ -215,6 +240,302 @@ export function formatIpv4Be(ipBe: number): string {
   lastIpBe = u
   lastIpStr = s
   return s
+}
+
+/** Parses an RFC 4291 IPv6 literal (stripping optional `%scope`) into 16 bytes, or `null`. */
+export function parseIpv6(ip: string): Uint8Array | null {
+  const pct = ip.indexOf("%")
+  const s = pct >= 0 ? ip.slice(0, pct) : ip
+  if (!s.includes(":")) return null
+  const halves = s.split("::")
+  if (halves.length > 2) return null
+
+  const parseSide = (part: string): number[] | null => {
+    if (part === "") return []
+    const tokens = part.split(":")
+    const groups: number[] = []
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!
+      if (tok.includes(".")) {
+        if (i !== tokens.length - 1) return null
+        const v4 = parseIpv4Be(tok)
+        if (v4 === null) return null
+        groups.push((v4 >>> 16) & 0xffff, v4 & 0xffff)
+      } else {
+        if (tok.length < 1 || tok.length > 4 || !/^[0-9a-fA-F]+$/.test(tok)) return null
+        groups.push(parseInt(tok, 16))
+      }
+    }
+    return groups
+  }
+
+  const left = parseSide(halves[0]!)
+  if (left === null) return null
+  let groups: number[]
+  if (halves.length === 1) {
+    if (left.length !== 8) return null
+    groups = left
+  } else {
+    const right = parseSide(halves[1]!)
+    if (right === null || left.length + right.length >= 8) return null
+    const zeros = 8 - left.length - right.length
+    groups = [...left, ...new Array<number>(zeros).fill(0), ...right]
+  }
+  const out = new Uint8Array(16)
+  for (let i = 0; i < 8; i++) {
+    out[i * 2] = (groups[i]! >>> 8) & 0xff
+    out[i * 2 + 1] = groups[i]! & 0xff
+  }
+  return out
+}
+
+/** Formats a 16-byte IPv6 address in canonical RFC 5952 compressed lowercase form. */
+export function formatIpv6(bytes: Uint8Array): string {
+  if (bytes.byteLength !== 16) throw new RangeError("IPv6 address must be 16 bytes")
+  const g: number[] = new Array(8)
+  for (let i = 0; i < 8; i++) g[i] = (bytes[i * 2]! << 8) | bytes[i * 2 + 1]!
+  let bestStart = -1
+  let bestLen = 0
+  let curStart = -1
+  let curLen = 0
+  for (let i = 0; i < 8; i++) {
+    if (g[i] === 0) {
+      if (curStart < 0) curStart = i
+      curLen++
+      if (curLen > bestLen) {
+        bestStart = curStart
+        bestLen = curLen
+      }
+    } else {
+      curStart = -1
+      curLen = 0
+    }
+  }
+  if (bestLen < 2) return g.map((x) => x.toString(16)).join(":")
+  const left = g.slice(0, bestStart).map((x) => x.toString(16)).join(":")
+  const right = g.slice(bestStart + bestLen).map((x) => x.toString(16)).join(":")
+  return `${left}::${right}`
+}
+
+/** Optional `P2pConfig` knobs passed to `bp_conn_new_ex`. */
+export interface ConnConfig {
+  readonly maxTxBytes?: number
+  readonly maxRxBytes?: number
+  readonly maxStreamTxBytes?: number
+  readonly maxStreamRxBytes?: number
+  readonly maxStreams?: number
+  readonly drainTimeoutMs?: number
+  readonly idleTimeoutMs?: number
+  readonly requireDtlsCookie?: boolean
+  readonly dtlsMtu?: number
+  readonly dataChannelLabel?: string
+  readonly probeIntervalMs?: number
+  readonly minSwitchDwellMs?: number
+  readonly failoverMisses?: number
+  readonly clockJumpThresholdMs?: number
+  readonly hysteresisMs?: number
+  readonly lanPreferMs?: number
+}
+
+/** Encodes `ConnConfig` into `bp_conn_new_ex`'s `[tag: u8][len: u16_le][val]*` TLV buffer. */
+export function encodeConnConfig(cfg?: ConnConfig): Uint8Array {
+  if (!cfg) return EMPTY
+  const parts: Uint8Array[] = []
+  const pushU64 = (tag: number, val: number | undefined) => {
+    if (val === undefined) return
+    if (!Number.isSafeInteger(val) || val < 0) throw new RangeError(`invalid config value for tag ${tag}`)
+    const b = new Uint8Array(11)
+    const v = new DataView(b.buffer)
+    b[0] = tag
+    v.setUint16(1, 8, true)
+    v.setBigUint64(3, BigInt(val), true)
+    parts.push(b)
+  }
+  pushU64(BP_CFG_MAX_TX_BYTES, cfg.maxTxBytes)
+  pushU64(BP_CFG_MAX_RX_BYTES, cfg.maxRxBytes)
+  pushU64(BP_CFG_MAX_STREAM_TX_BYTES, cfg.maxStreamTxBytes)
+  pushU64(BP_CFG_MAX_STREAM_RX_BYTES, cfg.maxStreamRxBytes)
+  pushU64(BP_CFG_MAX_STREAMS, cfg.maxStreams)
+  pushU64(BP_CFG_DRAIN_TIMEOUT_MS, cfg.drainTimeoutMs)
+  pushU64(BP_CFG_IDLE_TIMEOUT_MS, cfg.idleTimeoutMs)
+  if (cfg.requireDtlsCookie !== undefined) {
+    parts.push(new Uint8Array([BP_CFG_REQUIRE_DTLS_COOKIE, 1, 0, cfg.requireDtlsCookie ? 1 : 0]))
+  }
+  pushU64(BP_CFG_DTLS_MTU, cfg.dtlsMtu)
+  if (cfg.dataChannelLabel !== undefined) {
+    const raw = textEncoder.encode(cfg.dataChannelLabel)
+    if (raw.byteLength === 0 || raw.byteLength > 256) {
+      throw new RangeError("dataChannelLabel must be 1..=256 UTF-8 bytes")
+    }
+    const b = new Uint8Array(3 + raw.byteLength)
+    b[0] = BP_CFG_DATA_CHANNEL_LABEL
+    new DataView(b.buffer).setUint16(1, raw.byteLength, true)
+    b.set(raw, 3)
+    parts.push(b)
+  }
+  pushU64(BP_CFG_PROBE_INTERVAL_MS, cfg.probeIntervalMs)
+  pushU64(BP_CFG_MIN_SWITCH_DWELL_MS, cfg.minSwitchDwellMs)
+  if (cfg.failoverMisses !== undefined) {
+    if (!Number.isInteger(cfg.failoverMisses) || cfg.failoverMisses < 1 || cfg.failoverMisses > 0xffff_ffff) {
+      throw new RangeError("failoverMisses must be a positive u32")
+    }
+    const b = new Uint8Array(7)
+    const v = new DataView(b.buffer)
+    b[0] = BP_CFG_FAILOVER_MISSES
+    v.setUint16(1, 4, true)
+    v.setUint32(3, cfg.failoverMisses, true)
+    parts.push(b)
+  }
+  pushU64(BP_CFG_CLOCK_JUMP_THRESHOLD_MS, cfg.clockJumpThresholdMs)
+  pushU64(BP_CFG_HYSTERESIS_MS, cfg.hysteresisMs)
+  pushU64(BP_CFG_LAN_PREFER_MS, cfg.lanPreferMs)
+  if (parts.length === 0) return EMPTY
+  let total = 0
+  for (const p of parts) total += p.byteLength
+  const out = new Uint8Array(total)
+  let off = 0
+  for (const p of parts) {
+    out.set(p, off)
+    off += p.byteLength
+  }
+  return out
+}
+
+export interface LocalCandidate {
+  readonly kind: number
+  /** 4 bytes (IPv4) or 16 bytes (IPv6). */
+  readonly ip: Uint8Array
+  readonly port: number
+  /** Optional 4- or 16-byte related base IP (e.g. for `Srflx`). */
+  readonly relatedIp?: Uint8Array
+  readonly relatedPort?: number
+}
+
+/** Encodes candidates for `bp_conn_replace_local_candidates`. */
+export function encodeCandidateList(cands: readonly LocalCandidate[]): Uint8Array {
+  if (cands.length === 0) return EMPTY
+  let total = 0
+  for (const c of cands) {
+    if (c.ip.byteLength !== 4 && c.ip.byteLength !== 16) throw new RangeError("candidate ip must be 4 or 16 bytes")
+    total += 1 + 1 + c.ip.byteLength + 2
+    if (c.relatedIp && c.relatedIp.byteLength > 0) {
+      if (c.relatedIp.byteLength !== 4 && c.relatedIp.byteLength !== 16) {
+        throw new RangeError("candidate relatedIp must be 4 or 16 bytes")
+      }
+      total += 1 + c.relatedIp.byteLength + 2
+    } else {
+      total += 1
+    }
+  }
+  const out = new Uint8Array(total)
+  const view = new DataView(out.buffer)
+  let pos = 0
+  for (const c of cands) {
+    out[pos++] = c.kind
+    out[pos++] = c.ip.byteLength === 4 ? 4 : 6
+    out.set(c.ip, pos)
+    pos += c.ip.byteLength
+    view.setUint16(pos, c.port, false)
+    pos += 2
+    if (c.relatedIp && c.relatedIp.byteLength > 0) {
+      out[pos++] = c.relatedIp.byteLength === 4 ? 4 : 6
+      out.set(c.relatedIp, pos)
+      pos += c.relatedIp.byteLength
+      view.setUint16(pos, c.relatedPort ?? 0, false)
+      pos += 2
+    } else {
+      out[pos++] = 0
+    }
+  }
+  return out
+}
+
+export interface SocketAddr {
+  readonly family: 4 | 6
+  readonly ip: string
+  readonly port: number
+}
+
+/** Exact native `p2p_conn.ConnStats` decoded from `bp_conn_stats` (82 bytes). */
+export interface NativeConnStats {
+  readonly directUpgrades: number
+  readonly relayFailovers: number
+  readonly iceRestarts: number
+  readonly clockJumps: number
+  readonly bytesTxDirect: bigint
+  readonly bytesTxRelay: bigint
+  readonly bytesRxDirect: bigint
+  readonly bytesRxRelay: bigint
+  readonly firstConnectedNs: bigint | null
+  readonly firstDirectNs: bigint | null
+  readonly dupFramesDropped: bigint
+  readonly txFullCount: bigint
+}
+
+/** Decodes the 82-byte output of `bp_conn_stats`. */
+export function decodeConnStats(buf: Uint8Array, view: DataView): NativeConnStats {
+  if (buf.byteLength < BP_STATS_LEN) throw new RangeError("stats buffer shorter than 82 bytes")
+  return {
+    directUpgrades: view.getUint32(0, true),
+    relayFailovers: view.getUint32(4, true),
+    iceRestarts: view.getUint32(8, true),
+    clockJumps: view.getUint32(12, true),
+    bytesTxDirect: view.getBigUint64(16, true),
+    bytesTxRelay: view.getBigUint64(24, true),
+    bytesRxDirect: view.getBigUint64(32, true),
+    bytesRxRelay: view.getBigUint64(40, true),
+    firstConnectedNs: buf[48] === 1 ? view.getBigUint64(49, true) : null,
+    firstDirectNs: buf[57] === 1 ? view.getBigUint64(58, true) : null,
+    dupFramesDropped: view.getBigUint64(66, true),
+    txFullCount: view.getBigUint64(74, true),
+  }
+}
+
+/** Native `p2p_conn.PathInfo` decoded from `bp_conn_describe`. */
+export interface PathInfo {
+  readonly mode: PathMode
+  readonly phase: ConnPhase
+  readonly rttMs: number
+  readonly iceGen: number
+  readonly unackedBytes: number
+  readonly peerKey: Uint8Array | null
+  readonly localAddr: SocketAddr | null
+  readonly remoteAddr: SocketAddr | null
+}
+
+function readOptSockAddr(buf: Uint8Array, view: DataView, at: number, end: number): [SocketAddr | null, number] {
+  if (at >= end) throw new RangeError("truncated sockaddr")
+  const fam = buf[at]!
+  if (fam === 0) return [null, at + 1]
+  if (fam === 4 && at + 7 <= end) {
+    return [{ family: 4, ip: formatIpv4Be(view.getUint32(at + 1, false)), port: view.getUint16(at + 5, false) }, at + 7]
+  }
+  if (fam === 6 && at + 19 <= end) {
+    return [{ family: 6, ip: formatIpv6(buf.subarray(at + 1, at + 17)), port: view.getUint16(at + 17, false) }, at + 19]
+  }
+  throw new RangeError(`invalid sockaddr family ${fam}`)
+}
+
+/** Decodes the `29..=97`-byte output of `bp_conn_describe`. */
+export function decodePathInfo(buf: Uint8Array, view: DataView, len: number): PathInfo {
+  if (len < 29 || len > buf.byteLength) throw new RangeError(`invalid describe length ${len}`)
+  const mode = PATH_MODES[buf[0]!] ?? "none"
+  const phase = CONN_PHASES[buf[1]!] ?? "closed"
+  const rttMs = Number(view.getBigUint64(2, true))
+  const iceGen = Number(view.getBigUint64(10, true))
+  const unackedBytes = Number(view.getBigUint64(18, true))
+  let pos = 26
+  let peerKey: Uint8Array | null = null
+  if (buf[pos] === 1) {
+    if (pos + 33 > len) throw new RangeError("truncated describe peer_key")
+    peerKey = buf.slice(pos + 1, pos + 33)
+    pos += 33
+  } else {
+    pos += 1
+  }
+  const [localAddr, p1] = readOptSockAddr(buf, view, pos, len)
+  const [remoteAddr] = readOptSockAddr(buf, view, p1, len)
+  return { mode, phase, rttMs, iceGen, unackedBytes, peerKey, localAddr, remoteAddr }
 }
 
 /**
@@ -302,11 +623,12 @@ export class PollBuffer {
 
 /**
  * Zero-allocation visitor for `bp_conn_poll_batch` records.
- * `data` views point directly into the caller's scratch buffer and are only valid
- * until the next `bp_conn_poll_batch` call; copy if retaining past the callback.
+ * `data` and IPv6 `Uint8Array` views point directly into the caller's scratch buffer and are
+ * only valid until the next `bp_conn_poll_batch` call; copy if retaining past the callback.
  */
 export interface PollVisitor {
-  onSendUdpV4(ipBe: number, port: number, data: Uint8Array): void
+  onSendUdpV4(ipBe: number, port: number, data: Uint8Array, fromIpBe: number | null, fromPort: number): void
+  onSendUdpV6?(ip: Uint8Array, port: number, data: Uint8Array, fromIp: Uint8Array | null, fromPort: number): void
   onSendRelay(data: Uint8Array): void
   onSendSignal(kind: string, value: string): void
   onConnected(mode: PathMode, peerKey: Uint8Array | null): void
@@ -319,8 +641,6 @@ export interface PollVisitor {
   onClosed(reason: CloseReasonCode, retryable: boolean): void
   onNeedIceRestart(): void
 }
-
-const textDecoder = new TextDecoder()
 
 /**
  * Decodes `[kind: u8][stream_id: u16_le][len: u32_le][payload]*` from `buf[0..totalBytes]`.
@@ -351,13 +671,33 @@ export function decodePollBatch(
 
     switch (kind) {
       case BP_ACT_SEND_UDP: {
-        const fam = buf[p]
-        if (fam === 4 && len >= 7) {
+        if (len < 8) break
+        const toFam = buf[p]!
+        if (toFam === 4) {
           const ipBe = view.getUint32(p + 1, false)
           const port = view.getUint16(p + 5, false)
-          visitor.onSendUdpV4(ipBe, port, buf.subarray(p + 7, end))
+          const f = p + 7
+          const fromFam = buf[f]!
+          if (fromFam === 0) {
+            visitor.onSendUdpV4(ipBe, port, buf.subarray(f + 1, end), null, 0)
+          } else if (fromFam === 4 && f + 7 <= end) {
+            visitor.onSendUdpV4(ipBe, port, buf.subarray(f + 7, end), view.getUint32(f + 1, false), view.getUint16(f + 5, false))
+          } else if (fromFam === 6 && f + 19 <= end) {
+            visitor.onSendUdpV4(ipBe, port, buf.subarray(f + 19, end), null, 0)
+          }
+        } else if (toFam === 6 && len >= 20 && visitor.onSendUdpV6) {
+          const ip = buf.subarray(p + 1, p + 17)
+          const port = view.getUint16(p + 17, false)
+          const f = p + 19
+          const fromFam = buf[f]!
+          if (fromFam === 0) {
+            visitor.onSendUdpV6(ip, port, buf.subarray(f + 1, end), null, 0)
+          } else if (fromFam === 6 && f + 19 <= end) {
+            visitor.onSendUdpV6(ip, port, buf.subarray(f + 19, end), buf.subarray(f + 1, f + 17), view.getUint16(f + 17, false))
+          } else if (fromFam === 4 && f + 7 <= end) {
+            visitor.onSendUdpV6(ip, port, buf.subarray(f + 7, end), null, 0)
+          }
         }
-        // IPv6 SendUdp is skipped until p2p_ffi exports bp_conn_on_udp_v6.
         break
       }
       case BP_ACT_SEND_RELAY:

@@ -1,0 +1,474 @@
+/// Extended connection FFI operations: `bp_conn_new_ex` (peer-key pinning + TLV config),
+/// IPv4/IPv6 candidates with `related`, candidate replacement, trickle ICE, local ICE
+/// restart (`mn_on_network_change`), IPv6 UDP ingress, and `stats` / `describe` codecs.
+namespace p2p_ffi_core
+
+priv fn bp_apply_cfg_tlv(mut cfg: p2p_conn.P2pConfig, tlv: [u8]) -> bool {
+    let n = tlv.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        if n - pos < 3u64 { return false }
+        let tag = tlv[pos]
+        let len: u64 = bp_get_u16_le(tlv, pos + 1u64).to_u64()
+        let v = pos + 3u64
+        if len > n - v { return false }
+        let val = tlv[v..v + len]
+        match tag {
+            BP_CFG_MAX_TX_BYTES => {
+                if len != 8u64 { return false }
+                cfg.max_tx_bytes = bp_get_u64_le(val, 0u64)
+            }
+            BP_CFG_MAX_RX_BYTES => {
+                if len != 8u64 { return false }
+                cfg.max_rx_bytes = bp_get_u64_le(val, 0u64)
+            }
+            BP_CFG_MAX_STREAM_TX_BYTES => {
+                if len != 8u64 { return false }
+                cfg.max_stream_tx_bytes = bp_get_u64_le(val, 0u64)
+            }
+            BP_CFG_MAX_STREAM_RX_BYTES => {
+                if len != 8u64 { return false }
+                cfg.max_stream_rx_bytes = bp_get_u64_le(val, 0u64)
+            }
+            BP_CFG_MAX_STREAMS => {
+                if len != 8u64 { return false }
+                cfg.max_streams = bp_get_u64_le(val, 0u64)
+            }
+            BP_CFG_DRAIN_TIMEOUT_MS => {
+                if len != 8u64 { return false }
+                cfg.drain_timeout_ms = bp_get_u64_le(val, 0u64)
+            }
+            BP_CFG_IDLE_TIMEOUT_MS => {
+                if len != 8u64 { return false }
+                cfg.idle_timeout_ms = bp_get_u64_le(val, 0u64)
+            }
+            BP_CFG_REQUIRE_DTLS_COOKIE => {
+                if len != 1u64 || val[0] > 1u8 { return false }
+                cfg.require_dtls_cookie = val[0] == 1u8
+            }
+            BP_CFG_DTLS_MTU => {
+                if len != 8u64 { return false }
+                let mtu = bp_get_u64_le(val, 0u64)
+                if mtu < 512u64 || mtu > 65535u64 { return false }
+                cfg.dtls_mtu = mtu
+            }
+            BP_CFG_DATA_CHANNEL_LABEL => {
+                if len == 0u64 || len > 256u64 { return false }
+                let s = std.bytes.to_str(val) catch { std.Malformed { .. } => return false }
+                cfg.data_channel_label = s.clone()
+            }
+            BP_CFG_PROBE_INTERVAL_MS => {
+                if len != 8u64 { return false }
+                cfg.path.probe_interval_ms = bp_get_u64_le(val, 0u64)
+            }
+            BP_CFG_MIN_SWITCH_DWELL_MS => {
+                if len != 8u64 { return false }
+                cfg.path.min_switch_dwell_ms = bp_get_u64_le(val, 0u64)
+            }
+            BP_CFG_FAILOVER_MISSES => {
+                if len != 4u64 { return false }
+                let misses = bp_get_u32_le(val, 0u64)
+                if misses == 0u32 { return false }
+                cfg.path.failover_misses = misses
+            }
+            BP_CFG_CLOCK_JUMP_THRESHOLD_MS => {
+                if len != 8u64 { return false }
+                cfg.path.clock_jump_threshold_ms = bp_get_u64_le(val, 0u64)
+            }
+            BP_CFG_HYSTERESIS_MS => {
+                if len != 8u64 { return false }
+                cfg.path.hysteresis_ms = bp_get_u64_le(val, 0u64)
+            }
+            BP_CFG_LAN_PREFER_MS => {
+                if len != 8u64 { return false }
+                cfg.path.lan_prefer_ms = bp_get_u64_le(val, 0u64)
+            }
+            _ => return false
+        }
+        pos = v + len
+    }
+    true
+}
+
+pub fn bp_conn_new_ex_impl(
+    engine: u64,
+    is_initiator: u32,
+    raw_dc: u32,
+    seed: [u8],
+    expected_peer_key: [u8],
+    cfg_tlv: [u8],
+    now_secs: u64,
+    now_ns: u64,
+) -> u64 {
+    let slen = seed.len()
+    if slen != 32u64 && slen != 64u64 { return 0u64 }
+    let pin: Option<[u8; 32]> = if expected_peer_key.is_empty() {
+        .None
+    } else if expected_peer_key.len() == 32u64 {
+        let pk: [u8; 32] = [0u8; 32]
+        let _ = std.slice.copy_bytes(mut pk, expected_peer_key)
+        .Some(pk)
+    } else {
+        return 0u64
+    }
+
+    let eng = match std.hot.try_box_claim<BmEngine>(engine) {
+        .Claimed { value } => value
+        .Busy | .Invalid => return 0u64
+    }
+    defer { std.hot.box_put<BmEngine>(engine, move eng) }
+    let i: u64 = 0u64
+    while i < eng.slots.len() && eng.slots[i].handle != 0u64 { i += 1u64 }
+    if i >= eng.max_conns || eng.next_gen == 0u32 { return 0u64 }
+
+    let ed_seed: [u8; 32] = [0u8; 32]
+    let rng_seed: [u8; 32] = [0u8; 32]
+    defer p2p_core.mc_wipe(mut ed_seed)
+    defer p2p_core.mc_wipe(mut rng_seed)
+    if slen == 32u64 {
+        ed_seed = std.hash.blake3_derive_key("blood-p2p.ffi.ed25519.v1", seed)
+        rng_seed = std.hash.blake3_derive_key("blood-p2p.ffi.rng.v1", seed)
+    } else {
+        let _ = std.slice.copy_bytes(mut ed_seed, seed[0u64..32u64])
+        let _ = std.slice.copy_bytes(mut rng_seed, seed[32u64..64u64])
+    }
+    let ice_mat: [u8; 32] = std.hash.blake3_derive_key("blood-p2p.ffi.ice.v1", rng_seed)
+    let conn_rng: [u8; 32] = std.hash.blake3_derive_key("blood-p2p.ffi.conn.v1", rng_seed)
+    defer p2p_core.mc_wipe(mut ice_mat)
+    defer p2p_core.mc_wipe(mut conn_rng)
+
+    let ufrag = p2p_core.mc_hex_encode(ice_mat[0u64..8u64])
+    let pwd = p2p_core.mc_hex_encode(ice_mat[8u64..24u64])
+    let tie = std.bytes.load_u64_le(ice_mat, 24u64)
+
+    let gen = eng.next_gen
+    let cid = p2p_core.ConnId { slot: i.to_u32(), gen: gen.to_u64() }
+    let cfg = p2p_conn.mn_config(cid, ed_seed, is_initiator != 0u32, ufrag, pwd, tie)
+    defer p2p_core.mc_wipe(mut cfg.ed25519_seed)
+    cfg.raw_datachannel_mode = raw_dc != 0u32
+    cfg.expected_peer_key = pin
+    if !bp_apply_cfg_tlv(mut cfg, cfg_tlv) { return 0u64 }
+
+    let conn = p2p_conn.mn_new(cfg, conn_rng, now_secs, now_ns)
+    if p2p_conn.mn_phase(conn) == .Closed {
+        p2p_conn.mn_wipe(mut conn)
+        return 0u64
+    }
+
+    eng.next_gen = if gen == std.u32.MAX { 0u32 } else { gen + 1u32 }
+    let handle = bp_make_handle(engine, gen, i.to_u32())
+    let slot = BmConnSlot {
+        handle,
+        conn: .Some(move conn),
+        queue: std.VecDeque.new(),
+        cand_seq: 0u32,
+        pending_sdp: .None,
+        pending_sdp_kind: .None,
+        pending_offer_hash: [0u8; 32],
+    }
+    if i == eng.slots.len() {
+        eng.slots.push(move slot)
+    } else {
+        bp_slot_wipe(mut eng.slots[i])
+        eng.slots[i] = move slot
+    }
+    handle
+}
+
+priv fn bp_make_candidate(
+    seq: u32,
+    kind: p2p_ice.CandKind,
+    addr: p2p_core.SocketAddr,
+    related: Option<p2p_core.SocketAddr>,
+) -> p2p_ice.Candidate {
+    p2p_ice.Candidate {
+        foundation: "f${seq}",
+        component: 1u16,
+        priority: p2p_ice.mi_candidate_priority(kind, 1u16, addr.ip),
+        addr,
+        kind,
+        related,
+        generation: 0u32,
+    }
+}
+
+pub fn bp_conn_add_candidate_ex_impl(
+    engine: u64,
+    conn: u64,
+    ip: [u8],
+    port: u16,
+    kind: u8,
+    rel_ip: [u8],
+    rel_port: u16,
+    now_ns: u64,
+) -> i32 {
+    if port == 0u16 { return BP_ERR_INVALID }
+    let .Some(ck) = bp_cand_kind(kind) else { return BP_ERR_INVALID }
+    let .Some(addr_ip) = bp_ip_from_slice(ip) else { return BP_ERR_INVALID }
+    let related: Option<p2p_core.SocketAddr> = if rel_ip.is_empty() {
+        if rel_port != 0u16 { return BP_ERR_INVALID }
+        .None
+    } else {
+        if rel_port == 0u16 { return BP_ERR_INVALID }
+        let .Some(rip) = bp_ip_from_slice(rel_ip) else { return BP_ERR_INVALID }
+        .Some(p2p_core.SocketAddr { ip: rip, port: rel_port })
+    }
+    let eng = match std.hot.try_box_claim<BmEngine>(engine) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BmEngine>(engine, move eng) }
+    let .Some(idx) = bp_find_slot(eng, conn) else { return BP_ERR_INVALID }
+    let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BP_ERR_INVALID }
+    let res: i32 = if p2p_conn.mn_phase(c) == .Closed {
+        BP_ERR_CLOSED
+    } else {
+        eng.slots[idx].cand_seq = eng.slots[idx].cand_seq.wrapping_add(1u32)
+        let addr = p2p_core.SocketAddr { ip: addr_ip, port }
+        let cand = bp_make_candidate(eng.slots[idx].cand_seq, ck, addr, related)
+        p2p_conn.mn_add_local_candidate(mut c, cand, now_ns)
+        BP_OK
+    }
+    eng.slots[idx].conn = .Some(move c)
+    res
+}
+
+/// Decodes `[kind: u8][addr: sockaddr][related: opt_sockaddr]*` and replaces all local candidates.
+pub fn bp_conn_replace_local_candidates_impl(
+    engine: u64,
+    conn: u64,
+    cands: [u8],
+    now_ns: u64,
+) -> i32 needs { crypto.Crypto } {
+    let parsed: Vec<(p2p_ice.CandKind, p2p_core.SocketAddr, Option<p2p_core.SocketAddr>)> = []
+    let pos: u64 = 0u64
+    let n = cands.len()
+    while pos < n {
+        let .Some(ck) = bp_cand_kind(cands[pos]) else { return BP_ERR_INVALID_FORMAT }
+        pos += 1u64
+        let .Some((addr, alen)) = bp_read_sockaddr(cands, pos) else { return BP_ERR_INVALID_FORMAT }
+        if addr.port == 0u16 { return BP_ERR_INVALID_FORMAT }
+        pos += alen
+        if pos >= n { return BP_ERR_INVALID_FORMAT }
+        let related: Option<p2p_core.SocketAddr> = if cands[pos] == 0u8 {
+            pos += 1u64
+            .None
+        } else {
+            let .Some((rel, rlen)) = bp_read_sockaddr(cands, pos) else { return BP_ERR_INVALID_FORMAT }
+            if rel.port == 0u16 { return BP_ERR_INVALID_FORMAT }
+            pos += rlen
+            .Some(rel)
+        }
+        parsed.push((ck, addr, related))
+    }
+
+    let eng = match std.hot.try_box_claim<BmEngine>(engine) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BmEngine>(engine, move eng) }
+    let .Some(idx) = bp_find_slot(eng, conn) else { return BP_ERR_INVALID }
+    let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BP_ERR_INVALID }
+    let ph = p2p_conn.mn_phase(c)
+    if ph == .Closed || ph == .Draining {
+        eng.slots[idx].conn = .Some(move c)
+        return BP_ERR_CLOSED
+    }
+    let list: Vec<p2p_ice.Candidate> = []
+    for (ck, addr, related) in parsed {
+        eng.slots[idx].cand_seq = eng.slots[idx].cand_seq.wrapping_add(1u32)
+        list.push(bp_make_candidate(eng.slots[idx].cand_seq, ck, addr, related))
+    }
+    let actions = p2p_conn.mn_replace_local_candidates(mut c, list, now_ns)
+    eng.slots[idx].conn = .Some(move c)
+    bp_enqueue(mut eng.slots[idx].queue, move actions)
+    BP_OK
+}
+
+pub fn bp_conn_on_remote_candidate_impl(
+    engine: u64,
+    conn: u64,
+    cand: [u8],
+    now_ns: u64,
+) -> i32 needs { crypto.Crypto } {
+    let line = std.bytes.to_str(cand) catch { std.Malformed { .. } => return BP_ERR_INVALID_FORMAT }
+    let eng = match std.hot.try_box_claim<BmEngine>(engine) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BmEngine>(engine, move eng) }
+    let .Some(idx) = bp_find_slot(eng, conn) else { return BP_ERR_INVALID }
+    let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BP_ERR_INVALID }
+    if p2p_conn.mn_phase(c) == .Closed {
+        eng.slots[idx].conn = .Some(move c)
+        return BP_ERR_CLOSED
+    }
+    let actions = p2p_conn.mn_on_remote_candidate(mut c, line, now_ns)
+    eng.slots[idx].conn = .Some(move c)
+    bp_enqueue(mut eng.slots[idx].queue, move actions)
+    BP_OK
+}
+
+priv fn bp_restart_key_hash(ufrag: [u8], pwd: [u8], tie: u64) -> [u8; 32] {
+    let b = std.bytes.Bytes.with_capacity(ufrag.len() + pwd.len() + 16u64)
+    defer b.zeroize()
+    b.push_u64_le(ufrag.len())
+    b.push_bytes(ufrag)
+    b.push_bytes(pwd)
+    b.push_u64_le(tie)
+    std.hash.blake3(b.view_of())
+}
+
+pub fn bp_conn_on_network_change_impl(
+    engine: u64,
+    conn: u64,
+    new_ufrag: [u8],
+    new_pwd: [u8],
+    new_tie: u64,
+    now_ns: u64,
+    mut out: [u8],
+) -> i32 needs { crypto.Crypto } {
+    let ufrag = std.bytes.to_str(new_ufrag) catch { std.Malformed { .. } => return BP_ERR_INVALID_FORMAT }
+    let pwd = std.bytes.to_str(new_pwd) catch { std.Malformed { .. } => return BP_ERR_INVALID_FORMAT }
+    let eng = match std.hot.try_box_claim<BmEngine>(engine) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BmEngine>(engine, move eng) }
+    let .Some(idx) = bp_find_slot(eng, conn) else { return BP_ERR_INVALID }
+    let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BP_ERR_INVALID }
+    let ph = p2p_conn.mn_phase(c)
+    if ph == .Closed || ph == .Draining {
+        eng.slots[idx].conn = .Some(move c)
+        bp_clear_pending_sdp(mut eng.slots[idx])
+        return BP_ERR_CLOSED
+    }
+    let key_hash = bp_restart_key_hash(new_ufrag, new_pwd, new_tie)
+    defer p2p_core.mc_wipe(mut key_hash)
+    if bp_take_or_retry_sdp(mut eng.slots[idx], .Restart, key_hash, mut out) is .Some(rc) {
+        eng.slots[idx].conn = .Some(move c)
+        return rc
+    }
+    let (sdp, actions) = p2p_conn.mn_on_network_change(mut c, ufrag, pwd, new_tie, now_ns)
+    eng.slots[idx].conn = .Some(move c)
+    if sdp.is_empty() {
+        for a in mut actions {
+            let item = std.mem.replace(mut a, p2p_conn.P2pAction.SendRelay { bytes: [] })
+            bp_wipe_action(move item)
+        }
+        return BP_ERR_INVALID
+    }
+    bp_enqueue(mut eng.slots[idx].queue, move actions)
+    bp_emit_or_cache_sdp(mut eng.slots[idx], .Restart, key_hash, sdp, mut out)
+}
+
+pub fn bp_conn_on_udp_v6_impl(
+    engine: u64,
+    conn: u64,
+    local_ip: [u8],
+    local_port: u16,
+    remote_ip: [u8],
+    remote_port: u16,
+    data: [u8],
+    now_ns: u64,
+) -> i32 needs { crypto.Crypto } {
+    if local_ip.len() != 16u64 || remote_ip.len() != 16u64 { return BP_ERR_INVALID }
+    let lo: [u8; 16] = [0u8; 16]
+    let ro: [u8; 16] = [0u8; 16]
+    let _ = std.slice.copy_bytes(mut lo, local_ip)
+    let _ = std.slice.copy_bytes(mut ro, remote_ip)
+    let eng = match std.hot.try_box_claim<BmEngine>(engine) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BmEngine>(engine, move eng) }
+    let .Some(idx) = bp_find_slot(eng, conn) else { return BP_ERR_INVALID }
+    let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BP_ERR_INVALID }
+    let local = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V6 { octets: lo }, port: local_port }
+    let remote = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V6 { octets: ro }, port: remote_port }
+    let actions = p2p_conn.mn_on_udp(mut c, local, remote, data, now_ns)
+    eng.slots[idx].conn = .Some(move c)
+    bp_enqueue(mut eng.slots[idx].queue, move actions)
+    BP_OK
+}
+
+/// Encodes `p2p_conn.ConnStats` into a fixed 82-byte little-endian buffer (`BP_STATS_LEN`).
+pub fn bp_conn_stats_impl(engine: u64, conn: u64, mut out: [u8]) -> i32 {
+    if out.len() < BP_STATS_LEN { return BP_ERR_BUF_TOO_SMALL }
+    let eng = match std.hot.try_box_claim<BmEngine>(engine) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BmEngine>(engine, move eng) }
+    let .Some(idx) = bp_find_slot(eng, conn) else { return BP_ERR_INVALID }
+    let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BP_ERR_INVALID }
+    let st = p2p_conn.mn_stats(c)
+    eng.slots[idx].conn = .Some(move c)
+
+    bp_put_u32_le(mut out, 0u64, st.direct_upgrades)
+    bp_put_u32_le(mut out, 4u64, st.relay_failovers)
+    bp_put_u32_le(mut out, 8u64, st.ice_restarts)
+    bp_put_u32_le(mut out, 12u64, st.clock_jumps)
+    bp_put_u64_le(mut out, 16u64, st.bytes_tx_direct)
+    bp_put_u64_le(mut out, 24u64, st.bytes_tx_relay)
+    bp_put_u64_le(mut out, 32u64, st.bytes_rx_direct)
+    bp_put_u64_le(mut out, 40u64, st.bytes_rx_relay)
+    match st.first_connected_ns {
+        .Some(ns) => { out[48u64] = 1u8; bp_put_u64_le(mut out, 49u64, ns) }
+        .None => { out[48u64] = 0u8; bp_put_u64_le(mut out, 49u64, 0u64) }
+    }
+    match st.first_direct_ns {
+        .Some(ns) => { out[57u64] = 1u8; bp_put_u64_le(mut out, 58u64, ns) }
+        .None => { out[57u64] = 0u8; bp_put_u64_le(mut out, 58u64, 0u64) }
+    }
+    bp_put_u64_le(mut out, 66u64, st.dup_frames_dropped)
+    bp_put_u64_le(mut out, 74u64, st.tx_full_count)
+    BP_STATS_LEN.to_i32()
+}
+
+/// Encodes `p2p_conn.PathInfo` (29..=97 bytes, `BP_DESCRIBE_MAX_LEN`):
+/// `[mode: u8][phase: u8][rtt_ms: u64_le][ice_gen: u64_le][unacked_bytes: u64_le]`
+/// `[has_peer_key: u8][peer_key: 32?][local_addr: opt_sockaddr][remote_addr: opt_sockaddr]`.
+pub fn bp_conn_describe_impl(engine: u64, conn: u64, mut out: [u8]) -> i32 {
+    let eng = match std.hot.try_box_claim<BmEngine>(engine) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BmEngine>(engine, move eng) }
+    let .Some(idx) = bp_find_slot(eng, conn) else { return BP_ERR_INVALID }
+    let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BP_ERR_INVALID }
+    let info = p2p_conn.mn_describe(c)
+    eng.slots[idx].conn = .Some(move c)
+
+    let pk_len: u64 = if info.peer_key is .Some(_) { 33u64 } else { 1u64 }
+    let need: u64 = 26u64 + pk_len + bp_opt_sockaddr_len(info.local_addr) + bp_opt_sockaddr_len(info.remote_addr)
+    if out.len() < need { return BP_ERR_BUF_TOO_SMALL }
+
+    out[0u64] = bp_path_mode_code(info.mode)
+    out[1u64] = bp_phase_code(info.phase).to_u8()
+    bp_put_u64_le(mut out, 2u64, info.rtt_ms)
+    bp_put_u64_le(mut out, 10u64, info.ice_gen)
+    bp_put_u64_le(mut out, 18u64, info.unacked_bytes)
+    let pos: u64 = 26u64
+    match info.peer_key {
+        .Some(pk) => {
+            out[pos] = 1u8
+            bp_copy_bytes_at(mut out, pos + 1u64, pk)
+            pos += 33u64
+        }
+        .None => {
+            out[pos] = 0u8
+            pos += 1u64
+        }
+    }
+    pos += bp_put_opt_sockaddr(mut out, pos, info.local_addr)
+    pos += bp_put_opt_sockaddr(mut out, pos, info.remote_addr)
+    pos.to_i32()
+}

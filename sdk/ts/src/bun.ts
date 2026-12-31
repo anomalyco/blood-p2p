@@ -3,20 +3,34 @@ import { networkInterfaces } from "node:os"
 import {
   BP_CAND_HOST,
   BP_CAND_SRFLX,
+  BP_DESCRIBE_MAX_LEN,
   BP_ERR_BUF_TOO_SMALL,
   BP_ERR_CLOSED,
   BP_ERR_FULL,
+  BP_ERR_INVALID_FORMAT,
   BP_ERR_WOULD_BLOCK,
   BP_NO_DEADLINE,
   BP_OK,
+  BP_STATS_LEN,
   PollBuffer,
   SendBatchWriter,
+  decodeConnStats,
+  decodePathInfo,
   decodePollBatch,
+  encodeCandidateList,
+  encodeConnConfig,
   formatIpv4Be,
+  formatIpv6,
+  ipv4BeToBytes,
   loadBloodP2p,
   parseIpv4Be,
+  parseIpv6,
   slicePtr,
   type BloodP2pSymbols,
+  type ConnConfig,
+  type LocalCandidate,
+  type NativeConnStats,
+  type PathInfo,
   type PollVisitor,
 } from "./ffi.ts"
 import {
@@ -56,6 +70,8 @@ import {
 
 const RESOLVED: Promise<void> = Promise.resolve()
 const LOOPBACK_BE = 0x7f00_0001
+const LOOPBACK_V6 = new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+const EMPTY = new Uint8Array(0)
 const MAX_UDP_RETRY_QUEUE = 256
 const textEncoder = new TextEncoder()
 
@@ -64,6 +80,11 @@ type UdpSock = Bun.udp.Socket<"buffer">
 interface LocalIface {
   readonly ipBe: number
   readonly maskBe: number
+}
+
+interface LocalIfaceV6 {
+  readonly bytes: Uint8Array
+  readonly ip: string
 }
 
 interface PendingTx {
@@ -92,6 +113,12 @@ export interface BindOptions {
   readonly bindHost?: string
   /** Local UDP bind port (default `0`, ephemeral). */
   readonly bindPort?: number
+  /** Enable an IPv6 UDP socket when available (default `true` when `bindHost` is `"0.0.0.0"`/omitted). */
+  readonly ipv6?: boolean
+  /** Local IPv6 bind address (default `"::"`). */
+  readonly bindHostV6?: string
+  /** Local IPv6 UDP bind port (default `0`, ephemeral). */
+  readonly bindPortV6?: number
   /** Set `false` to disable UDP completely (relay-only mode). */
   readonly udp?: boolean
   /** Path to `libblood_p2p.{so,dylib,dll}` (default `BLOOD_P2P_LIB`, `@anomaly/p2p-<platform>-<arch>`, or repo `.build/`). */
@@ -100,6 +127,8 @@ export interface BindOptions {
   readonly maxConns?: number
   /** Default `raw_datachannel_mode` for inbound connections (default `false`). */
   readonly rawDataChannel?: boolean
+  /** Default `P2pConfig` knobs applied to new connections via `bp_conn_new_ex`. */
+  readonly connConfig?: ConnConfig
   /** Signal keepalive interval in ms (default 30000). */
   readonly keepaliveMs?: number
   /** Optional WebSocket factory (e.g. custom headers/TLS SNI). */
@@ -113,14 +142,21 @@ export interface BindOptions {
 export interface ConnectOptions {
   /** Use `raw_datachannel_mode` (no carrier envelope; for plain browser `RTCPeerConnection`). */
   readonly rawDataChannel?: boolean
+  /**
+   * Ed25519 peer key pinned inside `p2p_conn` (defaults to `peerKey` in carrier mode;
+   * pass `false` to disable native pinning).
+   */
+  readonly expectedPeerKey?: Uint8Array | string | false
+  /** Per-connection `P2pConfig` overrides (merged over `BindOptions.connConfig`). */
+  readonly connConfig?: ConnConfig
   /** Handshake timeout in ms (default 15000). */
   readonly timeoutMs?: number
 }
 
 /**
- * SDK-tracked connection counters.
- * Note: `p2p_ffi` does not yet export `mn_stats` (`ConnStats`), so native
- * retransmit/upgrade/tx_full counters are not included here.
+ * Combined SDK-tracked and native `p2p_conn.ConnStats` (`bp_conn_stats`) counters.
+ * All numeric fields are JSON-safe `number`s (use `decodeConnStats` in `@anomaly/p2p/ffi`
+ * if you need exact 64-bit `bigint` timestamps).
  */
 export interface ConnStats {
   readonly mode: PathMode
@@ -134,6 +170,33 @@ export interface ConnStats {
   readonly udpPacketsRx: number
   readonly relayFramesTx: number
   readonly relayFramesRx: number
+  readonly directUpgrades: number
+  readonly relayFailovers: number
+  readonly iceRestarts: number
+  readonly clockJumps: number
+  readonly bytesTxDirect: number
+  readonly bytesTxRelay: number
+  readonly bytesRxDirect: number
+  readonly bytesRxRelay: number
+  readonly firstConnectedNs: number | null
+  readonly firstDirectNs: number | null
+  readonly dupFramesDropped: number
+  readonly txFullCount: number
+}
+
+const ZERO_NATIVE_STATS: NativeConnStats = {
+  directUpgrades: 0,
+  relayFailovers: 0,
+  iceRestarts: 0,
+  clockJumps: 0,
+  bytesTxDirect: 0n,
+  bytesTxRelay: 0n,
+  bytesRxDirect: 0n,
+  bytesRxRelay: 0n,
+  firstConnectedNs: null,
+  firstDirectNs: null,
+  dupFramesDropped: 0n,
+  txFullCount: 0n,
 }
 
 export interface BatchFrame {
@@ -176,6 +239,47 @@ function collectLocalIfaces(bindHost: string): { ifaces: LocalIface[]; primaryBe
   const ifaces = [...primary, ...secondary, { ipBe: LOOPBACK_BE, maskBe: 0xff00_0000 }]
   const primaryBe = ifaces[0]!.ipBe
   return { ifaces, primaryBe, hasLoopback: true }
+}
+
+function collectLocalIfacesV6(bindHostV6: string): LocalIfaceV6[] {
+  if (bindHostV6 !== "::") {
+    const bytes = parseIpv6(bindHostV6)
+    if (!bytes) throw new RangeError(`invalid IPv6 bindHostV6 "${bindHostV6}"`)
+    return [{ bytes, ip: formatIpv6(bytes) }]
+  }
+  const out: LocalIfaceV6[] = []
+  const all = networkInterfaces()
+  for (const [name, addrs] of Object.entries(all)) {
+    if (!addrs) continue
+    if (name.startsWith("docker") || name.startsWith("br-") || name.startsWith("veth")) continue
+    for (const a of addrs) {
+      if (a.family !== "IPv6" || a.internal) continue
+      const bytes = parseIpv6(a.address)
+      if (!bytes) continue
+      // Skip link-local fe80::/10 (requires interface scope ID, unsupported in SDP).
+      if (bytes[0] === 0xfe && (bytes[1]! & 0xc0) === 0x80) continue
+      out.push({ bytes, ip: formatIpv6(bytes) })
+    }
+  }
+  out.push({ bytes: LOOPBACK_V6, ip: "::1" })
+  return out
+}
+
+function formatCandidateLine(seq: number, c: LocalCandidate): string {
+  const ip = c.ip.byteLength === 4
+    ? `${c.ip[0]}.${c.ip[1]}.${c.ip[2]}.${c.ip[3]}`
+    : formatIpv6(c.ip)
+  const typ = c.kind === BP_CAND_SRFLX ? "srflx" : "host"
+  const typePref = c.kind === BP_CAND_SRFLX ? 100 : 126
+  const localPref = c.ip.byteLength === 16 ? 65535 : 65534
+  const prio = ((typePref << 24) | (localPref << 8) | 255) >>> 0
+  if (c.relatedIp && c.relatedIp.byteLength > 0 && c.relatedPort) {
+    const rip = c.relatedIp.byteLength === 4
+      ? `${c.relatedIp[0]}.${c.relatedIp[1]}.${c.relatedIp[2]}.${c.relatedIp[3]}`
+      : formatIpv6(c.relatedIp)
+    return `candidate:r${seq} 1 udp ${prio} ${ip} ${c.port} typ ${typ} raddr ${rip} rport ${c.relatedPort}`
+  }
+  return `candidate:r${seq} 1 udp ${prio} ${ip} ${c.port} typ ${typ}`
 }
 
 /** One bidirectional, message-framed stream inside a `PeerConn`. */
@@ -270,6 +374,7 @@ export class PeerConn {
   private _bytesRx = 0
   private _framesTx = 0
   private _framesRx = 0
+  private _lastNativeStats: NativeConnStats = ZERO_NATIVE_STATS
 
   /** @internal */
   constructor(
@@ -354,6 +459,7 @@ export class PeerConn {
       return true
     }
     if (rc === BP_ERR_FULL || rc === BP_ERR_WOULD_BLOCK) return false
+    if (rc === BP_ERR_INVALID_FORMAT) throw new RangeError(`frame of ${bytes.byteLength} bytes rejected as invalid format`)
     if (rc === BP_ERR_CLOSED) throw new ConnClosedError(this._closeReason, this._closeRetryable)
     throw new Error(`bp_conn_send failed (${rc})`)
   }
@@ -390,6 +496,7 @@ export class PeerConn {
       if (rc < 0) {
         if (rc === BP_ERR_WOULD_BLOCK || rc === BP_ERR_FULL) break
         this.ep._pollAndSchedule(this)
+        if (rc === BP_ERR_INVALID_FORMAT) throw new RangeError("frame in batch rejected as invalid format")
         if (rc === BP_ERR_CLOSED) throw new ConnClosedError(this._closeReason, this._closeRetryable)
         throw new Error(`bp_conn_send_batch failed (${rc})`)
       }
@@ -424,8 +531,9 @@ export class PeerConn {
     }
   }
 
-  /** Returns SDK-tracked connection stats (see `ConnStats` note on `mn_stats`). */
+  /** Returns combined SDK-tracked and native `bp_conn_stats` counters. */
   stats(): ConnStats {
+    const ns = this.snapshotNativeStats()
     return {
       mode: this._mode,
       phase: this.phase,
@@ -438,16 +546,63 @@ export class PeerConn {
       udpPacketsRx: this._udpPacketsRx,
       relayFramesTx: this._relayFramesTx,
       relayFramesRx: this._relayFramesRx,
+      directUpgrades: ns.directUpgrades,
+      relayFailovers: ns.relayFailovers,
+      iceRestarts: ns.iceRestarts,
+      clockJumps: ns.clockJumps,
+      bytesTxDirect: Number(ns.bytesTxDirect),
+      bytesTxRelay: Number(ns.bytesTxRelay),
+      bytesRxDirect: Number(ns.bytesRxDirect),
+      bytesRxRelay: Number(ns.bytesRxRelay),
+      firstConnectedNs: ns.firstConnectedNs === null ? null : Number(ns.firstConnectedNs),
+      firstDirectNs: ns.firstDirectNs === null ? null : Number(ns.firstDirectNs),
+      dupFramesDropped: Number(ns.dupFramesDropped),
+      txFullCount: Number(ns.txFullCount),
     }
   }
 
-  /** Returns an OpenCode `Link.Carrier.describe`-compatible route summary. */
+  /** Returns the full native `p2p_conn.PathInfo` snapshot from `bp_conn_describe`. */
+  pathInfo(): PathInfo {
+    if (!this._closed && this._handle !== 0n) {
+      const info = this.ep._readPathInfo(this._handle)
+      if (info) return info
+    }
+    return {
+      mode: this._mode,
+      phase: this._closed ? "closed" : this.phase,
+      rttMs: this._rttMs,
+      iceGen: 0,
+      unackedBytes: 0,
+      peerKey: null,
+      localAddr: null,
+      remoteAddr: null,
+    }
+  }
+
+  /** Returns an OpenCode `Link.Carrier.describe`-compatible route summary backed by `bp_conn_describe`. */
   describe(): CarrierDescription {
-    if (this._mode === "none") return { type: "blood-p2p" }
+    const info = !this._closed && this._handle !== 0n ? this.ep._readPathInfo(this._handle) : null
+    const mode = info ? info.mode : this._mode
+    const rtt = info ? info.rttMs : this._rttMs
+    if (mode === "none") return { type: "blood-p2p" }
     return {
       type: "blood-p2p",
-      route: { path: isDirectMode(this._mode) ? "direct" : "relayed", rtt: this._rttMs },
+      route: { path: isDirectMode(mode) ? "direct" : "relayed", rtt },
     }
+  }
+
+  /** Triggers a local ICE restart with fresh credentials and current local candidates. */
+  restartIce(): boolean {
+    if (this._closed || this._handle === 0n) return false
+    return this.ep._restartConnIce(this)
+  }
+
+  private snapshotNativeStats(): NativeConnStats {
+    if (this._handle !== 0n) {
+      const ns = this.ep._readNativeStats(this._handle)
+      if (ns) this._lastNativeStats = ns
+    }
+    return this._lastNativeStats
   }
 
   /** Begins graceful close/drain. */
@@ -743,6 +898,7 @@ export class PeerConn {
   /** @internal */
   _onClosed(reason: CloseReasonCode, retryable: boolean, deferred: Array<() => void>): void {
     if (this._closed) return
+    this.snapshotNativeStats()
     this._closed = true
     this._closeReason = reason
     this._closeRetryable = retryable
@@ -787,8 +943,12 @@ export class PeerEndpoint {
   readonly id: string
   /** 32-byte Ed25519 public key. */
   readonly publicKey: Uint8Array
-  /** Local UDP port, or `0` when UDP is disabled. */
+  /** Local IPv4 UDP port, or `0` when UDP is disabled. */
   readonly udpPort: number
+  /** Local IPv6 UDP port, or `0` when IPv6 UDP is disabled/unavailable. */
+  readonly udpPortV6: number
+  /** Underlying authenticated signaling client (also exposes `pairPublish` / `pairLookup`). */
+  readonly signal: SignalClient
   /** Discovered server-reflexive address from STUN, if any. */
   srflx: StunMappedAddr | null = null
 
@@ -802,17 +962,28 @@ export class PeerEndpoint {
   private readonly seed: Uint8Array
   private readonly seed64 = new Uint8Array(64)
   private readonly pollBuf = new PollBuffer(1024 * 1024)
+  private readonly statsBuf = new Uint8Array(BP_STATS_LEN)
+  private readonly statsView = new DataView(this.statsBuf.buffer)
+  private readonly descBuf = new Uint8Array(BP_DESCRIBE_MAX_LEN)
+  private readonly descView = new DataView(this.descBuf.buffer)
   private sdpBuf = new Uint8Array(16 * 1024)
-  private readonly signal: SignalClient
+  private readonly bindHost: string
+  private readonly bindHostV6: string
   private readonly udp: UdpSock | null
-  private readonly ifaces: LocalIface[]
-  private readonly primaryIpBe: number
-  private readonly hasLoopback: boolean
+  private readonly udp6: UdpSock | null
+  private readonly udpV4ByAddr = new Map<number, UdpSock>()
+  private readonly udpV6ByAddr = new Map<string, UdpSock>()
+  private ifaces: LocalIface[]
+  private ifacesV6: LocalIfaceV6[]
+  private primaryIpBe: number
+  private hasLoopback: boolean
   private readonly defaultRawDc: boolean
+  private readonly defaultConnConfig?: ConnConfig
   private readonly onConnection?: (conn: PeerConn) => void
 
   private readonly conns = new Map<string, PeerConn>()
   private readonly udpRoutes = new Map<number, PeerConn>()
+  private readonly udp6Routes = new Map<string, PeerConn>()
   private readonly udpRetry: QueuedUdp[] = []
   private readonly udpBatch: Array<Uint8Array | number | string> = []
   private readonly incoming = new AsyncQueue<PeerConn>()
@@ -821,11 +992,27 @@ export class PeerEndpoint {
   private activeConn: PeerConn | null = null
   private activeMismatch = false
   private readonly visitor: PollVisitor = {
-    onSendUdpV4: (ipBe, port, data) => {
-      if (!this.udp || this.activeMismatch) return
+    onSendUdpV4: (ipBe, port, data, fromIpBe, fromPort) => {
+      if (this.activeMismatch) return
+      const sock = (fromIpBe !== null ? this.udpV4ByAddr.get(fromIpBe * 65536 + fromPort) : undefined) ?? this.udp
+      if (!sock) return
       const conn = this.activeConn!
       if (this.conns.size > 1) this.udpRoutes.set(ipBe * 65536 + port, conn)
-      this.udpBatch.push(data, port, formatIpv4Be(ipBe))
+      if (sock === this.udp) {
+        this.udpBatch.push(data, port, formatIpv4Be(ipBe))
+      } else {
+        try { sock.send(data, port, formatIpv4Be(ipBe)) } catch { /* best-effort UDP */ }
+      }
+      conn._udpPacketsTx++
+    },
+    onSendUdpV6: (ip, port, data, fromIp, fromPort) => {
+      if (this.activeMismatch) return
+      const sock = (fromIp !== null ? this.udpV6ByAddr.get(`${formatIpv6(fromIp)}:${fromPort}`) : undefined) ?? this.udp6
+      if (!sock) return
+      const conn = this.activeConn!
+      const dst = formatIpv6(ip)
+      if (this.conns.size > 1) this.udp6Routes.set(`${dst}:${port}`, conn)
+      try { sock.send(data, port, dst) } catch { /* best-effort UDP */ }
       conn._udpPacketsTx++
     },
     onSendRelay: (data) => {
@@ -867,7 +1054,11 @@ export class PeerEndpoint {
       this.activeConn!._onClosed(reason, retryable, this.deferred)
     },
     onNeedIceRestart: () => {
-      // p2p_ffi does not yet export mn_on_network_change for local ICE restart.
+      if (this.activeMismatch) return
+      const conn = this.activeConn!
+      this.deferred.push(() => {
+        if (!this.closed && !conn.closed) this._restartConnIce(conn)
+      })
     },
   }
 
@@ -883,8 +1074,12 @@ export class PeerEndpoint {
     engine: bigint,
     identity: Identity,
     seed: Uint8Array,
+    bindHost: string,
+    bindHostV6: string,
     udp: UdpSock | null,
+    udp6: UdpSock | null,
     ifaces: LocalIface[],
+    ifacesV6: LocalIfaceV6[],
     primaryIpBe: number,
     hasLoopback: boolean,
     options: BindOptions,
@@ -894,13 +1089,25 @@ export class PeerEndpoint {
     this.id = identity.id
     this.publicKey = identity.publicKey
     this.seed = new Uint8Array(seed)
+    this.bindHost = bindHost
+    this.bindHostV6 = bindHostV6
     this.udp = udp
+    this.udp6 = udp6
     this.udpPort = udp ? udp.port : 0
+    this.udpPortV6 = udp6 ? udp6.port : 0
     this.ifaces = ifaces
+    this.ifacesV6 = ifacesV6
     this.primaryIpBe = primaryIpBe
     this.hasLoopback = hasLoopback
     this.defaultRawDc = options.rawDataChannel ?? false
+    this.defaultConnConfig = options.connConfig
     this.onConnection = options.onConnection
+    if (udp && bindHost !== "0.0.0.0") {
+      this.udpV4ByAddr.set(primaryIpBe * 65536 + udp.port, udp)
+    }
+    if (udp6 && bindHostV6 !== "::" && ifacesV6[0]) {
+      this.udpV6ByAddr.set(`${ifacesV6[0].ip}:${udp6.port}`, udp6)
+    }
 
     this.signal = new SignalClient({
       url: options.relayUrl ?? DEFAULT_RELAY_URL,
@@ -926,10 +1133,14 @@ export class PeerEndpoint {
 
     const identity = await identityFromSeed(options.secretKey)
     const bindHost = options.bindHost ?? "0.0.0.0"
+    const bindHostV6 = options.bindHostV6 ?? "::"
+    const wantV6 = options.ipv6 ?? (options.bindHostV6 !== undefined || bindHost === "0.0.0.0")
     const { ifaces, primaryBe, hasLoopback } = collectLocalIfaces(bindHost)
+    const ifacesV6 = wantV6 ? collectLocalIfacesV6(bindHostV6) : []
 
     let ep: PeerEndpoint | null = null
     let udp: UdpSock | null = null
+    let udp6: UdpSock | null = null
     if (options.udp !== false) {
       try {
         udp = await Bun.udpSocket({
@@ -948,9 +1159,32 @@ export class PeerEndpoint {
         lib.bp_engine_free(engine)
         throw err
       }
+      if (wantV6) {
+        try {
+          udp6 = await Bun.udpSocket({
+            hostname: bindHostV6,
+            port: options.bindPortV6 ?? 0,
+            socket: {
+              data(_sock, buf, port, addr) {
+                ep?.handleUdpV6(buf, port, addr)
+              },
+            },
+          })
+        } catch (err) {
+          // Only fail bind if IPv6 was explicitly requested.
+          if (options.ipv6 === true || options.bindHostV6 !== undefined) {
+            udp.close()
+            lib.bp_engine_free(engine)
+            throw err
+          }
+        }
+      }
     }
 
-    ep = new PeerEndpoint(lib, engine, identity, options.secretKey, udp, ifaces, primaryBe, hasLoopback, options)
+    ep = new PeerEndpoint(
+      lib, engine, identity, options.secretKey, bindHost, bindHostV6,
+      udp, udp6, ifaces, ifacesV6, primaryBe, hasLoopback, options,
+    )
     try {
       const stunAddr = options.stunAddr === undefined ? DEFAULT_STUN_ADDR : options.stunAddr
       const tasks: Promise<unknown>[] = [ep.signal.ready()]
@@ -1012,7 +1246,13 @@ export class PeerEndpoint {
     if (existing && !existing.closed) return existing
 
     const rawDc = options?.rawDataChannel ?? false
-    const conn = this.createConn(bytes, hex, true, rawDc)
+    const pin =
+      rawDc || options?.expectedPeerKey === false
+        ? EMPTY
+        : options?.expectedPeerKey !== undefined
+          ? normalizePeerKey(options.expectedPeerKey).bytes
+          : bytes
+    const conn = this.createConn(bytes, hex, true, rawDc, pin, options?.connConfig)
     const now = nowNs()
     this.addLocalCandidates(conn._handle, now)
     this.callCreateOffer(conn._handle, now)
@@ -1054,44 +1294,170 @@ export class PeerEndpoint {
     }
     this.conns.clear()
     this.udpRoutes.clear()
+    this.udp6Routes.clear()
+    this.udpV4ByAddr.clear()
+    this.udpV6ByAddr.clear()
     this.udpRetry.length = 0
     this.incoming.close()
     this.signal.close()
     this.udp?.close()
+    this.udp6?.close()
     this._lib.bp_engine_free(this._engine)
     this.seed.fill(0)
     this.seed64.fill(0)
     for (const fn of deferred) fn()
   }
 
-  private createConn(remoteKey: Uint8Array, remoteId: string, isInitiator: boolean, rawDc: boolean): PeerConn {
+  /**
+   * Refreshes local network interfaces and triggers a local ICE restart (replacing
+   * local candidates and trickling the refreshed set) on every live connection.
+   */
+  onNetworkChange(): void {
+    if (this.closed) return
+    const v4 = collectLocalIfaces(this.bindHost)
+    this.ifaces = v4.ifaces
+    this.primaryIpBe = v4.primaryBe
+    this.hasLoopback = v4.hasLoopback
+    if (this.udp6) this.ifacesV6 = collectLocalIfacesV6(this.bindHostV6)
+    for (const conn of [...this.conns.values()]) {
+      if (!conn.closed) this._restartConnIce(conn)
+    }
+  }
+
+  /** @internal */
+  _restartConnIce(conn: PeerConn): boolean {
+    if (this.closed || conn.closed || conn._handle === 0n) return false
+    const rand = crypto.getRandomValues(new Uint8Array(32))
+    const ufrag = textEncoder.encode(toHex(rand.subarray(0, 8)))
+    const pwd = textEncoder.encode(toHex(rand.subarray(8, 24)))
+    const tie = new DataView(rand.buffer).getBigUint64(24, true)
+    const now = nowNs()
+    let ok = false
+    try {
+      while (true) {
+        const rc = this._lib.bp_conn_on_network_change(
+          this._engine,
+          conn._handle,
+          slicePtr(ufrag), BigInt(ufrag.byteLength),
+          slicePtr(pwd), BigInt(pwd.byteLength),
+          tie,
+          now,
+          slicePtr(this.sdpBuf), BigInt(this.sdpBuf.byteLength),
+        )
+        if (rc === BP_ERR_BUF_TOO_SMALL) {
+          this.sdpBuf = new Uint8Array(this.sdpBuf.byteLength * 2)
+          continue
+        }
+        ok = rc > 0
+        break
+      }
+    } finally {
+      rand.fill(0)
+      pwd.fill(0)
+    }
+    if (!ok) return false
+    const fresh = this.buildLocalCandidates()
+    const packed = encodeCandidateList(fresh)
+    this._lib.bp_conn_replace_local_candidates(
+      this._engine, conn._handle, slicePtr(packed), BigInt(packed.byteLength), now,
+    )
+    this._pollAndSchedule(conn)
+    for (let i = 0; i < fresh.length; i++) {
+      this.signal.sendSignal({ type: "candidate", to: conn.remoteId, candidate: formatCandidateLine(i + 1, fresh[i]!) })
+    }
+    if (fresh.length > 0) {
+      this.signal.sendSignal({ type: "candidate", to: conn.remoteId, candidate: "a=end-of-candidates" })
+    }
+    return true
+  }
+
+  /** @internal */
+  _readNativeStats(handle: bigint): NativeConnStats | null {
+    if (this.closed || handle === 0n) return null
+    const rc = this._lib.bp_conn_stats(this._engine, handle, slicePtr(this.statsBuf), BigInt(BP_STATS_LEN))
+    if (rc !== BP_STATS_LEN) return null
+    return decodeConnStats(this.statsBuf, this.statsView)
+  }
+
+  /** @internal */
+  _readPathInfo(handle: bigint): PathInfo | null {
+    if (this.closed || handle === 0n) return null
+    const rc = this._lib.bp_conn_describe(this._engine, handle, slicePtr(this.descBuf), BigInt(BP_DESCRIBE_MAX_LEN))
+    if (rc < 29) return null
+    return decodePathInfo(this.descBuf, this.descView, rc)
+  }
+
+  private createConn(
+    remoteKey: Uint8Array,
+    remoteId: string,
+    isInitiator: boolean,
+    rawDc: boolean,
+    expectedPeerKey: Uint8Array,
+    connConfig?: ConnConfig,
+  ): PeerConn {
+    const merged = this.defaultConnConfig || connConfig
+      ? { ...this.defaultConnConfig, ...connConfig }
+      : undefined
+    const tlv = encodeConnConfig(merged)
     // 64-byte seed = ed25519_seed[32] || fresh_rng_seed[32] so p2p_conn uses our exact identity key.
     this.seed64.set(this.seed, 0)
     crypto.getRandomValues(this.seed64.subarray(32, 64))
-    const handle = this._lib.bp_conn_new(
+    const handle = this._lib.bp_conn_new_ex(
       this._engine,
       isInitiator ? 1 : 0,
       rawDc ? 1 : 0,
       slicePtr(this.seed64),
       64n,
+      slicePtr(expectedPeerKey),
+      BigInt(expectedPeerKey.byteLength),
+      slicePtr(tlv),
+      BigInt(tlv.byteLength),
       nowSecs(),
       nowNs(),
     )
     this.seed64.fill(0)
-    if (handle === 0n) throw new Error("bp_conn_new failed (engine full or invalid)")
+    if (handle === 0n) throw new Error("bp_conn_new_ex failed (engine full or invalid config)")
     const conn = new PeerConn(this, handle, remoteKey, remoteId, isInitiator, rawDc)
     this.conns.set(remoteId, conn)
     return conn
   }
 
-  private addLocalCandidates(handle: bigint, now: bigint): void {
-    if (!this.udp) return
-    const port = this.udp.port
-    for (const iface of this.ifaces) {
-      this._lib.bp_conn_add_candidate(this._engine, handle, iface.ipBe, port, BP_CAND_HOST, now)
+  private buildLocalCandidates(): LocalCandidate[] {
+    const out: LocalCandidate[] = []
+    if (this.udp) {
+      const port = this.udp.port
+      for (const iface of this.ifaces) {
+        out.push({ kind: BP_CAND_HOST, ip: ipv4BeToBytes(iface.ipBe), port })
+      }
+      if (this.srflx) {
+        out.push({
+          kind: BP_CAND_SRFLX,
+          ip: ipv4BeToBytes(this.srflx.ipBe),
+          port: this.srflx.port,
+          relatedIp: ipv4BeToBytes(this.primaryIpBe),
+          relatedPort: port,
+        })
+      }
     }
-    if (this.srflx) {
-      this._lib.bp_conn_add_candidate(this._engine, handle, this.srflx.ipBe, this.srflx.port, BP_CAND_SRFLX, now)
+    if (this.udp6) {
+      const port6 = this.udp6.port
+      for (const iface of this.ifacesV6) {
+        out.push({ kind: BP_CAND_HOST, ip: iface.bytes, port: port6 })
+      }
+    }
+    return out
+  }
+
+  private addLocalCandidates(handle: bigint, now: bigint): void {
+    for (const c of this.buildLocalCandidates()) {
+      const relIp = c.relatedIp ?? EMPTY
+      const relPort = c.relatedPort ?? 0
+      this._lib.bp_conn_add_candidate_ex(
+        this._engine, handle,
+        slicePtr(c.ip), BigInt(c.ip.byteLength), c.port, c.kind,
+        slicePtr(relIp), BigInt(relIp.byteLength), relPort,
+        now,
+      )
     }
   }
 
@@ -1147,7 +1513,7 @@ export class PeerEndpoint {
         } catch {
           return
         }
-        conn = this.createConn(key.bytes, key.hex, false, this.defaultRawDc)
+        conn = this.createConn(key.bytes, key.hex, false, this.defaultRawDc, this.defaultRawDc ? EMPTY : key.bytes)
         this.addLocalCandidates(conn._handle, now)
         isNew = true
       }
@@ -1171,8 +1537,17 @@ export class PeerEndpoint {
       const sdpBytes = textEncoder.encode(msg.sdp)
       this._lib.bp_conn_on_answer(this._engine, conn._handle, slicePtr(sdpBytes), BigInt(sdpBytes.byteLength), now)
       this._pollAndSchedule(conn)
+      return
     }
-    // Note: inbound trickle `candidate` messages are ignored until p2p_ffi exports bp_conn_on_remote_candidate.
+    if (msg.type === "candidate") {
+      const conn = this.conns.get(msg.from)
+      if (!conn || conn.closed) return
+      const candBytes = textEncoder.encode(msg.candidate)
+      this._lib.bp_conn_on_remote_candidate(
+        this._engine, conn._handle, slicePtr(candBytes), BigInt(candBytes.byteLength), now,
+      )
+      this._pollAndSchedule(conn)
+    }
   }
 
   private handleRelay(fromKey: Uint8Array, payload: Uint8Array): void {
@@ -1253,6 +1628,59 @@ export class PeerEndpoint {
         if (conn.closed) continue
         this._lib.bp_conn_on_udp_v4(
           this._engine, conn._handle, localIpBe, this.udpPort, remoteIpBe, remotePort, dataPtr, dataLen, now,
+        )
+        this._pollAndSchedule(conn, true)
+      }
+    }
+  }
+
+  private matchLocalIpV6(remote: Uint8Array): Uint8Array {
+    if (this.ifacesV6.length === 0) return LOOPBACK_V6
+    if (this.ifacesV6.length === 1) return this.ifacesV6[0]!.bytes
+    let isLoop = remote[15] === 1
+    for (let i = 0; i < 15 && isLoop; i++) {
+      if (remote[i] !== 0) isLoop = false
+    }
+    if (isLoop) return LOOPBACK_V6
+    return this.ifacesV6[0]!.bytes
+  }
+
+  private handleUdpV6(buf: Uint8Array, remotePort: number, remoteAddr: string): void {
+    if (this.closed || buf.byteLength === 0 || this.conns.size === 0 || !this.udp6) return
+    const remoteIp = parseIpv6(remoteAddr)
+    if (!remoteIp) return
+    const localIp = this.matchLocalIpV6(remoteIp)
+    const now = nowNs()
+    const localPtr = slicePtr(localIp)
+    const remotePtr = slicePtr(remoteIp)
+    const dataPtr = slicePtr(buf)
+    const dataLen = BigInt(buf.byteLength)
+
+    if (this.conns.size === 1) {
+      const conn = this.conns.values().next().value!
+      if (conn.closed) return
+      conn._udpPacketsRx++
+      this._lib.bp_conn_on_udp_v6(
+        this._engine, conn._handle, localPtr, 16n, this.udpPortV6, remotePtr, 16n, remotePort, dataPtr, dataLen, now,
+      )
+      this._pollAndSchedule(conn, true)
+      return
+    }
+
+    const routed = this.udp6Routes.get(`${formatIpv6(remoteIp)}:${remotePort}`)
+    if (routed && !routed.closed) {
+      routed._udpPacketsRx++
+      this._lib.bp_conn_on_udp_v6(
+        this._engine, routed._handle, localPtr, 16n, this.udpPortV6, remotePtr, 16n, remotePort, dataPtr, dataLen, now,
+      )
+      this._pollAndSchedule(routed, true)
+      return
+    }
+    if (buf[0]! <= 3) {
+      for (const conn of [...this.conns.values()]) {
+        if (conn.closed) continue
+        this._lib.bp_conn_on_udp_v6(
+          this._engine, conn._handle, localPtr, 16n, this.udpPortV6, remotePtr, 16n, remotePort, dataPtr, dataLen, now,
         )
         this._pollAndSchedule(conn, true)
       }
@@ -1436,6 +1864,9 @@ export class PeerEndpoint {
     for (const [k, v] of this.udpRoutes) {
       if (v === conn) this.udpRoutes.delete(k)
     }
+    for (const [k, v] of this.udp6Routes) {
+      if (v === conn) this.udp6Routes.delete(k)
+    }
   }
 }
 
@@ -1460,3 +1891,4 @@ export {
   type ConnPhase,
   type PathMode,
 } from "./types.ts"
+export type { ConnConfig, PathInfo, SocketAddr } from "./ffi.ts"

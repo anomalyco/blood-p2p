@@ -12,6 +12,7 @@ priv enum BmPendingSdpKind {
     None
     Offer
     Answer
+    Restart
 }
 
 priv struct BmConnSlot {
@@ -82,7 +83,7 @@ priv fn bp_take_or_retry_sdp(
     mut out: [u8],
 ) -> Option<i32> {
     if slot.pending_sdp_kind != kind { return .None }
-    if kind == .Answer && !p2p_core.mc_ct_eq(slot.pending_offer_hash, offer_hash) { return .None }
+    if (kind == .Answer || kind == .Restart) && !p2p_core.mc_ct_eq(slot.pending_offer_hash, offer_hash) { return .None }
     let .Some(cached) = std.mem.take(mut slot.pending_sdp) else {
         slot.pending_sdp_kind = .None
         p2p_core.mc_wipe(mut slot.pending_offer_hash)
@@ -153,65 +154,8 @@ pub fn bp_engine_free_impl(engine: u64) -> i32 {
 }
 
 pub fn bp_conn_new_impl(engine: u64, is_initiator: u32, raw_dc: u32, seed: [u8], now_secs: u64, now_ns: u64) -> u64 {
-    let slen = seed.len()
-    if slen != 32u64 && slen != 64u64 { return 0u64 }
-    let eng = match std.hot.try_box_claim<BmEngine>(engine) {
-        .Claimed { value } => value
-        .Busy | .Invalid => return 0u64
-    }
-    defer { std.hot.box_put<BmEngine>(engine, move eng) }
-    let i: u64 = 0u64
-    while i < eng.slots.len() && eng.slots[i].handle != 0u64 { i += 1u64 }
-    if i >= eng.max_conns || eng.next_gen == 0u32 { return 0u64 }
-
-    let ed_seed: [u8; 32] = [0u8; 32]
-    let rng_seed: [u8; 32] = [0u8; 32]
-    defer p2p_core.mc_wipe(mut ed_seed)
-    defer p2p_core.mc_wipe(mut rng_seed)
-    if slen == 32u64 {
-        ed_seed = std.hash.blake3_derive_key("blood-p2p.ffi.ed25519.v1", seed)
-        rng_seed = std.hash.blake3_derive_key("blood-p2p.ffi.rng.v1", seed)
-    } else {
-        let _ = std.slice.copy_bytes(mut ed_seed, seed[0u64..32u64])
-        let _ = std.slice.copy_bytes(mut rng_seed, seed[32u64..64u64])
-    }
-    let ice_mat: [u8; 32] = std.hash.blake3_derive_key("blood-p2p.ffi.ice.v1", rng_seed)
-    let conn_rng: [u8; 32] = std.hash.blake3_derive_key("blood-p2p.ffi.conn.v1", rng_seed)
-    defer p2p_core.mc_wipe(mut ice_mat)
-    defer p2p_core.mc_wipe(mut conn_rng)
-
-    let ufrag = p2p_core.mc_hex_encode(ice_mat[0u64..8u64])
-    let pwd = p2p_core.mc_hex_encode(ice_mat[8u64..24u64])
-    let tie = std.bytes.load_u64_le(ice_mat, 24u64)
-
-    let gen = eng.next_gen
-    let cid = p2p_core.ConnId { slot: i.to_u32(), gen: gen.to_u64() }
-    let cfg = p2p_conn.mn_config(cid, ed_seed, is_initiator != 0u32, ufrag, pwd, tie)
-    cfg.raw_datachannel_mode = raw_dc != 0u32
-    let conn = p2p_conn.mn_new(cfg, conn_rng, now_secs, now_ns)
-    if p2p_conn.mn_phase(conn) == .Closed {
-        p2p_conn.mn_wipe(mut conn)
-        return 0u64
-    }
-
-    eng.next_gen = if gen == std.u32.MAX { 0u32 } else { gen + 1u32 }
-    let handle = bp_make_handle(engine, gen, i.to_u32())
-    let slot = BmConnSlot {
-        handle,
-        conn: .Some(move conn),
-        queue: std.VecDeque.new(),
-        cand_seq: 0u32,
-        pending_sdp: .None,
-        pending_sdp_kind: .None,
-        pending_offer_hash: [0u8; 32],
-    }
-    if i == eng.slots.len() {
-        eng.slots.push(move slot)
-    } else {
-        bp_slot_wipe(mut eng.slots[i])
-        eng.slots[i] = move slot
-    }
-    handle
+    let empty: [u8; 0] = []
+    bp_conn_new_ex_impl(engine, is_initiator, raw_dc, seed, empty, empty, now_secs, now_ns)
 }
 
 pub fn bp_conn_free_impl(engine: u64, conn: u64) -> i32 {
@@ -227,35 +171,14 @@ pub fn bp_conn_free_impl(engine: u64, conn: u64) -> i32 {
 }
 
 pub fn bp_conn_add_candidate_impl(engine: u64, conn: u64, ip_v4_be: u32, port: u16, kind: u8, now_ns: u64) -> i32 {
-    if port == 0u16 { return BP_ERR_INVALID }
-    let .Some(ck) = bp_cand_kind(kind) else { return BP_ERR_INVALID }
-    let eng = match std.hot.try_box_claim<BmEngine>(engine) {
-        .Claimed { value } => value
-        .Busy => return BP_ERR_BUSY
-        .Invalid => return BP_ERR_INVALID
-    }
-    defer { std.hot.box_put<BmEngine>(engine, move eng) }
-    let .Some(idx) = bp_find_slot(eng, conn) else { return BP_ERR_INVALID }
-    let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BP_ERR_INVALID }
-    let res: i32 = if p2p_conn.mn_phase(c) == .Closed {
-        BP_ERR_CLOSED
-    } else {
-        eng.slots[idx].cand_seq = eng.slots[idx].cand_seq.wrapping_add(1u32)
-        let ip = p2p_core.IpAddr.from_v4_u32(ip_v4_be)
-        let cand = p2p_ice.Candidate {
-            foundation: "f${eng.slots[idx].cand_seq}",
-            component: 1u16,
-            priority: p2p_ice.mi_candidate_priority(ck, 1u16, ip),
-            addr: p2p_core.SocketAddr { ip, port },
-            kind: ck,
-            related: .None,
-            generation: 0u32,
-        }
-        p2p_conn.mn_add_local_candidate(mut c, cand, now_ns)
-        BP_OK
-    }
-    eng.slots[idx].conn = .Some(move c)
-    res
+    let ip: [u8; 4] = [
+        ((ip_v4_be >> 24u32) & 0xffu32).to_u8(),
+        ((ip_v4_be >> 16u32) & 0xffu32).to_u8(),
+        ((ip_v4_be >> 8u32) & 0xffu32).to_u8(),
+        (ip_v4_be & 0xffu32).to_u8(),
+    ]
+    let empty: [u8; 0] = []
+    bp_conn_add_candidate_ex_impl(engine, conn, ip, port, kind, empty, 0u16, now_ns)
 }
 
 pub fn bp_conn_create_offer_impl(engine: u64, conn: u64, now_ns: u64, mut out: [u8]) -> i32 {
@@ -335,7 +258,7 @@ pub fn bp_conn_on_answer_impl(engine: u64, conn: u64, sdp: [u8], now_ns: u64) ->
     match move outcome {
         .Err(e) => bp_map_err(e)
         .Ok(actions) => {
-            if eng.slots[idx].pending_sdp_kind == .Offer {
+            if eng.slots[idx].pending_sdp_kind == .Offer || eng.slots[idx].pending_sdp_kind == .Restart {
                 bp_clear_pending_sdp(mut eng.slots[idx])
             }
             bp_enqueue(mut eng.slots[idx].queue, move actions)
@@ -460,6 +383,10 @@ pub fn bp_conn_send_batch_impl(engine: u64, conn: u64, batch: [u8], now_ns: u64)
             }
             .Closed => {
                 if accepted == 0i32 { first_err = BP_ERR_CLOSED }
+                break
+            }
+            .InvalidFormat => {
+                if accepted == 0i32 { first_err = BP_ERR_INVALID_FORMAT }
                 break
             }
         }
