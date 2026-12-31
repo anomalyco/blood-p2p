@@ -132,6 +132,10 @@ export interface EnrollResp {
   readonly deviceId: string
   readonly assignedName: string
   readonly relayUrls: readonly string[]
+  /** Optional human-readable server/host name (UTF-8, `<= 128` bytes, MAC-authenticated). */
+  readonly serverName?: string
+  /** Optional trailing versioned extension bytes (`<= 1024` bytes, MAC-authenticated). */
+  readonly ext?: Uint8Array
 }
 
 export interface JoinerStartOptions {
@@ -202,8 +206,17 @@ function encodeEnrollResp(resp: EnrollResp): Uint8Array {
   const deviceId = enc.encode(resp.deviceId)
   const assignedName = enc.encode(resp.assignedName)
   const urls = resp.relayUrls.map((u) => enc.encode(u))
+  const serverName = resp.serverName ? enc.encode(resp.serverName) : undefined
+  const ext = resp.ext && resp.ext.byteLength > 0 ? resp.ext : undefined
+  if (serverName && serverName.byteLength > 128) throw new RangeError("serverName exceeds 128 UTF-8 bytes")
+  if (ext && ext.byteLength > 1024) throw new RangeError("ext exceeds 1024 bytes")
+  const hasTail = (serverName !== undefined && serverName.byteLength > 0) || ext !== undefined
   let total = 32 + 2 + deviceId.byteLength + 2 + assignedName.byteLength + 2
   for (const u of urls) total += 2 + u.byteLength
+  if (hasTail) {
+    total += 2 + (serverName?.byteLength ?? 0)
+    if (ext) total += 2 + ext.byteLength
+  }
   const out = new Uint8Array(total)
   const view = new DataView(out.buffer)
   out.set(resp.serverPub, 0)
@@ -222,6 +235,17 @@ function encodeEnrollResp(resp: EnrollResp): Uint8Array {
     out.set(u, pos + 2)
     pos += 2 + u.byteLength
   }
+  if (hasTail) {
+    const snLen = serverName?.byteLength ?? 0
+    view.setUint16(pos, snLen, true)
+    if (serverName && snLen > 0) out.set(serverName, pos + 2)
+    pos += 2 + snLen
+    if (ext) {
+      view.setUint16(pos, ext.byteLength, true)
+      out.set(ext, pos + 2)
+      pos += 2 + ext.byteLength
+    }
+  }
   return out
 }
 
@@ -238,7 +262,27 @@ function decodeEnrollResp(buf: Uint8Array, len: number): EnrollResp {
     relayUrls.push(u)
     pos = next
   }
-  return { serverPub, deviceId, assignedName, relayUrls }
+  let serverName: string | undefined
+  let ext: Uint8Array | undefined
+  if (pos < len) {
+    const [sn, next] = readU16Str(buf, view, pos, len)
+    if (sn.length > 0) serverName = sn
+    pos = next
+  }
+  if (pos < len) {
+    if (pos + 2 > len) throw new RangeError("truncated ext length")
+    const elen = view.getUint16(pos, true)
+    if (pos + 2 + elen > len) throw new RangeError("truncated ext body")
+    if (elen > 0) ext = buf.slice(pos + 2, pos + 2 + elen)
+  }
+  return {
+    serverPub,
+    deviceId,
+    assignedName,
+    relayUrls,
+    ...(serverName !== undefined ? { serverName } : {}),
+    ...(ext !== undefined ? { ext } : {}),
+  }
 }
 
 /** Encodes 6 entropy bytes (defaults to CSPRNG) into a canonical four-word BIP-39 pairing code. */

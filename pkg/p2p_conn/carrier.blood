@@ -34,6 +34,9 @@ pub struct CarrierState {
     priv next_local_stream: u16
     priv rr_cursor: u64
     priv next_done_seq: u64
+    priv manual_rx_credit: bool
+    priv peer_wants_fc: bool
+    priv peer_init_rx_win: Option<u64>
 }
 
 pub struct CarrierRx {
@@ -61,6 +64,7 @@ pub fn mn_car_new(max_tx_bytes: u64, max_rx_bytes: u64) -> CarrierState {
         conn_rto_ms: MN_RTO_MS, conn_rtx_ns: .None,
         remote_half_closed: false, local_half_closed: false, half_close_sent: false, half_close_acked: false,
         remote_end_set: false, remote_fence: [], next_local_stream: 0, rr_cursor: 0, next_done_seq: 0,
+        manual_rx_credit: false, peer_wants_fc: false, peer_init_rx_win: .None,
     }
 }
 
@@ -155,13 +159,14 @@ priv fn mn_car_enqueue_inner(mut cs: CarrierState, stream_id: u16, payload: [u8]
         .Some(i) => {
             let st = cs.streams[i]
             if st.local_fin || st.local_reset || st.remote_reset { return .Err(.Closed) }
-            if st.unacked.len() >= smax_msgs || payload.len() > p2p_core.mc_sat_sub(smax_bytes, st.tx_bytes) {
+            if !mn_fc_can_send(cs, existing, payload.len())
+                || st.unacked.len() >= smax_msgs || payload.len() > p2p_core.mc_sat_sub(smax_bytes, st.tx_bytes) {
                 return .Err(.Full)
             }
             idx = i
         }
         .None => {
-            if smax_msgs == 0 || payload.len() > smax_bytes { return .Err(.Full) }
+            if smax_msgs == 0 || payload.len() > smax_bytes || !mn_fc_can_send(cs, .None, payload.len()) { return .Err(.Full) }
             let .Some(i) = mn_st_create(mut cs, stream_id, true) else { return .Err(.Full) }
             idx = i
             created = true
@@ -175,6 +180,7 @@ priv fn mn_car_enqueue_inner(mut cs: CarrierState, stream_id: u16, payload: [u8]
     let was_idle = cs.streams[idx].next_rtx_ns is .None
     cs.streams[idx].unacked.push_back(CarrierTx { seq, bytes: bytes.clone() })
     cs.streams[idx].tx_bytes += payload.len()
+    cs.streams[idx].tx_sent_bytes = p2p_core.mc_sat_add(cs.streams[idx].tx_sent_bytes, payload.len())
     cs.streams[idx].next_tx_seq = seq.wrapping_add(1)
     cs.tx_bytes += payload.len()
     cs.tx_msgs += 1
@@ -197,6 +203,7 @@ priv fn mn_car_rollback(mut cs: CarrierState, stream_id: u16, remove_if_new: boo
     let n = tx.bytes.len() - MN_HEADER
     cs.streams[i].next_tx_seq = tx.seq
     cs.streams[i].tx_bytes -= n
+    cs.streams[i].tx_sent_bytes = p2p_core.mc_sat_sub(cs.streams[i].tx_sent_bytes, n)
     cs.tx_bytes -= n
     cs.tx_msgs -= 1
     p2p_core.mc_wipe_vec(mut tx.bytes)
@@ -318,7 +325,8 @@ priv fn mn_car_valid(raw: [u8]) -> bool {
     if raw.len() < MN_HEADER || std.bytes.load_u16_be(raw, 0) != 0x4d43 { return false }
     let kind = raw[2]
     let flags = raw[3]
-    if flags != 0 && !(kind == 2 && (flags & 0xf0u8) == 0) { return false }
+    let flags_ok = flags == 0 || (kind == 2 && (flags & 0xf0u8) == 0) || (kind == MN_KIND_WINDOW_UPDATE && flags == MN_WIN_INITIAL)
+    if !flags_ok { return false }
     match kind {
         1 => true
         2 | 4 | 5 | 7 | 8 => raw.len() == MN_HEADER
@@ -327,6 +335,8 @@ priv fn mn_car_valid(raw: [u8]) -> bool {
             body % 6 == 0 && body / 6 <= MN_MAX_FENCE_ENTRIES
         }
         6 => raw.len() == MN_HEADER + 96
+        9 => raw.len() == MN_HEADER + 1
+        10 => raw.len() == MN_HEADER + 8
         _ => false
     }
 }
@@ -531,7 +541,7 @@ priv fn mn_phys_stream(c: P2pConn, s: p2p_sctp.ScAssoc, ctrl: u16, data: [u8]) -
     let kind = data[2]
     // ACKs, probes, and STREAM_RESET travel unordered on the control stream so
     // a lost DATA fragment never stalls acknowledgements, liveness, or resets.
-    if kind == 2 || kind == 4 || kind == 5 || kind == 8 { return (ctrl, true) }
+    if kind == 2 || kind == 4 || kind == 5 || kind == 8 || kind == 9 || kind == 10 { return (ctrl, true) }
     if kind == 3 || kind == 6 { return (ctrl, false) }
     let sid = std.bytes.load_u16_be(data, 4)
     let limit = std.num.min(s.local.out_streams, s.peer.in_streams)
@@ -580,30 +590,21 @@ priv fn mn_replay(mut c: P2pConn, move frames: Vec<Vec<u8>>, now: u64, mut out: 
     }
 }
 
-priv fn mn_prove(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
-    let .Some(remote) = c.remote_fp else { return }
-    let proof = p2p_core.mc_sign_identity(c.ed_seed, if c.initiator { 0 } else { 1 }, c.cert.fingerprint, remote)
-    let frame = mn_car_encode_id_proof(p2p_core.mc_ed25519_public(c.ed_seed), proof.sig)
-    let _ = mn_write(mut c, true, move frame, now, mut out)
-}
-
-priv fn mn_key_allowed(c: P2pConn, key: [u8; 32]) -> bool {
-    if c.expected_peer_key is .Some(pin) && !p2p_core.mc_ct_eq(key, pin) { return false }
-    if c.peer_key is .Some(prev) && !p2p_core.mc_ct_eq(key, prev) { return false }
-    !p2p_core.mc_ct_eq(key, [0u8; 32])
-}
-
-priv fn mn_verify(c: P2pConn, key: [u8; 32], sig: [u8; 64]) -> bool needs { crypto.Crypto } {
-    let .Some(remote) = c.remote_fp else { return false }
-    mn_key_allowed(c, key) && p2p_core.mc_verify_identity(key, if c.initiator { 1 } else { 0 },
-        remote, c.cert.fingerprint, p2p_core.McIdentityProof { sig })
-}
-
 priv fn mn_receive(mut c: P2pConn, channel: bool, raw: [u8], now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     if !mn_car_valid(raw) { return }
     let verified = if channel { c.direct_verified } else { c.relay_verified }
     if raw[2] == 6 && !channel { return }
     if !verified && raw[2] != 6 { return }
+    if raw[2] == MN_KIND_ABORT {
+        let reason: CloseReason = match mn_close_reason_from_code(raw[MN_HEADER]) { .Some(r) => r, .None => CloseReason.Aborted }
+        mn_finish(mut c, reason, mut out)
+        return
+    }
+    if raw[2] == MN_KIND_WINDOW_UPDATE {
+        mn_fc_on_window_update(mut c.carrier, raw[3], std.bytes.load_u16_be(raw, 4), std.bytes.load_u64_be(raw, MN_HEADER))
+        mn_received(mut c, channel, false, now, mut out)
+        return
+    }
     let buffered = c.carrier.rx_bytes
     let rx = mn_car_on_frame(mut c.carrier, raw, now)
     if rx.id_proof is .Some((key, sig)) {
@@ -622,13 +623,18 @@ priv fn mn_receive(mut c: P2pConn, channel: bool, raw: [u8], now: u64, mut out: 
     }
     mn_received(mut c, channel, rx.got_pong, now, mut out)
     if rx.stream_opened is .Some(stream_id) { mn_event(mut out, .StreamOpened { stream_id }) }
+    let deliv_bytes: u64 = 0
     for pair in mut rx.delivered {
         let (stream_id, bytes) = std.mem.replace(mut pair, (0u16, Vec.new<u8>()))
+        deliv_bytes = p2p_core.mc_sat_add(deliv_bytes, bytes.len())
         mn_event(mut out, .Frame { stream_id, bytes })
     }
     if rx.stream_half_closed is .Some(stream_id) { mn_event(mut out, .StreamHalfClosed { stream_id }) }
     if rx.stream_reset is .Some((stream_id, code)) { mn_event(mut out, .StreamReset { stream_id, code }) }
     if rx.half_closed { mn_event(mut out, .HalfClosed) }
+    if deliv_bytes > 0 && mn_fc_on_delivered(mut c.carrier, std.bytes.load_u16_be(raw, 4), deliv_bytes) is .Some(wu) {
+        let _ = mn_write(mut c, channel, move wu, now, mut out)
+    }
     if std.mem.take(mut rx.ack_bytes) is .Some(ack) {
         let _ = mn_write(mut c, channel, move ack, now, mut out)
     }

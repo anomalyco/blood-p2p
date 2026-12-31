@@ -72,7 +72,7 @@ pub fn bp_pair_joiner_send_enroll(joiner: u64, req_buf: [u8], mut out: [u8]) -> 
 }
 
 /// Verifies `EnrollResp` and writes decoded
-/// `[server_pub: 32][u16_le device_id][u16_le assigned_name][u16_le n][u16_le url]*n` into `out`.
+/// `[server_pub: 32][u16_le device_id][u16_le assigned_name][u16_le n][u16_le url]*n([u16_le server_name]([u16_le ext])?)?` into `out`.
 @export("bp_pair_joiner_recv_enroll_resp")
 pub fn bp_pair_joiner_recv_enroll_resp(
     joiner: u64, remote_id: [u8], resp_frame: [u8], mut out: [u8],
@@ -149,7 +149,7 @@ pub fn bp_pair_table_recv_enroll(
 }
 
 /// Encodes and MACs `EnrollResp` from
-/// `[server_pub: 32][u16_le device_id][u16_le assigned_name][u16_le n][u16_le url]*n`.
+/// `[server_pub: 32][u16_le device_id][u16_le assigned_name][u16_le n][u16_le url]*n([u16_le server_name]([u16_le ext])?)?`.
 @export("bp_pair_table_send_enroll_resp")
 pub fn bp_pair_table_send_enroll_resp(
     table: u64, pair_id: u64, resp_buf: [u8], now_ns: u64, mut out: [u8],

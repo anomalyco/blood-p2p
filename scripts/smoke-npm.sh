@@ -27,7 +27,7 @@ printf '{"name":"p2p-npm-smoke","private":true,"type":"module"}\n' > package.jso
 env -u BLOOD_P2P_LIB bun add --omit=optional "$PLAT_TGZ" "$MAIN_TGZ"
 
 # Verify .d.ts declarations and compiled ESM outputs exist for every export.
-for entry in index signal bun ffi pair stun browser; do
+for entry in index signal bun ffi pair stun browser testing; do
   test -s "node_modules/@anomaly/p2p/dist/$entry.js"
   test -s "node_modules/@anomaly/p2p/dist/$entry.d.ts"
 done
@@ -44,6 +44,7 @@ env -u BLOOD_P2P_LIB PLATFORM="$PLATFORM" bun -e '
   import * as ffi from "@anomaly/p2p/ffi"
   import * as pair from "@anomaly/p2p/pair"
   import * as stun from "@anomaly/p2p/stun"
+  import * as testing from "@anomaly/p2p/testing"
 
   if (process.env.BLOOD_P2P_LIB) throw new Error("BLOOD_P2P_LIB must be unset")
   if (typeof root.SignalClient !== "function") throw new Error("missing root.SignalClient")
@@ -52,6 +53,7 @@ env -u BLOOD_P2P_LIB PLATFORM="$PLATFORM" bun -e '
   if (typeof bunMod.bind !== "function") throw new Error("missing bun.bind")
   if (typeof pair.encodePairCode !== "function") throw new Error("missing pair.encodePairCode")
   if (typeof stun.buildStunBindingRequest !== "function") throw new Error("missing stun.buildStunBindingRequest")
+  if (typeof testing.startMockRelay !== "function") throw new Error("missing testing.startMockRelay")
 
   const resolved = ffi.defaultLibPath()
   const expectedSeg = `@anomaly/p2p-${process.env.PLATFORM}`

@@ -1,0 +1,132 @@
+/// Tests for `offer.protocol` and `reject` signaling (local and 1-hop cluster `FwdJson`).
+namespace p2p_relay
+
+priv fn msft_auth(mut s: SigServer, seed: [u8; 32], now_ns: u64) -> (p2p_core.PeerId, [u8; 32], str) needs { crypto.Crypto } {
+    let .Ok((peer, outs)) = mr_sig_accept(mut s, now_ns) else {
+        assert false
+        return (p2p_core.PeerId { slot: 0, gen: 0 }, [0u8; 32], "")
+    }
+    let SigOut.SendJson { json, .. } = outs[0] else {
+        assert false
+        return (peer, [0u8; 32], "")
+    }
+    let ch = std.json.decode<SigMsg>(json) catch { std.json.Bad { .. } => { assert false; return (peer, [0u8; 32], "") } }
+    let .Some(nh) = ch.nonce_hex else { assert false; return (peer, [0u8; 32], "") }
+    let .Some(nonce) = mr_sig_decode_hex_32(nh) else { assert false; return (peer, [0u8; 32], "") }
+    let pk = p2p_core.mc_ed25519_public(seed)
+    let pk_hex = p2p_core.mc_hex_encode(pk)
+    let req = mr_sig_msg("auth")
+    req.peer_key_hex = .Some(pk_hex.clone())
+    req.sig_hex = .Some(p2p_core.mc_hex_encode(mr_sig_sign_challenge(seed, nonce)))
+    let _ = mr_sig_on_text(mut s, peer, std.json.encode(req), now_ns + 1)
+    (peer, pk, pk_hex)
+}
+
+test "signaling forwards offer.protocol and reject locally and rejects invalid values" { provide { crypto.Unaudited } {
+    let s = mr_sig_new(mrt_sig_cfg(), [7u8; 32])
+    defer mr_sig_wipe(mut s)
+    let (pa, _pka, ka) = msft_auth(mut s, [1u8; 32], 100)
+    let (pb, _pkb, kb) = msft_auth(mut s, [2u8; 32], 200)
+
+    // Valid offer with protocol.
+    let offer = mr_sig_msg("offer")
+    offer.to = .Some(kb.clone())
+    offer.sdp = .Some("v=0")
+    offer.protocol = .Some("opencode-http/1")
+    let outs = mr_sig_on_text(mut s, pa, std.json.encode(offer), 300)
+    assert outs.len() == 1
+    let SigOut.SendJson { peer: dst, json } = outs[0] else { assert false; return }
+    assert dst == pb
+    let got = std.json.decode<SigMsg>(json) catch { std.json.Bad { .. } => { assert false; return } }
+    assert got.kind == "offer" && got.from_peer == .Some(ka.clone()) && got.to == .Some(kb.clone())
+    assert got.sdp == .Some("v=0") && got.protocol == .Some("opencode-http/1")
+
+    // Invalid protocols: empty, space, control char, > 64 bytes.
+    let long_b = std.bytes.Bytes.with_capacity(65)
+    for _ in 0u64..65 { long_b.push_byte(0x61u8) }
+    let long_p = std.text.from_utf8_lossy(long_b.into_vec())
+    let bads: [str; 4] = ["", "bad proto", "bad\nproto", long_p]
+    for bp in bads {
+        let bo = mr_sig_msg("offer")
+        bo.to = .Some(kb.clone())
+        bo.sdp = .Some("v=0")
+        bo.protocol = .Some(bp.clone())
+        let eo = mr_sig_on_text(mut s, pa, std.json.encode(bo), 310)
+        assert eo.len() == 1
+        let SigOut.SendJson { peer: ep, json: ej } = eo[0] else { assert false; return }
+        assert ep == pa
+        let em = std.json.decode<SigMsg>(ej) catch { std.json.Bad { .. } => { assert false; return } }
+        assert em.kind == "error" && em.code == .Some("invalid_message")
+    }
+
+    // Valid reject with numeric CloseReason (12 = WrongRole) and optional protocol.
+    let rej = mr_sig_msg("reject")
+    rej.to = .Some(ka.clone())
+    rej.reason = .Some(12u64)
+    rej.protocol = .Some("opencode-http/1")
+    let ro = mr_sig_on_text(mut s, pb, std.json.encode(rej), 400)
+    assert ro.len() == 1
+    let SigOut.SendJson { peer: rdst, json: rj } = ro[0] else { assert false; return }
+    assert rdst == pa
+    let rm = std.json.decode<SigMsg>(rj) catch { std.json.Bad { .. } => { assert false; return } }
+    assert rm.kind == "reject" && rm.from_peer == .Some(kb.clone()) && rm.to == .Some(ka.clone())
+    assert rm.reason == .Some(12u64) && rm.protocol == .Some("opencode-http/1")
+
+    // Reject missing reason or reason > 255 fails with invalid_message.
+    let br1 = mr_sig_msg("reject")
+    br1.to = .Some(ka.clone())
+    let e1 = mr_sig_on_text(mut s, pb, std.json.encode(br1), 410)
+    let SigOut.SendJson { json: e1j, .. } = e1[0] else { assert false; return }
+    let e1m = std.json.decode<SigMsg>(e1j) catch { std.json.Bad { .. } => { assert false; return } }
+    assert e1m.kind == "error" && e1m.code == .Some("invalid_message")
+
+    let br2 = mr_sig_msg("reject")
+    br2.to = .Some(ka.clone())
+    br2.reason = .Some(256u64)
+    let e2 = mr_sig_on_text(mut s, pb, std.json.encode(br2), 420)
+    let SigOut.SendJson { json: e2j, .. } = e2[0] else { assert false; return }
+    let e2m = std.json.decode<SigMsg>(e2j) catch { std.json.Bad { .. } => { assert false; return } }
+    assert e2m.kind == "error" && e2m.code == .Some("invalid_message")
+}}
+
+test "cluster FwdJson preserves offer.protocol and reject across nodes and drops invalid ones" { provide { crypto.Unaudited } {
+    let s = mr_sig_new(mrt_sig_cfg(), [9u8; 32])
+    defer mr_sig_wipe(mut s)
+    let (pb, pkb, kb) = msft_auth(mut s, [2u8; 32], 100)
+    let pka = p2p_core.mc_ed25519_public([1u8; 32])
+    let ka = p2p_core.mc_hex_encode(pka)
+
+    let out: Vec<ClusterOut> = []
+    let offer = mr_sig_msg("offer")
+    offer.sdp = .Some("v=0")
+    offer.protocol = .Some("opencode-link/1")
+    mr_sig_deliver_remote_json(s, pka, pkb, std.json.encode(offer), mut out)
+    assert out.len() == 1
+    let ClusterOut.Deliver { out: SigOut.SendJson { peer, json } } = out[0] else { assert false; return }
+    assert peer == pb
+    let got = std.json.decode<SigMsg>(json) catch { std.json.Bad { .. } => { assert false; return } }
+    assert got.kind == "offer" && got.from_peer == .Some(ka.clone()) && got.to == .Some(kb.clone())
+    assert got.protocol == .Some("opencode-link/1")
+
+    let out2: Vec<ClusterOut> = []
+    let rej = mr_sig_msg("reject")
+    rej.reason = .Some(14u64)
+    rej.protocol = .Some("opencode-link/1")
+    mr_sig_deliver_remote_json(s, pka, pkb, std.json.encode(rej), mut out2)
+    assert out2.len() == 1
+    let ClusterOut.Deliver { out: SigOut.SendJson { json: rj, .. } } = out2[0] else { assert false; return }
+    let rm = std.json.decode<SigMsg>(rj) catch { std.json.Bad { .. } => { assert false; return } }
+    assert rm.kind == "reject" && rm.reason == .Some(14u64) && rm.protocol == .Some("opencode-link/1")
+    assert rm.from_peer == .Some(ka)
+
+    // Invalid protocol or reason on FwdJson is dropped silently.
+    let out3: Vec<ClusterOut> = []
+    let bad = mr_sig_msg("reject")
+    bad.reason = .Some(300u64)
+    mr_sig_deliver_remote_json(s, pka, pkb, std.json.encode(bad), mut out3)
+    let bad_o = mr_sig_msg("offer")
+    bad_o.sdp = .Some("v=0")
+    bad_o.protocol = .Some("has space")
+    mr_sig_deliver_remote_json(s, pka, pkb, std.json.encode(bad_o), mut out3)
+    assert out3.is_empty()
+}}

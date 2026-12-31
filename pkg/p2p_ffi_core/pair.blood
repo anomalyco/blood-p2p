@@ -127,13 +127,37 @@ priv fn bp_decode_enroll_resp_buf(src: [u8]) -> Option<p2p_pair.EnrollResp> {
         urls.push(u)
         pos = next
     }
+    let server_name: str = ""
+    let ext: Vec<u8> = []
+    if pos < src.len() {
+        let .Some((sn, next)) = bp_read_u16_str(src, pos) else { return .None }
+        if sn.len() > p2p_pair.MP_MAX_SERVER_NAME_LEN { return .None }
+        server_name = sn
+        pos = next
+    }
+    if pos < src.len() {
+        if src.len() - pos < 2u64 { return .None }
+        let elen: u64 = bp_get_u16_le(src, pos).to_u64()
+        let start = pos + 2u64
+        if elen > p2p_pair.MP_MAX_EXT_LEN || elen > src.len() - start { return .None }
+        let eb = std.bytes.Bytes.with_capacity(elen)
+        eb.push_bytes(src[start..start + elen])
+        ext = eb.into_vec()
+        pos = start + elen
+    }
     if pos != src.len() { return .None }
-    .Some(p2p_pair.EnrollResp { server_pub: pk, device_id, assigned_name, relay_urls: urls })
+    .Some(p2p_pair.EnrollResp { server_pub: pk, device_id, assigned_name, relay_urls: urls, server_name, ext })
 }
 
 priv fn bp_encode_enroll_resp_buf(resp: p2p_pair.EnrollResp, mut out: [u8]) -> i32 {
+    let has_ext = !resp.ext.is_empty()
+    let has_tail = !resp.server_name.is_empty() || has_ext
     let need: u64 = 32u64 + 2u64 + resp.device_id.len() + 2u64 + resp.assigned_name.len() + 2u64
     for u in resp.relay_urls { need += 2u64 + u.len() }
+    if has_tail {
+        need += 2u64 + resp.server_name.len()
+        if has_ext { need += 2u64 + resp.ext.len() }
+    }
     if out.len() < need { return BP_ERR_BUF_TOO_SMALL }
     bp_copy_bytes_at(mut out, 0u64, resp.server_pub)
     let p1 = bp_put_u16_str(mut out, 32u64, resp.device_id)
@@ -141,6 +165,14 @@ priv fn bp_encode_enroll_resp_buf(resp: p2p_pair.EnrollResp, mut out: [u8]) -> i
     bp_put_u16_le(mut out, p2, resp.relay_urls.len().to_u16())
     let pos = p2 + 2u64
     for u in resp.relay_urls { pos = bp_put_u16_str(mut out, pos, u) }
+    if has_tail {
+        pos = bp_put_u16_str(mut out, pos, resp.server_name)
+        if has_ext {
+            bp_put_u16_le(mut out, pos, resp.ext.len().to_u16())
+            bp_copy_bytes_at(mut out, pos + 2u64, resp.ext)
+            pos += 2u64 + resp.ext.len()
+        }
+    }
     pos.to_i32()
 }
 

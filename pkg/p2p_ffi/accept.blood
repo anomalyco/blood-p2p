@@ -1,0 +1,46 @@
+/// Exported `p2p_conn.AcceptPool` entrypoints for `p2p_ffi`.
+namespace p2p_ffi
+
+/// Creates a generation-stamped `AcceptPool`. Pass an empty `cfg` for
+/// `mn_accept_opencode_defaults()`, or
+/// `[max_total: u64_le][max_per_source: u64_le][ttl_ms: u64_le][count: u16_le]([u16_le proto][max_pending: u64_le])*count`.
+/// Returns `0` on invalid config or when the handle table is full.
+@export("bp_accept_new")
+pub fn bp_accept_new(cfg: [u8]) -> u64 {
+    p2p_ffi_core.bp_accept_new_impl(cfg)
+}
+
+/// Destroys an `AcceptPool` handle. Returns `0` on success or `-1` if invalid/busy.
+@export("bp_accept_free")
+pub fn bp_accept_free(pool: u64) -> i32 {
+    p2p_ffi_core.bp_accept_free_impl(pool)
+}
+
+/// Attempts to reserve a pre-handshake slot for `(protocol, source_tag)` at `now_ns`.
+/// Returns `0` (`BP_OK`) and writes `[token: u64_le]` (8 B) into `out_token` on admission,
+/// a positive `CloseReason` code (`10=PolicyDenied`, `11=Transient`) on rejection,
+/// or a negative `BP_ERR_*` code on error.
+@export("bp_accept_admit")
+pub fn bp_accept_admit(
+    pool: u64, protocol: [u8], source_tag: u64, now_ns: u64, mut out_token: [u8],
+) -> i32 {
+    p2p_ffi_core.bp_accept_admit_impl(pool, protocol, source_tag, now_ns, mut out_token)
+}
+
+/// Releases a previously admitted `token`. Returns `0` on success or `-11` (`BP_ERR_NOT_FOUND`).
+@export("bp_accept_release")
+pub fn bp_accept_release(pool: u64, token: u64) -> i32 {
+    p2p_ffi_core.bp_accept_release_impl(pool, token)
+}
+
+/// Evicts all expired entries (`now_ns >= expires_ns`) and returns the count evicted.
+@export("bp_accept_evict")
+pub fn bp_accept_evict(pool: u64, now_ns: u64) -> i32 {
+    p2p_ffi_core.bp_accept_evict_impl(pool, now_ns)
+}
+
+/// Returns pending count for `protocol`, or total pending across all protocols when `protocol` is empty.
+@export("bp_accept_pending")
+pub fn bp_accept_pending(pool: u64, protocol: [u8]) -> i32 {
+    p2p_ffi_core.bp_accept_pending_impl(pool, protocol)
+}

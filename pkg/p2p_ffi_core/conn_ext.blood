@@ -83,6 +83,16 @@ priv fn bp_apply_cfg_tlv(mut cfg: p2p_conn.P2pConfig, tlv: [u8]) -> bool {
                 if len != 8u64 { return false }
                 cfg.path.lan_prefer_ms = bp_get_u64_le(val, 0u64)
             }
+            BP_CFG_PROTOCOL => {
+                if len > p2p_conn.MN_MAX_PROTOCOL_BYTES { return false }
+                let s = std.bytes.to_str(val) catch { std.Malformed { .. } => return false }
+                if !p2p_conn.mn_valid_protocol(s) { return false }
+                cfg.protocol = s.clone()
+            }
+            BP_CFG_MANUAL_RX_CREDIT => {
+                if len != 1u64 || val[0] > 1u8 { return false }
+                cfg.manual_rx_credit = val[0] == 1u8
+            }
             _ => return false
         }
         pos = v + len
@@ -471,4 +481,26 @@ pub fn bp_conn_describe_impl(engine: u64, conn: u64, mut out: [u8]) -> i32 {
     pos += bp_put_opt_sockaddr(mut out, pos, info.local_addr)
     pos += bp_put_opt_sockaddr(mut out, pos, info.remote_addr)
     pos.to_i32()
+}
+
+/// Reports `bytes` of application-consumed RX payload on `stream_id` (when `BP_CFG_MANUAL_RX_CREDIT` is set).
+pub fn bp_conn_stream_rx_consumed_impl(
+    engine: u64,
+    conn: u64,
+    stream_id: u16,
+    bytes: u64,
+    now_ns: u64,
+) -> i32 needs { crypto.Crypto } {
+    let eng = match std.hot.try_box_claim<BmEngine>(engine) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BmEngine>(engine, move eng) }
+    let .Some(idx) = bp_find_slot(eng, conn) else { return BP_ERR_INVALID }
+    let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BP_ERR_INVALID }
+    let actions = p2p_conn.mn_stream_rx_consumed(mut c, stream_id, bytes, now_ns)
+    eng.slots[idx].conn = .Some(move c)
+    bp_enqueue(mut eng.slots[idx].queue, move actions)
+    BP_OK
 }

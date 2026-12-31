@@ -42,6 +42,9 @@ export const CloseReason = {
   Revoked: 9,
   PolicyDenied: 10,
   Transient: 11,
+  WrongRole: 12,
+  Busy: 13,
+  Shutdown: 14,
 } as const
 
 export type CloseReasonCode = (typeof CloseReason)[keyof typeof CloseReason]
@@ -59,7 +62,44 @@ export const CLOSE_REASON_NAMES: readonly string[] = [
   "revoked",
   "policy_denied",
   "transient",
+  "wrong_role",
+  "busy",
+  "shutdown",
 ]
+
+/** Maximum byte length of a signaling/authenticated protocol (ALPN) identifier. */
+export const MAX_PROTOCOL_BYTES = 64
+
+/** Returns `true` iff `protocol` is `1..=64` printable non-whitespace ASCII chars (`0x21..=0x7e`). */
+export function isValidProtocol(protocol: string): boolean {
+  if (protocol.length === 0 || protocol.length > MAX_PROTOCOL_BYTES) return false
+  for (let i = 0; i < protocol.length; i++) {
+    const c = protocol.charCodeAt(i)
+    if (c < 0x21 || c > 0x7e) return false
+  }
+  return true
+}
+
+/** Returns `true` when `reason` is retryable (matching `p2p_conn.mn_close_reason_retryable`). */
+export function isRetryableCloseReason(reason: CloseReasonCode): boolean {
+  return (
+    reason === CloseReason.IdleTimeout ||
+    reason === CloseReason.IceFailed ||
+    reason === CloseReason.DtlsFailed ||
+    reason === CloseReason.SctpFailed ||
+    reason === CloseReason.Transient ||
+    reason === CloseReason.Busy ||
+    reason === CloseReason.Shutdown
+  )
+}
+
+/** Maps a numeric wire code to a known `CloseReasonCode`, or `CloseReason.Aborted` if unknown. */
+export function closeReasonFromCode(code: number): CloseReasonCode {
+  if (Number.isInteger(code) && code >= 0 && code < CLOSE_REASON_NAMES.length) {
+    return code as CloseReasonCode
+  }
+  return CloseReason.Aborted
+}
 
 export function isDirectMode(mode: PathMode): boolean {
   return mode === "direct-v4" || mode === "direct-v6" || mode === "direct-lan"

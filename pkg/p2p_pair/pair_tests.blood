@@ -244,7 +244,7 @@ test "wire framing: invalid UTF-8, bounds, trailing bytes, and open-string role"
     // Too many relay URLs rejected.
     let urls: Vec<str> = []
     for _i in 0u64..17 { urls.push("wss://r.example/ws") }
-    let big_resp = EnrollResp { server_pub: pk, device_id: "dev_1", assigned_name: "", relay_urls: urls }
+    let big_resp = EnrollResp { server_pub: pk, device_id: "dev_1", assigned_name: "", relay_urls: urls, server_name: "", ext: [] }
     assert (try mp_encode_enroll_resp(big_resp, key)) is .Err(PairErr.TooLarge)
 }}
 

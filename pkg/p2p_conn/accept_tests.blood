@@ -51,7 +51,7 @@ test "AcceptPool enforces unknown PolicyDenied, per-protocol isolation, source c
     assert mn_accept_allows(def, "opencode-peer/1")
 }
 
-test "CloseReason retryable flags distinguish Revoked/PolicyDenied from Transient" {
+test "CloseReason retryable flags distinguish Revoked/PolicyDenied/WrongRole from Transient/Busy/Shutdown" { provide { crypto.Unaudited } {
     let seed = [1u8; 32]
     let c1 = mn_new(mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, seed, true, "ufrag111", "pwd111111111111111111111", 1), seed, 1700000000, 100)
     defer mn_wipe(mut c1)
@@ -88,7 +88,29 @@ test "CloseReason retryable flags distinguish Revoked/PolicyDenied from Transien
         }
     }
     assert saw_tr
-}
+
+    let cases: [(CloseReason, u8, bool); 3] = [
+        (.WrongRole, 12u8, false),
+        (.Busy, 13u8, true),
+        (.Shutdown, 14u8, true),
+    ]
+    for (want, code, want_retry) in cases {
+        assert mn_close_reason_code(want) == code
+        assert mn_close_reason_from_code(code) == .Some(want)
+        let cx = mn_new(mn_config(p2p_core.ConnId { slot: 3, gen: 1 }, seed, true, "ufrag444", "pwd444444444444444444444", 4), seed, 1700000000, 100)
+        defer mn_wipe(mut cx)
+        let ax = mn_abort(mut cx, want)
+        let saw = false
+        for act in ax {
+            if act is .Event { ev: .Closed { reason, retryable } } {
+                assert reason == want && retryable == want_retry
+                saw = true
+            }
+        }
+        assert saw
+    }
+    assert mn_close_reason_from_code(15u8) is .None
+}}
 
 test "mn_update_relay hot-swaps relay credentials with a fresh ephemeral handshake" { provide { crypto.Unaudited } {
     let sa = [11u8; 32]

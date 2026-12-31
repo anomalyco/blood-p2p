@@ -107,7 +107,7 @@ pub fn mn_table_close(mut t: ConnTable, id: p2p_core.ConnId, now_ns: u64) -> Vec
     mn_close(mut t.slots[i].conn, now_ns)
 }
 
-pub fn mn_table_abort(mut t: ConnTable, id: p2p_core.ConnId, reason: CloseReason) -> Vec<P2pAction> {
+pub fn mn_table_abort(mut t: ConnTable, id: p2p_core.ConnId, reason: CloseReason) -> Vec<P2pAction> needs { crypto.Crypto } {
     let .Some(i) = mn_slot(t, id) else { return [] }
     mn_abort(mut t.slots[i].conn, reason)
 }

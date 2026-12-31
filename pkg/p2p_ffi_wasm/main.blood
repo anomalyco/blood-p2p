@@ -9,7 +9,7 @@ namespace p2p_ffi_wasm
 /// Placeholder root for `blood build p2p_ffi_wasm.main --cdylib`.
 pub fn main() -> i32 { 0i32 }
 
-/// Returns the ABI version (`0x00010100`, 1.1.0).
+/// Returns the ABI version (`0x00010200`, 1.2.0).
 @export("bp_version")
 pub fn bp_version() -> u32 { p2p_ffi_core.BP_VERSION }
 
@@ -168,6 +168,13 @@ pub fn bp_conn_reset_stream(engine: u64, conn: u64, stream_id: u16, code: u16, n
     provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_reset_stream_impl(engine, conn, stream_id, code, now_ns) }
 }
 
+/// Reports `bytes` of application-consumed RX payload on `stream_id` (for connections
+/// created with `BP_CFG_MANUAL_RX_CREDIT = 1`), queueing a `WINDOW_UPDATE` when due.
+@export("bp_conn_stream_rx_consumed")
+pub fn bp_conn_stream_rx_consumed(engine: u64, conn: u64, stream_id: u16, bytes: u64, now_ns: u64) -> i32 {
+    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_stream_rx_consumed_impl(engine, conn, stream_id, bytes, now_ns) }
+}
+
 /// Sends a single frame on `stream_id`. Returns `0` (`Sent`), `-4` (`Full`),
 /// `-5` (`WouldBlock`), `-6` (`Closed`), `-8` (`InvalidFormat`, e.g. oversized frame),
 /// or another negative error code.
@@ -210,11 +217,12 @@ pub fn bp_conn_close(engine: u64, conn: u64, now_ns: u64) -> i32 {
     provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_close_impl(engine, conn, now_ns) }
 }
 
-/// Terminates `conn` immediately without draining, emitting `Closed` with `reason_code`
-/// (`0..=11`; `9=Revoked`, `10=PolicyDenied`, `11=Transient`).
+/// Terminates `conn` immediately without draining, queueing a carrier `ABORT` frame on
+/// verified direct/relay paths and emitting `Closed` with `reason_code`
+/// (`0..=14`; `9=Revoked`, `10=PolicyDenied`, `11=Transient`, `12=WrongRole`, `13=Busy`, `14=Shutdown`).
 @export("bp_conn_abort")
 pub fn bp_conn_abort(engine: u64, conn: u64, reason_code: u8) -> i32 {
-    p2p_ffi_core.bp_conn_abort_impl(engine, conn, reason_code)
+    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_abort_impl(engine, conn, reason_code) }
 }
 
 /// Returns connection phase (`0=Init, 1=Connecting, 2=RelayOnly, 3=Connected, 4=Draining,
