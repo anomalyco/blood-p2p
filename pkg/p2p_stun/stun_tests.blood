@@ -495,7 +495,7 @@ test "TurnClient RTO exponential backoff and failure after 7 tries" {
     assert !turn_has_secret(c)
 }
 
-test "max 64 attrs enforced and trailing attr after MI ignored" {
+test "max 64 attrs enforced and trailing attrs after MI or FP rejected" {
     let attrs64: Vec<StunAttr> = []
     for _i in 0u64..64 { attrs64.push(StunAttr.DontFragment) }
     let enc64 = ms_encode(StunMsg { class: StunClass.Request, method: StunMethod.Binding, tx_id: [1u8; 12], attrs: attrs64 })
@@ -530,12 +530,52 @@ test "max 64 attrs enforced and trailing attr after MI ignored" {
         attrs: [StunAttr.Username { value: "u" }],
     }, .Some("pw"), true)
     assert ms_verify_integrity(signed, "pw") && ms_verify_fingerprint(signed)
-    let buf = std.bytes.Bytes.from_vec(move signed)
-    buf.push_u16_be(0x8099)
-    buf.push_u16_be(0)
-    ms_patch_u16_be(mut buf, 2, (buf.len() - 20).to_u16())
-    assert ms_verify_integrity(buf, "pw")
-    assert !ms_verify_fingerprint(buf)
+    assert ms_decode(signed)?.attrs.len() == 3
+
+    // Anything after FINGERPRINT must be rejected (RFC 8489 §14.7).
+    let after_fp = std.bytes.Bytes.from_vec(signed.clone())
+    after_fp.push_u16_be(0x8099)
+    after_fp.push_u16_be(0)
+    ms_patch_u16_be(mut after_fp, 2, (after_fp.len() - 20).to_u16())
+    assert !ms_verify_integrity(after_fp, "pw")
+    assert !ms_verify_fingerprint(after_fp)
+    assert mst_decode_fails(after_fp)
+
+    // Unauthenticated USE-CANDIDATE, XOR-PEER-ADDRESS, or duplicate MI after MI must be rejected (RFC 8489 §14.5),
+    // even if a valid trailing FINGERPRINT is appended.
+    let mi_only = ms_encode_signed(StunMsg {
+        class: StunClass.Request, method: StunMethod.Binding, tx_id: [3u8; 12],
+        attrs: [StunAttr.Username { value: "u" }],
+    }, .Some("pw"), false)
+    assert ms_verify_integrity(mi_only, "pw")
+
+    let with_uc = std.bytes.Bytes.from_vec(mi_only.clone())
+    with_uc.push_u16_be(ATTR_USE_CANDIDATE)
+    with_uc.push_u16_be(0)
+    ms_patch_u16_be(mut with_uc, 2, (with_uc.len() - 20 + 8).to_u16())
+    let uc_crc: u32 = p2p_core.mc_crc32_ieee(with_uc.view_of()) ^ STUN_FINGERPRINT_XOR
+    with_uc.push_u16_be(ATTR_FINGERPRINT)
+    with_uc.push_u16_be(4)
+    with_uc.push_u32_be(uc_crc)
+    assert ms_verify_fingerprint(with_uc)
+    assert !ms_verify_integrity(with_uc, "pw")
+    assert mst_decode_fails(with_uc)
+
+    let with_xpa = std.bytes.Bytes.from_vec(mi_only.clone())
+    with_xpa.push_u16_be(ATTR_XOR_PEER_ADDR)
+    with_xpa.push_u16_be(8)
+    with_xpa.push_bytes([0u8, 1u8, 0x12u8, 0x34u8, 0xe1u8, 0x12u8, 0xa6u8, 0x43u8])
+    ms_patch_u16_be(mut with_xpa, 2, (with_xpa.len() - 20).to_u16())
+    assert !ms_verify_integrity(with_xpa, "pw")
+    assert mst_decode_fails(with_xpa)
+
+    let dup_mi = std.bytes.Bytes.from_vec(mi_only)
+    dup_mi.push_u16_be(ATTR_MESSAGE_INTEGRITY)
+    dup_mi.push_u16_be(20)
+    dup_mi.push_bytes([0u8; 20])
+    ms_patch_u16_be(mut dup_mi, 2, (dup_mi.len() - 20).to_u16())
+    assert !ms_verify_integrity(dup_mi, "pw")
+    assert mst_decode_fails(dup_mi)
 }
 
 test "TurnClient auth retry cap permission refresh and saturating deadlines" {

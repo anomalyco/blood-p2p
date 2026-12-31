@@ -804,3 +804,50 @@ test "md_coalesce packs flight and reversed Finished/CCS finishes without retran
     let _ = md_deliver(mut p.client, md_split_records(done), 4)
     assert md_state(p.client) == DtlsState.Established
 }}
+
+test "md_epoch0_poison_hvr_clear_and_pending_byte_cap" { provide { crypto.Unaudited } {
+    // 1. Total pending reassembly payload is capped at MD_MAX_PENDING_BYTES (64 KiB),
+    // and unauthenticated insertion evicts strictly later slots so recv_number is not starved.
+    let slots: Vec<DtlsPartial> = []
+    md_insert(mut slots, DtlsFragment { kind: 11, number: 5, size: 32768, offset: 0, len: 1 }, [0xaa])?
+    md_insert(mut slots, DtlsFragment { kind: 11, number: 6, size: 32768, offset: 0, len: 1 }, [0xbb])?
+    let over = try {
+        md_insert(mut slots, DtlsFragment { kind: 11, number: 7, size: 16, offset: 0, len: 1 }, [0xcc])?
+        false
+    } catch { e => e == p2p_core.P2pErr.Full }
+    assert over && md_pending_bytes(slots) == 65536
+    // Later slot 6 is evicted to make room for earlier slot 1; slot 7 cannot evict 1 or 5.
+    md_insert_unauth(mut slots, DtlsFragment { kind: 2, number: 1, size: 100, offset: 0, len: 1 }, [0x01])
+    assert md_pending_bytes(slots) <= MD_MAX_PENDING_BYTES
+    assert slots.len() == 2 && (slots[0].number == 1 || slots[1].number == 1)
+
+    // 2. HVR retry clears stale pre-HVR pending fragments, and a spoofed conflicting
+    // epoch-0 fragment cannot permanently poison a handshake slot.
+    let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    let _ = md_start(mut p.server, 0)
+    let ch = md_packets(md_start(mut p.client, 0))
+    let hvr = md_deliver(mut p.server, ch, 1)
+    let spoof_pre = std.bytes.Bytes.new()
+    md_fragment(mut spoof_pre, 11, 2, 4096, 0, [0xffu8])
+    let spoof_pre_rec = md_encode(p.server.tx, 0, 0, 99, 22, spoof_pre)?
+    let _ = md_on_datagram(mut p.client, "peer", spoof_pre_rec, 2)
+    assert p.client.pending.len() == 1
+    let retry = md_deliver(mut p.client, hvr, 3)
+    assert p.client.pending.len() == 0
+
+    // Inject a conflicting 1-byte spoofed ServerHello (seq 1) and Certificate (seq 2) before the real flight.
+    let spoof_sh = std.bytes.Bytes.new()
+    md_fragment(mut spoof_sh, 2, 1, 8192, 0, [0xeeu8])
+    let spoof_cert = std.bytes.Bytes.new()
+    md_fragment(mut spoof_cert, 11, 2, 32768, 0, [0xddu8])
+    let _ = md_on_datagram(mut p.client, "peer", md_encode(p.server.tx, 0, 0, 100, 22, spoof_sh)?, 4)
+    let _ = md_on_datagram(mut p.client, "peer", md_encode(p.server.tx, 0, 0, 101, 22, spoof_cert)?, 4)
+    assert p.client.pending.len() == 2
+
+    let srv_flight = md_deliver(mut p.server, retry, 5)
+    let cli_flight = md_deliver(mut p.client, srv_flight, 6)
+    let fin = md_deliver(mut p.server, cli_flight, 7)
+    let _ = md_deliver(mut p.client, fin, 8)
+    assert md_state(p.client) == DtlsState.Established && md_state(p.server) == DtlsState.Established
+}}

@@ -510,6 +510,8 @@ pub fn ms_decode(raw: [u8]) -> StunMsg fails { p2p_core.P2pErr } {
     let tx_id: [u8; 12] = [0u8; 12]
     let _ = std.slice.copy_bytes(mut tx_id, p2p_core.mc_span(raw, tx_span))
     let attrs: Vec<StunAttr> = []
+    let seen_mi = false
+    let seen_fp = false
     while p2p_core.mc_rem(r) > 0 {
         if attrs.len() >= STUN_MAX_ATTRS { fail .TooLarge }
         let kind: u16 = p2p_core.mc_u16_be(mut r, raw)?
@@ -517,6 +519,10 @@ pub fn ms_decode(raw: [u8]) -> StunMsg fails { p2p_core.P2pErr } {
         let vspan = p2p_core.mc_take(mut r, vlen)?
         let pad: u64 = (4 - (vlen % 4)) % 4
         if pad > 0 { p2p_core.mc_skip(mut r, pad)? }
+        if seen_fp { fail .InvalidFormat }
+        if kind == ATTR_FINGERPRINT { seen_fp = true }
+        else if seen_mi { fail .InvalidFormat }
+        else if kind == ATTR_MESSAGE_INTEGRITY { seen_mi = true }
         attrs.push(ms_decode_attr(kind, p2p_core.mc_span(raw, vspan), tx_id)?)
     }
     StunMsg { class: mt.class, method: mt.method, tx_id, attrs }

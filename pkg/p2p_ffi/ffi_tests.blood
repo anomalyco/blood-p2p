@@ -450,18 +450,23 @@ priv fn t_count_actions(raw: [u8]) -> (u64, u64) {
 }
 
 test "ffi: SDP create_offer and on_offer sizing retry caches without duplicating actions" {
+    let eng_ref = bp_engine_new(4u32)
     let eng = bp_engine_new(6u32)
-    defer { let _ = bp_engine_free(eng) }
+    defer {
+        let _ = bp_engine_free(eng_ref)
+        let _ = bp_engine_free(eng)
+    }
 
-    // Reference offerer (single full-size call) vs probed offerer (0, 8, n-1, then n).
-    let a_ref = bp_conn_new(eng, 1u32, 0u32, t_seed(41u8), T_SECS, 100u64)
+    // Reference offerer (single full-size call) vs probed offerer (0, 8, n-1, then n),
+    // each in its own engine so (gen, slot) matches for deterministic 32-byte seed comparison.
+    let a_ref = bp_conn_new(eng_ref, 1u32, 0u32, t_seed(41u8), T_SECS, 100u64)
     let a_try = bp_conn_new(eng, 1u32, 0u32, t_seed(41u8), T_SECS, 100u64)
-    assert bp_conn_add_candidate(eng, a_ref, 0x7f000001u32, 6000u16, 0u8, 100u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_add_candidate(eng_ref, a_ref, 0x7f000001u32, 6000u16, 0u8, 100u64) == p2p_ffi_core.BP_OK
     assert bp_conn_add_candidate(eng, a_try, 0x7f000001u32, 6000u16, 0u8, 100u64) == p2p_ffi_core.BP_OK
 
     let ref_offer = std.bytes.Bytes.zeroed(4096u64)
     let ro_dst = ref_offer.slice_mut(0u64, 4096u64)
-    let ro_len = bp_conn_create_offer(eng, a_ref, 101u64, mut ro_dst)
+    let ro_len = bp_conn_create_offer(eng_ref, a_ref, 101u64, mut ro_dst)
     assert ro_len > 16i32
 
     let empty: [u8; 0] = []
@@ -481,7 +486,7 @@ test "ffi: SDP create_offer and on_offer sizing retry caches without duplicating
     let poll_try = std.bytes.Bytes.zeroed(8192u64)
     let pr_dst = poll_ref.slice_mut(0u64, 8192u64)
     let pt_dst = poll_try.slice_mut(0u64, 8192u64)
-    let pr_n = bp_conn_poll_batch(eng, a_ref, mut pr_dst)
+    let pr_n = bp_conn_poll_batch(eng_ref, a_ref, mut pr_dst)
     let pt_n = bp_conn_poll_batch(eng, a_try, mut pt_dst)
     assert pr_n == pt_n && pr_n > 0i32
     assert t_bytes_eq(poll_ref.view_range(0u64, pr_n.to_u64()), poll_try.view_range(0u64, pt_n.to_u64()))
@@ -496,15 +501,15 @@ test "ffi: SDP create_offer and on_offer sizing retry caches without duplicating
     assert !t_bytes_eq(next_offer.view_range(0u64, no_len.to_u64()), exact_buf.view_of())
 
     // Reference answerer vs probed answerer.
-    let b_ref = bp_conn_new(eng, 0u32, 0u32, t_seed(52u8), T_SECS, 100u64)
+    let b_ref = bp_conn_new(eng_ref, 0u32, 0u32, t_seed(52u8), T_SECS, 100u64)
     let b_try = bp_conn_new(eng, 0u32, 0u32, t_seed(52u8), T_SECS, 100u64)
-    assert bp_conn_add_candidate(eng, b_ref, 0x7f000001u32, 6001u16, 0u8, 100u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_add_candidate(eng_ref, b_ref, 0x7f000001u32, 6001u16, 0u8, 100u64) == p2p_ffi_core.BP_OK
     assert bp_conn_add_candidate(eng, b_try, 0x7f000001u32, 6001u16, 0u8, 100u64) == p2p_ffi_core.BP_OK
 
     let offer_slice = ref_offer.view_range(0u64, ro_len.to_u64())
     let ref_ans = std.bytes.Bytes.zeroed(4096u64)
     let ra_dst = ref_ans.slice_mut(0u64, 4096u64)
-    let ra_len = bp_conn_on_offer(eng, b_ref, offer_slice, 110u64, mut ra_dst)
+    let ra_len = bp_conn_on_offer(eng_ref, b_ref, offer_slice, 110u64, mut ra_dst)
     assert ra_len > 16i32
 
     assert bp_conn_on_offer(eng, b_try, offer_slice, 110u64, mut empty) == p2p_ffi_core.BP_ERR_BUF_TOO_SMALL
@@ -516,7 +521,7 @@ test "ffi: SDP create_offer and on_offer sizing retry caches without duplicating
 
     let br_dst = poll_ref.slice_mut(0u64, 8192u64)
     let bt_dst = poll_try.slice_mut(0u64, 8192u64)
-    let br_n = bp_conn_poll_batch(eng, b_ref, mut br_dst)
+    let br_n = bp_conn_poll_batch(eng_ref, b_ref, mut br_dst)
     let bt_n = bp_conn_poll_batch(eng, b_try, mut bt_dst)
     assert br_n == bt_n && br_n > 0i32
     let (tot_r, sig_r) = t_count_actions(poll_ref.view_range(0u64, br_n.to_u64()))
@@ -1014,3 +1019,29 @@ test "ffi: bp_pair_* full SPAKE2 round-trip, wrong-code burn, and handle reuse r
     assert bp_pair_table_free(tbl) == p2p_ffi_core.BP_ERR_INVALID
     assert bp_pair_table_prune(tbl, 2000u64) == p2p_ffi_core.BP_ERR_INVALID
 }}
+
+test "ffi: 32-byte seed derives distinct ICE creds per connection in one engine" {
+    let eng = bp_engine_new(4u32)
+    defer { let _ = bp_engine_free(eng) }
+    let seed = t_seed(61u8)
+    let c1 = bp_conn_new(eng, 1u32, 0u32, seed, T_SECS, 100u64)
+    let c2 = bp_conn_new(eng, 1u32, 0u32, seed, T_SECS, 100u64)
+    assert c1 != 0u64 && c2 != 0u64
+    let o1 = std.bytes.Bytes.zeroed(4096u64)
+    let o2 = std.bytes.Bytes.zeroed(4096u64)
+    let d1 = o1.slice_mut(0u64, 4096u64)
+    let d2 = o2.slice_mut(0u64, 4096u64)
+    let n1 = bp_conn_create_offer(eng, c1, 101u64, mut d1)
+    let n2 = bp_conn_create_offer(eng, c2, 101u64, mut d2)
+    assert n1 > 16i32 && n2 > 16i32
+    assert !t_bytes_eq(o1.view_range(0u64, n1.to_u64()), o2.view_range(0u64, n2.to_u64()))
+    // Reusing slot 0 after closing c1 still gets fresh creds via next_gen.
+    assert bp_conn_free(eng, c1) == p2p_ffi_core.BP_OK
+    let c3 = bp_conn_new(eng, 1u32, 0u32, seed, T_SECS, 100u64)
+    let o3 = std.bytes.Bytes.zeroed(4096u64)
+    let d3 = o3.slice_mut(0u64, 4096u64)
+    let n3 = bp_conn_create_offer(eng, c3, 101u64, mut d3)
+    assert n3 > 16i32
+    assert !t_bytes_eq(o1.view_range(0u64, n1.to_u64()), o3.view_range(0u64, n3.to_u64()))
+    assert !t_bytes_eq(o2.view_range(0u64, n2.to_u64()), o3.view_range(0u64, n3.to_u64()))
+}

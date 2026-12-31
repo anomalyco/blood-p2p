@@ -40,19 +40,69 @@ priv fn md_zeroes(n: u64) -> Vec<u8> {
     v
 }
 
+/// Total pending handshake reassembly payload bytes per session (bounds
+/// unauthenticated epoch-0 preallocation from tiny fragments claiming large sizes).
+priv const MD_MAX_PENDING_BYTES: u64 = 65536
+
+priv fn md_pending_bytes(slots: Vec<DtlsPartial>) -> u64 {
+    let total: u64 = 0
+    for s in slots { total += s.data.len() }
+    total
+}
+
+priv fn md_drop(mut slots: Vec<DtlsPartial>, number: u16) -> bool {
+    for i in 0..slots.len() {
+        if slots[i].number == number {
+            let _ = slots.swap_remove(i) catch { std.NotFound => return false }
+            return true
+        }
+    }
+    false
+}
+
+priv fn md_evict_after(mut slots: Vec<DtlsPartial>, number: u16) -> bool {
+    let victim: Option<u64> = .None
+    let best: u16 = number
+    for i in 0..slots.len() {
+        if slots[i].number > best {
+            best = slots[i].number
+            victim = .Some(i)
+        }
+    }
+    let .Some(idx) = victim else { return false }
+    let _ = slots.swap_remove(idx) catch { std.NotFound => return false }
+    true
+}
+
 priv fn md_insert(mut slots: Vec<DtlsPartial>, f: DtlsFragment, part: [u8]) fails { p2p_core.P2pErr } {
     let index = slots.len()
     for i in 0..slots.len() {
         if slots[i].number == f.number { index = i; break }
     }
     if index == slots.len() {
-        if index >= 16 { fail .Full }
+        if index >= 16 || md_pending_bytes(slots) + f.size > MD_MAX_PENDING_BYTES { fail .Full }
         slots.push(DtlsPartial {
             number: f.number, kind: f.kind, data: md_zeroes(f.size),
             seen: md_zeroes((f.size + 7) / 8), missing: f.size,
         })
     }
     md_cover(mut slots[index], f, part)?
+}
+
+/// Epoch-0 records are unauthenticated: replace a conflicting partial so one spoofed
+/// fragment cannot permanently wedge a handshake slot, and evict strictly later
+/// out-of-order slots when full so future spam cannot starve `recv_number`.
+priv fn md_insert_unauth(mut slots: Vec<DtlsPartial>, f: DtlsFragment, part: [u8]) {
+    loop {
+        let err = try { md_insert(mut slots, f, part)?; return } catch { e => e }
+        if err == p2p_core.P2pErr.InvalidFormat {
+            if !md_drop(mut slots, f.number) { return }
+        } else if err == p2p_core.P2pErr.Full {
+            if !md_evict_after(mut slots, f.number) { return }
+        } else {
+            return
+        }
+    }
 }
 
 priv fn md_cover(mut p: DtlsPartial, f: DtlsFragment, part: [u8]) fails { p2p_core.P2pErr } {

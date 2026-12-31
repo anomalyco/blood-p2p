@@ -77,14 +77,16 @@ pub fn ms_encode_signed(msg: StunMsg, integrity_key: Option<[u8]>, add_fingerpri
 }
 
 /// Verifies the `MESSAGE-INTEGRITY` HMAC-SHA1 in constant time using `integrity_key`.
-/// Adjusts the STUN header length to point to the end of `MESSAGE-INTEGRITY` and ignores any
-/// trailing attributes after `MESSAGE-INTEGRITY` (such as `FINGERPRINT`) per RFC 5389 §15.4.
+/// Adjusts the STUN header length to point to the end of `MESSAGE-INTEGRITY` and, per
+/// RFC 8489 §§14.5/14.7, rejects any attribute after `MESSAGE-INTEGRITY` other than a single
+/// trailing 4-byte `FINGERPRINT` (whose CRC is checked separately by `ms_verify_fingerprint`).
 pub fn ms_verify_integrity(raw: [u8], integrity_key: [u8]) -> bool {
     if !ms_is_stun_packet(raw) { return false }
     if integrity_key.len() >= (1u64 << 61) { return false }
     let pos: u64 = STUN_HDR_LEN
     let count: u64 = 0
     let mi_off: Option<u64> = .None
+    let seen_fp = false
     while pos < raw.len() {
         if count >= STUN_MAX_ATTRS { return false }
         if raw.len() - pos < 4 { return false }
@@ -92,7 +94,13 @@ pub fn ms_verify_integrity(raw: [u8], integrity_key: [u8]) -> bool {
         let vlen: u64 = std.bytes.load_u16_be(raw, pos + 2).to_u64()
         let padded: u64 = ms_pad4(vlen)
         if raw.len() - (pos + 4) < padded { return false }
-        if kind == ATTR_MESSAGE_INTEGRITY && (mi_off is .None) {
+        if seen_fp { return false }
+        if kind == ATTR_FINGERPRINT {
+            if vlen != 4 { return false }
+            seen_fp = true
+        } else if mi_off is .Some(_) {
+            return false
+        } else if kind == ATTR_MESSAGE_INTEGRITY {
             if vlen != 20 { return false }
             mi_off = .Some(pos)
         }

@@ -230,10 +230,15 @@ pub fn sc_receive(mut rx: ScRx, d: ScData, mut ready: Vec<ScData>) {
     sc_receive_owned(mut rx, move copy, mut ready)
 }
 
+/// Delayed-SACK timer (100 ms), kept well below `ScCong.rto_min` (250 ms) so
+/// isolated single-packet sends do not trigger spurious T3 retransmissions
+/// (while `rto_min` also clears RFC 9260 / browser 200 ms delayed SACKs).
+pub const SC_DELAYED_SACK_NS: u64 = 100000000
+
 /// Called once per packet, including when multiple DATA chunks were bundled.
 pub fn sc_ack_due(mut rx: ScRx, now_ns: u64) -> bool {
     if rx.immediate || rx.delayed_sack is .Some(_) { return true }
-    rx.delayed_sack = .Some(p2p_core.mc_sat_add(now_ns, 200000000))
+    rx.delayed_sack = .Some(p2p_core.mc_sat_add(now_ns, SC_DELAYED_SACK_NS))
     false
 }
 

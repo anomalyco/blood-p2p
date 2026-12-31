@@ -8,7 +8,7 @@ pub const MIO_MAX_UDP_BYTES: u64 = 65535
 priv const MIO_MAX_DRAIN_PER_STEP: u64 = 1024
 
 /// Maximum outbound UDP datagrams retained when `send_to` returns `WouldBlock`.
-pub const MIO_MAX_OUT_QUEUE: u64 = 64
+pub const MIO_MAX_OUT_QUEUE: u64 = 512
 
 /// Single outbound UDP datagram awaiting socket writability.
 pub struct QueuedDatagram {
