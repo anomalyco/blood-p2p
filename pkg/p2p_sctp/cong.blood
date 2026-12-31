@@ -19,7 +19,7 @@ pub struct ScCong {
 pub fn sc_cong(mtu: u64, peer_rwnd: u32) -> ScCong {
     let size = std.num.max(256u64, std.num.min(mtu, 65532)) & 0xfffffffffffffffc
     ScCong {
-        mtu: size, cwnd: std.num.min(4 * size, std.num.max(2 * size, 4380)),
+        mtu: size, cwnd: std.num.min(10 * size, std.num.max(2 * size, 14600)),
         ssthresh: peer_rwnd.to_u64(), partial_bytes_acked: 0,
         srtt: 0, rttvar: 0, rto: 1000000000, rto_min: 100000000, rto_max: 10000000000,
         max_rtx: 10, recovery: .None,
@@ -43,7 +43,8 @@ pub fn sc_sample(mut c: ScCong, elapsed_ns: u64) {
 priv fn sc_increase(mut c: ScCong, acked: u64, flight: u64) {
     if c.recovery is .Some(_) { return }
     if c.cwnd <= c.ssthresh {
-        if flight >= c.cwnd { c.cwnd += std.num.min(acked, c.mtu) }
+        // RFC 3465 §2.2 ABC (L = 2 * MTU) so delayed SACK (every 2 packets) doubles cwnd per RTT.
+        if flight >= c.cwnd { c.cwnd += std.num.min(acked, 2 * c.mtu) }
     } else {
         c.partial_bytes_acked += acked
         if c.partial_bytes_acked >= c.cwnd && flight >= c.cwnd {

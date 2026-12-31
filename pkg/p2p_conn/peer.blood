@@ -80,7 +80,7 @@ pub fn mn_config(id: p2p_core.ConnId, ed25519_seed: [u8; 32], is_initiator: bool
     P2pConfig {
         id, ed25519_seed, expected_peer_key: .None, is_initiator,
         ice_ufrag: ice_ufrag.clone(), ice_pwd: ice_pwd.clone(), tie_breaker,
-        max_tx_bytes: 4194304, max_rx_bytes: 4194304,
+        max_tx_bytes: 8388608, max_rx_bytes: 8388608,
         max_stream_tx_bytes: MN_DEFAULT_MAX_STREAM_TX, max_stream_rx_bytes: MN_DEFAULT_MAX_STREAM_RX,
         max_streams: MN_DEFAULT_MAX_STREAMS, drain_timeout_ms: 10000,
         idle_timeout_ms: 30000, raw_datachannel_mode: false, require_dtls_cookie: true,
@@ -253,7 +253,16 @@ priv fn mn_seal(mut c: P2pConn, packet: [u8], now: u64, mut out: Vec<P2pAction>)
 }
 
 priv fn mn_packets(mut c: P2pConn, packets: [Vec<u8>], now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
-    for pkt in packets { mn_seal(mut c, pkt, now, mut out) }
+    if packets.is_empty() { return }
+    let .Some(d) = std.mem.take(mut c.dtls) else { return }
+    let failed = for pkt in packets {
+        match p2p_dtls.md_send_app(mut d, pkt) {
+            .Ok(bytes) => mn_udp(c, move bytes, mut out)
+            .Err(_) => break true
+        }
+    } else { false }
+    c.dtls = .Some(move d)
+    if failed { mn_transport_failed(mut c, .DtlsFailed, now, mut out) }
 }
 
 priv fn mn_message_limit(c: P2pConn) -> u64 {
@@ -267,7 +276,8 @@ priv fn mn_start_sctp(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs {
     c.rng.fill(mut seed)
     let s = p2p_sctp.sc_new(c.client, seed)
     s.remote_port = c.remote_port
-    s.tx.cc = p2p_sctp.sc_cong(std.num.min(1160u64, p2p_core.mc_sat_sub(c.mtu, 96)), 0)
+    // DTLS 1.2 AES-128-GCM overhead is 37 B (ChaCha20-Poly1305 is 29 B); 1160 + 37 = 1197 <= 1200.
+    s.tx.cc = p2p_sctp.sc_cong(std.num.min(1160u64, p2p_core.mc_sat_sub(c.mtu, 40)), 0)
     s.rx.max_message_size = std.num.max(128u64, mn_message_limit(c))
     let packets = if c.client { p2p_sctp.sc_connect(mut s, now) } else { [] }
     c.sctp = .Some(move s)

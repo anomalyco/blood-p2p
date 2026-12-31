@@ -138,32 +138,7 @@ priv fn ctl_emit(line: str) needs { std.sys.Stdio } {
     let _ = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { kind, .. } => { let _ = kind; false } }
 }
 
-priv fn ctl_send_udp_soft(sock: UdpSocket, to: p2p_core.SocketAddr, bytes: [u8]) needs { std.sys.Net } {
-    // Soft send: ENETUNREACH/EHOSTUNREACH during simulated link_down must not abort the peer.
-    let _ = mio_send_to(sock, to, bytes)
-}
-
-priv fn ctl_dispatch(
-    sock: Option<UdpSocket>,
-    mut rt: RelayTcp,
-    move actions: Vec<p2p_conn.P2pAction>,
-    mut events: Vec<p2p_conn.ConnEvent>,
-) needs { std.sys.Net } {
-    for item in mut actions {
-        let act = std.mem.replace(mut item, p2p_conn.P2pAction.SendRelay { bytes: [] })
-        match move act {
-            .SendUdp { to, bytes, .. } => {
-                if sock is .Some(s) { ctl_send_udp_soft(s, to, bytes) }
-            }
-            .SendRelay { bytes } => {
-                ctl_relay_queue(mut rt, bytes)
-                p2p_core.mc_wipe_vec(mut bytes)
-            }
-            .Event { ev } => events.push(move ev)
-            .SendSignal { .. } => ()
-        }
-    }
-}
+// UDP/relay action dispatch lives in udp_batch.blood (ctl_batch_dispatch).
 
 priv fn ctl_build_cands(local: p2p_core.SocketAddr, srflx: Option<p2p_core.SocketAddr>) -> Vec<p2p_ice.Candidate> {
     let out: Vec<p2p_ice.Candidate> = []
@@ -272,16 +247,18 @@ priv fn ctl_handle_cmd(
     line: str,
     mut conn: p2p_conn.P2pConn,
     mut sock_opt: Option<UdpSocket>,
+    mut ub: UdpBatchIo,
+    mut out_q: UdpOutQueue,
     mut rt: RelayTcp,
     mut poller: std.sys.Poller,
     mut st: CtlState,
     now_ns: u64,
-) needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, crypto.Crypto } {
+) needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, UdpBatch, crypto.Crypto } {
     let t = line.trim_view()
     if t.is_empty() { return }
     if t.starts_with("CAND ") {
         let acts = p2p_conn.mn_on_remote_candidate(mut conn, t[5..], now_ns)
-        ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+        ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
         return
     }
     let parts = ctl_split_ws(t)
@@ -295,7 +272,7 @@ priv fn ctl_handle_cmd(
         ctl_emit_stats(conn, st)
     } else if cmd == "CLOSE" {
         let acts = p2p_conn.mn_close(mut conn, now_ns)
-        ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+        ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
     } else if cmd == "ABORT" {
         let why: p2p_conn.CloseReason = .Aborted
         if parts.len() >= 2 {
@@ -304,7 +281,7 @@ priv fn ctl_handle_cmd(
             else if parts[1] == "transient" { why = .Transient }
         }
         let acts = p2p_conn.mn_abort(mut conn, why)
-        ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+        ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
     } else if cmd == "SDP" && parts.len() >= 2 {
         let sdp = mio_sdp_decode_line(parts[1]) catch { e => { ctl_emit("ERR bad_sdp $e"); return } }
         let d = p2p_conn.mn_describe(conn)
@@ -313,14 +290,14 @@ priv fn ctl_handle_cmd(
         if is_offer_msg {
             match p2p_conn.mn_on_offer(mut conn, sdp, now_ns) {
                 .Ok((ans, acts)) => {
-                    ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+                    ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
                     ctl_emit("SDP ${mio_b64_encode(ans)}")
                 }
                 .Err(e) => ctl_emit("ERR on_offer $e")
             }
         } else {
             match p2p_conn.mn_on_answer(mut conn, sdp, now_ns) {
-                .Ok(acts) => ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+                .Ok(acts) => ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
                 .Err(e) => ctl_emit("ERR on_answer $e")
             }
         }
@@ -342,12 +319,12 @@ priv fn ctl_handle_cmd(
             ctl_emit("ERR bad_bench_bounds")
             return
         }
+        st.bench_buf = ctl_make_payload(1, sz)
         st.bench_active = true
-        st.bench_start_ns = now_ns
         st.bench_total_frames = cnt
         st.bench_sent_frames = 0
         st.bench_frame_size = sz
-        st.bench_buf = ctl_make_payload(1, sz)
+        st.bench_start_ns = std.sys.Clock.now()
     } else if cmd == "RELAY" && parts.len() >= 2 {
         ctl_relay_close(mut rt, mut poller, true)
         if st.relay_up_reported {
@@ -358,14 +335,14 @@ priv fn ctl_handle_cmd(
             rt.target = .None
             rt.fail_count = 0
             let acts = p2p_conn.mn_update_relay(mut conn, false, now_ns)
-            ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+            ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
         } else {
             let .Some(ra) = mio_parse_sockaddr(parts[1]) else { ctl_emit("ERR bad_relay"); return }
             rt.target = .Some(ra)
             rt.next_retry_ns = 0
             rt.fail_count = 0
             let acts = p2p_conn.mn_update_relay(mut conn, false, now_ns)
-            ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+            ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
         }
     } else if cmd == "RESTART" && parts.len() >= 2 {
         let .Some(new_bind) = mio_parse_sockaddr(parts[1]) else { ctl_emit("ERR bad_bind"); return }
@@ -373,29 +350,33 @@ priv fn ctl_handle_cmd(
         let explicit: Option<p2p_core.SocketAddr> = if parts.len() >= 3 && parts[2] != "none" && parts[2] != "stun" {
             mio_parse_sockaddr(parts[2])
         } else { .None }
+        mio_batch_clear(mut ub); mio_out_queue_clear(mut out_q)
         let (local_addr, probed) = ctl_rebind_udp(new_bind, probe, mut sock_opt, mut poller) catch {
             e => { ctl_emit("ERR rebind $e"); return }
         }
+        if sock_opt is .Some(ns) { mio_batch_init_sock(ns, mut ub) }
         let srflx = if explicit is .Some(_) { explicit } else { probed }
         ctl_emit("LOCAL ${mio_format_sockaddr(local_addr)}")
         if srflx is .Some(sa) { ctl_emit("SRFLX ${mio_format_sockaddr(sa)}") }
         let (ufrag, pwd, tie) = ctl_rand_ice() catch { e => { ctl_emit("ERR rng $e"); return } }
         let fresh = ctl_build_cands(local_addr, srflx)
         let (offer, acts) = p2p_conn.mn_on_network_change(mut conn, ufrag, pwd, tie, now_ns)
-        ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+        ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
         let rep = p2p_conn.mn_replace_local_candidates(mut conn, fresh.clone(), now_ns)
-        ctl_dispatch(sock_opt, mut rt, move rep, mut st.pending_events)
+        ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move rep, mut st.pending_events)
         if !offer.is_empty() { ctl_emit("SDP ${mio_b64_encode(offer)}") }
         for c in fresh { ctl_emit("CAND ${p2p_ice.mi_candidate_encode(c)}") }
         ctl_emit("CAND a=end-of-candidates")
     } else if cmd == "REFRESH_CANDS" && parts.len() >= 2 {
         let .Some(new_bind) = mio_parse_sockaddr(parts[1]) else { ctl_emit("ERR bad_bind"); return }
+        mio_batch_clear(mut ub); mio_out_queue_clear(mut out_q)
         let (local_addr, _) = ctl_rebind_udp(new_bind, .None, mut sock_opt, mut poller) catch {
             e => { ctl_emit("ERR rebind $e"); return }
         }
+        if sock_opt is .Some(ns) { mio_batch_init_sock(ns, mut ub) }
         let fresh = ctl_build_cands(local_addr, .None)
         let rep = p2p_conn.mn_replace_local_candidates(mut conn, fresh.clone(), now_ns)
-        ctl_dispatch(sock_opt, mut rt, move rep, mut st.pending_events)
+        ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move rep, mut st.pending_events)
         for c in fresh { ctl_emit("CAND ${p2p_ice.mi_candidate_encode(c)}") }
         ctl_emit("CAND a=end-of-candidates")
     } else {
@@ -407,7 +388,7 @@ priv fn ctl_drop_sock_opt(move s: Option<UdpSocket>) needs { std.sys.Net } {
     match move s { .Some(sock) => mio_close(move sock), .None => () }
 }
 
-priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, StdinProbe, crypto.Crypto } fails { p2p_core.P2pErr } {
+priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, StdinProbe, UdpBatch, crypto.Crypto } fails { p2p_core.P2pErr } {
     let poller = std.sys.Poll.open() catch { e => fail mio_map_io_err(e) }
     defer mio_close_poller(mut poller)
 
@@ -437,12 +418,15 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
     let conn = p2p_conn.mn_new(cfg, conn_seed, now_secs, now_ns)
     defer p2p_conn.mn_wipe(mut conn)
 
+    let ub = mio_batch_new()
+    let out_q = mio_out_queue_new(MIO_CTL_MAX_OUT_QUEUE)
+    defer mio_out_queue_clear(mut out_q)
     let sock_opt: Option<UdpSocket> = .None
     defer ctl_drop_sock_opt(move sock_opt)
     let srflx = args.srflx
     if !args.relay_only {
         let s = mio_bind_udp(args.bind)?
-        mio_tune_udp_bufs(s)
+        mio_batch_init_sock(s, mut ub)
         let tok = std.sys.Token { raw: MIO_SOCK_TOKEN }
         std.sys.Poll.register(mut poller, mio_raw_fd(s), tok, std.sys.Interest.of(.Readable)) catch {
             e => { mio_close(move s); fail mio_map_io_err(e) }
@@ -491,13 +475,13 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
 
     if args.is_offer {
         let (offer, acts) = p2p_conn.mn_create_offer(mut conn, std.sys.Clock.now())
-        ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+        ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
         ctl_emit("SDP ${mio_b64_encode(offer)}")
     }
 
     let deadline_ns = p2p_core.mc_sat_add(now_ns, args.timeout_secs.saturating_mul(1000000000))
     let last_relay_rx_ns: u64 = now_ns
-    let rx_udp = std.bytes.Bytes.with_capacity(MIO_MAX_UDP_BYTES)
+    mio_batch_flush_soft(sock_opt, mut ub, mut out_q)
     let pevs: Vec<std.sys.PollEvent> = []
     while !st.quit {
         let now = std.sys.Clock.now()
@@ -513,25 +497,21 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
                 st.relay_up_reported = true
                 ctl_emit("RELAY_UP")
                 let acts = p2p_conn.mn_set_relay_ready(mut conn, true, now)
-                ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+                ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
             }
         }
         if ctl_relay_is_connected(rt) && !ctl_relay_flush(mut rt, mut poller) {
             ctl_relay_close(mut rt, mut poller, true)
             if st.relay_up_reported { st.relay_up_reported = false; ctl_emit("RELAY_DOWN") }
             let acts = p2p_conn.mn_set_relay_ready(mut conn, false, now)
-            ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+            ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
         }
 
-        // 2. Drain UDP
-        if sock_opt is .Some(s) {
-            for _ in 0u64..MIO_MAX_DRAIN_PER_STEP {
-                let got = mio_recv_from(s, mut rx_udp) catch { e => { let _ = e; break } }
-                let .Some((remote, n)) = got else { break }
-                let acts = p2p_conn.mn_on_udp(mut conn, s.local, remote, rx_udp.view_range(0, n), now)
-                ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
-            }
-        }
+        // 2. Flush pending TX and drain UDP in batches (splitting UDP_GRO)
+        mio_batch_flush_soft(sock_opt, mut ub, mut out_q)
+        let rx_more = if sock_opt is .Some(s) {
+            ctl_batch_drain_udp(mut conn, s, mut ub, mut out_q, mut rt, mut st.pending_events, now)
+        } else { false }
 
         // 3. Drain Relay RX (and recycle a TCP relay socket stalled in RTO backoff)
         if ctl_relay_is_connected(rt) {
@@ -540,7 +520,7 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
             if !frames.is_empty() { last_relay_rx_ns = now }
             for f in frames {
                 let acts = p2p_conn.mn_on_relay_data(mut conn, f, now)
-                ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+                ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
             }
             let rd = p2p_conn.mn_describe(conn)
             let stalled = (rd.mode == .None || (rd.mode == .Relay && rd.unacked_bytes > 0)) && p2p_core.mc_sat_sub(now, last_relay_rx_ns) >= 12000000000
@@ -548,19 +528,19 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
                 ctl_relay_close(mut rt, mut poller, true)
                 if st.relay_up_reported { st.relay_up_reported = false; ctl_emit("RELAY_DOWN") }
                 let acts = p2p_conn.mn_set_relay_ready(mut conn, false, now)
-                ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+                ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
             }
         }
 
         // 4. Timers
         let t_acts = p2p_conn.mn_on_timer(mut conn, now)
-        ctl_dispatch(sock_opt, mut rt, move t_acts, mut st.pending_events)
+        ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move t_acts, mut st.pending_events)
         ctl_handle_events(mut st)
 
         // 5. Drain echoes, send_q, bench
         while st.echo_q.pop_front() is .Some(ef) {
             let (res, acts) = p2p_conn.mn_send(mut conn, 0, ef, now)
-            ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+            ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
             if res != .Sent {
                 if res != .Closed { st.echo_q.push_front(move ef) }
                 else { p2p_core.mc_wipe_vec(mut ef) }
@@ -571,19 +551,26 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
         while st.send_q.pop_front() is .Some(si) {
             let payload = ctl_make_payload(si.seq, si.size)
             let (res, acts) = p2p_conn.mn_send(mut conn, 0, payload, now)
-            ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+            ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
             if res != .Sent {
                 if res != .Closed { st.send_q.push_front(si) }
                 break
             }
         }
         if st.bench_active {
+            let queued_only: u64 = 0
             while st.bench_sent_frames < st.bench_total_frames {
                 std.bytes.store_u64_be_slice(mut st.bench_buf, 0, st.bench_sent_frames + 1)
                 let (res, acts) = p2p_conn.mn_send(mut conn, 0, st.bench_buf, now)
-                ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+                let emitted = !acts.is_empty()
+                ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
                 if res != .Sent { break }
                 st.bench_sent_frames += 1
+                if !emitted {
+                    if !ub.tx_metas.is_empty() { mio_batch_flush_soft(sock_opt, mut ub, mut out_q) }
+                    queued_only += 1
+                    if queued_only >= 8 { rx_more = true; break }
+                }
             }
             if st.bench_sent_frames == st.bench_total_frames {
                 let d = p2p_conn.mn_describe(conn)
@@ -606,17 +593,19 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
                 ctl_relay_close(mut rt, mut poller, true)
                 if st.relay_up_reported { st.relay_up_reported = false; ctl_emit("RELAY_DOWN") }
                 let acts = p2p_conn.mn_set_relay_ready(mut conn, false, now)
-                ctl_dispatch(sock_opt, mut rt, move acts, mut st.pending_events)
+                ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
             }
         }
 
+        mio_batch_flush_soft(sock_opt, mut ub, mut out_q)
         if p2p_conn.mn_phase(conn) == .Closed { ctl_emit_stats(conn, st); break }
         if st.stdin_eof && st.send_q.is_empty() && st.echo_q.is_empty() && !st.bench_active { break }
 
         // 6. Wait on poll
+        mio_batch_sync_writable(sock_opt, mut ub, out_q, mut poller, MIO_SOCK_TOKEN)
         let after = std.sys.Clock.now()
-        let busy = !st.send_q.is_empty() || !st.echo_q.is_empty() || st.bench_active
-        let cap = if busy { 2u64 } else { CTL_POLL_CAP_MS }
+        let busy = !st.send_q.is_empty() || !st.echo_q.is_empty() || st.bench_active || !mio_out_queue_is_empty(out_q)
+        let cap = if rx_more { 0u64 } else if busy { 2u64 } else { CTL_POLL_CAP_MS }
         let wait_ms = mio_next_wait_ms(conn, after, cap)
         if !ctl_relay_is_connected(rt) && rt.target is .Some(_) {
             let r_rem = p2p_core.mc_sat_add(p2p_core.mc_sat_sub(rt.next_retry_ns, after), 999999) / 1000000
@@ -646,9 +635,10 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
                     if !found { break }
                     let line = st.stdin_buf.to_str_range(scan_off, nl) catch { std.Malformed { .. } => { ctl_emit("ERR bad_utf8"); "" } }
                     scan_off = nl + 1
-                    ctl_handle_cmd(line, mut conn, mut sock_opt, mut rt, mut poller, mut st, std.sys.Clock.now())
+                    ctl_handle_cmd(line, mut conn, mut sock_opt, mut ub, mut out_q, mut rt, mut poller, mut st, std.sys.Clock.now())
                     if st.quit { break }
                 }
+                mio_batch_flush_soft(sock_opt, mut ub, mut out_q)
                 if scan_off > 0 { ctl_bytes_consume(mut st.stdin_buf, scan_off) }
                 if st.stdin_buf.len() > CTL_MAX_LINE { ctl_emit("ERR line_too_long"); return 2 }
             }
@@ -658,7 +648,7 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
 }
 
 /// Entry point for `p2p-peer control ...` (scriptable live peer).
-pub fn ctl_entry(raw_args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, StdinProbe, crypto.Crypto } {
+pub fn ctl_entry(raw_args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, StdinProbe, UdpBatch, crypto.Crypto } {
     let args = ctl_parse_args(raw_args) catch {
         e => { std.sys.Stdio.eprintln("[p2p-ctl] bad args: $e"); return 2 }
     }

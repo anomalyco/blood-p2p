@@ -1,0 +1,591 @@
+/// Batched non-blocking UDP I/O with Linux `UDP_SEGMENT` (GSO), `UDP_GRO`, `sendmmsg`,
+/// and `recvmmsg`, plus a portable `std.sys.Net` fallback for non-Linux targets and tests.
+namespace p2p_io
+
+/// Number of `recvmmsg` slots in a reusable `UdpBatchIo` receive arena.
+pub const MIO_RX_BATCH_SLOTS: u64 = 16
+
+/// Byte stride per `recvmmsg` slot (fits a full 64 KiB GRO-coalesced UDP datagram).
+pub const MIO_RX_SLOT_STRIDE: u64 = 65536
+
+/// Maximum datagrams staged in `UdpBatchIo` before an automatic flush.
+pub const MIO_TX_STAGE_MAX_PKTS: u64 = 256
+
+/// Maximum bytes staged in `UdpBatchIo` before an automatic flush (keeps buffer L2-hot).
+pub const MIO_TX_STAGE_MAX_BYTES: u64 = 262144
+
+/// Default retry queue capacity for `p2p-peer control` under `EAGAIN` backpressure.
+pub const MIO_CTL_MAX_OUT_QUEUE: u64 = 4096
+
+/// Bit 0 of `MioPktMeta.flags`: received datagram was truncated or had an unknown family.
+priv const MIO_RX_FLAG_SKIP: u8 = 1
+
+/// C ABI descriptor for one staged TX or received RX UDP datagram (`udp_batch_linux.c`).
+@repr(C) @derive(Copy)
+pub struct MioPktMeta {
+    off: u32
+    len: u32
+    port: u16
+    gro_size: u16
+    family: u8
+    flags: u8
+    pad: u16
+    ip: [u8; 16]
+}
+
+/// C ABI outcome of `mio_udp_send_batch` (`udp_batch_linux.c`).
+@repr(C) @derive(Copy)
+pub struct MioSendRes {
+    sent: u32
+    err: i32
+    gso_disabled: u32
+    pad: u32
+}
+
+@target(os: "linux")
+priv shareable extern service UdpBatchSys {
+    fn enable_gro(fd: i32) -> i32 = "mio_udp_enable_gro"
+    fn send_batch(
+        fd: i32,
+        @ptr buf: [u8],
+        buf_len: u64,
+        @ptr metas: [MioPktMeta],
+        count: u32,
+        use_gso: u32,
+        mut res: MioSendRes,
+    ) -> i32 = "mio_udp_send_batch"
+    fn recv_batch(
+        fd: i32,
+        @ptr mut buf: [u8],
+        buf_len: u64,
+        slot_stride: u32,
+        @ptr mut metas: [MioPktMeta],
+        max_msgs: u32,
+    ) -> i32 = "mio_udp_recv_batch"
+}
+
+/// Platform-abstracted batched UDP syscall service.
+pub shareable service UdpBatch {
+    /// Returns `true` when the native batched path is active (Linux).
+    fn available() -> bool
+    /// Best-effort enable of `UDP_GRO` on `fd`; returns `true` on success.
+    fn enable_gro(fd: i32) -> bool
+    /// Sends `metas[0..count]` referencing slices inside `buf`.
+    fn send_batch(fd: i32, buf: [u8], metas: [MioPktMeta], count: u32, use_gso: bool) -> MioSendRes
+    /// Receives up to `max_msgs` datagrams into `buf` (stride `slot_stride`), returning count or `-errno`.
+    fn recv_batch(fd: i32, mut buf: [u8], slot_stride: u32, mut metas: [MioPktMeta], max_msgs: u32) -> i32
+}
+
+/// Portable fallback layer for non-Linux targets and non-native `std.sys.Net` tests.
+pub layer UdpBatch.Fallback: UdpBatch {
+    fn available() -> bool { false }
+    fn enable_gro(fd: i32) -> bool { let _ = fd; false }
+    fn send_batch(fd: i32, buf: [u8], metas: [MioPktMeta], count: u32, use_gso: bool) -> MioSendRes {
+        let _ = fd; let _ = buf; let _ = metas; let _ = count; let _ = use_gso
+        MioSendRes { sent: 0, err: std.os.ENOTSUP, gso_disabled: 0, pad: 0 }
+    }
+    fn recv_batch(fd: i32, mut buf: [u8], slot_stride: u32, mut metas: [MioPktMeta], max_msgs: u32) -> i32 {
+        let _ = fd; let _ = buf; let _ = slot_stride; let _ = metas; let _ = max_msgs
+        -std.os.ENOTSUP
+    }
+}
+
+/// Linux layer backed by `udp_batch_linux.c` (`sendmmsg` + `UDP_SEGMENT`, `recvmmsg` + `UDP_GRO`).
+priv layer LinuxUdpBatch: UdpBatch needs { UdpBatchSys } {
+    fn available() -> bool { std.os.target() is .Linux }
+    fn enable_gro(fd: i32) -> bool {
+        if !(std.os.target() is .Linux) { return false }
+        UdpBatchSys.enable_gro(fd) == 0
+    }
+    fn send_batch(fd: i32, buf: [u8], metas: [MioPktMeta], count: u32, use_gso: bool) -> MioSendRes {
+        let res = MioSendRes { sent: 0, err: 0, gso_disabled: 0, pad: 0 }
+        if !(std.os.target() is .Linux) {
+            res.err = std.os.ENOTSUP
+            return res
+        }
+        let flag: u32 = if use_gso { 1 } else { 0 }
+        let _ = UdpBatchSys.send_batch(fd, buf, buf.len(), metas, count, flag, mut res)
+        res
+    }
+    fn recv_batch(fd: i32, mut buf: [u8], slot_stride: u32, mut metas: [MioPktMeta], max_msgs: u32) -> i32 {
+        if !(std.os.target() is .Linux) { return -std.os.ENOTSUP }
+        let blen = buf.len()
+        UdpBatchSys.recv_batch(fd, mut buf, blen, slot_stride, mut metas, max_msgs)
+    }
+}
+
+/// Reusable staging and receive buffers for batched UDP I/O on one socket.
+pub struct UdpBatchIo {
+    tx_buf: std.bytes.Bytes
+    tx_metas: Vec<MioPktMeta>
+    rx_buf: std.bytes.Bytes
+    rx_metas: Vec<MioPktMeta>
+    rx_fallback: std.bytes.Bytes
+    gso_enabled: bool
+    gro_enabled: bool
+    want_writable: bool
+}
+
+priv fn mio_empty_meta() -> MioPktMeta {
+    MioPktMeta { off: 0, len: 0, port: 0, gro_size: 0, family: 0, flags: 0, pad: 0, ip: [0u8; 16] }
+}
+
+/// Allocates reusable TX/RX batch buffers (1 MiB RX arena for GRO on native batch hosts).
+pub fn mio_batch_new() -> UdpBatchIo needs { UdpBatch } {
+    let native = UdpBatch.available()
+    let rx_metas: Vec<MioPktMeta> = []
+    let rx_buf = if native {
+        rx_metas.reserve(MIO_RX_BATCH_SLOTS)
+        for _ in 0u64..MIO_RX_BATCH_SLOTS { rx_metas.push(mio_empty_meta()) }
+        std.bytes.Bytes.zeroed(MIO_RX_BATCH_SLOTS * MIO_RX_SLOT_STRIDE)
+    } else {
+        std.bytes.Bytes.new()
+    }
+    let rx_fallback = if native { std.bytes.Bytes.new() } else { std.bytes.Bytes.with_capacity(MIO_MAX_UDP_BYTES) }
+    let tx_metas: Vec<MioPktMeta> = []
+    tx_metas.reserve(MIO_TX_STAGE_MAX_PKTS)
+    UdpBatchIo {
+        tx_buf: std.bytes.Bytes.with_capacity(65536),
+        tx_metas,
+        rx_buf,
+        rx_metas,
+        rx_fallback,
+        gso_enabled: true,
+        gro_enabled: false,
+        want_writable: false,
+    }
+}
+
+/// Tunes socket buffers and enables `UDP_GRO` best-effort, resetting per-socket GSO state.
+pub fn mio_batch_init_sock(sock: UdpSocket, mut b: UdpBatchIo) needs { std.os.Libc, UdpBatch } {
+    mio_tune_udp_bufs(sock)
+    b.gso_enabled = true
+    b.want_writable = false
+    b.gro_enabled = if UdpBatch.available() { UdpBatch.enable_gro(mio_raw_fd(sock)) } else { false }
+}
+
+/// Clears staged outbound buffers (does not wipe `out_q`).
+pub fn mio_batch_clear(mut b: UdpBatchIo) {
+    b.tx_buf.clear()
+    b.tx_metas.clear()
+}
+
+/// Encodes `addr`, `off`, and `len` into a `MioPktMeta`.
+pub fn mio_meta_from_addr(addr: p2p_core.SocketAddr, off: u32, len: u32) -> MioPktMeta {
+    let ip = [0u8; 16]
+    let family: u8 = match addr.ip {
+        .V4 { octets } => {
+            ip[0] = octets[0]; ip[1] = octets[1]; ip[2] = octets[2]; ip[3] = octets[3]
+            4
+        }
+        .V6 { octets } => {
+            ip = octets
+            6
+        }
+    }
+    MioPktMeta { off, len, port: addr.port, gro_size: 0, family, flags: 0, pad: 0, ip }
+}
+
+/// Decodes a `SocketAddr` from a `MioPktMeta`, returning `.None` for unknown families.
+pub fn mio_meta_to_addr(m: MioPktMeta) -> Option<p2p_core.SocketAddr> {
+    if m.family == 4 {
+        let oct: [u8; 4] = [m.ip[0], m.ip[1], m.ip[2], m.ip[3]]
+        return .Some(p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: oct }, port: m.port })
+    }
+    if m.family == 6 {
+        return .Some(p2p_core.SocketAddr { ip: p2p_core.IpAddr.V6 { octets: m.ip }, port: m.port })
+    }
+    .None
+}
+
+/// Splits a received slot `[off, off + len)` according to `gro_size` into `(start, end)` ranges.
+priv fn mio_gro_ranges(off: u64, len: u64, gro_size: u64, mut out: Vec<(u64, u64)>) {
+    out.clear()
+    if len == 0 { return }
+    let step = if gro_size > 0 && gro_size < len { gro_size } else { len }
+    let pos: u64 = 0
+    while pos < len {
+        let end = std.num.min(pos + step, len)
+        out.push((off + pos, off + end))
+        pos = end
+    }
+}
+
+priv fn mio_copy_slice(src: [u8]) -> Vec<u8> {
+    let v = std.bytes.Bytes.with_capacity(src.len())
+    v.push_bytes(src)
+    v.into_vec()
+}
+
+priv fn mio_spill_staged_to_queue(b: UdpBatchIo, start: u64, mut out_q: UdpOutQueue, front: bool) {
+    let total = b.tx_metas.len()
+    if start >= total { return }
+    if front {
+        // Restore in reverse so FIFO order is preserved ahead of any later queued packets.
+        let i = total
+        while i > start {
+            i -= 1
+            let m = b.tx_metas[i]
+            let .Some(to) = mio_meta_to_addr(m) else { continue }
+            let lo = m.off.to_u64()
+            let hi = lo + m.len.to_u64()
+            let bytes = mio_copy_slice(b.tx_buf.view_range(lo, hi))
+            if out_q.items.len() < out_q.max_len {
+                out_q.items.push_front(QueuedDatagram { to, bytes: move bytes })
+            } else {
+                p2p_core.mc_wipe_vec(mut bytes)
+                out_q.dropped = p2p_core.mc_sat_add(out_q.dropped, 1)
+            }
+        }
+    } else {
+        for i in start..total {
+            let m = b.tx_metas[i]
+            let .Some(to) = mio_meta_to_addr(m) else { continue }
+            let lo = m.off.to_u64()
+            let hi = lo + m.len.to_u64()
+            let _ = mio_out_queue_push(mut out_q, to, mio_copy_slice(b.tx_buf.view_range(lo, hi)))
+        }
+    }
+}
+
+priv fn mio_is_again(err: i32) -> bool {
+    err == std.os.EAGAIN
+}
+
+/// Flushes `b.tx_metas` onto `sock`. Returns `true` if all staged packets were drained
+/// (or skipped in `soft` mode), `false` if stopped by `EAGAIN` (unsent spilled to `out_q`).
+priv fn mio_flush_staged(
+    sock: UdpSocket,
+    mut b: UdpBatchIo,
+    mut out_q: UdpOutQueue,
+    soft: bool,
+    spill_front: bool,
+) -> bool needs { std.sys.Net, UdpBatch } fails { p2p_core.P2pErr } {
+    let total = b.tx_metas.len()
+    if total == 0 { return true }
+    if !UdpBatch.available() {
+        let i: u64 = 0
+        while i < total {
+            let m = b.tx_metas[i]
+            let .Some(to) = mio_meta_to_addr(m) else { i += 1; continue }
+            let lo = m.off.to_u64()
+            let hi = lo + m.len.to_u64()
+            let res = mio_send_to(sock, to, b.tx_buf.view_range(lo, hi))
+            match res {
+                .Sent => { i += 1 }
+                .WouldBlock | .Full => {
+                    mio_spill_staged_to_queue(b, i, mut out_q, spill_front)
+                    mio_batch_clear(mut b)
+                    return false
+                }
+                .Closed | .InvalidFormat => {
+                    if soft { i += 1 }
+                    else { mio_batch_clear(mut b); fail .Closed }
+                }
+            }
+        }
+        mio_batch_clear(mut b)
+        return true
+    }
+
+    let fd = mio_raw_fd(sock)
+    let cur: u64 = 0
+    while cur < total {
+        let rem = total - cur
+        let res = UdpBatch.send_batch(fd, b.tx_buf, b.tx_metas[cur..total], rem.to_u32(), b.gso_enabled)
+        if res.gso_disabled != 0 { b.gso_enabled = false }
+        let sent = std.num.min(res.sent.to_u64(), rem)
+        cur += sent
+        if cur >= total { break }
+        if res.err == 0 || mio_is_again(res.err) {
+            mio_spill_staged_to_queue(b, cur, mut out_q, spill_front)
+            mio_batch_clear(mut b)
+            return false
+        }
+        if soft {
+            // Skip the single failing datagram (e.g. ENETUNREACH during simulated link_down).
+            cur += 1
+        } else {
+            mio_batch_clear(mut b)
+            fail .Closed
+        }
+    }
+    mio_batch_clear(mut b)
+    true
+}
+
+/// Flushes any previously queued `out_q` datagrams first, then any staged datagrams in `b`.
+pub fn mio_batch_flush(
+    sock: UdpSocket,
+    mut b: UdpBatchIo,
+    mut out_q: UdpOutQueue,
+    soft: bool,
+) needs { std.sys.Net, UdpBatch } fails { p2p_core.P2pErr } {
+    if !out_q.items.is_empty() {
+        // Staged packets always come after out_q; move them behind out_q if both exist.
+        if !b.tx_metas.is_empty() {
+            mio_spill_staged_to_queue(b, 0, mut out_q, false)
+            mio_batch_clear(mut b)
+        }
+        while !out_q.items.is_empty() {
+            while b.tx_metas.len() < MIO_TX_STAGE_MAX_PKTS {
+                let .Some(front) = out_q.items.front() else { break }
+                if !b.tx_metas.is_empty() && b.tx_buf.len() + front.bytes.len() > MIO_TX_STAGE_MAX_BYTES {
+                    break
+                }
+                let .Some(pkt) = out_q.items.pop_front() else { break }
+                if sock.local.ip.is_v6() != pkt.to.ip.is_v6() {
+                    p2p_core.mc_wipe_vec(mut pkt.bytes)
+                    if !soft { mio_batch_clear(mut b); fail .Closed }
+                    continue
+                }
+                let off = b.tx_buf.len().to_u32()
+                let len = pkt.bytes.len().to_u32()
+                b.tx_buf.push_bytes(pkt.bytes)
+                b.tx_metas.push(mio_meta_from_addr(pkt.to, off, len))
+            }
+            if !mio_flush_staged(sock, mut b, mut out_q, soft, true)? { return }
+        }
+        return
+    }
+    let _ = mio_flush_staged(sock, mut b, mut out_q, soft, false)?
+}
+
+/// Soft flush variant for `p2p-peer control` that ignores unreachable-network send errors.
+pub fn mio_batch_flush_soft(sock: Option<UdpSocket>, mut b: UdpBatchIo, mut out_q: UdpOutQueue) needs { std.sys.Net, UdpBatch } {
+    let .Some(s) = sock else { mio_batch_clear(mut b); return }
+    let _ = try { mio_batch_flush(s, mut b, mut out_q, true)?; true } catch { e => { let _ = e; false } }
+}
+
+/// Stages one outbound UDP datagram in `b` (or appends to `out_q` when backpressured),
+/// auto-flushing once the staging batch reaches `MIO_TX_STAGE_MAX_PKTS` / `MIO_TX_STAGE_MAX_BYTES`.
+pub fn mio_batch_queue(
+    sock: UdpSocket,
+    mut b: UdpBatchIo,
+    mut out_q: UdpOutQueue,
+    to: p2p_core.SocketAddr,
+    move bytes: Vec<u8>,
+    soft: bool,
+) needs { std.sys.Net, UdpBatch } fails { p2p_core.P2pErr } {
+    if sock.local.ip.is_v6() != to.ip.is_v6() {
+        p2p_core.mc_wipe_vec(mut bytes)
+        if soft { return }
+        fail .Closed
+    }
+    if !out_q.items.is_empty() {
+        let _ = mio_out_queue_push(mut out_q, to, move bytes)
+        return
+    }
+    let blen = bytes.len()
+    if !b.tx_metas.is_empty()
+        && (b.tx_metas.len() >= MIO_TX_STAGE_MAX_PKTS || b.tx_buf.len() + blen > MIO_TX_STAGE_MAX_BYTES) {
+        if !mio_flush_staged(sock, mut b, mut out_q, soft, false)? {
+            let _ = mio_out_queue_push(mut out_q, to, move bytes)
+            return
+        }
+    }
+    let off = b.tx_buf.len().to_u32()
+    b.tx_buf.push_bytes(bytes)
+    b.tx_metas.push(mio_meta_from_addr(to, off, blen.to_u32()))
+}
+
+/// Stages `SendUdp` actions into `b` without flushing yet and appends `Event`s to `events`.
+pub fn mio_batch_stage_actions(
+    sock: UdpSocket,
+    mut b: UdpBatchIo,
+    mut out_q: UdpOutQueue,
+    move actions: Vec<p2p_conn.P2pAction>,
+    mut events: Vec<p2p_conn.ConnEvent>,
+) needs { std.sys.Net, UdpBatch } fails { p2p_core.P2pErr } {
+    for item in mut actions {
+        let act = std.mem.replace(mut item, p2p_conn.P2pAction.SendRelay { bytes: [] })
+        match move act {
+            .SendUdp { to, bytes, .. } => mio_batch_queue(sock, mut b, mut out_q, to, move bytes, false)?
+            .Event { ev } => events.push(move ev)
+            .SendRelay { bytes } => p2p_core.mc_wipe_vec(mut bytes)
+            .SendSignal { .. } => ()
+        }
+    }
+}
+
+/// Stages `SendUdp` actions (soft mode) for a live socket, queues `SendRelay`, and collects `Event`s.
+priv fn ctl_batch_dispatch_sock(
+    sock: UdpSocket,
+    mut b: UdpBatchIo,
+    mut out_q: UdpOutQueue,
+    mut rt: RelayTcp,
+    move actions: Vec<p2p_conn.P2pAction>,
+    mut events: Vec<p2p_conn.ConnEvent>,
+) needs { std.sys.Net, UdpBatch } {
+    for item in mut actions {
+        let act = std.mem.replace(mut item, p2p_conn.P2pAction.SendRelay { bytes: [] })
+        match move act {
+            .SendUdp { to, bytes, .. } => {
+                let _ = try { mio_batch_queue(sock, mut b, mut out_q, to, move bytes, true)?; true } catch { e => { let _ = e; false } }
+            }
+            .SendRelay { bytes } => {
+                ctl_relay_queue(mut rt, bytes)
+                p2p_core.mc_wipe_vec(mut bytes)
+            }
+            .Event { ev } => events.push(move ev)
+            .SendSignal { .. } => ()
+        }
+    }
+}
+
+/// Stages `SendUdp` actions (soft mode), queues `SendRelay` onto `rt`, and collects `Event`s.
+priv fn ctl_batch_dispatch(
+    sock: Option<UdpSocket>,
+    mut b: UdpBatchIo,
+    mut out_q: UdpOutQueue,
+    mut rt: RelayTcp,
+    move actions: Vec<p2p_conn.P2pAction>,
+    mut events: Vec<p2p_conn.ConnEvent>,
+) needs { std.sys.Net, UdpBatch } {
+    if sock is .Some(s) {
+        ctl_batch_dispatch_sock(s, mut b, mut out_q, mut rt, move actions, mut events)
+        return
+    }
+    for item in mut actions {
+        let act = std.mem.replace(mut item, p2p_conn.P2pAction.SendRelay { bytes: [] })
+        match move act {
+            .SendUdp { .. } => ()
+            .SendRelay { bytes } => {
+                ctl_relay_queue(mut rt, bytes)
+                p2p_core.mc_wipe_vec(mut bytes)
+            }
+            .Event { ev } => events.push(move ev)
+            .SendSignal { .. } => ()
+        }
+    }
+}
+
+/// Receives one batch of datagrams into `b.rx_buf` / `b.rx_metas` on native batch hosts.
+/// Returns the number of filled `rx_metas` slots (`0` on `WouldBlock`).
+pub fn mio_batch_recv_raw(sock: UdpSocket, mut b: UdpBatchIo) -> u64 needs { UdpBatch } fails { p2p_core.P2pErr } {
+    let cap = b.rx_buf.len()
+    let dst = b.rx_buf.slice_mut(0, cap)
+    let n = UdpBatch.recv_batch(mio_raw_fd(sock), mut dst, MIO_RX_SLOT_STRIDE.to_u32(), mut b.rx_metas, MIO_RX_BATCH_SLOTS.to_u32())
+    if n < 0 {
+        let err = -n
+        if mio_is_again(err) { return 0 }
+        fail .Closed
+    }
+    n.to_u64()
+}
+
+/// Drains up to `MIO_MAX_DRAIN_PER_STEP` inbound UDP datagrams (splitting `UDP_GRO` bundles)
+/// into `conn`, staging all resulting `SendUdp` actions into `b` without flushing per packet.
+/// Returns `true` if the drain cap was hit (more packets may still be queued in the kernel).
+priv fn ctl_batch_drain_udp(
+    mut conn: p2p_conn.P2pConn,
+    sock: UdpSocket,
+    mut b: UdpBatchIo,
+    mut out_q: UdpOutQueue,
+    mut rt: RelayTcp,
+    mut events: Vec<p2p_conn.ConnEvent>,
+    now_ns: u64,
+) -> bool needs { std.sys.Net, UdpBatch, crypto.Crypto } {
+    if !UdpBatch.available() {
+        let drained: u64 = 0
+        while drained < MIO_MAX_DRAIN_PER_STEP {
+            let got = mio_recv_from(sock, mut b.rx_fallback) catch { e => { let _ = e; return false } }
+            let .Some((remote, n)) = got else { return false }
+            let acts = p2p_conn.mn_on_udp(mut conn, sock.local, remote, b.rx_fallback.view_range(0, n), now_ns)
+            ctl_batch_dispatch_sock(sock, mut b, mut out_q, mut rt, move acts, mut events)
+            drained += 1
+        }
+        return true
+    }
+    let drained: u64 = 0
+    while drained < MIO_MAX_DRAIN_PER_STEP {
+        let nmsgs = mio_batch_recv_raw(sock, mut b) catch { e => { let _ = e; return false } }
+        if nmsgs == 0 { return false }
+        for i in 0u64..nmsgs {
+            let m = b.rx_metas[i]
+            if (m.flags & MIO_RX_FLAG_SKIP) != 0 || m.len == 0 { continue }
+            let .Some(remote) = mio_meta_to_addr(m) else { continue }
+            let base = m.off.to_u64()
+            let total = m.len.to_u64()
+            let gs = m.gro_size.to_u64()
+            let step = if gs > 0 && gs < total { gs } else { total }
+            let pos: u64 = 0
+            while pos < total {
+                let end = std.num.min(pos + step, total)
+                let acts = p2p_conn.mn_on_udp(mut conn, sock.local, remote, b.rx_buf.view_range(base + pos, base + end), now_ns)
+                ctl_batch_dispatch_sock(sock, mut b, mut out_q, mut rt, move acts, mut events)
+                pos = end
+                drained += 1
+            }
+        }
+        if nmsgs < MIO_RX_BATCH_SLOTS { return false }
+    }
+    true
+}
+
+/// Batched counterpart of `mio_step_udp`: flushes `out_q`, drains inbound datagrams
+/// (splitting `UDP_GRO`), ticks `mn_on_timer`, and flushes all staged outbound packets once.
+pub fn mio_step_udp_batch(
+    mut conn: p2p_conn.P2pConn,
+    sock: UdpSocket,
+    mut b: UdpBatchIo,
+    mut out_q: UdpOutQueue,
+    now_ns: u64,
+) -> Vec<p2p_conn.ConnEvent> needs { std.sys.Net, UdpBatch, crypto.Crypto } fails { p2p_core.P2pErr } {
+    mio_batch_flush(sock, mut b, mut out_q, false)?
+    let events: Vec<p2p_conn.ConnEvent> = []
+    if !UdpBatch.available() {
+        for _ in 0u64..MIO_MAX_DRAIN_PER_STEP {
+            let .Some((remote, n)) = mio_recv_from(sock, mut b.rx_fallback)? else { break }
+            let acts = p2p_conn.mn_on_udp(mut conn, sock.local, remote, b.rx_fallback.view_range(0, n), now_ns)
+            mio_batch_stage_actions(sock, mut b, mut out_q, move acts, mut events)?
+        }
+    } else {
+        let drained: u64 = 0
+        while drained < MIO_MAX_DRAIN_PER_STEP {
+            let nmsgs = mio_batch_recv_raw(sock, mut b)?
+            if nmsgs == 0 { break }
+            for i in 0u64..nmsgs {
+                let m = b.rx_metas[i]
+                if (m.flags & MIO_RX_FLAG_SKIP) != 0 || m.len == 0 { continue }
+                let .Some(remote) = mio_meta_to_addr(m) else { continue }
+                let base = m.off.to_u64()
+                let total = m.len.to_u64()
+                let gs = m.gro_size.to_u64()
+                let step = if gs > 0 && gs < total { gs } else { total }
+                let pos: u64 = 0
+                while pos < total {
+                    let end = std.num.min(pos + step, total)
+                    let acts = p2p_conn.mn_on_udp(mut conn, sock.local, remote, b.rx_buf.view_range(base + pos, base + end), now_ns)
+                    mio_batch_stage_actions(sock, mut b, mut out_q, move acts, mut events)?
+                    pos = end
+                    drained += 1
+                }
+            }
+            if nmsgs < MIO_RX_BATCH_SLOTS { break }
+        }
+    }
+    let timer_actions = p2p_conn.mn_on_timer(mut conn, now_ns)
+    mio_batch_stage_actions(sock, mut b, mut out_q, move timer_actions, mut events)?
+    mio_batch_flush(sock, mut b, mut out_q, false)?
+    events
+}
+
+/// Updates `poller` write-interest for `sock` only when `need_writable` changes.
+priv fn mio_batch_sync_writable(
+    sock: Option<UdpSocket>,
+    mut b: UdpBatchIo,
+    out_q: UdpOutQueue,
+    mut poller: std.sys.Poller,
+    tok_raw: u64,
+) needs { std.sys.Poll } {
+    let .Some(s) = sock else { b.want_writable = false; return }
+    let need = !mio_out_queue_is_empty(out_q)
+    if need == b.want_writable { return }
+    let interest = if need { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let ok = try {
+        std.sys.Poll.modify(mut poller, mio_raw_fd(s), std.sys.Token { raw: tok_raw }, interest)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if ok { b.want_writable = need }
+}

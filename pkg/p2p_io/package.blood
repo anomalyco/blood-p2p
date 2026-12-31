@@ -3,7 +3,13 @@ Package {
     entry: "p2p_io.main"
     caps: [.Stdio, .Env, .Fs, .Random, .Clock, .Net]
     test_caps: [.Stdio, .Env, .Fs, .Random, .Clock, .Net]
-    ffi: Ffi { symbols: ["GetStdHandle", "GetFileType", "PeekNamedPipe", "WaitForSingleObject"] }
+    ffi: Ffi {
+        symbols: [
+            "GetStdHandle", "GetFileType", "PeekNamedPipe", "WaitForSingleObject",
+            "mio_udp_enable_gro", "mio_udp_send_batch", "mio_udp_recv_batch",
+        ]
+        linux: Link { c_sources: ["udp_batch_linux.c"] }
+    }
     deps: [
         Dep { name: "crypto", source: .Blood, caps: [] }
         Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true, caps: [] }
