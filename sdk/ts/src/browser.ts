@@ -10,25 +10,35 @@ import {
   CloseReason,
   ConnClosedError,
   DEFAULT_RELAY_URL,
+  MAX_RAW_FRAME_BYTES,
+  MAX_RELAY_DATA_BYTES,
+  isRetryableCloseReason,
+  isValidProtocol,
   normalizePeerKey,
   toHex,
   type Carrier,
   type CarrierDescription,
+  type CloseReasonCode,
 } from "./types.ts"
 
 /** Default WebRTC DataChannel label expected by `blood_p2p` (`P2pConfig.data_channel_label`). */
 export const DATA_CHANNEL_LABEL = "p2p"
-/** Safe cross-browser DataChannel chunk size (60 KiB). */
+/** Safe cross-browser DataChannel chunk size (60 KiB) for callers doing their own framing. */
 export const BROWSER_CHUNK_BYTES = 60 * 1024
 /** Backpressure high-water mark on `RTCDataChannel.bufferedAmount` (1 MiB). */
 const BUFFERED_HIGH_WATER = 1024 * 1024
 const BUFFERED_LOW_WATER = 256 * 1024
+const DEFAULT_OPEN_TIMEOUT_MS = 15_000
 
 export const DEFAULT_ICE_SERVERS: readonly RTCIceServer[] = [
   { urls: "stun:p2p.anoma.ly:3478" },
 ]
 
-/** Splits `bytes` into `<= maxChunk` zero-copy `subarray` slices. */
+/**
+ * Splits `bytes` into `<= maxChunk` zero-copy `subarray` slices (unframed).
+ * `BrowserConn.send()` does not call this because `raw_datachannel_mode` preserves
+ * 1:1 message boundaries without reassembly framing.
+ */
 export function splitChunks(bytes: Uint8Array, maxChunk = BROWSER_CHUNK_BYTES): Uint8Array[] {
   if (bytes.byteLength <= maxChunk) return [bytes]
   const out: Uint8Array[] = []
@@ -56,6 +66,8 @@ export interface BrowserBindOptions {
    * always run an end-to-end encrypted layer such as OpenCode's Noise XX `Link` on top.
    */
   readonly relayFallback?: boolean
+  /** Max time in ms to wait for an inbound DataChannel (or relay fallback) to open before dropping it (default `15000`). */
+  readonly acceptTimeoutMs?: number
   readonly keepaliveMs?: number
   readonly createWebSocket?: (url: string) => WebSocket
   readonly onConnection?: (conn: BrowserConn) => void
@@ -63,9 +75,16 @@ export interface BrowserBindOptions {
 }
 
 export interface BrowserConnectOptions {
+  /** Optional protocol/ALPN identifier (`1..=64` printable non-whitespace ASCII bytes) sent on `offer`. */
+  readonly protocol?: string
   readonly timeoutMs?: number
   readonly gatherTimeoutMs?: number
   readonly relayFallback?: boolean
+}
+
+interface OpenWaiter {
+  resolve: () => void
+  reject: (err: Error) => void
 }
 
 function waitForIceGathering(pc: RTCPeerConnection, timeoutMs: number): Promise<void> {
@@ -92,6 +111,7 @@ function waitForIceGathering(pc: RTCPeerConnection, timeoutMs: number): Promise<
 export class BrowserConn implements Carrier {
   readonly remoteId: string
   readonly remoteKey: Uint8Array
+  readonly protocol: string | undefined
   readonly pc: RTCPeerConnection
 
   private readonly signal: SignalClient
@@ -103,8 +123,8 @@ export class BrowserConn implements Carrier {
   private dc: RTCDataChannel | null = null
   private _mode: "none" | "direct" | "relay" = "none"
   private _closed = false
-  private openResolve: (() => void) | null = null
-  private openReject: ((err: Error) => void) | null = null
+  private _closeErr: Error | null = null
+  private openWaiters: OpenWaiter[] = []
 
   /** @internal */
   constructor(
@@ -115,10 +135,12 @@ export class BrowserConn implements Carrier {
     gatherTimeoutMs: number,
     relayFallback: boolean,
     onRemove: (conn: BrowserConn) => void,
+    protocol?: string,
   ) {
     this.signal = signal
     this.remoteKey = remoteKey
     this.remoteId = remoteId
+    this.protocol = protocol
     this.gatherTimeoutMs = gatherTimeoutMs
     this.relayFallback = relayFallback
     this.onRemove = onRemove
@@ -159,28 +181,43 @@ export class BrowserConn implements Carrier {
     return this._closed
   }
 
-  /** Sends bytes over the DataChannel (chunked at 60 KiB) or relay fallback if active. */
+  /** Resolves once the DataChannel (or relay fallback) is open and ready to send. */
+  ready(timeoutMs = DEFAULT_OPEN_TIMEOUT_MS): Promise<void> {
+    return this._waitOpen(timeoutMs, false)
+  }
+
+  /**
+   * Sends a single framed message over the DataChannel or relay fallback without
+   * splitting it. Waits for the channel to open if still connecting, and throws
+   * `RangeError` if `message` exceeds the active transport's single-message cap
+   * (`min(MAX_RAW_FRAME_BYTES, pc.sctp.maxMessageSize)` on direct, `MAX_RELAY_DATA_BYTES` on relay).
+   */
   async send(message: Uint8Array): Promise<void> {
-    if (this._closed) throw new ConnClosedError(CloseReason.LocalClose, false)
-    const chunks = splitChunks(message, BROWSER_CHUNK_BYTES)
+    if (this._closed) throw this._closeErr ?? new ConnClosedError(CloseReason.LocalClose, false)
+    if (this._mode === "none") await this.ready()
     const dc = this.dc
     if (dc && dc.readyState === "open") {
-      for (const chunk of chunks) {
-        if (dc.bufferedAmount > BUFFERED_HIGH_WATER) {
-          await this.waitBufferedLow(dc)
-        }
-        if (this._closed || dc.readyState !== "open") {
-          throw new ConnClosedError(CloseReason.RemoteClose, false)
-        }
-        dc.send(chunk as ArrayBufferView<ArrayBuffer>)
+      const sctpMax = this.pc.sctp?.maxMessageSize
+      const max =
+        sctpMax !== undefined && sctpMax > 0 ? Math.min(MAX_RAW_FRAME_BYTES, sctpMax) : MAX_RAW_FRAME_BYTES
+      if (message.byteLength > max) {
+        throw new RangeError(`frame of ${message.byteLength} bytes exceeds max ${max}`)
       }
+      if (dc.bufferedAmount > BUFFERED_HIGH_WATER) {
+        await this.waitBufferedLow(dc)
+      }
+      if (this._closed || dc.readyState !== "open") {
+        throw this._closeErr ?? new ConnClosedError(CloseReason.RemoteClose, false)
+      }
+      dc.send(message as ArrayBufferView<ArrayBuffer>)
       return
     }
     if (this._mode === "relay") {
-      for (const chunk of chunks) {
-        if (!this.signal.sendRelay(this.remoteKey, chunk)) {
-          throw new ConnClosedError(CloseReason.Transient, true)
-        }
+      if (message.byteLength > MAX_RELAY_DATA_BYTES) {
+        throw new RangeError(`frame of ${message.byteLength} bytes exceeds max ${MAX_RELAY_DATA_BYTES}`)
+      }
+      if (!this.signal.sendRelay(this.remoteKey, message)) {
+        throw new ConnClosedError(CloseReason.Transient, true)
       }
       return
     }
@@ -213,13 +250,12 @@ export class BrowserConn implements Carrier {
     if (this._closed) return
     this._closed = true
     this._mode = "none"
+    const err = new ConnClosedError(CloseReason.LocalClose, false)
+    this._closeErr = err
     this.dc?.close()
     this.pc.close()
     this.rx.close()
-    const rej = this.openReject
-    this.openResolve = null
-    this.openReject = null
-    rej?.(new ConnClosedError(CloseReason.LocalClose, false))
+    this.rejectOpenWaiters(err)
     this.onRemove(this)
   }
 
@@ -230,10 +266,20 @@ export class BrowserConn implements Carrier {
     const offer = await this.pc.createOffer()
     await this.pc.setLocalDescription(offer)
     await waitForIceGathering(this.pc, this.gatherTimeoutMs)
+    if (this._closed) throw this._closeErr ?? new ConnClosedError(CloseReason.LocalClose, false)
     const sdp = this.pc.localDescription?.sdp
     if (!sdp) throw new Error("missing local SDP offer")
-    this.signal.sendSignal({ type: "offer", to: this.remoteId, sdp })
-    await this.waitOpen(timeoutMs)
+    this.signal.sendSignal(
+      this.protocol !== undefined
+        ? { type: "offer", to: this.remoteId, sdp, protocol: this.protocol }
+        : { type: "offer", to: this.remoteId, sdp },
+    )
+    await this._waitOpen(timeoutMs, true)
+  }
+
+  /** @internal */
+  _onReject(reason: CloseReasonCode): void {
+    this.fail(new ConnClosedError(reason, isRetryableCloseReason(reason)))
   }
 
   /** @internal */
@@ -281,14 +327,12 @@ export class BrowserConn implements Carrier {
     dc.binaryType = "arraybuffer"
     dc.bufferedAmountLowThreshold = BUFFERED_LOW_WATER
     this.dc = dc
-    dc.onopen = () => {
+    const onOpen = () => {
       if (this._closed) return
       this._mode = "direct"
-      const res = this.openResolve
-      this.openResolve = null
-      this.openReject = null
-      res?.()
+      this.resolveOpenWaiters()
     }
+    dc.onopen = onOpen
     dc.onmessage = (ev) => {
       if (this._closed) return
       if (ev.data instanceof ArrayBuffer) {
@@ -300,37 +344,59 @@ export class BrowserConn implements Carrier {
     dc.onclose = () => {
       if (this._mode === "direct") this.close()
     }
+    if (dc.readyState === "open") onOpen()
   }
 
   private activateRelay(): void {
+    if (this._closed) return
     this._mode = "relay"
-    const res = this.openResolve
-    this.openResolve = null
-    this.openReject = null
-    res?.()
+    this.resolveOpenWaiters()
   }
 
-  private waitOpen(timeoutMs: number): Promise<void> {
+  private resolveOpenWaiters(): void {
+    const waiters = this.openWaiters
+    this.openWaiters = []
+    for (const w of waiters) w.resolve()
+  }
+
+  private rejectOpenWaiters(err: Error): void {
+    const waiters = this.openWaiters
+    this.openWaiters = []
+    for (const w of waiters) w.reject(err)
+  }
+
+  /** @internal */
+  _waitOpen(timeoutMs: number, failOnTimeout: boolean): Promise<void> {
     if (this._mode !== "none") return Promise.resolve()
+    if (this._closed) return Promise.reject(this._closeErr ?? new ConnClosedError(CloseReason.LocalClose, false))
     return new Promise<void>((resolve, reject) => {
-      const timer =
-        timeoutMs > 0
-          ? setTimeout(() => {
-              if (this.relayFallback && this.signal.authed) {
-                this.activateRelay()
-                return
-              }
-              this.fail(new Error(`WebRTC connect to ${this.remoteId} timed out after ${timeoutMs}ms`))
-            }, timeoutMs)
-          : null
-      this.openResolve = () => {
-        if (timer !== null) clearTimeout(timer)
-        resolve()
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const waiter: OpenWaiter = {
+        resolve: () => {
+          if (timer !== null) clearTimeout(timer)
+          resolve()
+        },
+        reject: (err) => {
+          if (timer !== null) clearTimeout(timer)
+          reject(err)
+        },
       }
-      this.openReject = (err) => {
-        if (timer !== null) clearTimeout(timer)
-        reject(err)
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (failOnTimeout) {
+            if (this.relayFallback && this.signal.authed) {
+              this.activateRelay()
+              return
+            }
+            this.fail(new Error(`WebRTC connect to ${this.remoteId} timed out after ${timeoutMs}ms`))
+            return
+          }
+          const idx = this.openWaiters.indexOf(waiter)
+          if (idx >= 0) this.openWaiters.splice(idx, 1)
+          reject(new Error(`WebRTC connect to ${this.remoteId} timed out after ${timeoutMs}ms`))
+        }, timeoutMs)
       }
+      this.openWaiters.push(waiter)
     })
   }
 
@@ -350,13 +416,11 @@ export class BrowserConn implements Carrier {
     if (this._closed) return
     this._closed = true
     this._mode = "none"
+    this._closeErr = err
     this.dc?.close()
     this.pc.close()
     this.rx.close(err)
-    const rej = this.openReject
-    this.openResolve = null
-    this.openReject = null
-    rej?.(err)
+    this.rejectOpenWaiters(err)
     this.onRemove(this)
   }
 }
@@ -370,6 +434,7 @@ export class BrowserEndpoint {
   private readonly iceServers: readonly RTCIceServer[]
   private readonly gatherTimeoutMs: number
   private readonly relayFallback: boolean
+  private readonly acceptTimeoutMs: number
   private readonly onConnection?: (conn: BrowserConn) => void
   private readonly conns = new Map<string, BrowserConn>()
   private readonly incoming = new AsyncQueue<BrowserConn>()
@@ -381,6 +446,7 @@ export class BrowserEndpoint {
     this.iceServers = options.iceServers ?? DEFAULT_ICE_SERVERS
     this.gatherTimeoutMs = options.gatherTimeoutMs ?? 0
     this.relayFallback = options.relayFallback ?? false
+    this.acceptTimeoutMs = options.acceptTimeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS
     this.onConnection = options.onConnection
     this.signal = new SignalClient({
       url: options.relayUrl ?? DEFAULT_RELAY_URL,
@@ -410,9 +476,22 @@ export class BrowserEndpoint {
 
   async connect(peerKey: Uint8Array | string, options?: BrowserConnectOptions): Promise<BrowserConn> {
     if (this.closed) throw new Error("endpoint closed")
+    const protocol = options?.protocol
+    if (protocol !== undefined && !isValidProtocol(protocol)) {
+      throw new RangeError("protocol must be 1..=64 printable non-whitespace ASCII bytes")
+    }
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS
     const { bytes, hex } = normalizePeerKey(peerKey)
     const existing = this.conns.get(hex)
-    if (existing && !existing.closed) return existing
+    if (existing && !existing.closed) {
+      if (existing.protocol !== protocol) {
+        throw new Error(
+          `connection to ${hex} already open with protocol ${existing.protocol ?? "<none>"} (requested ${protocol ?? "<none>"}); concurrent multi-protocol connections to the same peer are not supported`,
+        )
+      }
+      if (existing.mode === "none") await existing.ready(timeoutMs)
+      return existing
+    }
     const conn = new BrowserConn(
       this.signal,
       bytes,
@@ -423,9 +502,15 @@ export class BrowserEndpoint {
       (c) => {
         if (this.conns.get(c.remoteId) === c) this.conns.delete(c.remoteId)
       },
+      protocol,
     )
     this.conns.set(hex, conn)
-    await conn._startOffer(options?.timeoutMs ?? 15_000)
+    try {
+      await conn._startOffer(timeoutMs)
+    } catch (err) {
+      conn.close()
+      throw err
+    }
     return conn
   }
 
@@ -448,35 +533,74 @@ export class BrowserEndpoint {
 
   private async handleSignal(msg: InboundSignal): Promise<void> {
     if (this.closed) return
+    if (msg.type === "reject") {
+      const conn = this.conns.get(msg.from)
+      // Only honor unauthenticated signaling rejects before the connection opens.
+      if (conn && !conn.closed && conn.mode === "none") {
+        if (msg.protocol === undefined || msg.protocol === conn.protocol) {
+          conn._onReject(msg.reason)
+        }
+      }
+      return
+    }
     if (msg.type === "offer" || msg.type === "ice_restart") {
       let conn = this.conns.get(msg.from)
       let isNew = false
       if (!conn || conn.closed) {
-        if (msg.type === "ice_restart") return
-        const { bytes, hex } = normalizePeerKey(msg.from)
+        if (msg.type !== "offer") return
+        let key: { bytes: Uint8Array; hex: string }
+        try {
+          key = normalizePeerKey(msg.from)
+        } catch {
+          return
+        }
         conn = new BrowserConn(
           this.signal,
-          bytes,
-          hex,
+          key.bytes,
+          key.hex,
           this.iceServers,
           this.gatherTimeoutMs,
           this.relayFallback,
           (c) => {
             if (this.conns.get(c.remoteId) === c) this.conns.delete(c.remoteId)
           },
+          msg.protocol,
         )
-        this.conns.set(hex, conn)
+        this.conns.set(key.hex, conn)
         isNew = true
+      } else if (msg.type === "offer" && msg.protocol !== conn.protocol) {
+        this.signal.sendSignal(
+          msg.protocol !== undefined
+            ? { type: "reject", to: msg.from, reason: CloseReason.Busy, protocol: msg.protocol }
+            : { type: "reject", to: msg.from, reason: CloseReason.Busy },
+        )
+        return
       }
-      await conn._onOffer(msg.sdp)
-      if (isNew && !conn.closed) {
+      try {
+        await conn._onOffer(msg.sdp)
+        if (isNew && !conn.closed && !this.closed) {
+          await conn._waitOpen(this.acceptTimeoutMs, true)
+        }
+      } catch {
+        if (isNew) conn.close()
+        return
+      }
+      if (isNew && !conn.closed && !this.closed) {
         if (this.onConnection) this.onConnection(conn)
         else this.incoming.push(conn)
       }
     } else if (msg.type === "answer") {
-      await this.conns.get(msg.from)?._onAnswer(msg.sdp)
+      try {
+        await this.conns.get(msg.from)?._onAnswer(msg.sdp)
+      } catch {
+        // Ignore late/invalid answers on closed or failed peer connections.
+      }
     } else if (msg.type === "candidate") {
-      await this.conns.get(msg.from)?._onCandidate(msg.candidate, msg.sdpMid)
+      try {
+        await this.conns.get(msg.from)?._onCandidate(msg.candidate, msg.sdpMid)
+      } catch {
+        // Ignore late/invalid candidates on closed or failed peer connections.
+      }
     }
   }
 }
