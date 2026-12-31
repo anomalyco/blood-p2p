@@ -486,8 +486,9 @@ impl verify.Model<MVRelayState, MVRelayAct> for RelaySecModel {
             .PeerInit => { n.phase = .Keyed; if s.epoch == 1 { n.have_e1_auth = true } }
             .Drop => { n.phase = .Idle; n.auth_seen = false; n.seq_mask = 0 }
             .PeerAuth { epoch, key, forged } => {
-                let valid = !forged && epoch == s.epoch && key == 1
-                if !valid {
+                if forged || epoch != s.epoch {
+                    // Unauthenticated/bad-tag/cross-session Auth is silently dropped.
+                } else if key != 1 {
                     n = MVRelayState { phase: .Closed }
                 } else if !s.auth_seen {
                     n.phase = .Verified

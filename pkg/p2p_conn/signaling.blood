@@ -62,15 +62,59 @@ priv fn mn_remote(mut c: P2pConn, d: p2p_ice.SdpDesc, client: bool, now: u64, mu
     if c.remote_addr is .Some(_) { mn_start_dtls(mut c, now, mut out) }
 }
 
+priv fn mn_parse_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let v: u64 = 0
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x30u8 || b > 0x39u8 { return .None }
+        let d = (b - 0x30u8).to_u64()
+        if v > (std.u64.MAX - d) / 10 { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+/// Extracts `(sess-id, sess-version)` from the session-level `o=` line (RFC 8866 §5.2).
+priv fn mn_sdp_origin(raw: str) -> Option<(u64, u64)> {
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_view()
+        if line.starts_with("m=") { break }
+        if line.starts_with("o=") {
+            let parts = line[2..].split_whitespace()
+            if parts.len() < 3 { return .None }
+            let .Some(sid) = mn_parse_u64(parts[1]) else { return .None }
+            let .Some(ver) = mn_parse_u64(parts[2]) else { return .None }
+            return .Some((sid, ver))
+        }
+    }
+    .None
+}
+
+priv fn mn_origin_stale(c: P2pConn, origin: Option<(u64, u64)>) -> bool {
+    if c.remote_origin is .Some((psid, pver)) && origin is .Some((sid, ver)) && sid == psid {
+        // Carrier peers strictly increment `o=` sess-version on every offer/answer;
+        // browsers in raw mode may repeat sess-version on an unchanged description.
+        return if c.raw { ver < pver } else { ver <= pver }
+    }
+    false
+}
+
 pub fn mn_on_offer(mut c: P2pConn, sdp_raw: str, now_ns: u64) -> Result<(str, Vec<P2pAction>), p2p_core.P2pErr> needs { crypto.Crypto } {
     if c.phase == .Closed || c.phase == .Draining { return .Err(.Closed) }
+    // Glare resolution: initiator is impolite (keeps its pending offer);
+    // responder is polite (yields its pending offer and answers).
+    if c.awaiting_answer && c.initiator { return .Err(.BadState) }
     let d = p2p_ice.mi_sdp_decode(sdp_raw) catch { e => return .Err(e) }
     // RFC 8841: zero means unlimited. The direct identity proof needs 110 bytes.
     if !c.raw && d.max_message_size > 0 && d.max_message_size < MN_HEADER + 96 { return .Err(.InvalidFormat) }
+    let origin = mn_sdp_origin(sdp_raw)
+    if mn_origin_stale(c, origin) { return .Err(.BadState) }
     let client = if d.setup == .Actpass && c.remote_fp is .Some(_) { c.client }
         else { p2p_ice.mi_resolve_setup(false, .Actpass, d.setup) }
     let out: Vec<P2pAction> = []
     c.awaiting_answer = false
+    if origin is .Some(_) { c.remote_origin = origin }
     mn_remote(mut c, d, client, now_ns, mut out)
     let sdp = mn_sdp(mut c, if client { .Active } else { .Passive }, "answer", mut out)
     .Ok((sdp, out))
@@ -83,8 +127,11 @@ pub fn mn_on_answer(mut c: P2pConn, sdp_raw: str, now_ns: u64) -> Result<Vec<P2p
     // RFC 8841: zero means unlimited. The direct identity proof needs 110 bytes.
     if !c.raw && d.max_message_size > 0 && d.max_message_size < MN_HEADER + 96 { return .Err(.InvalidFormat) }
     if d.setup == .Actpass { return .Err(.InvalidFormat) }
+    let origin = mn_sdp_origin(sdp_raw)
+    if mn_origin_stale(c, origin) { return .Err(.BadState) }
     if c.ice_paused { p2p_ice.mi_clear_remote_candidates(mut c.ice) }
     c.awaiting_answer = false
+    if origin is .Some(_) { c.remote_origin = origin }
     let out: Vec<P2pAction> = []
     mn_remote(mut c, d, p2p_ice.mi_resolve_setup(true, .Actpass, d.setup), now_ns, mut out)
     .Ok(move out)

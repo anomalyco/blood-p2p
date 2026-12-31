@@ -110,17 +110,24 @@ impl verify.Sut<MVRelayState, MVRelayAct> for MVRelaySecSut {
                 } else {
                     t.auth_b.clone()
                 }
-                if key == 2 {
+                if key == 2 && !forged && epoch == t.epoch {
+                    // Complete X25519 with the wrong-key peer so its Auth has a valid AEAD tag
+                    // and valid Ed25519 signature over the transcript (not a dropped bad-tag frame).
                     let w = t.tpl_wrong.clone()
                     defer p2p_conn.mn_wipe(mut w)
-                    let _ = p2p_conn.mn_set_relay_ready(mut w, true, t.now)
-                    let rw = p2p_conn.mn_on_relay_data(mut w, t.init_a, t.now)
-                    if mv_relay_wire(rw, 2) is .Some(wb) { raw = move wb }
+                    let ow = p2p_conn.mn_set_relay_ready(mut w, true, t.now)
+                    let .Some(iw) = mv_relay_wire(ow, 1) else { fail verify.Refused {} }
+                    let ra = p2p_conn.mn_on_relay_data(mut t.a, iw, t.now)
+                    let .Some(ia) = mv_relay_wire(ra, 1) else { fail verify.Refused {} }
+                    let rw = p2p_conn.mn_on_relay_data(mut w, ia, t.now)
+                    let .Some(wb) = mv_relay_wire(rw, 2) else { fail verify.Refused {} }
+                    raw = move wb
                 }
                 if forged && raw.len() > 20 { raw[20] = raw[20] ^ 1 }
                 let out = p2p_conn.mn_on_relay_data(mut t.a, raw, t.now)
-                let valid = !forged && epoch == t.epoch && key == 1
-                if !valid {
+                if forged || epoch != t.epoch {
+                    if t.a.phase == .Closed || !out.is_empty() { fail verify.Refused {} }
+                } else if key != 1 {
                     if t.a.phase != .Closed { fail verify.Refused {} }
                     t.phase = .Closed
                 } else if !t.auth_seen {

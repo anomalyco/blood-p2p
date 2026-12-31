@@ -159,6 +159,40 @@ priv fn mn_path_deadline(ps: PathState) -> Option<u64> {
     next
 }
 
+priv const MN_REPROBE_MIN_MS: u64 = 15000
+priv const MN_REPROBE_MAX_MS: u64 = 300000
+
+priv fn mn_reprobe_arm(mut c: P2pConn, now: u64) {
+    if c.raw || c.phase != .RelayOnly || !c.path.had_failover || c.path.direct_up
+        || !c.path.relay_up || c.path.cfg.probe_interval_ms == 0 { return }
+    if c.direct_reprobe is .Some(_) { return }
+    if c.direct_reprobe_ms == 0 {
+        c.direct_reprobe_ms = std.num.max(MN_REPROBE_MIN_MS, c.path.cfg.probe_interval_ms.saturating_mul(3))
+    }
+    c.direct_reprobe = .Some(mn_after_ms(now, c.direct_reprobe_ms))
+}
+
+priv fn mn_reprobe_step(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+    let .Some(at) = c.direct_reprobe else { return }
+    if c.raw || c.phase != .RelayOnly || c.path.direct_up || !c.path.relay_up || c.path.cfg.probe_interval_ms == 0 {
+        c.direct_reprobe = .None
+        return
+    }
+    if now < at { return }
+    let cur = if c.direct_reprobe_ms == 0 { MN_REPROBE_MIN_MS } else { c.direct_reprobe_ms }
+    let next_ms = std.num.min(MN_REPROBE_MAX_MS, cur.saturating_mul(2))
+    c.direct_reprobe_ms = next_ms
+    c.direct_reprobe = .Some(mn_after_ms(now, next_ms))
+    if c.direct_verified && c.channel is .Some(_) && c.remote_addr is .Some(_) {
+        let ping = mn_car_control(4)
+        let _ = mn_write(mut c, true, move ping, now, mut out)
+        c.direct_probe = .Some(now)
+    } else if c.initiator && !c.awaiting_answer && !c.ice_paused {
+        // Only the initiator requests an ICE restart to avoid simultaneous glare.
+        mn_event(mut out, .NeedIceRestart)
+    }
+}
+
 priv fn mn_rtt(ps: PathState) -> u64 {
     if ps.via_channel { ps.direct_rtt_ms } else if ps.active == .Relay { ps.relay_rtt_ms } else { 0 }
 }
@@ -166,6 +200,14 @@ priv fn mn_rtt(ps: PathState) -> u64 {
 priv fn mn_switched(mut c: P2pConn, mode: p2p_core.PathMode, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     if c.phase != .Draining {
         c.phase = if c.path.via_channel { .Connected } else if mode == .Relay { .RelayOnly } else { .Connecting }
+    }
+    if c.path.via_channel {
+        c.direct_reprobe = .None
+        c.direct_reprobe_ms = 0
+    } else if mode == .Relay {
+        mn_reprobe_arm(mut c, now)
+    } else {
+        c.direct_reprobe = .None
     }
     if mode != .None {
         let direct = mode != .Relay
@@ -231,6 +273,8 @@ priv fn mn_transport_failed(mut c: P2pConn, reason: CloseReason, now: u64, mut o
     mn_detach(mut c, now, mut out)
     if !c.relay.ready && c.announced && c.phase != .Draining {
         mn_event(mut out, .NeedIceRestart)
+    } else {
+        mn_reprobe_arm(mut c, now)
     }
 }
 
@@ -288,6 +332,7 @@ priv fn mn_path_step(mut c: P2pConn, now_ns: u64, mut out: Vec<P2pAction>) needs
     }
     mn_ice_timer(mut c, now_ns, mut out)
     if decision == .Probe && c.phase != .Closed { mn_probe(mut c, now_ns, mut out) }
+    if c.phase != .Closed { mn_reprobe_step(mut c, now_ns, mut out) }
 }
 
 /// Payload bytes per transport: TX includes carrier retransmissions, RX

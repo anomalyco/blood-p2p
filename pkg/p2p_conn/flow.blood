@@ -11,6 +11,8 @@ priv const MN_KIND_ABORT: u8 = 9u8
 priv const MN_KIND_WINDOW_UPDATE: u8 = 10u8
 /// Flag on `WINDOW_UPDATE` indicating `max_data` is the peer's initial per-stream RX window.
 priv const MN_WIN_INITIAL: u8 = 1u8
+/// Stream reset code emitted when a peer overruns the advertised `rx_max_data`.
+pub const MN_RST_FLOW_CONTROL: u16 = 3u16
 /// Max single-frame headroom below which a fully drained receiver replenishes credit immediately.
 priv const MN_WIN_MIN_HEADROOM: u64 = 65536u64
 
@@ -83,19 +85,39 @@ priv fn mn_car_encode_abort(reason: CloseReason) -> Vec<u8> {
 
 /// Best-effort direct-path emit of a carrier `ABORT` frame without invoking
 /// `mn_transport_failed`, so `mn_abort` always finishes with the caller's `reason`.
+/// Encodes a single unordered unfragmented SCTP DATA chunk (U|B|E = 7) directly
+/// at `next_tsn` (always a message boundary) so a full `cwnd`, `peer_rwnd`, or
+/// queued bulk backlog cannot strand `ABORT` right before `mn_finish` wipes SCTP.
 priv fn mn_emit_abort_direct(mut c: P2pConn, frame: [u8], mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     if !c.direct_verified { return }
     let .Some(ctrl) = c.channel else { return }
     if c.remote_addr is .None { return }
     let .Some(s) = std.mem.take(mut c.sctp) else { return }
-    let (_, packets) = p2p_sctp.sc_send(mut s, ctrl, p2p_sctp.PPID_BINARY, frame, true, 0)
-    c.sctp = .Some(move s)
-    if packets.is_empty() { return }
-    let .Some(d) = std.mem.take(mut c.dtls) else { return }
-    for pkt in packets {
-        if p2p_dtls.md_send_app(mut d, pkt) is .Ok(bytes) {
-            mn_udp(c, move bytes, mut out)
+    let pkt: Option<Vec<u8>> = if s.state == .Established
+        && s.peer.init_tag != 0
+        && ctrl < std.num.min(s.local.out_streams, s.peer.in_streams) {
+        let tsn = s.tx.next_tsn
+        s.tx.next_tsn = tsn.wrapping_add(1)
+        let hdr = p2p_sctp.ScHeader { src_port: s.local_port, dst_port: s.remote_port, vtag: s.peer.init_tag }
+        let payload = std.bytes.Bytes.with_capacity(frame.len())
+        payload.push_bytes(frame)
+        let data = p2p_sctp.ScData {
+            flags: 7u8, tsn, stream_id: ctrl, ssn: 0u16,
+            ppid: p2p_sctp.PPID_BINARY, payload: payload.into_vec(),
         }
+        let chunk = p2p_sctp.ScChunk.Data(move data)
+        match try p2p_sctp.sc_encode(hdr, [move chunk]) {
+            .Ok(bytes) => .Some(move bytes)
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    c.sctp = .Some(move s)
+    let .Some(raw_pkt) = move pkt else { return }
+    let .Some(d) = std.mem.take(mut c.dtls) else { return }
+    if p2p_dtls.md_send_app(mut d, raw_pkt) is .Ok(bytes) {
+        mn_udp(c, move bytes, mut out)
     }
     c.dtls = .Some(move d)
 }
@@ -163,6 +185,24 @@ priv fn mn_car_encode_window_update(stream_id: u16, max_data: u64, initial: bool
     let v = b.into_vec()
     if initial { v[3] = MN_WIN_INITIAL }
     v
+}
+
+/// Returns `true` when admitting `size` new (non-duplicate) RX bytes on `streams[idx]`
+/// would exceed the stream's advertised `rx_max_data` under `manual_rx_credit`.
+priv fn mn_fc_rx_overrun(cs: CarrierState, idx: u64, size: u64) -> bool {
+    if !cs.manual_rx_credit || size == 0 { return false }
+    let st = cs.streams[idx]
+    let used = p2p_core.mc_sat_add(st.rx_delivered_bytes, st.rx_bytes)
+    size > p2p_core.mc_sat_sub(st.rx_max_data, used)
+}
+
+priv fn mn_fc_reset_overrun(mut c: P2pConn, sid: u16, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+    let announced = mn_st_find(c.carrier, sid) is .Some(i) && c.carrier.streams[i].rx_announced
+    let acts = mn_reset_stream(mut c, sid, MN_RST_FLOW_CONTROL, now)
+    for a in mut acts {
+        out.push(std.mem.replace(mut a, P2pAction.SendRelay { bytes: [] }))
+    }
+    if announced { mn_event(mut out, .StreamReset { stream_id: sid, code: MN_RST_FLOW_CONTROL }) }
 }
 
 /// Initializes flow-control fields on a newly created `CarrierStream`.

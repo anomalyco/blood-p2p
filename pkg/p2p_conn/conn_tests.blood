@@ -729,9 +729,13 @@ test "relay: first data waits for authenticated keys, and a captured Auth cannot
     let bnew = mn_wire(mn_set_relay_ready(mut p.b, true, 6), 1)
     assert !p2p_core.mc_ct_eq(ai, anew) && !p2p_core.mc_ct_eq(bi, bnew)
     let _ = mn_on_relay_data(mut p.a, bnew, 7)
-    let failed = mn_on_relay_data(mut p.a, auth, 8)
-    assert failed.len() == 1 && failed[0] is .Event { ev: .Closed { reason: .IdentityMismatch, .. } }
-    assert !p.a.relay_verified && p.a.relay.rx.key == [0u8; 32]
+    // Cross-session Auth fails AEAD and is silently dropped without killing the handshake.
+    let dropped = mn_on_relay_data(mut p.a, auth, 8)
+    assert dropped.is_empty() && !p.a.relay_verified && mn_phase(p.a) != .Closed
+    // The real Auth for the new session still succeeds.
+    let bnew_auth = mn_wire(mn_on_relay_data(mut p.b, anew, 9), 2)
+    let _ = mn_on_relay_data(mut p.a, bnew_auth, 10)
+    assert p.a.relay_verified
 }}
 
 test "relay data: authentication precedes replay commit, valid reorder and duplicates count once" { provide { crypto.Unaudited } {
@@ -762,9 +766,21 @@ test "relay auth failure disables only the relay when direct is verified" { prov
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
     mn_upgrade(mut p)
+    // Corrupt/bad-tag Auth is silently dropped and leaves the verified relay intact.
     let bad = p.b.relay.auth.clone()
     bad[45] = bad[45] ^ 1
     assert mn_on_relay_data(mut p.a, bad, p.now).is_empty()
+    assert p.a.direct_verified && p.a.relay_verified && p.a.relay.ready
+    // A cryptographically valid Auth from a different Ed25519 key disables only the relay.
+    let rogue_cfg = mn_test_config(false)
+    rogue_cfg.ed25519_seed = [88u8; 32]
+    let rogue = mn_new(rogue_cfg, [89u8; 32], 1797700000, p.now)
+    defer mn_wipe(mut rogue)
+    let r_init = mn_wire(mn_set_relay_ready(mut rogue, true, p.now), 1)
+    let a_reply = mn_on_relay_data(mut p.a, r_init, p.now)
+    let a_init = mn_wire(a_reply, 1)
+    let r_auth = mn_wire(mn_on_relay_data(mut rogue, a_init, p.now), 2)
+    assert mn_on_relay_data(mut p.a, r_auth, p.now).is_empty()
     assert p.a.direct_verified && !p.a.relay_verified && !p.a.relay.ready
     assert mn_phase(p.a) == .Connected && p.a.relay.tx.key == [0u8; 32]
     mn_number(mut p, 0)
@@ -926,8 +942,8 @@ test "relay boundaries: reject a low-order Init, enforce the migratable cap and 
     let low = [0u8; 65]
     low[0] = 1
     let end = mn_on_relay_data(mut p.a, low, 3)
-    mn_route(mut p, true, move end)
-    assert p.left.closed == .Some(.IdentityMismatch)
+    assert end.is_empty() && p.left.closed is .None && p.a.relay_verified
+    assert p.a.relay_pending is .None
 }}
 
 test "restart retires a selected reflexive socket by base and keeps a staged replacement" { provide { crypto.Unaudited } {
