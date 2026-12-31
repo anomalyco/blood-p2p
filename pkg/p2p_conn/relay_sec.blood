@@ -259,11 +259,7 @@ priv fn mn_relay_auth(mut c: P2pConn, raw: [u8], now: u64, mut out: Vec<P2pActio
                 mn_received(mut c, false, false, now, mut out)
                 mn_choose(mut c, now, mut out)
             }
-            .WrongKey => {
-                mn_relay_wipe(mut p)
-                mn_relay_fail(mut c, mut out)
-            }
-            .BadSig => mn_relay_wipe(mut p)
+            .WrongKey | .BadSig => mn_relay_wipe(mut p)
             .BadTag => { c.relay_pending = .Some(move p) }
         }
         return

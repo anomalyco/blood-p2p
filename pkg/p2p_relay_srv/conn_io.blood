@@ -49,6 +49,9 @@ priv struct ConnTable {
     timed_count: u64
     next_sweep_ns: u64
     dropped_data_tx: u64
+    buf_bytes: u64
+    max_buf_bytes: u64
+    partial_dl: Map<u64, PartialDeadline>
     rx_scratch: std.bytes.Bytes
 }
 
@@ -61,6 +64,9 @@ priv fn mrs_ct_new(max_conns: u64) -> ConnTable {
         timed_count: 0,
         next_sweep_ns: 0,
         dropped_data_tx: 0,
+        buf_bytes: 0,
+        max_buf_bytes: MRS_DEFAULT_MAX_BUF_BYTES,
+        partial_dl: Map.new(),
         rx_scratch: std.bytes.Bytes.with_capacity(MRS_RECV_CHUNK),
     }
 }
@@ -86,9 +92,13 @@ priv fn mrs_conn_drop(move conn: HttpConn) needs { std.sys.Net } {
 }
 
 priv fn mrs_conn_put(mut ct: ConnTable, idx: u64, move conn: HttpConn) needs { std.sys.Net } {
+    ct.buf_bytes = p2p_core.mc_sat_add(ct.buf_bytes, mrs_conn_buf_bytes(conn))
     let prev = std.mem.replace(mut ct.slots[idx], .Some(move conn))
     match move prev {
-        .Some(old) => mrs_conn_drop(move old)
+        .Some(old) => {
+            ct.buf_bytes = p2p_core.mc_sat_sub(ct.buf_bytes, mrs_conn_buf_bytes(old))
+            mrs_conn_drop(move old)
+        }
         .None => ()
     }
 }
@@ -114,11 +124,12 @@ priv fn mrs_conn_close(
     mut ct: ConnTable, idx: u64, mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller,
 ) needs { std.sys.Net, std.sys.Poll } {
     if idx >= ct.slots.len() { return }
-    let old = std.mem.replace(mut ct.slots[idx], .None)
+    let old = mrs_conn_take(mut ct, idx)
     let conn = match move old {
         .Some(c) => c
         .None => return
     }
+    mrs_partial_clear(mut ct, idx)
     ct.free.push(idx)
     let HttpConn { fd, phase, .. } = move conn
     if phase is .WebSocket { peer } {
@@ -167,14 +178,14 @@ priv fn mrs_conn_flush(
     mut ct: ConnTable, idx: u64, mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller,
 ) needs { std.sys.Net, std.sys.Poll } {
     if idx >= ct.slots.len() { return }
-    let taken = std.mem.replace(mut ct.slots[idx], .None)
+    let taken = mrs_conn_take(mut ct, idx)
     let conn = match move taken { .Some(c) => c, .None => return }
     let fd_opt = std.mem.take(mut conn.fd)
     let fd = match move fd_opt {
         .Some(f) => f
         .None => {
             if mrs_phase_is_timed(conn.phase) { mrs_dec_timed(mut ct) }
-            ct.free.push(idx); mrs_conn_drop(move conn); return
+            mrs_partial_clear(mut ct, idx); ct.free.push(idx); mrs_conn_drop(move conn); return
         }
     }
     let ok = true
@@ -204,20 +215,20 @@ priv fn mrs_conn_flush(
 }
 
 /// Sends one WebSocket frame on `idx`, using zero-copy `send_vectored2` directly when `tx` is empty.
-/// Whole binary `relay_data` frames exceeding `MRS_MAX_DATA_TX_BYTES` are dropped before writing so a
-/// flooding sender cannot disconnect a slow receiver or starve its 64 KiB control/signaling reserve.
+/// Whole discardable (peer-forwarded text/binary) frames exceeding `MRS_MAX_DATA_TX_BYTES` or the global
+/// buffer budget are dropped before writing so a flood cannot disconnect a slow receiver or starve control.
 priv fn mrs_send_ws_idx(
-    mut ct: ConnTable, idx: u64, opcode: u8, payload: [u8],
+    mut ct: ConnTable, idx: u64, opcode: u8, payload: [u8], discardable: bool,
     mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller, now_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll } {
     if idx >= ct.slots.len() { return }
-    let taken = std.mem.replace(mut ct.slots[idx], .None)
+    let taken = mrs_conn_take(mut ct, idx)
     let conn = match move taken { .Some(c) => c, .None => return }
     let hdr: [u8; 10] = [0u8; 10]
     let hlen = ws_encode_header(opcode, payload.len(), mut hdr)
     let total = p2p_core.mc_sat_add(hlen, payload.len())
     let pending_before = conn.tx.len() - conn.tx_off
-    if opcode == WS_OP_BINARY && p2p_core.mc_sat_add(pending_before, total) > MRS_MAX_DATA_TX_BYTES {
+    if discardable && (p2p_core.mc_sat_add(pending_before, total) > MRS_MAX_DATA_TX_BYTES || !mrs_ct_has_budget(ct, conn, total, 0)) {
         ct.dropped_data_tx = ct.dropped_data_tx.saturating_add(1)
         mrs_conn_put(mut ct, idx, move conn)
         return
@@ -227,7 +238,7 @@ priv fn mrs_send_ws_idx(
         .Some(f) => f
         .None => {
             if mrs_phase_is_timed(conn.phase) { mrs_dec_timed(mut ct) }
-            ct.free.push(idx); mrs_conn_drop(move conn); return
+            mrs_partial_clear(mut ct, idx); ct.free.push(idx); mrs_conn_drop(move conn); return
         }
     }
     let is_close = opcode == WS_OP_CLOSE
@@ -236,6 +247,7 @@ priv fn mrs_send_ws_idx(
             mrs_unbind_peer(mut ct, peer, idx)
             ct.timed_count += 1
         }
+        mrs_partial_clear(mut ct, idx)
         conn.phase = .Closing { deadline_ns: p2p_core.mc_sat_add(now_ns, MRS_CLOSE_TIMEOUT_NS) }
     }
     let ok = true
@@ -249,7 +261,9 @@ priv fn mrs_send_ws_idx(
         }
         if ok && wrote == 0 && !would_block { ok = false }
         if ok && wrote < total {
-            let queued = if wrote < hlen {
+            let queued = if !mrs_ct_has_budget(ct, conn, total - wrote, MRS_GLOBAL_CTRL_RESERVE) {
+                false
+            } else if wrote < hlen {
                 mrs_conn_queue2(mut conn, hdr[wrote..hlen], payload)
             } else {
                 mrs_conn_queue(mut conn, payload[(wrote - hlen)..payload.len()])
@@ -257,7 +271,9 @@ priv fn mrs_send_ws_idx(
             if !queued { ok = false }
         }
     } else {
-        if !mrs_conn_queue2(mut conn, hdr[0..hlen], payload) && !is_close { ok = false }
+        let queued = mrs_ct_has_budget(ct, conn, total, MRS_GLOBAL_CTRL_RESERVE)
+            && mrs_conn_queue2(mut conn, hdr[0..hlen], payload)
+        if !queued && !is_close { ok = false }
     }
     let pending = conn.tx_off < conn.tx.len()
     if is_close && !pending { ok = false }
@@ -276,11 +292,11 @@ priv fn mrs_find_peer_conn(ct: ConnTable, peer: p2p_core.PeerId) -> Option<u64> 
 }
 
 priv fn mrs_send_ws_peer(
-    mut ct: ConnTable, peer: p2p_core.PeerId, opcode: u8, payload: [u8],
+    mut ct: ConnTable, peer: p2p_core.PeerId, opcode: u8, payload: [u8], discardable: bool,
     mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller, now_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll } {
     let .Some(idx) = mrs_find_peer_conn(ct, peer) else { return }
-    mrs_send_ws_idx(mut ct, idx, opcode, payload, mut sig, mut poller, now_ns)
+    mrs_send_ws_idx(mut ct, idx, opcode, payload, discardable, mut sig, mut poller, now_ns)
 }
 
 priv fn mrs_dispatch_sig_outs(
@@ -290,11 +306,11 @@ priv fn mrs_dispatch_sig_outs(
     cluster_io_sync_presence(mut cluster, mut sig, mut poller, now_ns)
     for item in outs {
         match item {
-            .SendJson { peer, json } => mrs_send_ws_peer(mut ct, peer, WS_OP_TEXT, std.bytes.of_str(json), mut sig, mut poller, now_ns)
-            .SendBinary { peer, data } => mrs_send_ws_peer(mut ct, peer, WS_OP_BINARY, data, mut sig, mut poller, now_ns)
+            .SendJson { peer, json, discardable } => mrs_send_ws_peer(mut ct, peer, WS_OP_TEXT, std.bytes.of_str(json), discardable, mut sig, mut poller, now_ns)
+            .SendBinary { peer, data } => mrs_send_ws_peer(mut ct, peer, WS_OP_BINARY, data, true, mut sig, mut poller, now_ns)
             .Disconnect { peer, reason } => {
                 let close_body = ws_encode_close_payload(ws_close_code(reason), reason)
-                mrs_send_ws_peer(mut ct, peer, WS_OP_CLOSE, close_body, mut sig, mut poller, now_ns)
+                mrs_send_ws_peer(mut ct, peer, WS_OP_CLOSE, close_body, false, mut sig, mut poller, now_ns)
             }
             .ClusterSend { link, frame } => cluster_io_send_data(mut cluster, link, frame, mut sig, mut poller, now_ns)
         }
@@ -321,7 +337,7 @@ priv fn mrs_handle_http_head(
     let slice = buf[off..buf.len()]
     let .Some(end_pos) = mrs_find_crlfcrlf(slice) else {
         if slice.len() > MRS_MAX_HTTP_HEAD {
-            let taken = std.mem.replace(mut ct.slots[idx], .None)
+            let taken = mrs_conn_take(mut ct, idx)
             match move taken {
                 .Some(conn) => {
                     let _ = mrs_conn_queue(mut conn, std.bytes.of_str(ws_http_response("431 Request Header Fields Too Large", "headers too large\n")))
@@ -338,7 +354,7 @@ priv fn mrs_handle_http_head(
     let head_str = std.text.from_utf8_lossy(slice[0..end_pos])
     let action = ws_parse_http_request(head_str)
     off += end_pos + 4
-    let taken = std.mem.replace(mut ct.slots[idx], .None)
+    let taken = mrs_conn_take(mut ct, idx)
     let .Some(conn) = taken else { return .None }
     let sig_outs: Vec<p2p_relay.SigOut> = []
     let upgraded: Option<p2p_core.PeerId> = .None
@@ -399,7 +415,7 @@ priv fn mrs_process_ws_frames(
             }
             .Frame { frame, consumed } => {
                 off += consumed
-                let taken = std.mem.replace(mut ct.slots[idx], .None)
+                let taken = mrs_conn_take(mut ct, idx)
                 let .Some(conn) = taken else { return }
                 let text_opt: Option<str> = .None
                 let bin_opt: Option<Vec<u8>> = .None
@@ -412,21 +428,28 @@ priv fn mrs_process_ws_frames(
                         else if fin {
                             let s = std.text.from_utf8(payload) catch { std.Malformed { .. } => { proto_err = true; "" } }
                             if !proto_err { text_opt = .Some(s) }
+                        } else if !mrs_ct_has_budget(ct, conn, payload.len(), 0) {
+                            proto_err = true
                         } else {
                             conn.frag = std.bytes.Bytes.from_vec(payload)
                             conn.in_frag = true; conn.frag_is_bin = false
+                            if !mrs_ct_has_budget(ct, conn, 0, 0) { proto_err = true }
                         }
                     }
                     .Binary { payload, fin } => {
                         if conn.in_frag { proto_err = true }
                         else if fin { bin_opt = .Some(payload) }
-                        else {
+                        else if !mrs_ct_has_budget(ct, conn, payload.len(), 0) {
+                            proto_err = true
+                        } else {
                             conn.frag = std.bytes.Bytes.from_vec(payload)
                             conn.in_frag = true; conn.frag_is_bin = true
+                            if !mrs_ct_has_budget(ct, conn, 0, 0) { proto_err = true }
                         }
                     }
                     .Continuation { payload, fin } => {
-                        if !conn.in_frag || conn.frag.len() + payload.len() > p2p_relay.MR_SIG_MAX_JSON_BYTES {
+                        let need = p2p_core.mc_sat_sub(p2p_core.mc_sat_add(conn.frag.len(), payload.len()), conn.frag.cap())
+                        if !conn.in_frag || conn.frag.len() + payload.len() > p2p_relay.MR_SIG_MAX_JSON_BYTES || !mrs_ct_has_budget(ct, conn, need, 0) {
                             proto_err = true
                         } else {
                             conn.frag.push_bytes(payload)
@@ -439,6 +462,8 @@ priv fn mrs_process_ws_frames(
                                     if !proto_err { text_opt = .Some(s) }
                                 }
                                 conn.in_frag = false; conn.frag_is_bin = false
+                            } else if !mrs_ct_has_budget(ct, conn, 0, 0) {
+                                proto_err = true
                             }
                         }
                     }
@@ -446,7 +471,9 @@ priv fn mrs_process_ws_frames(
                     .Pong => ()
                     .Close => { send_close = true }
                 }
+                let finished_msg = !proto_err && !conn.in_frag && (text_opt is .Some(_) || bin_opt is .Some(_))
                 mrs_conn_put(mut ct, idx, move conn)
+                if finished_msg { mrs_partial_clear(mut ct, idx) }
                 if proto_err {
                     off = buf.len()
                     mrs_conn_close(mut ct, idx, mut sig, mut poller)
@@ -455,11 +482,11 @@ priv fn mrs_process_ws_frames(
                 if send_close {
                     off = buf.len()
                     p2p_relay.mr_sig_disconnect(mut sig, peer)
-                    mrs_send_ws_idx(mut ct, idx, WS_OP_CLOSE, [], mut sig, mut poller, now_ns)
+                    mrs_send_ws_idx(mut ct, idx, WS_OP_CLOSE, [], false, mut sig, mut poller, now_ns)
                     return
                 }
                 if pong_opt is .Some(pp) {
-                    mrs_send_ws_idx(mut ct, idx, WS_OP_PONG, pp, mut sig, mut poller, now_ns)
+                    mrs_send_ws_idx(mut ct, idx, WS_OP_PONG, pp, false, mut sig, mut poller, now_ns)
                 }
                 let outs: Vec<p2p_relay.SigOut> = if text_opt is .Some(msg_json) {
                     p2p_relay.mr_sig_on_text(mut sig, peer, msg_json, now_ns)
@@ -479,14 +506,14 @@ priv fn mrs_on_conn_readable(
     mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
     if idx >= ct.slots.len() { return }
-    let taken = std.mem.replace(mut ct.slots[idx], .None)
+    let taken = mrs_conn_take(mut ct, idx)
     let conn = match move taken { .Some(c) => c, .None => return }
     let fd_opt = std.mem.take(mut conn.fd)
     let fd = match move fd_opt {
         .Some(f) => f
         .None => {
             if mrs_phase_is_timed(conn.phase) { mrs_dec_timed(mut ct) }
-            ct.free.push(idx); mrs_conn_drop(move conn); return
+            mrs_partial_clear(mut ct, idx); ct.free.push(idx); mrs_conn_drop(move conn); return
         }
     }
     // Use the single shared scratch buffer whenever the connection has no buffered partial frame.
@@ -532,18 +559,26 @@ priv fn mrs_on_conn_readable(
 
     // Retain only an unconsumed partial-frame tail; drained connections hold 0 heap bytes.
     if off < buf.len() && !eof && idx < ct.slots.len() {
-        let t2 = std.mem.replace(mut ct.slots[idx], .None)
+        let t2 = mrs_conn_take(mut ct, idx)
         match move t2 {
             .Some(c2) => {
                 if !(c2.phase is .Closing { .. }) {
-                    if using_scratch {
-                        let rem = buf.len() - off
-                        let tail = std.bytes.Bytes.with_capacity(rem)
-                        tail.push_bytes(buf.view_range(off, buf.len()))
-                        c2.rx = tail
+                    let rem = buf.len() - off
+                    if using_scratch || buf.cap() > p2p_core.mc_sat_add(rem, 4096) {
+                        if mrs_ct_has_budget(ct, c2, rem, 0) {
+                            let tail = std.bytes.Bytes.with_capacity(rem)
+                            tail.push_bytes(buf.view_range(off, buf.len()))
+                            c2.rx = tail
+                        } else {
+                            eof = true
+                        }
                     } else {
                         buf.consume(off)
-                        c2.rx = std.mem.replace(mut buf, std.bytes.Bytes.new())
+                        if mrs_ct_has_budget(ct, c2, buf.cap(), 0) {
+                            c2.rx = std.mem.replace(mut buf, std.bytes.Bytes.new())
+                        } else {
+                            eof = true
+                        }
                     }
                 }
                 mrs_conn_put(mut ct, idx, move c2)
@@ -557,6 +592,8 @@ priv fn mrs_on_conn_readable(
     }
     if eof {
         mrs_conn_close(mut ct, idx, mut sig, mut poller)
+    } else {
+        mrs_partial_sync(mut ct, idx, now_ns)
     }
 }
 
@@ -565,7 +602,7 @@ priv fn mrs_on_conn_readable(
 priv fn mrs_ct_on_timer(
     mut ct: ConnTable, mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller, now_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll } {
-    if ct.timed_count == 0 || now_ns < ct.next_sweep_ns { return }
+    if (ct.timed_count == 0 && ct.partial_dl.is_empty()) || now_ns < ct.next_sweep_ns { return }
     ct.next_sweep_ns = p2p_core.mc_sat_add(now_ns, MRS_CONN_SWEEP_NS)
     let left = ct.timed_count
     for i in 0u64..ct.slots.len() {
@@ -579,6 +616,11 @@ priv fn mrs_ct_on_timer(
             .None => false
         }
         if expired { mrs_conn_close(mut ct, i, mut sig, mut poller) }
+    }
+    if !ct.partial_dl.is_empty() {
+        for pidx in mrs_partial_expired(ct, now_ns) {
+            mrs_conn_close(mut ct, pidx, mut sig, mut poller)
+        }
     }
 }
 

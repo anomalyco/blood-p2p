@@ -79,6 +79,52 @@ test "relay: differing Init stages in pending slot without wiping verified keys,
     mn_ordered(p.right, 2)
 }}
 
+test "relay: pending rekey with WrongKey discards only pending slot and preserves verified session" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    let old_tx = p.a.relay.tx.key
+    let old_peer = p.a.peer_key
+
+    // Mallory is a valid responder with a different Ed25519 identity than B.
+    let m_cfg = mn_config(p2p_core.ConnId { slot: 0, gen: 2 }, [99u8; 32], false, "mal", "localMalloryPassword1234", 3)
+    m_cfg.expected_peer_key = .Some(p2p_core.mc_ed25519_public([21u8; 32]))
+    let mallory = mn_new(m_cfg, [77u8; 32], 1797700000, 10)
+    defer mn_wipe(mut mallory)
+    let m_init = mn_wire(mn_set_relay_ready(mut mallory, true, 10), 1)
+
+    // A stages Mallory's Init in relay_pending and replies with a fresh Init + Auth.
+    let a_rep = mn_on_relay_data(mut p.a, m_init, 10)
+    let a_init = mn_wire(a_rep, 1)
+    assert !a_init.is_empty() && p.a.relay_pending is .Some(_)
+
+    // Mallory produces a valid-AEAD, valid-signature Auth for her own (unpinned) key -> WrongKey on A.
+    let m_auth = mn_wire(mn_on_relay_data(mut mallory, a_init, 11), 2)
+    assert !m_auth.is_empty()
+    let after = mn_on_relay_data(mut p.a, m_auth, 12)
+    assert after.is_empty()
+    assert p.a.relay_verified && p.a.relay_pending is .None && mn_phase(p.a) != .Closed
+    assert p.a.peer_key == old_peer && p2p_core.mc_ct_eq(p.a.relay.tx.key, old_tx)
+
+    // Active verified session with B still carries traffic.
+    mn_number(mut p, 0)
+    mn_ordered(p.right, 1)
+
+    // Initial-handshake WrongKey remains fatal.
+    let a2 = mn_test_peer(mn_test_config(true))
+    defer mn_wipe(mut a2)
+    let m2_cfg = mn_config(p2p_core.ConnId { slot: 0, gen: 3 }, [99u8; 32], false, "mal2", "localMalloryPassword1234", 3)
+    m2_cfg.expected_peer_key = .Some(p2p_core.mc_ed25519_public([21u8; 32]))
+    let m2 = mn_new(m2_cfg, [78u8; 32], 1797700000, 1)
+    defer mn_wipe(mut m2)
+    let a2_init = mn_wire(mn_set_relay_ready(mut a2, true, 1), 1)
+    let m2_init = mn_wire(mn_set_relay_ready(mut m2, true, 1), 1)
+    let _ = mn_on_relay_data(mut a2, m2_init, 2)
+    let m2_auth = mn_wire(mn_on_relay_data(mut m2, a2_init, 2), 2)
+    let fail_acts = mn_on_relay_data(mut a2, m2_auth, 3)
+    assert !a2.relay_verified && mn_phase(a2) == .Closed && !fail_acts.is_empty()
+}}
+
 
 test "flow: receiver enforces rx_max_data on in-order and OOO data and resets stream on overrun" { provide { crypto.Unaudited } {
     let ca = mn_test_config(true)

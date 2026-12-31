@@ -59,7 +59,7 @@ priv fn mrt_decode_sig(json: str) -> SigMsg fails { std.json.Bad } {
 priv fn mrt_expect_json(outs: Vec<SigOut>, idx: u64, want_peer: p2p_core.PeerId) -> SigMsg fails { std.json.Bad } {
     assert idx < outs.len()
     match outs[idx] {
-        SigOut.SendJson { peer, json } => {
+        SigOut.SendJson { peer, json, .. } => {
             assert peer == want_peer
             mrt_decode_sig(json)?
         }
@@ -1127,6 +1127,49 @@ test "TURN 401 challenge fits 3x anti-amplification for standard 28-byte RFC 865
     assert tiny_req.len() == 20
     assert mr_turn_on_client_packet(mut srv, tiny_cli, tiny_req, now + 2 * T_MS).len() == 0
 
+    // Unauthenticated requests matching an existing allocation's 5-tuple remain subject to 3x anti-amp
+    // and do not inherit credit from the client's authenticated Allocate.
+    let unauth_rx: u64 = req1.len()
+    let unauth_tx: u64 = chal_raw.len()
+    let spoof_first = mr_turn_on_client_packet(mut srv, client, tiny_req, now + 2 * T_MS)
+    unauth_rx += tiny_req.len()
+    assert spoof_first.is_empty()
+    let spoof_replies: u64 = 0
+    for i in 0u8..10u8 {
+        let sreq = p2p_stun.ms_encode(p2p_stun.StunMsg {
+            class: p2p_stun.StunClass.Request,
+            method: p2p_stun.StunMethod.Refresh,
+            tx_id: [0xc0, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            attrs: [],
+        })
+        unauth_rx += sreq.len()
+        let so = mr_turn_on_client_packet(mut srv, client, sreq, now + (3 + i.to_u64()) * T_MS)
+        for item in so {
+            if item is .SendClient { bytes, .. } {
+                unauth_tx += bytes.len()
+                spoof_replies += 1
+            }
+        }
+    }
+    assert spoof_replies < 10 && unauth_tx <= unauth_rx * 3
+
+    // Authenticated Refresh and CreatePermission on the same allocation remain exempt and succeed.
+    let ref_req = mrt_raw_signed_req(
+        p2p_stun.StunMethod.Refresh, [0xd1; 12], move [],
+        username, "relay.inferno.anoma.ly", nonce, key,
+    )
+    let ref_outs = mr_turn_on_client_packet(mut srv, client, ref_req, now + 20 * T_MS)
+    let ref_msg = p2p_stun.ms_decode(mrt_srv_client_pkt(ref_outs)) catch { e => { let _ = e; assert false; return } }
+    assert ref_msg.class == p2p_stun.StunClass.Success
+    let cp_req = mrt_raw_signed_req(
+        p2p_stun.StunMethod.CreatePermission, [0xd2; 12],
+        move [p2p_stun.StunAttr.XorPeerAddr { addr: mrt_v4(198, 51, 100, 9, 0) }],
+        username, "relay.inferno.anoma.ly", nonce, key,
+    )
+    let cp_outs = mr_turn_on_client_packet(mut srv, client, cp_req, now + 21 * T_MS)
+    let cp_msg = p2p_stun.ms_decode(mrt_srv_client_pkt(cp_outs)) catch { e => { let _ = e; assert false; return } }
+    assert cp_msg.class == p2p_stun.StunClass.Success
+
     // Nonce bound to client IP: another IP reusing the same nonce gets 438 Stale Nonce.
     let other_cli = mrt_v4(203, 0, 113, 57, 51236)
     let stolen = mrt_raw_signed_req(
@@ -1305,8 +1348,8 @@ test "cluster 3-node handshake, snapshot, signaling + binary relay, and strict 1
     let bo = mrt_cl_feed_raw(mut cb, mut sb, lba, ff, 61 * T_MS)
     assert bo.len() == 1
     let .Deliver { out: bd } = bo[0] else { assert false; return }
-    let .SendJson { peer: btp, json: bjson } = bd else { assert false; return }
-    assert btp == pb
+    let .SendJson { peer: btp, json: bjson, discardable: bdisc } = bd else { assert false; return }
+    assert btp == pb && bdisc
     let bmsg = mrt_decode_sig(bjson)?
     assert bmsg.kind == "offer" && bmsg.from_peer == .Some(ka.clone()) && bmsg.to == .Some(kb.clone())
 

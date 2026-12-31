@@ -857,6 +857,86 @@ describe("Pairing rendezvous (signal.ts) & @anomaly/p2p/pair (bun:ffi)", () => {
     }
   })
 
+  test("repeated offers and reject cannot bypass async onAuthorize concurrency limit", async () => {
+    let authCalls = 0
+    let gateResolve: ((r: CloseReasonCode | null) => void) | null = null
+    const server = await bind({
+      secretKey: randomSeed(),
+      relayUrl: relay.url,
+      stunAddr: false,
+      udp: false,
+      acceptPool: {
+        budgets: { "opencode-pair/1": 1 },
+        maxTotal: 1,
+        maxPerSource: 2,
+        ttlMs: 5_000,
+      },
+      onAuthorize: async (_peerKey, _protocol) => {
+        authCalls++
+        if (authCalls === 1) {
+          return new Promise<CloseReasonCode | null>((r) => {
+            gateResolve = r
+          })
+        }
+        return null
+      },
+    })
+    const attackerId = await identityFromSeed(randomSeed())
+    const attackerRejects: CloseReasonCode[] = []
+    const attacker = new SignalClient({
+      url: relay.url,
+      identity: attackerId,
+      keepaliveMs: 0,
+      onSignal: (msg) => {
+        if (msg.type === "reject") attackerRejects.push(msg.reason)
+      },
+    })
+    await attacker.ready()
+    const c2 = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
+    try {
+      // 1. First offer enters async onAuthorize and holds the single AcceptPool slot.
+      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair/1" })
+      while (!gateResolve) await Bun.sleep(5)
+      expect(authCalls).toBe(1)
+
+      // 2. Duplicate offers from the same peer are rejected with Busy without spawning new callbacks.
+      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair/1" })
+      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair/1" })
+      while (attackerRejects.length < 2) await Bun.sleep(5)
+      expect(attackerRejects).toEqual([CloseReason.Busy, CloseReason.Busy])
+      expect(authCalls).toBe(1)
+
+      // 3. Rejecting/cancelling the pending offer keeps the AcceptPool slot and pendingAuth entry
+      //    until the in-flight onAuthorize promise actually settles.
+      attacker.sendSignal({ type: "reject", to: server.id, reason: CloseReason.LocalClose, protocol: "opencode-pair/1" })
+      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair/1" })
+      while (attackerRejects.length < 3) await Bun.sleep(5)
+      expect(attackerRejects[2]).toBe(CloseReason.Busy)
+      expect(authCalls).toBe(1)
+
+      const satErr = await c2.connect(server.id, { protocol: "opencode-pair/1", timeoutMs: 5_000 }).catch((e) => e)
+      expect(satErr).toBeInstanceOf(ConnClosedError)
+      expect((satErr as ConnClosedError).reason).toBe(CloseReason.Transient)
+
+      // 4. Settling the cancelled onAuthorize releases the slot without accepting the attacker.
+      ;(gateResolve as unknown as (r: CloseReasonCode | null) => void)(null)
+      gateResolve = null
+      await Bun.sleep(20)
+
+      const [cc, sc] = await Promise.all([
+        c2.connect(server.id, { protocol: "opencode-pair/1", timeoutMs: 5_000 }),
+        server.accept(),
+      ])
+      expect(toHex(sc!.remotePeerKey)).toBe(c2.id)
+      expect(toHex(cc.remotePeerKey)).toBe(server.id)
+      expect(authCalls).toBe(2)
+    } finally {
+      if (gateResolve) (gateResolve as (r: CloseReasonCode | null) => void)(CloseReason.Shutdown)
+      attacker.close()
+      await Promise.all([c2.close(), server.close()])
+    }
+  })
+
   test("relay-rewritten offer.protocol fails closed with IdentityMismatch", async () => {
     const evil = startMockRelay({
       onForward: (msg) => (msg.type === "offer" ? { ...msg, protocol: "opencode-pair/1" } : msg),
@@ -1604,6 +1684,51 @@ describe("BrowserEndpoint & BrowserConn", () => {
       await expect(a.connect(b.id, { timeoutMs: 80 })).rejects.toThrow(/timed out/)
       await Bun.sleep(40)
       expect(accepted).toHaveLength(0)
+    } finally {
+      a.close()
+      b.close()
+      rtc.restore()
+    }
+  })
+
+  test("enforces maxRxBytes on direct DataChannel and relay fallback, decrementing on receive", async () => {
+    const rtc = installFakeRtc({ autoOpen: true })
+    await expect(
+      bindBrowser({ secretKey: randomSeed(), relayUrl: relay.url, keepaliveMs: 0, maxRxBytes: 0 }),
+    ).rejects.toBeInstanceOf(RangeError)
+
+    const a = await bindBrowser({ secretKey: randomSeed(), relayUrl: relay.url, keepaliveMs: 0 })
+    const b = await bindBrowser({ secretKey: randomSeed(), relayUrl: relay.url, keepaliveMs: 0, maxRxBytes: 100 })
+    try {
+      const [ac, bc] = await Promise.all([
+        a.connect(b.id, { timeoutMs: 2_000, relayFallback: true, maxRxBytes: 50 }),
+        b.accept(),
+      ])
+      expect(bc).not.toBeNull()
+
+      // Direct: queue up to 100 B, drain via receive(), then queue again.
+      await ac.send(new Uint8Array(60).fill(1))
+      await ac.send(new Uint8Array(40).fill(2))
+      expect((await bc!.receive()).byteLength).toBe(60)
+      expect((await bc!.receive()).byteLength).toBe(40)
+      expect(bc!.closed).toBe(false)
+
+      // Direct overflow (60 + 41 > 100) closes and fails receive() with ConnClosedError(Aborted).
+      await ac.send(new Uint8Array(60).fill(3))
+      await ac.send(new Uint8Array(41).fill(4))
+      expect(bc!.closed).toBe(true)
+      const dcErr = await bc!.receive().catch((e) => e)
+      expect(dcErr).toBeInstanceOf(ConnClosedError)
+      expect((dcErr as ConnClosedError).reason).toBe(CloseReason.Aborted)
+
+      // Relay fallback override (maxRxBytes: 50 on connect).
+      ac._onRelay(new Uint8Array(30).fill(5))
+      expect(ac.closed).toBe(false)
+      ac._onRelay(new Uint8Array(21).fill(6))
+      expect(ac.closed).toBe(true)
+      const relErr = await ac.receive().catch((e) => e)
+      expect(relErr).toBeInstanceOf(ConnClosedError)
+      expect((relErr as ConnClosedError).reason).toBe(CloseReason.Aborted)
     } finally {
       a.close()
       b.close()

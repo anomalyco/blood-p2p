@@ -413,8 +413,8 @@ test "cluster_io 3-node TCP loopback forwards signaling + 64 KiB binary, moves p
             if in2.len() >= 2 { break }
         }
         assert in2.len() == 2
-        let .SendJson { peer: jp, json: jj } = in2[0] else { assert false; return }
-        assert jp == pb2
+        let .SendJson { peer: jp, json: jj, discardable: jd } = in2[0] else { assert false; return }
+        assert jp == pb2 && jd
         let jm = std.json.decode<p2p_relay.SigMsg>(jj) catch { std.json.Bad { .. } => { assert false; return } }
         assert jm.kind == "offer" && jm.from_peer == .Some(ka.clone())
         let .SendBinary { peer: bp, data: bd } = in2[1] else { assert false; return }
@@ -543,7 +543,7 @@ test "conn_io sends close reason, sweeps stalled HttpHead/Closing, and drops ove
         let .Some((cli_dup, idx_dup)) = mrst_tcp_pair(mut poller, mut ct, t1) else { assert false; return }
         defer std.sys.Net.close_quiet(move cli_dup)
         let .Ok((peer_dup, _)) = p2p_relay.mr_sig_accept(mut sig, t1) else { assert false; return }
-        if std.mem.replace(mut ct.slots[idx_dup], .None) is .Some(c) {
+        if mrs_conn_take(mut ct, idx_dup) is .Some(c) {
             c.phase = .WebSocket { peer: peer_dup }
             mrs_dec_timed(mut ct)
             mrs_bind_peer(mut ct, peer_dup, idx_dup)
@@ -579,7 +579,7 @@ test "conn_io sends close reason, sweeps stalled HttpHead/Closing, and drops ove
         defer std.sys.Net.close_quiet(move cli_vic)
         let .Ok((peer_vic, _)) = p2p_relay.mr_sig_accept(mut sig, t2) else { assert false; return }
         let seed_len = MRS_MAX_DATA_TX_BYTES - 100
-        if std.mem.replace(mut ct.slots[idx_vic], .None) is .Some(c) {
+        if mrs_conn_take(mut ct, idx_vic) is .Some(c) {
             c.phase = .WebSocket { peer: peer_vic }
             c.tx = std.bytes.Bytes.zeroed(seed_len)
             mrs_dec_timed(mut ct)
@@ -587,13 +587,30 @@ test "conn_io sends close reason, sweeps stalled HttpHead/Closing, and drops ove
             mrs_conn_put(mut ct, idx_vic, move c)
         }
         let bin_flood = std.bytes.Bytes.zeroed(1024)
-        mrs_send_ws_peer(mut ct, peer_vic, WS_OP_BINARY, bin_flood.view_of(), mut sig, mut poller, t2)
+        mrs_send_ws_peer(mut ct, peer_vic, WS_OP_BINARY, bin_flood.view_of(), true, mut sig, mut poller, t2)
         assert ct.dropped_data_tx == 1
         assert ct.slots[idx_vic] is .Some(cv) && cv.phase == (.WebSocket { peer: peer_vic }) && cv.tx.len() == seed_len
 
-        // Control/text signaling frame still fits in the reserved 64 KiB headroom.
+        // Peer-forwarded JSON signaling (including 192 KiB SDP floods) is also dropped whole-frame
+        // instead of disconnecting the recipient or consuming its 64 KiB control reserve.
+        let big_sdp_b = std.bytes.Bytes.with_capacity(p2p_relay.MR_SIG_MAX_JSON_BYTES)
+        for _ in 0u64..p2p_relay.MR_SIG_MAX_JSON_BYTES { big_sdp_b.push_byte('a') }
+        let big_sdp = big_sdp_b.into_str() catch { std.Malformed { .. } => { assert false; return } }
+        mrs_dispatch_sig_outs(
+            mut ct,
+            [p2p_relay.SigOut.SendJson { peer: peer_vic, json: big_sdp, discardable: true }],
+            mut sig, mut cluster, mut poller, t2,
+        )
+        assert ct.dropped_data_tx == 2
+        assert ct.slots[idx_vic] is .Some(cv_fwd) && cv_fwd.phase == (.WebSocket { peer: peer_vic }) && cv_fwd.tx.len() == seed_len
+
+        // Server-generated control/text signaling frame still fits in the reserved 64 KiB headroom.
         let ctrl_json = "{\"type\":\"pong\"}"
-        mrs_send_ws_peer(mut ct, peer_vic, WS_OP_TEXT, std.bytes.of_str(ctrl_json), mut sig, mut poller, t2)
+        mrs_dispatch_sig_outs(
+            mut ct,
+            [p2p_relay.SigOut.SendJson { peer: peer_vic, json: ctrl_json.clone(), discardable: false }],
+            mut sig, mut cluster, mut poller, t2,
+        )
         assert ct.slots[idx_vic] is .Some(cv2) && cv2.tx.len() == seed_len + 2 + ctrl_json.len()
 
         // Close frame queues into reserve, enters .Closing, and is swept after 5 s if undrained.
@@ -607,7 +624,130 @@ test "conn_io sends close reason, sweeps stalled HttpHead/Closing, and drops ove
         mrs_ct_on_timer(mut ct, mut sig, mut poller, t2 + 4_000_000_000)
         assert ct.slots[idx_vic] is .Some(_)
         mrs_ct_on_timer(mut ct, mut sig, mut poller, t2 + 5_000_000_000)
-        assert ct.slots[idx_vic] is .None && ct.timed_count == 0
+        assert ct.slots[idx_vic] is .None && ct.timed_count == 0 && ct.buf_bytes == 0
+    }
+}
+
+priv fn mrst_upgrade_ws(mut ct: ConnTable, idx: u64, mut sig: p2p_relay.SigServer, now_ns: u64) -> Option<p2p_core.PeerId> needs { std.sys.Net } {
+    let .Ok((peer, _)) = p2p_relay.mr_sig_accept(mut sig, now_ns) else { return .None }
+    if mrs_conn_take(mut ct, idx) is .Some(c) {
+        c.phase = .WebSocket { peer }
+        mrs_dec_timed(mut ct)
+        mrs_bind_peer(mut ct, peer, idx)
+        mrs_conn_put(mut ct, idx, move c)
+        return .Some(peer)
+    }
+    .None
+}
+
+priv fn mrst_masked_ws_frame(fin: bool, opcode: u8, declared_len: u64, send_len: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(8 + send_len)
+    b.push_byte((if fin { 0x80u8 } else { 0u8 }) | opcode)
+    if declared_len < 126 {
+        b.push_byte(0x80u8 | declared_len.to_u8())
+    } else {
+        b.push_byte(0x80u8 | 126u8)
+        b.push_u16_be(declared_len.to_u16())
+    }
+    // Zero mask key keeps payload bytes unchanged (valid ASCII 'x').
+    b.push_bytes([0u8, 0u8, 0u8, 0u8])
+    for _ in 0u64..send_len { b.push_byte('x') }
+    b
+}
+
+priv fn mrst_send_all(fd: std.os.Fd, data: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let off: u64 = 0
+    for _ in 0u64..50 {
+        if off >= data.len() { return true }
+        let n = try { std.sys.Net.send_from(fd, data, off)? } catch { std.sys.IoError { .. } => 0u64 }
+        off += n
+    }
+    off >= data.len()
+}
+
+test "conn_io enforces global buffer budget and sweeps incomplete WebSocket messages" {
+    provide { std.os.Libc, std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let poller = std.sys.Poll.open() catch { _ => { assert false; return } }
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+        let sig = p2p_relay.mr_sig_new(mrst_sig_cfg(), [0x55; 32])
+        defer p2p_relay.mr_sig_wipe(mut sig)
+        let cluster = cluster_io_disabled()
+        defer cluster_io_close(move cluster, mut sig, mut poller)
+        let ct = mrs_ct_new(16)
+        ct.max_buf_bytes = 512
+        defer mrst_ct_drop(move ct, mut sig, mut poller)
+
+        let t0: u64 = 10_000_000_000
+        let .Some((cli1, idx1)) = mrst_tcp_pair(mut poller, mut ct, t0) else { assert false; return }
+        defer std.sys.Net.close_quiet(move cli1)
+        let .Some(_p1) = mrst_upgrade_ws(mut ct, idx1, mut sig, t0) else { assert false; return }
+        assert ct.buf_bytes == 0 && ct.partial_dl.is_empty()
+
+        // 1. Incomplete RX frame within global budget is retained, tracked, and given a 20 s deadline.
+        let part1 = mrst_masked_ws_frame(true, WS_OP_TEXT, 400, 200)
+        assert mrst_send_all(cli1, part1)
+        for _ in 0u64..50 {
+            mrs_on_conn_readable(mut ct, idx1, mut sig, mut cluster, mut poller, t0)
+            if ct.buf_bytes > 0 { break }
+        }
+        let used1 = ct.buf_bytes
+        assert used1 >= 208 && used1 <= 512
+        assert ct.partial_dl.get_cloned(idx1) is .Some(_)
+
+        // 2. Second connection's incomplete RX frame exceeding global budget is closed with zero drift.
+        let .Some((cli2, idx2)) = mrst_tcp_pair(mut poller, mut ct, t0) else { assert false; return }
+        defer std.sys.Net.close_quiet(move cli2)
+        let .Some(_p2) = mrst_upgrade_ws(mut ct, idx2, mut sig, t0) else { assert false; return }
+        let part2 = mrst_masked_ws_frame(true, WS_OP_TEXT, 1000, 400)
+        assert mrst_send_all(cli2, part2)
+        for _ in 0u64..50 {
+            mrs_on_conn_readable(mut ct, idx2, mut sig, mut cluster, mut poller, t0)
+            if ct.slots[idx2] is .None { break }
+        }
+        assert ct.slots[idx2] is .None && ct.buf_bytes == used1 && ct.partial_dl.get_cloned(idx2) is .None
+
+        // 3. Non-FIN fragmented frame exceeding global budget is closed with zero drift.
+        let .Some((cli3, idx3)) = mrst_tcp_pair(mut poller, mut ct, t0) else { assert false; return }
+        defer std.sys.Net.close_quiet(move cli3)
+        let .Some(_p3) = mrst_upgrade_ws(mut ct, idx3, mut sig, t0) else { assert false; return }
+        let frag3 = mrst_masked_ws_frame(false, WS_OP_TEXT, 400, 400)
+        assert mrst_send_all(cli3, frag3)
+        for _ in 0u64..50 {
+            mrs_on_conn_readable(mut ct, idx3, mut sig, mut cluster, mut poller, t0)
+            if ct.slots[idx3] is .None { break }
+        }
+        assert ct.slots[idx3] is .None && ct.buf_bytes == used1
+
+        // 4. Discardable outbound frame is dropped whole-frame when global budget is full (even on empty tx),
+        //    while non-discardable control frame still succeeds and leaves conn4 open.
+        let .Some((cli4, idx4)) = mrst_tcp_pair(mut poller, mut ct, t0) else { assert false; return }
+        defer std.sys.Net.close_quiet(move cli4)
+        let .Some(p4) = mrst_upgrade_ws(mut ct, idx4, mut sig, t0) else { assert false; return }
+        let over_b = std.bytes.Bytes.with_capacity(400)
+        for _ in 0u64..400 { over_b.push_byte('z') }
+        let over_s = over_b.into_str() catch { std.Malformed { .. } => { assert false; return } }
+        mrs_dispatch_sig_outs(
+            mut ct,
+            [p2p_relay.SigOut.SendJson { peer: p4, json: over_s, discardable: true }],
+            mut sig, mut cluster, mut poller, t0,
+        )
+        assert ct.dropped_data_tx == 1 && ct.slots[idx4] is .Some(_) && ct.buf_bytes == used1
+        mrs_dispatch_sig_outs(
+            mut ct,
+            [p2p_relay.SigOut.SendJson { peer: p4, json: "{\"type\":\"pong\"}", discardable: false }],
+            mut sig, mut cluster, mut poller, t0,
+        )
+        assert ct.slots[idx4] is .Some(_)
+
+        // 5. Trickling bytes does not extend the 20 s incomplete-message deadline; sweep closes conn1 cleanly.
+        let trickle = std.bytes.Bytes.with_capacity(4)
+        trickle.push_bytes([0x78u8, 0x78u8, 0x78u8, 0x78u8])
+        assert mrst_send_all(cli1, trickle)
+        mrs_on_conn_readable(mut ct, idx1, mut sig, mut cluster, mut poller, t0 + 10_000_000_000)
+        mrs_ct_on_timer(mut ct, mut sig, mut poller, t0 + MRS_PARTIAL_MSG_TIMEOUT_NS - 1_000_000_000)
+        assert ct.slots[idx1] is .Some(_)
+        mrs_ct_on_timer(mut ct, mut sig, mut poller, t0 + MRS_PARTIAL_MSG_TIMEOUT_NS)
+        assert ct.slots[idx1] is .None && ct.partial_dl.is_empty() && ct.buf_bytes == 0
     }
 }
 

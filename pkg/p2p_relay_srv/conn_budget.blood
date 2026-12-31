@@ -1,0 +1,70 @@
+/// Process-wide retained buffer budget (`rx` + `frag` + `tx` heap capacity) and
+/// zero-idle-overhead incomplete WebSocket message deadlines for `ConnTable`.
+namespace p2p_relay_srv
+
+/// Default process-wide cap on retained per-connection `rx` + `frag` + `tx` capacities (256 MiB).
+priv const MRS_DEFAULT_MAX_BUF_BYTES: u64 = 268_435_456
+/// Extra global headroom reserved for server-generated control/auth/error/close TX frames (4 MiB).
+priv const MRS_GLOBAL_CTRL_RESERVE: u64 = 4_194_304
+/// Maximum time a WebSocket connection may hold an unfinished frame or fragmented message (20 s).
+priv const MRS_PARTIAL_MSG_TIMEOUT_NS: u64 = 20_000_000_000
+
+@derive(Copy, Eq)
+priv struct PartialDeadline {
+    idx: u64
+    deadline_ns: u64
+}
+
+/// Returns total heap capacity currently retained by `c`'s `rx`, `frag`, and `tx` buffers.
+priv fn mrs_conn_buf_bytes(c: HttpConn) -> u64 {
+    p2p_core.mc_sat_add(p2p_core.mc_sat_add(c.rx.cap(), c.frag.cap()), c.tx.cap())
+}
+
+/// Returns `true` if adding `add` bytes to the currently-taken `conn` stays within
+/// `ct.max_buf_bytes + extra_reserve`.
+priv fn mrs_ct_has_budget(ct: ConnTable, conn: HttpConn, add: u64, extra_reserve: u64) -> bool {
+    let used = p2p_core.mc_sat_add(ct.buf_bytes, mrs_conn_buf_bytes(conn))
+    p2p_core.mc_sat_add(used, add) <= p2p_core.mc_sat_add(ct.max_buf_bytes, extra_reserve)
+}
+
+/// Removes `ct.slots[idx]` and subtracts its retained buffer capacity from `ct.buf_bytes`.
+priv fn mrs_conn_take(mut ct: ConnTable, idx: u64) -> Option<HttpConn> {
+    let taken = std.mem.replace(mut ct.slots[idx], .None)
+    match move taken {
+        .Some(c) => {
+            ct.buf_bytes = p2p_core.mc_sat_sub(ct.buf_bytes, mrs_conn_buf_bytes(c))
+            .Some(move c)
+        }
+        .None => .None
+    }
+}
+
+priv fn mrs_partial_clear(mut ct: ConnTable, idx: u64) {
+    if !ct.partial_dl.is_empty() {
+        let _ = ct.partial_dl.remove(idx)
+    }
+}
+
+/// Arms an incomplete-message deadline when `idx` is a WebSocket holding an unfinished
+/// `rx` frame or `frag` sequence (without extending an already-armed deadline on trickle reads),
+/// or clears it once the connection drains back to a message boundary.
+priv fn mrs_partial_sync(mut ct: ConnTable, idx: u64, now_ns: u64) {
+    let partial = idx < ct.slots.len()
+        && (ct.slots[idx] is .Some(c) && (c.phase is .WebSocket { .. }) && (!c.rx.is_empty() || c.in_frag))
+    if partial {
+        if ct.partial_dl.get_cloned(idx) is .None {
+            let dl = p2p_core.mc_sat_add(now_ns, MRS_PARTIAL_MSG_TIMEOUT_NS)
+            let _ = ct.partial_dl.insert(idx, PartialDeadline { idx, deadline_ns: dl })
+        }
+    } else {
+        mrs_partial_clear(mut ct, idx)
+    }
+}
+
+priv fn mrs_partial_expired(ct: ConnTable, now_ns: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for entry in ct.partial_dl.values_view() {
+        if now_ns >= entry.deadline_ns { out.push(entry.idx) }
+    }
+    out
+}

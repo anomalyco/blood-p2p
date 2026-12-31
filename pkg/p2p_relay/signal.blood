@@ -73,7 +73,7 @@ pub struct SigConfig {
 /// Outbound actions emitted by `SigServer` transitions.
 @derive(Eq)
 pub enum SigOut {
-    SendJson { peer: p2p_core.PeerId, json: str }
+    SendJson { peer: p2p_core.PeerId, json: str, discardable: bool }
     SendBinary { peer: p2p_core.PeerId, data: Vec<u8> }
     Disconnect { peer: p2p_core.PeerId, reason: str }
     ClusterSend { link: LinkId, frame: Vec<u8> }
@@ -233,7 +233,7 @@ pub fn mr_sig_wipe(mut s: SigServer) {
 pub fn mr_sig_authed_count(s: SigServer) -> u64 { s.authed_count }
 
 priv fn mr_sig_send(mut out: Vec<SigOut>, peer: p2p_core.PeerId, msg: SigMsg) {
-    out.push(SigOut.SendJson { peer, json: std.json.encode(msg) })
+    out.push(SigOut.SendJson { peer, json: std.json.encode(msg), discardable: false })
 }
 
 priv fn mr_sig_send_err(mut out: Vec<SigOut>, peer: p2p_core.PeerId, code: str, message: str) {
@@ -494,7 +494,7 @@ priv fn mr_sig_forward(s: SigServer, sender_peer: p2p_core.PeerId, sender_key: [
         }
         fwd.from_peer = .Some(p2p_core.mc_hex_encode(sender_key))
         fwd.to = .Some(p2p_core.mc_hex_encode(target_key))
-        mr_sig_send(mut out, target_peer, fwd)
+        out.push(SigOut.SendJson { peer: target_peer, json: std.json.encode(fwd), discardable: true })
         return
     }
     if s.cluster_enabled {
