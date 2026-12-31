@@ -14,9 +14,21 @@ priv fn mi_better(a: IceAgent, p: IcePair) -> bool {
     p.priority > old.priority
 }
 
-priv fn mi_select(mut a: IceAgent, i: u64, now: u64) {
+priv fn mi_forget_through(mut ids: Vec<u32>, id: u32) {
+    let cut: u64 = 0
+    for i in 0u64..ids.len() {
+        if ids[i] == id { cut = i + 1; break }
+    }
+    if cut == 0 { return }
+    let keep = ids.len() - cut
+    for k in 0u64..keep { ids[k] = ids[k + cut] }
+    ids.truncate(keep)
+}
+
+priv fn mi_select(mut a: IceAgent, i: u64, now: u64, force: bool) {
     let p = a.pairs[i]
-    if !mi_better(a, p) { return }
+    if a.selected == .Some(p.id) { return }
+    if !force && !mi_better(a, p) { return }
     if a.selected is .Some(id) { mi_cancel(mut a, id) }
     mi_forget(mut a.nominated_by_peer, p.id)
     for item in mut a.pairs { item.nominated = item.id == p.id }
@@ -201,16 +213,18 @@ priv fn mi_request(mut a: IceAgent, local: p2p_core.SocketAddr, b: u64, msg: p2p
     let p = a.pairs[i]
     if p.state != PairState.Succeeded && p.state != PairState.InProgress {
         a.pairs[i].state = .Waiting
+        a.prflx_wait_until = .None
         mi_trigger(mut a, p.id)
         mi_start(mut a, now)
     }
     if a.role == IceRole.Controlled && use_candidate {
+        // RFC 8445 §§7.3.1.5/8.1.1: the controlling peer's USE-CANDIDATE is authoritative,
+        // including equal-priority NAT rebinds and lower-priority failovers.
         if p.state == PairState.Succeeded {
-            mi_select(mut a, i, now)
-            if a.selected != .Some(p.id) && !a.nominated_by_peer.contains(p.id) {
-                a.nominated_by_peer.push(p.id)
-            }
-        } else if !a.nominated_by_peer.contains(p.id) {
+            a.nominated_by_peer.clear()
+            mi_select(mut a, i, now, true)
+        } else {
+            mi_forget(mut a.nominated_by_peer, p.id)
             a.nominated_by_peer.push(p.id)
         }
     }
@@ -293,7 +307,7 @@ priv fn mi_failed(mut a: IceAgent, i: u64, now: u64) {
                     has_backup = true
                     if a.nominated_by_peer.contains(p.id) {
                         mi_forget(mut a.nominated_by_peer, p.id)
-                        mi_select(mut a, j, now)
+                        mi_select(mut a, j, now, false)
                         return
                     }
                 }
@@ -353,11 +367,8 @@ priv fn mi_response(mut a: IceAgent, local: p2p_core.SocketAddr, b: u64, msg: p2
     if a.selected is .None { mi_transition(mut a, .Connected) }
     let peer_nom = a.nominated_by_peer.contains(p.id)
     if tx.nominate || peer_nom {
-        mi_forget(mut a.nominated_by_peer, p.id)
-        mi_select(mut a, i, now)
-        if peer_nom && a.role == IceRole.Controlled && a.selected != .Some(p.id) {
-            a.nominated_by_peer.push(p.id)
-        }
+        if peer_nom { mi_forget_through(mut a.nominated_by_peer, p.id) }
+        mi_select(mut a, i, now, peer_nom && a.role == IceRole.Controlled)
     } else if a.role == IceRole.Controlling && mi_better(a, p) {
         mi_check(mut a, i, true, false, now)
     }
@@ -400,22 +411,44 @@ priv fn mi_waiting_prflx(a: IceAgent) -> bool {
     a.end_of_candidates && a.pairs.is_empty() && a.selected is .None && a.state != IceState.Failed
 }
 
-priv fn mi_exhausted(a: IceAgent) -> bool {
-    if !a.end_of_candidates || a.selected is .Some(_) || !a.triggered.is_empty() || a.pairs.is_empty() { return false }
+priv fn mi_all_failed(a: IceAgent) -> bool {
+    if a.selected is .Some(_) || !a.triggered.is_empty() || a.pairs.is_empty() { return false }
     for p in a.pairs { if p.state != PairState.Failed { return false } }
     true
+}
+
+priv fn mi_exhausted(a: IceAgent) -> bool {
+    a.end_of_candidates && mi_all_failed(a)
+}
+
+priv fn mi_waiting_trickle(a: IceAgent) -> bool {
+    !a.end_of_candidates && (a.state == IceState.Checking || a.state == IceState.Connected) && mi_all_failed(a)
+}
+
+priv fn mi_backup_expiry(a: IceAgent) -> Option<u64> {
+    let latest: Option<u64> = .None
+    for p in a.pairs {
+        if p.state == PairState.Succeeded {
+            let until = p2p_core.mc_sat_add(p.last_recv_ns, a.timeout)
+            if latest is .Some(prev) && prev >= until { continue }
+            latest = .Some(until)
+        }
+    }
+    latest
 }
 
 pub fn mi_next_deadline_ns(a: IceAgent) -> Option<u64> {
     if a.state == IceState.Closed || !mi_ready(a) { return .None }
     if !a.events.is_empty() || (a.state != IceState.Failed && mi_exhausted(a)) { return .Some(0) }
     let next: Option<u64> = .None
-    if mi_waiting_prflx(a) {
+    if mi_waiting_prflx(a) || mi_waiting_trickle(a) {
         let .Some(until) = a.prflx_wait_until else { return .Some(0) }
         next = mi_min(next, until)
     }
     if mi_selected_pair(a) is .Some(p) {
         next = mi_min(.Some(a.next_consent), p2p_core.mc_sat_add(p.last_recv_ns, a.timeout))
+    } else if a.recovering && a.role == IceRole.Controlled {
+        next = mi_min(next, mi_backup_expiry(a) ?? 0)
     }
     for t in a.pending { next = mi_min(next, t.deadline) }
     if !a.triggered.is_empty() { return mi_min(next, a.pace) }
@@ -426,6 +459,14 @@ pub fn mi_next_deadline_ns(a: IceAgent) -> Option<u64> {
 priv fn mi_expire(mut a: IceAgent, now: u64) {
     if mi_selected_pair(a) is .Some(p) && now >= p2p_core.mc_sat_add(p.last_recv_ns, a.timeout) {
         if mi_idx(a, p.id) is .Some(i) { mi_failed(mut a, i, now) }
+    }
+    if a.recovering && a.selected is .None && a.role == IceRole.Controlled {
+        let fresh = if mi_backup_expiry(a) is .Some(until) { now < until } else { false }
+        if !fresh {
+            a.recovering = false
+            a.events.push(.ConsentLost)
+            mi_transition(mut a, .Disconnected)
+        }
     }
 }
 
@@ -502,9 +543,7 @@ pub fn mi_on_timer(mut a: IceAgent, now_ns: u64) -> Vec<IceOut> {
         a.next_consent = p2p_core.mc_sat_add(now_ns, delay)
     }
     mi_schedule(mut a, now_ns)
-    if !a.pairs.is_empty() {
-        a.prflx_wait_until = .None
-    } else if mi_waiting_prflx(a) {
+    if mi_waiting_prflx(a) || mi_waiting_trickle(a) {
         if a.prflx_wait_until is .None {
             let grace = std.num.max(a.rto.saturating_mul(10), 5000000000)
             a.prflx_wait_until = .Some(p2p_core.mc_sat_add(now_ns, grace))
@@ -512,6 +551,8 @@ pub fn mi_on_timer(mut a: IceAgent, now_ns: u64) -> Vec<IceOut> {
         if a.prflx_wait_until is .Some(until) && now_ns >= until {
             mi_transition(mut a, .Failed)
         }
+    } else {
+        a.prflx_wait_until = .None
     }
     if mi_exhausted(a) { mi_transition(mut a, .Failed) }
     std.mem.take(mut a.events)

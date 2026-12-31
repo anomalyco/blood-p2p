@@ -347,10 +347,7 @@ priv fn md_receive_handshake(mut s: DtlsSession, tag: [u8], data: [u8], now: u64
         if f.number < s.recv_number || f.number - s.recv_number >= 16 { continue }
         if s.epoch == 0 {
             if !md_kind_ok(s, f.number, f.kind) { continue }
-            md_insert(mut s.pending, f, body) catch {
-                p2p_core.P2pErr.InvalidFormat | p2p_core.P2pErr.Full => continue
-                e => fail e
-            }
+            md_insert_unauth(mut s.pending, f, body)
         } else {
             md_insert(mut s.pending, f, body)?
         }

@@ -273,6 +273,7 @@ priv fn md_handle_hvr(mut s: DtlsSession, src: [u8], now: u64, mut out: Vec<Dtls
     s.hvr_count += 1
     s.recv_number = 1
     s.send_number = 1
+    s.pending.clear()
     s.transcript.clear()
     md_forget_flight(mut s)
     md_client_hello(mut s, cookie)?

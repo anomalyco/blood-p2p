@@ -318,13 +318,14 @@ test "bounded TX and zero window probe preserve TSNs, SSNs and queued bytes" { p
     }
     assert a.tx.buffered == 8 && a.tx.next_tsn == tsn && a.tx.queue.len() == 2
     let _ = sc_on_packet(mut b, first[0], 50)
-    assert sc_on_timer(mut b, 200000049).len() == 0
-    let ack = sc_test_packet(sc_on_timer(mut b, 200000050))
-    let unblocked = sc_test_packet(sc_on_packet(mut a, ack, 200000060))
-    assert sc_test_message(sc_on_packet(mut b, unblocked, 200000070), 51, "wait")
-    let (_, again) = sc_send(mut a, 0, 51, "next", false, 200000080)
+    let due = 50 + SC_DELAYED_SACK_NS
+    assert sc_on_timer(mut b, due - 1).len() == 0
+    let ack = sc_test_packet(sc_on_timer(mut b, due))
+    let unblocked = sc_test_packet(sc_on_packet(mut a, ack, due + 10))
+    assert sc_test_message(sc_on_packet(mut b, unblocked, due + 20), 51, "wait")
+    let (_, again) = sc_send(mut a, 0, 51, "next", false, due + 30)
     assert std.bytes.load_u16_be(again[0], 22) == 2
-    assert sc_test_message(sc_on_packet(mut b, again[0], 200000090), 51, "next")
+    assert sc_test_message(sc_on_packet(mut b, again[0], due + 40), 51, "next")
 }}
 
 test "heartbeat echo and matching opaque token" { provide { crypto.Unaudited } {
@@ -716,3 +717,22 @@ test "heartbeat misses reset on DATA liveness instead of aborting a live associa
     assert a.state == .Established && a.heartbeat_misses == 0
 }}
 
+test "delayed SACK fires well before rto_min on isolated low-RTT packet" { provide { crypto.Unaudited } {
+    let (a, b) = sc_test_pair()
+    // Converge sender RTO down to rto_min using a 5 ms RTT sample.
+    sc_sample(mut a.tx.cc, 5000000)
+    assert a.tx.cc.rto == a.tx.cc.rto_min && a.tx.cc.rto_min > SC_DELAYED_SACK_NS * 2
+    let cwnd_before = a.tx.cc.cwnd
+    let (_, sent) = sc_send(mut a, 0, 53, "ping", false, 1000000)
+    assert sent.len() == 1
+    // Receiver gets the single packet at t = 3.5 ms and arms delayed SACK (100 ms).
+    let rx_ev = sc_on_packet(mut b, sent[0], 3500000)
+    assert sc_test_packets(rx_ev).is_empty()
+    let .Some(sack_at) = b.rx.delayed_sack else { assert false; return }
+    assert sack_at == 3500000 + SC_DELAYED_SACK_NS
+    // Sender must not spuriously fire T3 before the delayed SACK arrives (even past 200 ms).
+    assert sc_on_timer(mut a, 201000000).is_empty()
+    let sack = sc_test_packet(sc_on_timer(mut b, sack_at))
+    let _ = sc_on_packet(mut a, sack, sack_at + 2500000)
+    assert a.tx.buffered == 0 && a.tx.cc.cwnd == cwnd_before
+}}

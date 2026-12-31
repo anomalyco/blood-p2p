@@ -131,13 +131,21 @@ pub fn bp_conn_new_ex_impl(
     while i < eng.slots.len() && eng.slots[i].handle != 0u64 { i += 1u64 }
     if i >= eng.max_conns || eng.next_gen == 0u32 { return 0u64 }
 
+    let gen = eng.next_gen
     let ed_seed: [u8; 32] = [0u8; 32]
     let rng_seed: [u8; 32] = [0u8; 32]
     defer p2p_core.mc_wipe(mut ed_seed)
     defer p2p_core.mc_wipe(mut rng_seed)
     if slen == 32u64 {
         ed_seed = std.hash.blake3_derive_key("blood-p2p.ffi.ed25519.v1", seed)
-        rng_seed = std.hash.blake3_derive_key("blood-p2p.ffi.rng.v1", seed)
+        // Mix (gen, slot) into rng_seed only so identity stays stable while
+        // connections sharing one 32-byte seed get distinct ICE creds and PRNG streams.
+        let rng_in: [u8; 40] = [0u8; 40]
+        defer p2p_core.mc_wipe(mut rng_in)
+        for k in 0u64..32u64 { rng_in[k] = seed[k] }
+        let tag: u64 = (gen.to_u64() << 32u64) | (i & 0xffffffffu64)
+        std.bytes.store_u64_le_slice(mut rng_in, 32u64, tag)
+        rng_seed = std.hash.blake3_derive_key("blood-p2p.ffi.rng.v1", rng_in)
     } else {
         let _ = std.slice.copy_bytes(mut ed_seed, seed[0u64..32u64])
         let _ = std.slice.copy_bytes(mut rng_seed, seed[32u64..64u64])
@@ -150,8 +158,6 @@ pub fn bp_conn_new_ex_impl(
     let ufrag = p2p_core.mc_hex_encode(ice_mat[0u64..8u64])
     let pwd = p2p_core.mc_hex_encode(ice_mat[8u64..24u64])
     let tie = std.bytes.load_u64_le(ice_mat, 24u64)
-
-    let gen = eng.next_gen
     let cid = p2p_core.ConnId { slot: i.to_u32(), gen: gen.to_u64() }
     let cfg = p2p_conn.mn_config(cid, ed_seed, is_initiator != 0u32, ufrag, pwd, tie)
     defer p2p_core.mc_wipe(mut cfg.ed25519_seed)

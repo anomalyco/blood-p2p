@@ -21,7 +21,7 @@ pub fn sc_cong(mtu: u64, peer_rwnd: u32) -> ScCong {
     ScCong {
         mtu: size, cwnd: std.num.min(10 * size, std.num.max(2 * size, 14600)),
         ssthresh: peer_rwnd.to_u64(), partial_bytes_acked: 0,
-        srtt: 0, rttvar: 0, rto: 1000000000, rto_min: 100000000, rto_max: 10000000000,
+        srtt: 0, rttvar: 0, rto: 1000000000, rto_min: 250000000, rto_max: 10000000000,
         max_rtx: 10, recovery: .None,
     }
 }

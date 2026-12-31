@@ -552,6 +552,7 @@ test "controlled failover skips un-nominated backup and selects only nominated b
     let drop = mi_on_timer(mut b, 30000000000)
     assert !drop.contains(IceOut.ConsentLost)
     assert mi_selected_pair(b) is .None && mi_state(b) == IceState.Connected
+    assert mi_next_deadline_ns(b) == .Some(30010000002)
     // Controlling now nominates backup; controlled accepts and completes.
     let nom_msg = p2p_stun.ms_make_binding_req([9u8; 12])
     nom_msg.attrs.push(.Username { value: "bbbb:aaaa" })
@@ -561,7 +562,8 @@ test "controlled failover skips un-nominated backup and selects only nominated b
     let nom_raw = p2p_stun.ms_encode_signed(nom_msg, .Some(b.local_pwd.view_of()), true)
     let ok = mi_on_stun(mut b, r2, l2, nom_raw, 30000000001)
     assert mi_selected(ok, .Relay) && mi_state(b) == IceState.Completed
-    // When a third lower-priority backup is already in nominated_by_peer, controlled selects it on failover.
+    // Authoritative USE-CANDIDATE on a lower-priority Succeeded pair switches immediately;
+    // repeating USE-CANDIDATE on the already-selected pair does not re-emit SelectedPair.
     let l3 = mi_addr("192.0.2.50", 7003)
     let r3 = mi_addr("192.0.2.51", 7004)
     let cl3 = Candidate { foundation: "f3a", component: 2, addr: l3, priority: 10, kind: .Relay, related: .None, generation: 0 }
@@ -579,11 +581,11 @@ test "controlled failover skips un-nominated backup and selects only nominated b
     nom3.attrs.push(.IceControlling { tie_breaker: 99 })
     nom3.attrs.push(.UseCandidate)
     let nom3_raw = p2p_stun.ms_encode_signed(nom3, .Some(b.local_pwd.view_of()), true)
-    let _ = mi_on_stun(mut b, r3, l3, nom3_raw, 30002000003)
-    assert mi_selected_pair(b) is .Some(cur) && b.remote_candidates[cur.remote_idx.to_u64()].addr == l2
-    let fail2 = mi_on_timer(mut b, 30010000002)
-    assert mi_selected(fail2, .Relay) && mi_state(b) == IceState.Completed
+    let sw = mi_on_stun(mut b, r3, l3, nom3_raw, 30002000003)
+    assert mi_selected(sw, .Relay) && mi_state(b) == IceState.Completed
     assert mi_selected_pair(b) is .Some(sp) && b.remote_candidates[sp.remote_idx.to_u64()].addr == l3
+    let dup = mi_on_stun(mut b, r3, l3, nom3_raw, 30002000004)
+    assert !mi_selected(dup, .Relay)
 }
 
 test "budget eviction prefers oldest validated entry and protects selected peer" {
@@ -714,4 +716,100 @@ test "mi_pair_validated accepts Succeeded non-revoked pairs only while selected"
     assert !mi_pair_validated(a, mi_a(), alt_r)
     a.selected = .None
     assert !mi_pair_validated(a, mi_a(), mi_b())
+}
+
+test "controlled failover disconnects once un-nominated backup consent expires" {
+    let a = mi_peer(true, .Controlling)
+    let b = mi_peer(false, .Controlled)
+    defer mi_wipe(mut a)
+    defer mi_wipe(mut b)
+    mi_link(mut a, mut b, mi_a(), mi_b(), .Host, 0)
+    assert mi_round(mut a, mut b, 0, .DirectV4)
+    let l2 = mi_addr("2001:db8::1", 7011)
+    let r2 = mi_addr("2001:db8::2", 7012)
+    mi_link(mut a, mut b, l2, r2, .Relay, 10000000)
+    let bx2 = mi_on_timer(mut b, 10000000)
+    let ar2 = mi_deliver(mut a, bx2, 10000001)
+    let _ = mi_deliver(mut b, ar2, 10000002)
+    let drop = mi_on_timer(mut b, 30000000000)
+    assert !drop.contains(IceOut.ConsentLost)
+    assert mi_selected_pair(b) is .None && mi_state(b) == IceState.Connected
+    assert mi_next_deadline_ns(b) == .Some(30010000002)
+    assert mi_on_timer(mut b, 30010000001).is_empty() && mi_state(b) == IceState.Connected
+    let lost = mi_on_timer(mut b, 30010000002)
+    assert lost.contains(IceOut.ConsentLost)
+    assert mi_state(b) == IceState.Disconnected && mi_next_deadline_ns(b) is .None
+}
+
+priv fn mi_mk_nom(tag: u8, prio: u32, pwd: [u8]) -> Vec<u8> {
+    let m = p2p_stun.ms_make_binding_req([tag; 12])
+    m.attrs.push(.Username { value: "bbbb:aaaa" })
+    m.attrs.push(.Priority { value: prio })
+    m.attrs.push(.IceControlling { tie_breaker: 99 })
+    m.attrs.push(.UseCandidate)
+    p2p_stun.ms_encode_signed(m, .Some(pwd), true)
+}
+
+test "controlled USE-CANDIDATE switches on equal-priority NAT rebind and ignores stale pending nom" {
+    let a = mi_peer(true, .Controlling)
+    let b = mi_peer(false, .Controlled)
+    defer mi_wipe(mut a)
+    defer mi_wipe(mut b)
+    mi_add_local_candidate(mut a, mi_c(mi_a(), .Host), 0)
+    mi_add_remote_candidate(mut a, mi_c(mi_b(), .Host), 0)
+    mi_add_local_candidate(mut b, mi_c(mi_b(), .Host), 0)
+    let nat1 = mi_addr("198.51.100.10", 40001)
+    let nat2 = mi_addr("198.51.100.10", 40002)
+    let prio = mi_candidate_priority(.Prflx, 1, nat1.ip)
+    // Establish nat1 (prflx).
+    let n1 = mi_mk_nom(1u8, prio, b.local_pwd.view_of())
+    let _ = mi_on_stun(mut b, mi_b(), nat1, n1, 0)
+    let bx1 = mi_on_timer(mut b, 0)
+    let ar1 = mi_on_stun(mut a, mi_a(), mi_b(), mi_packet(bx1), 1)
+    let s1 = mi_on_stun(mut b, mi_b(), nat1, mi_packet(ar1), 2)
+    assert mi_selected(s1, .DirectV4)
+    let .Some(p1) = mi_selected_pair(b) else { assert false; return }
+    // NAT rebinds to nat2 with identical prflx priority; controlled triggers check and switches.
+    let n2 = mi_mk_nom(2u8, prio, b.local_pwd.view_of())
+    let _ = mi_on_stun(mut b, mi_b(), nat2, n2, 10000000)
+    let bx2 = mi_on_timer(mut b, 10000000)
+    let ar2 = mi_on_stun(mut a, mi_a(), mi_b(), mi_packet(bx2), 10000001)
+    let s2 = mi_on_stun(mut b, mi_b(), nat2, mi_packet(ar2), 10000002)
+    assert mi_selected(s2, .DirectV4)
+    let .Some(p2) = mi_selected_pair(b) else { assert false; return }
+    assert p2.id != p1.id && p2.priority == p1.priority
+    assert b.remote_candidates[p2.remote_idx.to_u64()].addr == nat2
+    // A pending USE-CANDIDATE on nat3 is superseded by a newer USE-CANDIDATE on Succeeded nat1.
+    let nat3 = mi_addr("198.51.100.10", 40003)
+    let n3 = mi_mk_nom(3u8, prio, b.local_pwd.view_of())
+    let _ = mi_on_stun(mut b, mi_b(), nat3, n3, 20000000)
+    let bx3 = mi_on_timer(mut b, 20000000)
+    let ar3 = mi_on_stun(mut a, mi_a(), mi_b(), mi_packet(bx3), 20000001)
+    let n4 = mi_mk_nom(4u8, prio, b.local_pwd.view_of())
+    let back = mi_on_stun(mut b, mi_b(), nat1, n4, 20000002)
+    assert mi_selected(back, .DirectV4)
+    let late = mi_on_stun(mut b, mi_b(), nat3, mi_packet(ar3), 20000003)
+    assert !mi_selected(late, .DirectV4)
+    assert mi_selected_pair(b) is .Some(cur) && b.remote_candidates[cur.remote_idx.to_u64()].addr == nat1
+}
+
+test "all pairs failed without end_of_candidates fails after grace and revives on late trickle" {
+    let a = mi_peer(true, .Controlling)
+    defer mi_wipe(mut a)
+    mi_add_local_candidate(mut a, mi_c(mi_a(), .Host), 0)
+    mi_add_remote_candidate(mut a, mi_c(mi_b(), .Host), 0)
+    let _ = mi_on_timer(mut a, 0)
+    let _ = mi_on_timer(mut a, 100000000)
+    let _ = mi_on_timer(mut a, 300000000)
+    let exhausted = mi_on_timer(mut a, 700000000)
+    assert !exhausted.contains(IceOut.StateChanged { state: .Failed })
+    assert mi_state(a) == IceState.Checking
+    assert mi_next_deadline_ns(a) == .Some(5700000000)
+    assert mi_on_timer(mut a, 5699999999).is_empty() && mi_state(a) == IceState.Checking
+    let failed = mi_on_timer(mut a, 5700000000)
+    assert failed.contains(IceOut.StateChanged { state: .Failed })
+    assert mi_next_deadline_ns(a) is .None
+    // Late trickle candidate revives Checking.
+    mi_add_remote_candidate(mut a, mi_c(mi_addr("192.0.2.9", 55009), .Host), 6000000000)
+    assert mi_state(a) == IceState.Checking && mi_next_deadline_ns(a) is .Some(_)
 }

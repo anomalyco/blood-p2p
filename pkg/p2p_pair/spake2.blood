@@ -230,8 +230,8 @@ pub fn mp_spake2_derive_keys(
     defer std.mem.volatile_zero(mut h)
     let ke: [u8; 16] = [0u8; 16]
     let ka: [u8; 16] = [0u8; 16]
-    errdefer std.mem.volatile_zero(mut ke)
-    errdefer std.mem.volatile_zero(mut ka)
+    defer std.mem.volatile_zero(mut ke)
+    defer std.mem.volatile_zero(mut ka)
     let _ = std.slice.copy_bytes(mut ke, h[0..16])
     let _ = std.slice.copy_bytes(mut ka, h[16..32])
 
@@ -246,9 +246,13 @@ pub fn mp_spake2_derive_keys(
 
     let kc_a: [u8; 16] = [0u8; 16]
     let kc_b: [u8; 16] = [0u8; 16]
+    defer std.mem.volatile_zero(mut kc_a)
+    defer std.mem.volatile_zero(mut kc_b)
     let _ = std.slice.copy_bytes(mut kc_a, kc[0..16])
     let _ = std.slice.copy_bytes(mut kc_b, kc[16..32])
     let conf_a: [u8; 32] = mp_hmac_sha256(kc_a, tt)?
+    defer std.mem.volatile_zero(mut conf_a)
     let conf_b: [u8; 32] = mp_hmac_sha256(kc_b, tt)?
+    defer std.mem.volatile_zero(mut conf_b)
     Spake2Keys { ke, ka, kc_a, kc_b, conf_a, conf_b }
 }

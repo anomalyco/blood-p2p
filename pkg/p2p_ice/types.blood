@@ -454,7 +454,7 @@ pub fn mi_add_remote_candidate(mut a: IceAgent, c: Candidate, now_ns: u64) {
 pub fn mi_set_remote_end_of_candidates(mut a: IceAgent, now_ns: u64) {
     if a.state == IceState.Closed { return }
     a.end_of_candidates = true
-    mi_start(mut a, now_ns)
+    if a.state != IceState.Failed { mi_start(mut a, now_ns) }
 }
 
 priv fn mi_prune_signaled(mut a: IceAgent) {
