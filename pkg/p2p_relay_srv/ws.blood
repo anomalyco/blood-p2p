@@ -16,6 +16,37 @@ pub const WS_OP_PING: u8 = 0x9
 /// Opcode for RFC 6455 pong frames.
 pub const WS_OP_PONG: u8 = 0xA
 
+/// RFC 6455 close status: normal closure (e.g. `idle_timeout`).
+pub const WS_CLOSE_NORMAL: u16 = 1000
+/// RFC 6455 close status: policy violation (e.g. `duplicate_login`, `auth_failed`, `unauthenticated`).
+pub const WS_CLOSE_POLICY: u16 = 1008
+/// RFC 6455 close status: message too big (`too_large`).
+pub const WS_CLOSE_TOO_BIG: u16 = 1009
+/// Maximum UTF-8 reason byte length inside an RFC 6455 close frame (`125 - 2`).
+pub const WS_CLOSE_MAX_REASON_BYTES: u64 = 123
+
+/// Maps a `p2p_relay.SigOut.Disconnect` reason string to an RFC 6455 close status code.
+pub fn ws_close_code(reason: str) -> u16 {
+    if reason == "too_large" { WS_CLOSE_TOO_BIG }
+    else if reason == "idle_timeout" { WS_CLOSE_NORMAL }
+    else { WS_CLOSE_POLICY }
+}
+
+/// Encodes an RFC 6455 close frame payload (`u16_be(code) || utf8(reason)`), truncating
+/// `reason` on a UTF-8 character boundary to at most 123 bytes so total length is `<= 125`.
+pub fn ws_encode_close_payload(code: u16, reason: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(reason)
+    let rlen = std.num.min(raw.len(), WS_CLOSE_MAX_REASON_BYTES)
+    while rlen > 0 && rlen < raw.len() && (raw[rlen] & 0xC0) == 0x80 {
+        rlen -= 1
+    }
+    let out = std.bytes.Bytes.with_capacity(2 + rlen)
+    out.push_byte(((code >> 8) & 0xFF).to_u8())
+    out.push_byte((code & 0xFF).to_u8())
+    if rlen > 0 { out.push_bytes(raw[0..rlen]) }
+    out.into_vec()
+}
+
 /// Parsed HTTP request decision on the Unix socket.
 @derive(Eq, Show)
 pub enum HttpAction {

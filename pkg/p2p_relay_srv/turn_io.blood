@@ -35,6 +35,10 @@ pub struct TurnIo {
     relay_bind_ip_u32: u32
     relay_ip: p2p_core.IpAddr
     relay_socks: Vec<RelaySock>
+    port_to_sock: Map<u16, u64>
+    free_socks: Vec<u64>
+    synced_epoch: u64
+    sync_runs: u64
     client_locals: Vec<ClientLocal>
     last_wall_ns: u64
     rx_buf: std.bytes.Bytes
@@ -148,21 +152,15 @@ pub fn turn_io_new(
         relay_bind_ip_u32,
         relay_ip: config.public_ip,
         relay_socks: [],
+        port_to_sock: Map.new(),
+        free_socks: [],
+        synced_epoch: 0,
+        sync_runs: 0,
         client_locals: [],
         last_wall_ns: start_ns,
         rx_buf: std.bytes.Bytes.with_capacity(MRS_MAX_UDP_BYTES),
         rx_pkt,
     })
-}
-
-priv fn turn_io_ports_contains(ports: [u16], port: u16) -> bool {
-    for p in ports { if p == port { return true } }
-    false
-}
-
-priv fn turn_io_has_sock(socks: [RelaySock], port: u16) -> bool {
-    for s in socks { if s.port == port { return true } }
-    false
 }
 
 priv fn turn_io_bind_relay_fd(
@@ -195,16 +193,54 @@ priv fn turn_io_bind_relay_fd(
     .Ok(move fd)
 }
 
+priv fn turn_io_open_relay_sock(
+    bind_ip_u32: u32,
+    allow_wildcard_fallback: bool,
+    port: u16,
+    mut poller: std.sys.Poller,
+) -> Result<std.os.Fd, str> needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let fd = match turn_io_bind_relay_fd(bind_ip_u32, allow_wildcard_fallback, port) {
+        .Ok(f) => f
+        .Err(msg) => return .Err(msg)
+    }
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("nonblocking relay UDP :$port failed: $e")
+        }
+    }
+    let tok = std.sys.Token { raw: MRS_TOKEN_RELAY_BASE + port.to_u64() }
+    try { std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), tok, std.sys.Interest.of(.Readable))? } catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("poll register relay UDP :$port failed: $e")
+        }
+    }
+    .Ok(move fd)
+}
+
 /// Synchronizes bound relay UDP sockets with `TurnServer`'s active allocations.
-pub fn turn_io_sync_sockets(
+/// O(1) zero-allocation no-op when `mr_turn_alloc_epoch` has not changed; O(allocs) when dirty.
+/// Aborts any newly created allocation whose relay socket fails to bind/register and returns its
+/// `508 Insufficient Capacity` error response so the unbound port is never advertised.
+priv fn turn_io_sync_sockets_at(
     mut io: TurnIo,
     mut poller: std.sys.Poller,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    now_ns: u64,
+) -> Vec<p2p_relay.TurnSrvOut> needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let failed: Vec<p2p_relay.TurnSrvOut> = []
+    if p2p_relay.mr_turn_alloc_epoch(io.server) == io.synced_epoch { return failed }
+    io.sync_runs = io.sync_runs.saturating_add(1)
     let active = p2p_relay.mr_turn_active_ports(io.server)
+    let active_set: Map<u16, bool> = Map.new()
+    for p in active { let _ = active_set.insert(p, true) }
+
     for i in 0u64..io.relay_socks.len() {
         let p = io.relay_socks[i].port
-        if p != 0 && !turn_io_ports_contains(active, p) {
+        if p != 0 && active_set.get_cloned(p) is .None {
             io.relay_socks[i].port = 0
+            let _ = io.port_to_sock.remove(p)
+            io.free_socks.push(i)
             let old_fd = std.mem.take(mut io.relay_socks[i].fd)
             match move old_fd {
                 .Some(f) => {
@@ -217,45 +253,53 @@ pub fn turn_io_sync_sockets(
     }
 
     for port in active {
-        if turn_io_has_sock(io.relay_socks, port) { continue }
-        let fd = match turn_io_bind_relay_fd(io.relay_bind_ip_u32, io.bind_ip_u32 == 0, port) {
+        if io.port_to_sock.get_cloned(port) is .Some(_) { continue }
+        let fd = match turn_io_open_relay_sock(io.relay_bind_ip_u32, io.bind_ip_u32 == 0, port, mut poller) {
             .Ok(f) => f
             .Err(msg) => {
                 std.sys.Stdio.eprintln("p2p-relay: $msg")
+                if p2p_relay.mr_turn_abort_alloc_port(mut io.server, port, now_ns) is .Some(err_out) {
+                    if err_out is p2p_relay.TurnSrvOut.SendClient { to, .. } {
+                        turn_io_forget_client(mut io, to)
+                    }
+                    failed.push(err_out)
+                }
                 continue
             }
         }
-        try { std.sys.Net.set_nonblocking(fd, true)? } catch {
-            e => {
-                std.sys.Stdio.eprintln("p2p-relay: nonblocking relay UDP :$port failed: $e")
-                std.sys.Net.close_quiet(move fd)
-                continue
-            }
-        }
-        let tok = std.sys.Token { raw: MRS_TOKEN_RELAY_BASE + port.to_u64() }
-        try { std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), tok, std.sys.Interest.of(.Readable))? } catch {
-            e => {
-                std.sys.Stdio.eprintln("p2p-relay: poll register relay UDP :$port failed: $e")
-                std.sys.Net.close_quiet(move fd)
-                continue
-            }
-        }
-        let free_idx: Option<u64> = .None
-        for i in 0u64..io.relay_socks.len() {
-            if io.relay_socks[i].port == 0 { free_idx = .Some(i); break }
-        }
-        match free_idx {
-            .Some(i) => {
+        let slot_idx: u64 = if !io.free_socks.is_empty() {
+            let i = io.free_socks.pop() catch { std.NotFound { .. } => io.relay_socks.len() }
+            if i < io.relay_socks.len() {
                 io.relay_socks[i].port = port
                 let prev = std.mem.replace(mut io.relay_socks[i].fd, .Some(move fd))
                 match move prev {
                     .Some(old) => std.sys.Net.close_quiet(move old)
                     .None => ()
                 }
+                i
+            } else {
+                let next_i = io.relay_socks.len()
+                io.relay_socks.push(RelaySock { port, fd: .Some(move fd) })
+                next_i
             }
-            .None => io.relay_socks.push(RelaySock { port, fd: .Some(move fd) })
+        } else {
+            let next_i = io.relay_socks.len()
+            io.relay_socks.push(RelaySock { port, fd: .Some(move fd) })
+            next_i
         }
+        let _ = io.port_to_sock.insert(port, slot_idx)
     }
+    io.synced_epoch = p2p_relay.mr_turn_alloc_epoch(io.server)
+    failed
+}
+
+/// Synchronizes bound relay UDP sockets with `TurnServer`'s active allocations.
+pub fn turn_io_sync_sockets(
+    mut io: TurnIo,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let now_ns = io.last_wall_ns
+    let _ = turn_io_sync_sockets_at(mut io, mut poller, now_ns)
 }
 
 priv fn turn_io_remember_client(mut io: TurnIo, client: p2p_core.SocketAddr, local_ip_u32: u32) {
@@ -325,16 +369,25 @@ priv fn turn_io_send_client(
     }
 }
 
+priv fn turn_io_failed_has_client(failed: [p2p_relay.TurnSrvOut], client: p2p_core.SocketAddr) -> bool {
+    for item in failed {
+        if item is p2p_relay.TurnSrvOut.SendClient { to, .. } && to == client { return true }
+    }
+    false
+}
+
 priv fn turn_io_dispatch(
     mut io: TurnIo,
     outs: Vec<p2p_relay.TurnSrvOut>,
     reply_src_ip: Option<u32>,
     mut poller: std.sys.Poller,
+    now_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, PktInfoSys } {
-    turn_io_sync_sockets(mut io, mut poller)
+    let failed = turn_io_sync_sockets_at(mut io, mut poller, now_ns)
     for item in outs {
         match item {
             p2p_relay.TurnSrvOut.SendClient { to, bytes } => {
+                if !failed.is_empty() && turn_io_failed_has_client(failed, to) { continue }
                 let src_ip: Option<u32> = match reply_src_ip {
                     .Some(ip) => .Some(ip),
                     .None => turn_io_lookup_client_local(io.client_locals, to),
@@ -342,13 +395,21 @@ priv fn turn_io_dispatch(
                 turn_io_send_client(io.main_fd, to, bytes, src_ip, io.pktinfo)
             }
             p2p_relay.TurnSrvOut.SendPeer { from_relay, to, bytes, .. } => {
-                for s in io.relay_socks {
-                    if s.port == from_relay.port {
-                        turn_io_send_fd(s.fd, to, bytes)
-                        break
+                if io.port_to_sock.get_cloned(from_relay.port) is .Some(idx) && idx < io.relay_socks.len() {
+                    if io.relay_socks[idx].port == from_relay.port {
+                        turn_io_send_fd(io.relay_socks[idx].fd, to, bytes)
                     }
                 }
             }
+        }
+    }
+    for err_item in failed {
+        if err_item is p2p_relay.TurnSrvOut.SendClient { to, bytes } {
+            let src_ip: Option<u32> = match reply_src_ip {
+                .Some(ip) => .Some(ip),
+                .None => turn_io_lookup_client_local(io.client_locals, to),
+            }
+            turn_io_send_client(io.main_fd, to, bytes, src_ip, io.pktinfo)
         }
     }
 }
@@ -401,20 +462,32 @@ pub fn turn_io_on_main_readable(
         if std.mem.replace(mut io.main_fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
         if retry { continue }
         let .Some((client, n, local_ip_u32)) = recv_res else { break }
-        let prev_id = p2p_relay.mr_turn_alloc_id(io.server, client, now_ns)
+        let is_stun = if pktinfo {
+            p2p_core.mc_demux(io.rx_pkt.view_range(0, n)) == p2p_core.DemuxKind.Stun
+        } else {
+            p2p_core.mc_demux(io.rx_buf.view_range(0, n)) == p2p_core.DemuxKind.Stun
+        }
+        let prev_epoch = p2p_relay.mr_turn_alloc_epoch(io.server)
+        let prev_id: Option<p2p_core.AllocId> = if is_stun {
+            p2p_relay.mr_turn_alloc_id(io.server, client, now_ns)
+        } else {
+            .None
+        }
         let outs = if pktinfo {
             p2p_relay.mr_turn_on_client_packet(mut io.server, client, io.rx_pkt.view_range(0, n), now_ns)
         } else {
             p2p_relay.mr_turn_on_client_packet(mut io.server, client, io.rx_buf.view_range(0, n), now_ns)
         }
-        let next_id = p2p_relay.mr_turn_alloc_id(io.server, client, now_ns)
-        if next_id is .Some(nid) && prev_id != .Some(nid) {
-            turn_io_remember_client(mut io, client, local_ip_u32)
+        if p2p_relay.mr_turn_alloc_epoch(io.server) != prev_epoch {
+            let next_id = p2p_relay.mr_turn_alloc_id(io.server, client, now_ns)
+            if is_stun && next_id is .Some(nid) && prev_id != .Some(nid) {
+                turn_io_remember_client(mut io, client, local_ip_u32)
+            }
+            if next_id is .None {
+                turn_io_forget_client(mut io, client)
+            }
         }
-        if prev_id is .Some(_) && next_id is .None {
-            turn_io_forget_client(mut io, client)
-        }
-        turn_io_dispatch(mut io, outs, .Some(local_ip_u32), mut poller)
+        turn_io_dispatch(mut io, outs, .Some(local_ip_u32), mut poller, now_ns)
     }
 }
 
@@ -425,11 +498,7 @@ pub fn turn_io_on_relay_readable(
     mut poller: std.sys.Poller,
 ) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, PktInfoSys } {
     let now_ns = turn_io_now_ns(mut io)
-    let sock_idx: Option<u64> = .None
-    for i in 0u64..io.relay_socks.len() {
-        if io.relay_socks[i].port == port { sock_idx = .Some(i); break }
-    }
-    let .Some(idx) = sock_idx else { return }
+    let .Some(idx) = io.port_to_sock.get_cloned(port) else { return }
     let relay_addr = p2p_core.SocketAddr { ip: io.relay_ip, port }
     for _ in 0u64..MRS_MAX_UDP_DRAIN {
         if idx >= io.relay_socks.len() || io.relay_socks[idx].port != port { break }
@@ -450,7 +519,7 @@ pub fn turn_io_on_relay_readable(
         if retry { continue }
         let .Some((peer, n)) = recv_res else { break }
         let outs = p2p_relay.mr_turn_on_peer_packet(mut io.server, relay_addr, peer, io.rx_buf.view_range(0, n), now_ns)
-        turn_io_dispatch(mut io, outs, .None, mut poller)
+        turn_io_dispatch(mut io, outs, .None, mut poller, now_ns)
     }
 }
 
@@ -460,9 +529,12 @@ pub fn turn_io_on_timer(
     mut poller: std.sys.Poller,
 ) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     let now_ns = turn_io_now_ns(mut io)
+    let prev_epoch = p2p_relay.mr_turn_alloc_epoch(io.server)
     p2p_relay.mr_turn_on_timer(mut io.server, now_ns)
-    turn_io_prune_clients(mut io, now_ns)
-    turn_io_sync_sockets(mut io, mut poller)
+    if p2p_relay.mr_turn_alloc_epoch(io.server) != prev_epoch && !io.client_locals.is_empty() {
+        turn_io_prune_clients(mut io, now_ns)
+    }
+    let _ = turn_io_sync_sockets_at(mut io, mut poller, now_ns)
 }
 
 /// Closes all sockets and zeroizes TURN secrets.

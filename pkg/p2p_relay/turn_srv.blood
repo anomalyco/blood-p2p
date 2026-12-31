@@ -69,6 +69,7 @@ pub struct TurnServer {
     priv allocs: Vec<TurnAllocSlot>
     priv free_list: Vec<u32>
     priv alloc_count: u64
+    priv alloc_epoch: u64
     priv next_gen: u64
     priv next_port: u16
     priv tx_seq: u64
@@ -101,12 +102,15 @@ pub fn mr_turn_new(cfg: TurnSrvConfig, users: Vec<TurnUser>) -> TurnServer {
     let start_port: u16 = if cfg.port_min == 0 { 1 } else { cfg.port_min }
     TurnServer {
         cfg: mr_turn_clone_cfg(cfg), users: copied, allocs: [], free_list: [],
-        alloc_count: 0, next_gen: 1, next_port: start_port, tx_seq: 1, amp: [],
+        alloc_count: 0, alloc_epoch: 0, next_gen: 1, next_port: start_port, tx_seq: 1, amp: [],
     }
 }
 
 /// Returns the number of currently tracked allocations (call `mr_turn_on_timer` to reclaim expired ones).
 pub fn mr_turn_alloc_count(s: TurnServer) -> u64 { s.alloc_count }
+
+/// Returns a monotonic (wrapping) counter bumped whenever an allocation is added, removed, or wiped.
+pub fn mr_turn_alloc_epoch(s: TurnServer) -> u64 { s.alloc_epoch }
 
 /// Returns the active, non-expired `AllocId` for `client` at `now_ns`, if any.
 pub fn mr_turn_alloc_id(s: TurnServer, client: p2p_core.SocketAddr, now_ns: u64) -> Option<p2p_core.AllocId> {
@@ -137,6 +141,7 @@ pub fn mr_turn_wipe(mut s: TurnServer) {
     s.allocs = []
     s.free_list = []
     s.alloc_count = 0
+    s.alloc_epoch = s.alloc_epoch.wrapping_add(1)
     s.amp = []
 }
 
@@ -191,27 +196,6 @@ priv fn mr_turn_verify_nonce(s: TurnServer, client: p2p_core.SocketAddr, nonce: 
     epoch <= p2p_core.mc_sat_add(now_secs, 5) && p2p_core.mc_sat_sub(now_secs, epoch) < s.cfg.nonce_ttl_secs
 }
 
-priv fn mr_turn_secret_nonzero(secret: [u8; 32]) -> bool {
-    let acc: u8 = 0
-    for i in 0u64..32 { acc = acc | secret[i] }
-    acc != 0
-}
-
-priv fn mr_turn_parse_expiry(username: str) -> Option<u64> {
-    if username.is_empty() { return .None }
-    let end: u64 = username.find(":") catch { std.NotFound => username.len() }
-    if end == 0 || end > 20 { return .None }
-    let acc: u64 = 0
-    for i in 0u64..end {
-        let b: u8 = username.byte(i)
-        if b < '0' || b > '9' { return .None }
-        let d: u64 = (b - '0').to_u64()
-        if acc > (std.u64.MAX - d) / 10 { return .None }
-        acc = acc * 10 + d
-    }
-    if acc == 0 { .None } else { .Some(acc) }
-}
-
 priv fn mr_turn_find_user_key(s: TurnServer, username: str, now_ns: u64) -> Option<[u8; 16]> {
     for u in s.users { if u.username == username { return .Some(u.key) } }
     if !mr_turn_secret_nonzero(s.cfg.auth_secret) { return .None }
@@ -263,6 +247,7 @@ priv fn mr_turn_remove_alloc(mut s: TurnServer, idx: u64) {
     s.allocs[idx].perms = []
     s.allocs[idx].chans = []
     if s.alloc_count > 0 { s.alloc_count -= 1 }
+    s.alloc_epoch = s.alloc_epoch.wrapping_add(1)
     s.free_list.push(idx.to_u32())
 }
 
@@ -430,6 +415,7 @@ priv fn mr_turn_handle_allocate(mut s: TurnServer, client: p2p_core.SocketAddr, 
     s.allocs[idx].perms = []
     s.allocs[idx].chans = []
     s.alloc_count += 1
+    s.alloc_epoch = s.alloc_epoch.wrapping_add(1)
     let relayed = p2p_core.SocketAddr { ip: s.cfg.relay_ip, port: relay_port }
     let resp = p2p_stun.StunMsg {
         class: p2p_stun.StunClass.Success, method: p2p_stun.StunMethod.Allocate, tx_id: msg.tx_id,

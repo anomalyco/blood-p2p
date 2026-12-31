@@ -132,7 +132,7 @@ priv fn mrs_run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.St
         for ev in events {
             let tok = ev.token.raw
             if tok == MRS_TOKEN_UNIX_LISTEN {
-                mrs_accept_conns(listener, is_tcp, mut ct, mut poller)
+                mrs_accept_conns(listener, is_tcp, mut ct, mut poller, now_mono)
             } else if tok == MRS_TOKEN_TURN_MAIN {
                 turn_io_on_main_readable(mut turn_io, mut poller)
             } else if tok >= MRS_TOKEN_RELAY_BASE && tok < MRS_TOKEN_RELAY_END {
@@ -147,6 +147,7 @@ priv fn mrs_run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.St
                 if ev.hangup || ev.error { mrs_conn_close(mut ct, idx, mut sig, mut poller) }
             }
         }
+        mrs_ct_on_timer(mut ct, mut sig, mut poller, now_mono)
         let sig_timer_outs = p2p_relay.mr_sig_on_timer(mut sig, now_mono)
         if !sig_timer_outs.is_empty() {
             mrs_dispatch_sig_outs(mut ct, sig_timer_outs, mut sig, mut cluster, mut poller, now_mono)

@@ -56,6 +56,24 @@ token-bucket rate limit:
     (preserving the host's signature for joiner verification), or `error` (`code: "not_found"`)
     when absent or expired.
 
+### Close frames & limits
+
+- **Close frames (`WS_OP_CLOSE = 0x8`):** server-initiated disconnects carry an RFC 6455 payload
+  `u16_be(code) || utf8(reason)` (`reason` truncated on a UTF-8 boundary to `<= 123` bytes):
+  - `1008` (Policy Violation): `duplicate_login`, `auth_failed`, `unauthenticated`, `invalid_json`,
+    `auth_timeout` (clients treat `duplicate_login` and `auth_failed` as fatal and do not reconnect).
+  - `1009` (Message Too Big): `too_large`.
+  - `1000` (Normal Closure): `idle_timeout`.
+- **Pre-upgrade & close timeouts:** connections stuck in HTTP header parsing before `\r\n\r\n` close
+  after 10 s; draining `Closing` connections close after 5 s (swept at most once per second).
+- **Pre-auth cap:** `SigConfig.max_unauthed` defaults to `4096` (`MR_SIG_DEFAULT_MAX_UNAUTHED`,
+  clamped to `max_peers`), returning `503 Service Unavailable` when exceeded so unauthenticated
+  connections cannot exhaust `max_peers`.
+- **Per-client TX cap:** 512 KiB total (`MRS_MAX_TX_BYTES`), with the last 64 KiB reserved for
+  control/text/close frames. Whole outbound binary `relay_data` frames past 448 KiB
+  (`MRS_MAX_DATA_TX_BYTES`) are dropped before writing so a flooding sender cannot disconnect a
+  slow receiver.
+
 ### Server scaling & environment
 
 - `MAX_CONNS`: maximum concurrent HTTP/WebSocket connections, validated `1..=1_048_576` (default
