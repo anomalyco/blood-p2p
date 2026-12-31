@@ -635,6 +635,17 @@ test "batched UDP GSO/GRO, shorter tail, mixed-size/dest, GSO-disabled, and IPv6
                     let dst = small.slice_mut(0, 64)
                     let n = UdpBatch.recv_batch(mio_raw_fd(rx), mut dst, 64, mut metas, 1)
                     assert n == 1 && (metas[0].flags & MIO_RX_FLAG_SKIP) != 0 && metas[0].len == 0
+
+                    // Metadata slice-length guards reject out-of-bounds count / max_msgs before FFI.
+                    let one_meta: Vec<MioPktMeta> = [mio_meta_from_addr(rx.local, 0, 4)]
+                    let bad_tx = UdpBatch.send_batch(mio_raw_fd(tx), [1u8, 2, 3, 4], one_meta, 2, false)
+                    assert bad_tx.sent == 0 && bad_tx.err == std.os.EINVAL
+                    let rx_arena = std.bytes.Bytes.zeroed(64 * 32)
+                    let rx_dst = rx_arena.slice_mut(0, 64 * 32)
+                    assert UdpBatch.recv_batch(mio_raw_fd(rx), mut rx_dst, 64, mut metas, 2) == -std.os.EINVAL
+                    assert UdpBatch.recv_batch(mio_raw_fd(rx), mut rx_dst, 64, mut metas, 64) == -std.os.EINVAL
+                    let empty_metas: Vec<MioPktMeta> = []
+                    assert UdpBatch.recv_batch(mio_raw_fd(rx), mut rx_dst, 64, mut empty_metas, 1) == -std.os.EINVAL
                 }
             }
         }

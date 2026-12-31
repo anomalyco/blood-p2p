@@ -294,11 +294,12 @@ priv fn mr_turn_emit(mut s: TurnServer, client: p2p_core.SocketAddr, move bytes:
     }
 }
 
-priv fn mr_turn_challenge(mut s: TurnServer, client: p2p_core.SocketAddr, msg: p2p_stun.StunMsg, code: u16, reason: str, now_ns: u64, ok: bool, mut out: Vec<TurnSrvOut>) needs { crypto.Crypto } {
+priv fn mr_turn_challenge(mut s: TurnServer, client: p2p_core.SocketAddr, rx_len: u64, msg: p2p_stun.StunMsg, code: u16, reason: str, now_ns: u64, mut out: Vec<TurnSrvOut>) needs { crypto.Crypto } {
+    mr_turn_amp_record_rx(mut s, client, rx_len, now_ns)
     let resp = p2p_stun.ms_make_error_resp(msg.method, msg.tx_id, code, reason)
     resp.attrs.push(p2p_stun.StunAttr.Realm { value: s.cfg.realm.clone() })
     resp.attrs.push(p2p_stun.StunAttr.Nonce { value: mr_turn_make_nonce(s, client, now_ns) })
-    mr_turn_emit(mut s, client, move p2p_stun.ms_encode(resp), ok, mut out)
+    mr_turn_emit(mut s, client, move p2p_stun.ms_encode(resp), false, mut out)
 }
 
 priv fn mr_turn_err(mut s: TurnServer, client: p2p_core.SocketAddr, msg: p2p_stun.StunMsg, code: u16, reason: str, key: Option<[u8; 16]>, ok: bool, mut out: Vec<TurnSrvOut>) {
@@ -310,29 +311,30 @@ priv fn mr_turn_err(mut s: TurnServer, client: p2p_core.SocketAddr, msg: p2p_stu
     mr_turn_emit(mut s, client, move bytes, ok, mut out)
 }
 
-priv fn mr_turn_authenticate(mut s: TurnServer, client: p2p_core.SocketAddr, raw: [u8], msg: p2p_stun.StunMsg, now_ns: u64, has_alloc: bool, mut out: Vec<TurnSrvOut>) -> Option<TurnAuthOk> needs { crypto.Crypto } {
+priv fn mr_turn_authenticate(mut s: TurnServer, client: p2p_core.SocketAddr, raw: [u8], msg: p2p_stun.StunMsg, now_ns: u64, mut out: Vec<TurnSrvOut>) -> Option<TurnAuthOk> needs { crypto.Crypto } {
     let ur: str = if s.cfg.realm.len() <= 16 { "Unauthorized" }
         else if s.cfg.realm.len() <= 24 { "Auth" }
         else { "" }
-    if !mr_turn_has_mi(msg) { mr_turn_challenge(mut s, client, msg, 401, ur, now_ns, has_alloc, mut out); return .None }
+    let rlen = raw.len()
+    if !mr_turn_has_mi(msg) { mr_turn_challenge(mut s, client, rlen, msg, 401, ur, now_ns, mut out); return .None }
     let .Some(username) = p2p_stun.ms_find_username(msg) else {
-        mr_turn_err(mut s, client, msg, 400, "Bad Request", .None, has_alloc, mut out); return .None
+        mr_turn_amp_record_rx(mut s, client, rlen, now_ns); mr_turn_err(mut s, client, msg, 400, "Bad Request", .None, false, mut out); return .None
     }
     let .Some(realm) = p2p_stun.ms_find_realm(msg) else {
-        mr_turn_err(mut s, client, msg, 400, "Bad Request", .None, has_alloc, mut out); return .None
+        mr_turn_amp_record_rx(mut s, client, rlen, now_ns); mr_turn_err(mut s, client, msg, 400, "Bad Request", .None, false, mut out); return .None
     }
     let .Some(nonce) = p2p_stun.ms_find_nonce(msg) else {
-        mr_turn_err(mut s, client, msg, 400, "Bad Request", .None, has_alloc, mut out); return .None
+        mr_turn_amp_record_rx(mut s, client, rlen, now_ns); mr_turn_err(mut s, client, msg, 400, "Bad Request", .None, false, mut out); return .None
     }
     if !mr_turn_verify_nonce(s, client, nonce, now_ns) {
-        mr_turn_challenge(mut s, client, msg, 438, "Stale Nonce", now_ns, has_alloc, mut out); return .None
+        mr_turn_challenge(mut s, client, rlen, msg, 438, "Stale Nonce", now_ns, mut out); return .None
     }
-    if realm != s.cfg.realm { mr_turn_challenge(mut s, client, msg, 401, ur, now_ns, has_alloc, mut out); return .None }
+    if realm != s.cfg.realm { mr_turn_challenge(mut s, client, rlen, msg, 401, ur, now_ns, mut out); return .None }
     let .Some(key) = mr_turn_find_user_key(s, username, now_ns) else {
-        mr_turn_challenge(mut s, client, msg, 401, ur, now_ns, has_alloc, mut out); return .None
+        mr_turn_challenge(mut s, client, rlen, msg, 401, ur, now_ns, mut out); return .None
     }
     if !p2p_stun.ms_verify_integrity(raw, key) {
-        mr_turn_challenge(mut s, client, msg, 401, ur, now_ns, has_alloc, mut out); return .None
+        mr_turn_challenge(mut s, client, rlen, msg, 401, ur, now_ns, mut out); return .None
     }
     .Some(TurnAuthOk { username, key })
 }
@@ -580,12 +582,11 @@ pub fn mr_turn_on_client_packet(mut s: TurnServer, client: p2p_core.SocketAddr, 
         return out
     }
     if msg.class != p2p_stun.StunClass.Request { return out }
-    let has_alloc: bool = mr_turn_find_alloc_by_client(mut s, client, now_ns) is .Some(_)
-    if !has_alloc { mr_turn_amp_record_rx(mut s, client, raw.len(), now_ns) }
     if msg.method == p2p_stun.StunMethod.Binding {
-        if !mr_turn_check_unknown_attrs(mut s, client, msg, .None, has_alloc, mut out) { return out }
+        mr_turn_amp_record_rx(mut s, client, raw.len(), now_ns)
+        if !mr_turn_check_unknown_attrs(mut s, client, msg, .None, false, mut out) { return out }
         let resp = p2p_stun.ms_make_binding_resp(msg.tx_id, client)
-        mr_turn_emit(mut s, client, move p2p_stun.ms_encode_signed(resp, .None, true), has_alloc, mut out)
+        mr_turn_emit(mut s, client, move p2p_stun.ms_encode_signed(resp, .None, true), false, mut out)
         return out
     }
     let is_turn_req: bool = msg.method == p2p_stun.StunMethod.Allocate
@@ -593,7 +594,7 @@ pub fn mr_turn_on_client_packet(mut s: TurnServer, client: p2p_core.SocketAddr, 
         || msg.method == p2p_stun.StunMethod.CreatePermission
         || msg.method == p2p_stun.StunMethod.ChannelBind
     if !is_turn_req { return out }
-    let .Some(auth) = mr_turn_authenticate(mut s, client, raw, msg, now_ns, has_alloc, mut out) else { return out }
+    let .Some(auth) = mr_turn_authenticate(mut s, client, raw, msg, now_ns, mut out) else { return out }
     defer p2p_core.mc_wipe(mut auth.key)
     if !mr_turn_check_unknown_attrs(mut s, client, msg, .Some(auth.key), true, mut out) { return out }
     match msg.method {

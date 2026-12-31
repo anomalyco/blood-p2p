@@ -29,6 +29,16 @@ export const BROWSER_CHUNK_BYTES = 60 * 1024
 const BUFFERED_HIGH_WATER = 1024 * 1024
 const BUFFERED_LOW_WATER = 256 * 1024
 const DEFAULT_OPEN_TIMEOUT_MS = 15_000
+/** Default per-connection queued inbound message byte cap (16 MiB). */
+const DEFAULT_MAX_RX_BYTES = 16 * 1024 * 1024
+
+function resolveMaxRxBytes(value: number | undefined, fallback: number): number {
+  const n = value ?? fallback
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new RangeError("maxRxBytes must be a positive finite number")
+  }
+  return n
+}
 
 export const DEFAULT_ICE_SERVERS: readonly RTCIceServer[] = [
   { urls: "stun:p2p.anoma.ly:3478" },
@@ -68,6 +78,8 @@ export interface BrowserBindOptions {
   readonly relayFallback?: boolean
   /** Max time in ms to wait for an inbound DataChannel (or relay fallback) to open before dropping it (default `15000`). */
   readonly acceptTimeoutMs?: number
+  /** Max queued unread inbound bytes per connection before closing it (default 16 MiB). */
+  readonly maxRxBytes?: number
   readonly keepaliveMs?: number
   readonly createWebSocket?: (url: string) => WebSocket
   readonly onConnection?: (conn: BrowserConn) => void
@@ -80,6 +92,8 @@ export interface BrowserConnectOptions {
   readonly timeoutMs?: number
   readonly gatherTimeoutMs?: number
   readonly relayFallback?: boolean
+  /** Max queued unread inbound bytes for this connection before closing it (defaults to endpoint `maxRxBytes`). */
+  readonly maxRxBytes?: number
 }
 
 interface OpenWaiter {
@@ -118,7 +132,9 @@ export class BrowserConn implements Carrier {
   private readonly onRemove: (conn: BrowserConn) => void
   private readonly gatherTimeoutMs: number
   private readonly relayFallback: boolean
+  private readonly maxRxBytes: number
   private readonly rx = new AsyncQueue<Uint8Array>()
+  private rxBytes = 0
   private readonly pendingCandidates: RTCIceCandidateInit[] = []
   private dc: RTCDataChannel | null = null
   private _mode: "none" | "direct" | "relay" = "none"
@@ -136,6 +152,7 @@ export class BrowserConn implements Carrier {
     relayFallback: boolean,
     onRemove: (conn: BrowserConn) => void,
     protocol?: string,
+    maxRxBytes = DEFAULT_MAX_RX_BYTES,
   ) {
     this.signal = signal
     this.remoteKey = remoteKey
@@ -143,6 +160,7 @@ export class BrowserConn implements Carrier {
     this.protocol = protocol
     this.gatherTimeoutMs = gatherTimeoutMs
     this.relayFallback = relayFallback
+    this.maxRxBytes = resolveMaxRxBytes(maxRxBytes, DEFAULT_MAX_RX_BYTES)
     this.onRemove = onRemove
 
     this.pc = new RTCPeerConnection({ iceServers: [...iceServers] })
@@ -226,6 +244,11 @@ export class BrowserConn implements Carrier {
 
   /** Receives the next message, throwing `ConnClosedError` once closed. */
   async receive(): Promise<Uint8Array> {
+    const immediate = this.rx.tryShift()
+    if (immediate !== undefined) {
+      this.rxBytes -= immediate.byteLength
+      return immediate
+    }
     const msg = await this.rx.shift()
     if (msg === null) throw new ConnClosedError(CloseReason.RemoteClose, false)
     return msg
@@ -313,7 +336,23 @@ export class BrowserConn implements Carrier {
   _onRelay(payload: Uint8Array): void {
     if (!this.relayFallback || this._closed) return
     if (this._mode === "none") this.activateRelay()
-    this.rx.push(payload.slice())
+    if (this.rxBytes + payload.byteLength > this.maxRxBytes) {
+      this.fail(new ConnClosedError(CloseReason.Aborted, false))
+      return
+    }
+    this.enqueueRx(payload.slice())
+  }
+
+  private enqueueRx(bytes: Uint8Array): void {
+    if (this._closed) return
+    if (bytes.byteLength > this.maxRxBytes || this.rxBytes + bytes.byteLength > this.maxRxBytes) {
+      this.fail(new ConnClosedError(CloseReason.Aborted, false))
+      return
+    }
+    const before = this.rx.length
+    if (this.rx.push(bytes) && this.rx.length > before) {
+      this.rxBytes += bytes.byteLength
+    }
   }
 
   private async flushCandidates(): Promise<void> {
@@ -336,9 +375,13 @@ export class BrowserConn implements Carrier {
     dc.onmessage = (ev) => {
       if (this._closed) return
       if (ev.data instanceof ArrayBuffer) {
-        this.rx.push(new Uint8Array(ev.data))
+        this.enqueueRx(new Uint8Array(ev.data))
       } else if (typeof ev.data === "string") {
-        this.rx.push(new TextEncoder().encode(ev.data))
+        if (ev.data.length > this.maxRxBytes - this.rxBytes) {
+          this.fail(new ConnClosedError(CloseReason.Aborted, false))
+          return
+        }
+        this.enqueueRx(new TextEncoder().encode(ev.data))
       }
     }
     dc.onclose = () => {
@@ -419,6 +462,7 @@ export class BrowserConn implements Carrier {
     this._closeErr = err
     this.dc?.close()
     this.pc.close()
+    this.rxBytes = 0
     this.rx.close(err)
     this.rejectOpenWaiters(err)
     this.onRemove(this)
@@ -435,6 +479,7 @@ export class BrowserEndpoint {
   private readonly gatherTimeoutMs: number
   private readonly relayFallback: boolean
   private readonly acceptTimeoutMs: number
+  private readonly maxRxBytes: number
   private readonly onConnection?: (conn: BrowserConn) => void
   private readonly conns = new Map<string, BrowserConn>()
   private readonly incoming = new AsyncQueue<BrowserConn>()
@@ -447,6 +492,7 @@ export class BrowserEndpoint {
     this.gatherTimeoutMs = options.gatherTimeoutMs ?? 0
     this.relayFallback = options.relayFallback ?? false
     this.acceptTimeoutMs = options.acceptTimeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS
+    this.maxRxBytes = resolveMaxRxBytes(options.maxRxBytes, DEFAULT_MAX_RX_BYTES)
     this.onConnection = options.onConnection
     this.signal = new SignalClient({
       url: options.relayUrl ?? DEFAULT_RELAY_URL,
@@ -481,6 +527,7 @@ export class BrowserEndpoint {
       throw new RangeError("protocol must be 1..=64 printable non-whitespace ASCII bytes")
     }
     const timeoutMs = options?.timeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS
+    const maxRxBytes = resolveMaxRxBytes(options?.maxRxBytes, this.maxRxBytes)
     const { bytes, hex } = normalizePeerKey(peerKey)
     const existing = this.conns.get(hex)
     if (existing && !existing.closed) {
@@ -503,6 +550,7 @@ export class BrowserEndpoint {
         if (this.conns.get(c.remoteId) === c) this.conns.delete(c.remoteId)
       },
       protocol,
+      maxRxBytes,
     )
     this.conns.set(hex, conn)
     try {
@@ -565,6 +613,7 @@ export class BrowserEndpoint {
             if (this.conns.get(c.remoteId) === c) this.conns.delete(c.remoteId)
           },
           msg.protocol,
+          this.maxRxBytes,
         )
         this.conns.set(key.hex, conn)
         isNew = true

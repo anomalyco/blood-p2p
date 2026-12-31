@@ -20,6 +20,9 @@ pub const MIO_CTL_MAX_OUT_QUEUE: u64 = 4096
 /// Bit 0 of `MioPktMeta.flags`: received datagram was truncated or had an unknown family.
 priv const MIO_RX_FLAG_SKIP: u8 = 1
 
+/// Maximum `recvmmsg` entries accepted by `udp_batch_linux.c` (`MIO_RX_MMSG_MAX`).
+priv const MIO_RX_MMSG_MAX: u32 = 32
+
 /// C ABI descriptor for one staged TX or received RX UDP datagram (`udp_batch_linux.c`).
 @repr(C) @derive(Copy)
 pub struct MioPktMeta {
@@ -103,14 +106,20 @@ priv layer LinuxUdpBatch: UdpBatch needs { UdpBatchSys } {
             res.err = std.os.ENOTSUP
             return res
         }
+        if count.to_u64() > metas.len() {
+            res.err = std.os.EINVAL
+            return res
+        }
         let flag: u32 = if use_gso { 1 } else { 0 }
         let _ = UdpBatchSys.send_batch(fd, buf, buf.len(), metas, count, flag, mut res)
         res
     }
     fn recv_batch(fd: i32, mut buf: [u8], slot_stride: u32, mut metas: [MioPktMeta], max_msgs: u32) -> i32 {
         if !(std.os.target() is .Linux) { return -std.os.ENOTSUP }
+        let cap_msgs = std.num.min(max_msgs, MIO_RX_MMSG_MAX)
+        if cap_msgs.to_u64() > metas.len() { return -std.os.EINVAL }
         let blen = buf.len()
-        UdpBatchSys.recv_batch(fd, mut buf, blen, slot_stride, mut metas, max_msgs)
+        UdpBatchSys.recv_batch(fd, mut buf, blen, slot_stride, mut metas, cap_msgs)
     }
 }
 

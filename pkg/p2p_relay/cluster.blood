@@ -392,7 +392,7 @@ pub fn mr_sig_deliver_remote_json(sig: SigServer, from_key: [u8; 32], to_key: [u
     let .Ok(fwd) = mr_sig_build_fwd(msg) else { return }
     fwd.from_peer = .Some(p2p_core.mc_hex_encode(from_key))
     fwd.to = .Some(to_hex)
-    out.push(.Deliver { out: SigOut.SendJson { peer: target, json: std.json.encode(fwd) } })
+    out.push(.Deliver { out: SigOut.SendJson { peer: target, json: std.json.encode(fwd), discardable: true } })
 }
 
 /// Delivers a 1-hop forwarded binary `relay_data` payload to a locally connected peer only.

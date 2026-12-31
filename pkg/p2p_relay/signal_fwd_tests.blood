@@ -6,10 +6,11 @@ priv fn msft_auth(mut s: SigServer, seed: [u8; 32], now_ns: u64) -> (p2p_core.Pe
         assert false
         return (p2p_core.PeerId { slot: 0, gen: 0 }, [0u8; 32], "")
     }
-    let SigOut.SendJson { json, .. } = outs[0] else {
+    let SigOut.SendJson { json, discardable: ch_disc, .. } = outs[0] else {
         assert false
         return (peer, [0u8; 32], "")
     }
+    assert !ch_disc
     let ch = std.json.decode<SigMsg>(json) catch { std.json.Bad { .. } => { assert false; return (peer, [0u8; 32], "") } }
     let .Some(nh) = ch.nonce_hex else { assert false; return (peer, [0u8; 32], "") }
     let .Some(nonce) = mr_sig_decode_hex_32(nh) else { assert false; return (peer, [0u8; 32], "") }
@@ -35,8 +36,8 @@ test "signaling forwards offer.protocol and reject locally and rejects invalid v
     offer.protocol = .Some("opencode-http/1")
     let outs = mr_sig_on_text(mut s, pa, std.json.encode(offer), 300)
     assert outs.len() == 1
-    let SigOut.SendJson { peer: dst, json } = outs[0] else { assert false; return }
-    assert dst == pb
+    let SigOut.SendJson { peer: dst, json, discardable: o_disc } = outs[0] else { assert false; return }
+    assert dst == pb && o_disc
     let got = std.json.decode<SigMsg>(json) catch { std.json.Bad { .. } => { assert false; return } }
     assert got.kind == "offer" && got.from_peer == .Some(ka.clone()) && got.to == .Some(kb.clone())
     assert got.sdp == .Some("v=0") && got.protocol == .Some("opencode-http/1")
@@ -53,8 +54,8 @@ test "signaling forwards offer.protocol and reject locally and rejects invalid v
         bo.protocol = .Some(bp.clone())
         let eo = mr_sig_on_text(mut s, pa, std.json.encode(bo), 310)
         assert eo.len() == 1
-        let SigOut.SendJson { peer: ep, json: ej } = eo[0] else { assert false; return }
-        assert ep == pa
+        let SigOut.SendJson { peer: ep, json: ej, discardable: e_disc } = eo[0] else { assert false; return }
+        assert ep == pa && !e_disc
         let em = std.json.decode<SigMsg>(ej) catch { std.json.Bad { .. } => { assert false; return } }
         assert em.kind == "error" && em.code == .Some("invalid_message")
     }
@@ -66,8 +67,8 @@ test "signaling forwards offer.protocol and reject locally and rejects invalid v
     rej.protocol = .Some("opencode-http/1")
     let ro = mr_sig_on_text(mut s, pb, std.json.encode(rej), 400)
     assert ro.len() == 1
-    let SigOut.SendJson { peer: rdst, json: rj } = ro[0] else { assert false; return }
-    assert rdst == pa
+    let SigOut.SendJson { peer: rdst, json: rj, discardable: r_disc } = ro[0] else { assert false; return }
+    assert rdst == pa && r_disc
     let rm = std.json.decode<SigMsg>(rj) catch { std.json.Bad { .. } => { assert false; return } }
     assert rm.kind == "reject" && rm.from_peer == .Some(kb.clone()) && rm.to == .Some(ka.clone())
     assert rm.reason == .Some(12u64) && rm.protocol == .Some("opencode-http/1")
@@ -102,8 +103,8 @@ test "cluster FwdJson preserves offer.protocol and reject across nodes and drops
     offer.protocol = .Some("opencode-link/1")
     mr_sig_deliver_remote_json(s, pka, pkb, std.json.encode(offer), mut out)
     assert out.len() == 1
-    let ClusterOut.Deliver { out: SigOut.SendJson { peer, json } } = out[0] else { assert false; return }
-    assert peer == pb
+    let ClusterOut.Deliver { out: SigOut.SendJson { peer, json, discardable: co_disc } } = out[0] else { assert false; return }
+    assert peer == pb && co_disc
     let got = std.json.decode<SigMsg>(json) catch { std.json.Bad { .. } => { assert false; return } }
     assert got.kind == "offer" && got.from_peer == .Some(ka.clone()) && got.to == .Some(kb.clone())
     assert got.protocol == .Some("opencode-link/1")
@@ -114,7 +115,8 @@ test "cluster FwdJson preserves offer.protocol and reject across nodes and drops
     rej.protocol = .Some("opencode-link/1")
     mr_sig_deliver_remote_json(s, pka, pkb, std.json.encode(rej), mut out2)
     assert out2.len() == 1
-    let ClusterOut.Deliver { out: SigOut.SendJson { json: rj, .. } } = out2[0] else { assert false; return }
+    let ClusterOut.Deliver { out: SigOut.SendJson { json: rj, discardable: cr_disc, .. } } = out2[0] else { assert false; return }
+    assert cr_disc
     let rm = std.json.decode<SigMsg>(rj) catch { std.json.Bad { .. } => { assert false; return } }
     assert rm.kind == "reject" && rm.reason == .Some(14u64) && rm.protocol == .Some("opencode-link/1")
     assert rm.from_peer == .Some(ka)

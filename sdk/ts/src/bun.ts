@@ -1630,7 +1630,9 @@ export class PeerEndpoint {
     }
     for (const [peerId, entry] of this.pendingAuth) {
       entry.cancelled = true
-      this.releaseAcceptToken(entry.token)
+      const tok = entry.token
+      entry.token = 0n
+      this.releaseAcceptToken(tok)
       if (options?.reason !== undefined) this._sendReject(peerId, options.reason, entry.protocol)
     }
     this.pendingAuth.clear()
@@ -1966,12 +1968,11 @@ export class PeerEndpoint {
     } catch {
       return
     }
-    // Cancel any earlier still-pending authorization from the same peer.
-    const prevAuth = this.pendingAuth.get(key.hex)
-    if (prevAuth) {
-      prevAuth.cancelled = true
-      this.pendingAuth.delete(key.hex)
-      this.releaseAcceptToken(prevAuth.token)
+    // Reject duplicate offers while an earlier onAuthorize for this peer is still in flight
+    // so repeated offers cannot spawn unbounded concurrent callbacks or recycle its pool slot.
+    if (this.pendingAuth.has(key.hex)) {
+      this._sendReject(key.hex, CloseReason.Busy, protocol)
+      return
     }
     let token = 0n
     if (this.acceptPool !== 0n) {
@@ -2003,16 +2004,18 @@ export class PeerEndpoint {
     this.pendingAuth.set(key.hex, entry)
     const settle = (decision: CloseReasonCode | null | undefined) => {
       if (this.pendingAuth.get(key.hex) === entry) this.pendingAuth.delete(key.hex)
+      const tok = entry.token
+      entry.token = 0n
       if (entry.cancelled || this.closed || this.closing) {
-        this.releaseAcceptToken(token)
+        this.releaseAcceptToken(tok)
         return
       }
       if (decision !== null && decision !== undefined) {
-        this.releaseAcceptToken(token)
+        this.releaseAcceptToken(tok)
         this._sendReject(key.hex, decision, protocol)
         return
       }
-      this.finishInboundOffer(key, sdp, protocol, token)
+      this.finishInboundOffer(key, sdp, protocol, tok)
     }
     try {
       const res = this.onAuthorize(key.bytes.slice(), protocol)
@@ -2070,9 +2073,8 @@ export class PeerEndpoint {
     if (msg.type === "reject") {
       const pending = this.pendingAuth.get(msg.from)
       if (pending && (msg.protocol === undefined || msg.protocol === pending.protocol)) {
+        // Hold the entry and its AcceptPool token until the in-flight onAuthorize settles.
         pending.cancelled = true
-        this.pendingAuth.delete(msg.from)
-        this.releaseAcceptToken(pending.token)
       }
       const conn = this.conns.get(msg.from)
       // Only honor unauthenticated signaling rejects pre-handshake so a relay cannot tear down live sessions.

@@ -438,13 +438,23 @@ test "identity swap: an unpinned connection remembers the first verified public 
     let hello = mn_set_relay_ready(mut p.b, true, 1)
     mn_route(mut p, true, move first)
     mn_route(mut p, false, move hello)
-    assert p.a.peer_key is .Some(_) && p.left.closed is .None
+    let first_key = p.a.peer_key
+    assert first_key is .Some(_) && p.left.closed is .None
     let other = mn_test_config(false)
     other.ed25519_seed = [77u8; 32]
     mn_wipe(mut p.b)
     p.b = mn_new(other, [53u8; 32], 1797700000, 2)
+    // While the relay is already verified, a different key's staged rekey is discarded without killing A.
     let second = mn_set_relay_ready(mut p.b, true, 2)
     mn_route(mut p, false, move second)
+    assert p.left.closed is .None && p.a.relay_verified && p.a.relay_pending is .None && p.a.peer_key == first_key
+    // On a fresh unverified relay handshake, the remembered first key still rejects the swapped identity.
+    let _ = mn_set_relay_ready(mut p.a, false, 3)
+    let re_a = mn_set_relay_ready(mut p.a, true, 4)
+    let _ = mn_set_relay_ready(mut p.b, false, 3)
+    let re_b = mn_set_relay_ready(mut p.b, true, 4)
+    mn_route(mut p, true, move re_a)
+    mn_route(mut p, false, move re_b)
     assert p.left.closed == .Some(.IdentityMismatch) && !p.left.retryable
 }}
 
@@ -771,7 +781,8 @@ test "relay auth failure disables only the relay when direct is verified" { prov
     bad[45] = bad[45] ^ 1
     assert mn_on_relay_data(mut p.a, bad, p.now).is_empty()
     assert p.a.direct_verified && p.a.relay_verified && p.a.relay.ready
-    // A cryptographically valid Auth from a different Ed25519 key disables only the relay.
+    // A valid Auth from a different Ed25519 key against a verified relay only discards relay_pending.
+    let old_tx = p.a.relay.tx.key
     let rogue_cfg = mn_test_config(false)
     rogue_cfg.ed25519_seed = [88u8; 32]
     let rogue = mn_new(rogue_cfg, [89u8; 32], 1797700000, p.now)
@@ -781,6 +792,16 @@ test "relay auth failure disables only the relay when direct is verified" { prov
     let a_init = mn_wire(a_reply, 1)
     let r_auth = mn_wire(mn_on_relay_data(mut rogue, a_init, p.now), 2)
     assert mn_on_relay_data(mut p.a, r_auth, p.now).is_empty()
+    assert p.a.direct_verified && p.a.relay_verified && p.a.relay.ready && p.a.relay_pending is .None
+    assert p2p_core.mc_ct_eq(p.a.relay.tx.key, old_tx)
+    // During an unverified relay handshake, a WrongKey Auth disables only the relay when direct is verified.
+    let _ = mn_set_relay_ready(mut p.a, false, p.now)
+    let a_init2 = mn_wire(mn_set_relay_ready(mut p.a, true, p.now), 1)
+    let _ = mn_set_relay_ready(mut rogue, false, p.now)
+    let r_init2 = mn_wire(mn_set_relay_ready(mut rogue, true, p.now), 1)
+    let _ = mn_on_relay_data(mut p.a, r_init2, p.now)
+    let r_auth2 = mn_wire(mn_on_relay_data(mut rogue, a_init2, p.now), 2)
+    assert mn_on_relay_data(mut p.a, r_auth2, p.now).is_empty()
     assert p.a.direct_verified && !p.a.relay_verified && !p.a.relay.ready
     assert mn_phase(p.a) == .Connected && p.a.relay.tx.key == [0u8; 32]
     mn_number(mut p, 0)
