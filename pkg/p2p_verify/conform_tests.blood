@@ -257,18 +257,33 @@ impl verify.Sut<MVPath, MVPathAct> for MVPathSut {
                 t.pending = false
             }
             .IdMismatch => {
+                // Present a cryptographically valid relay Auth signed by the wrong Ed25519 key
+                // (unauthenticated/bad-tag Auth frames are silently dropped).
+                let rcfg = mv_path_cfg(false)
+                rcfg.ed25519_seed = [99u8; 32]
+                defer p2p_core.mc_wipe(mut rcfg.ed25519_seed)
+                let rogue = p2p_conn.mn_new(rcfg, [97u8; 32], 1797700000, t.now)
+                defer p2p_conn.mn_wipe(mut rogue)
+                let a_init: Vec<u8> = []
                 if !t.a.path.relay_up {
-                    let _ = p2p_conn.mn_set_relay_ready(mut t.a, true, t.now)
-                    let init = [0u8; 65]
-                    init[0] = 1
-                    let pk = p2p_core.mc_x25519_public([99u8; 32])
-                    for i in 0u64..32 { init[1 + i] = pk[i]; init[33 + i] = (i + 3).to_u8() }
-                    let _ = p2p_conn.mn_on_relay_data(mut t.a, init, t.now)
+                    let oa = p2p_conn.mn_set_relay_ready(mut t.a, true, t.now)
+                    for act in oa {
+                        if act is .SendRelay { bytes } && !bytes.is_empty() && bytes[0] == 1 { a_init = bytes.clone() }
+                    }
                 }
-                let forged = [0u8; 113]
-                forged[0] = 2
-                forged[17] = 0xa5
-                let out = p2p_conn.mn_on_relay_data(mut t.a, forged, t.now)
+                let r_init: Vec<u8> = []
+                for act in p2p_conn.mn_set_relay_ready(mut rogue, true, t.now) {
+                    if act is .SendRelay { bytes } && !bytes.is_empty() && bytes[0] == 1 { r_init = bytes.clone() }
+                }
+                let a_rep = p2p_conn.mn_on_relay_data(mut t.a, r_init, t.now)
+                for act in a_rep {
+                    if act is .SendRelay { bytes } && !bytes.is_empty() && bytes[0] == 1 { a_init = bytes.clone() }
+                }
+                let r_auth: Vec<u8> = []
+                for act in p2p_conn.mn_on_relay_data(mut rogue, a_init, t.now) {
+                    if act is .SendRelay { bytes } && !bytes.is_empty() && bytes[0] == 2 { r_auth = bytes.clone() }
+                }
+                let out = p2p_conn.mn_on_relay_data(mut t.a, r_auth, t.now)
                 mv_capture_a(mut t, out, false)
                 if t.a.phase != .Closed || t.closed_reason != .Some(.IdentityMismatch) { fail verify.Refused {} }
                 t.pending = false

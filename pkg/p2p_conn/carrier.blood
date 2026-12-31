@@ -53,6 +53,7 @@ pub struct CarrierRx {
     need_pong: bool
     got_pong: bool
     priv duplicate: bool
+    priv fc_overrun: Option<u16>
 }
 
 /// Byte limits count application payload. Per-stream limits default to the
@@ -278,14 +279,12 @@ priv fn mn_car_data(mut cs: CarrierState, sid: u16, raw: [u8], seq: u32, mut rx:
     let exp = cs.streams[idx].expected_rx_seq
     if !p2p_core.mc_seq32_le(exp, seq) { return true }
     if cs.streams[idx].remote_end is .Some(end) && !p2p_core.mc_seq32_lt(seq, end) { return true }
-    if !cs.streams[idx].rx_announced {
-        cs.streams[idx].rx_announced = true
-        rx.stream_opened = .Some(sid)
-    }
     if seq != exp {
         let j: u64 = 0
         while j < cs.streams[idx].rx_ooo.len() && p2p_core.mc_seq32_lt(seq, cs.streams[idx].rx_ooo[j].seq) { j += 1 }
         if j < cs.streams[idx].rx_ooo.len() && cs.streams[idx].rx_ooo[j].seq == seq { rx.duplicate = true; return true }
+        if mn_fc_rx_overrun(cs, idx, size) { rx.fc_overrun = .Some(sid); return false }
+        if !cs.streams[idx].rx_announced { cs.streams[idx].rx_announced = true; rx.stream_opened = .Some(sid) }
         if cs.rx_msgs >= cs.max_rx_msgs || cs.streams[idx].rx_ooo.len() >= smax_msgs
             || size > p2p_core.mc_sat_sub(cs.max_rx_bytes, cs.rx_bytes)
             || size > p2p_core.mc_sat_sub(smax_rx, cs.streams[idx].rx_bytes) { return true }
@@ -296,6 +295,8 @@ priv fn mn_car_data(mut cs: CarrierState, sid: u16, raw: [u8], seq: u32, mut rx:
         cs.rx_msgs += 1
         return true
     }
+    if mn_fc_rx_overrun(cs, idx, size) { rx.fc_overrun = .Some(sid); return false }
+    if !cs.streams[idx].rx_announced { cs.streams[idx].rx_announced = true; rx.stream_opened = .Some(sid) }
     rx.delivered.push((sid, mn_car_payload(raw)))
     cs.streams[idx].expected_rx_seq = seq.wrapping_add(1)
     let fence: Option<u32> = if cs.remote_end_set { mn_car_fence_of(cs, sid) } else { .None }
@@ -349,7 +350,7 @@ pub fn mn_car_on_frame(mut cs: CarrierState, raw: [u8], now_ns: u64) -> CarrierR
     let rx = CarrierRx {
         delivered: [], ack_bytes: .None, stream_opened: .None, stream_half_closed: .None,
         stream_reset: .None, half_closed: false, id_proof: .None,
-        need_pong: false, got_pong: false, duplicate: false,
+        need_pong: false, got_pong: false, duplicate: false, fc_overrun: .None,
     }
     if !mn_car_valid(raw) { return rx }
     let kind = raw[2]
@@ -462,8 +463,6 @@ pub fn mn_car_on_frame(mut cs: CarrierState, raw: [u8], now_ns: u64) -> CarrierR
     rx.got_pong = kind == 5
     rx
 }
-
-
 
 pub fn mn_car_flush_unacked(mut cs: CarrierState, now_ns: u64) -> Vec<Vec<u8>> {
     let total = cs.streams.len()
@@ -638,6 +637,7 @@ priv fn mn_receive(mut c: P2pConn, channel: bool, raw: [u8], now: u64, mut out: 
     }
     if rx.stream_half_closed is .Some(stream_id) { mn_event(mut out, .StreamHalfClosed { stream_id }) }
     if rx.stream_reset is .Some((stream_id, code)) { mn_event(mut out, .StreamReset { stream_id, code }) }
+    if rx.fc_overrun is .Some(sid) { mn_fc_reset_overrun(mut c, sid, now, mut out) }
     if rx.half_closed { mn_event(mut out, .HalfClosed) }
     if deliv_bytes > 0 && mn_fc_on_delivered(mut c.carrier, std.bytes.load_u16_be(raw, 4), deliv_bytes) is .Some(sid) {
         if mn_st_find(c.carrier, sid) is .Some(i) {

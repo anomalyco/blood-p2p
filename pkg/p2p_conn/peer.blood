@@ -114,6 +114,7 @@ pub struct P2pConn {
     priv local_pwd: Vec<u8>
     priv session_id: u64
     priv version: u64
+    priv remote_origin: Option<(u64, u64)>
     priv mid: str
     priv awaiting_answer: bool
     priv ice_paused: bool
@@ -131,10 +132,14 @@ pub struct P2pConn {
     priv direct_verified: bool
     priv relay_verified: bool
     priv relay: MnRelay
+    priv relay_pending: Option<MnRelay>
+    priv relay_pending_after: u64
     priv stats: ConnStats
     priv was_direct: bool
     priv direct_probe: Option<u64>
     priv relay_probe: Option<u64>
+    priv direct_reprobe: Option<u64>
+    priv direct_reprobe_ms: u64
 }
 
 priv fn mn_certificate(mut rng: p2p_core.McPrng, secs: u64) -> p2p_core.McDtlsCert {
@@ -184,12 +189,14 @@ pub fn mn_new(cfg: P2pConfig, seed: [u8; 32], now_secs: u64, now_ns: u64) -> P2p
         expected_peer_key: cfg.expected_peer_key, peer_key: .None, initiator: cfg.is_initiator,
         raw: cfg.raw_datachannel_mode, label, protocol: cfg.protocol.clone(), drain_ms: cfg.drain_timeout_ms,
         drain_deadline: .None, announced: false, local_pwd: std.bytes.of_str(cfg.ice_pwd),
-        session_id, version: 0, mid: "0", awaiting_answer: false, ice_paused: false,
+        session_id, version: 0, remote_origin: .None, mid: "0", awaiting_answer: false, ice_paused: false,
         remote_fp: .None, client: false, cookie: cfg.require_dtls_cookie, mtu: cfg.dtls_mtu,
         dtls: .None, sctp: .None, remote_port: p2p_sctp.SC_PORT, remote_limit: 65536,
         local_addr: .None, remote_addr: .None, channel: .None, direct_verified: false,
-        relay: mn_empty_relay(), stats: std.Default.default(), was_direct: false,
+        relay: mn_empty_relay(), relay_pending: .None, relay_pending_after: 0,
+        stats: std.Default.default(), was_direct: false,
         relay_verified: false, direct_probe: .None, relay_probe: .None,
+        direct_reprobe: .None, direct_reprobe_ms: 0,
     }
     if c.cert.cert_der.is_empty() || !proto_ok { mn_wipe(mut c) }
     c
@@ -232,6 +239,8 @@ pub fn mn_wipe(mut c: P2pConn) {
     c.local_addr = .None
     c.remote_addr = .None
     c.drain_deadline = .None
+    c.direct_reprobe = .None
+    c.direct_reprobe_ms = 0
     mn_relay_reset(mut c)
     c.phase = .Closed
 }
@@ -573,6 +582,7 @@ pub fn mn_next_deadline_ns(c: P2pConn) -> Option<u64> {
     if !mn_sctp_tx_busy(c) { next = mn_earlier(next, c.carrier.next_rtx_ns) }
     next = mn_earlier(next, c.carrier.next_fc_rtx_ns)
     next = mn_earlier(next, c.relay.retry)
+    next = mn_earlier(next, c.direct_reprobe)
     // A normally scheduled idle timer must not look like a suspended process.
     let jump = c.path.cfg.clock_jump_threshold_ms.saturating_mul(1000000)
     if jump > 0 && c.path.last_tick_ns is .Some(last) && next is .Some(at) && p2p_core.mc_sat_sub(at, last) >= jump {

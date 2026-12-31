@@ -1,0 +1,212 @@
+/// Regression tests for relay handshake hardening, receiver-side rx_max_data enforcement, direct ABORT under full SCTP cwnd,
+/// direct-path re-probe after failover, and SDP glare / stale o= rejection.
+namespace p2p_conn
+
+test "relay: unauthenticated low-order Init and bad-tag Auth are dropped without breaking handshake or live session" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    let ai = mn_wire(mn_set_relay_ready(mut p.a, true, 1), 1)
+    let bi = mn_wire(mn_set_relay_ready(mut p.b, true, 1), 1)
+
+    // Low-order Init during initial handshake must not wipe secret or close.
+    let low = [0u8; 65]
+    low[0] = 1
+    assert mn_on_relay_data(mut p.a, low, 2).is_empty()
+    assert mn_phase(p.a) != .Closed && p.a.relay.tx_seq == 0 && p.a.relay.secret != [0u8; 32]
+
+    // Real Init proceeds, then forged Auth is silently dropped.
+    let ax = mn_on_relay_data(mut p.a, bi, 3)
+    let bx = mn_on_relay_data(mut p.b, ai, 3)
+    let forged = [0u8; 113]
+    forged[0] = 2
+    forged[17] = 0xa5
+    assert mn_on_relay_data(mut p.a, forged, 4).is_empty()
+    assert !p.a.relay_verified && mn_phase(p.a) != .Closed
+
+    // Real Auth completes the handshake.
+    mn_route(mut p, true, move ax)
+    mn_route(mut p, false, move bx)
+    assert p.a.relay_verified && p.b.relay_verified
+
+    // Forged Auth and low-order Init against a live verified session are ignored.
+    assert mn_on_relay_data(mut p.a, forged, 5).is_empty()
+    assert mn_on_relay_data(mut p.a, low, 6).is_empty()
+    assert p.a.relay_verified && p.left.closed is .None
+    mn_number(mut p, 0)
+    mn_ordered(p.right, 1)
+}}
+
+test "relay: differing Init stages in pending slot without wiping verified keys, promotes on valid Auth" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    let old_tx = p.a.relay.tx.key
+
+    // Inject a spoofed Init with a valid X25519 pubkey into A.
+    let spoof = [0u8; 65]
+    spoof[0] = 1
+    let spk = p2p_core.mc_x25519_public([61u8; 32])
+    for i in 0u64..32 { spoof[1 + i] = spk[i]; spoof[33 + i] = 7u8 }
+    let rep = mn_on_relay_data(mut p.a, spoof, 10)
+    assert !rep.is_empty() && p.a.relay_verified && p.a.relay_pending is .Some(_)
+    assert p2p_core.mc_ct_eq(p.a.relay.tx.key, old_tx)
+
+    // Routing A's staged Init to B must not ping-pong or wipe either side's active keys.
+    p.now = 10
+    mn_route(mut p, true, move rep)
+    assert p.a.relay_verified && p.b.relay_verified
+    assert p2p_core.mc_ct_eq(p.a.relay.tx.key, old_tx)
+
+    // A second differing Init inside the rate-limit window is ignored.
+    let spoof2 = [0u8; 65]
+    spoof2[0] = 1
+    let spk2 = p2p_core.mc_x25519_public([62u8; 32])
+    for i in 0u64..32 { spoof2[1 + i] = spk2[i]; spoof2[33 + i] = 8u8 }
+    assert mn_on_relay_data(mut p.a, spoof2, 20).is_empty()
+
+    // Active verified relay keys still carry traffic cleanly.
+    mn_number(mut p, 0)
+    mn_ordered(p.right, 1)
+
+    // After the rate-limit window, a legitimate peer reconnect (mn_update_relay) promotes cleanly.
+    p.now = mn_after_ms(10, MN_RTO_MS)
+    let b_re = mn_update_relay(mut p.b, true, p.now)
+    mn_route(mut p, false, move b_re)
+    assert p.a.relay_verified && p.b.relay_verified
+    assert p.a.relay_pending is .None
+    assert !p2p_core.mc_ct_eq(p.a.relay.tx.key, old_tx)
+    mn_number(mut p, 1)
+    mn_ordered(p.right, 2)
+}}
+
+
+test "flow: receiver enforces rx_max_data on in-order and OOO data and resets stream on overrun" { provide { crypto.Unaudited } {
+    let ca = mn_test_config(true)
+    ca.manual_rx_credit = true
+    ca.max_stream_rx_bytes = 256
+    let cb = mn_test_config(false)
+    cb.manual_rx_credit = true
+    cb.max_stream_rx_bytes = 256
+    let p = mn_pair(ca, cb)
+    defer mn_test_wipe(mut p)
+    mft_connect_relay(mut p)
+
+    // First-flight frame within initial rx_max_data (256) succeeds.
+    let .Ok(s0) = mn_open_stream(mut p.a) else { assert false; return }
+    let (r1, a1) = mn_send(mut p.a, s0, [0x11u8; 256], p.now)
+    assert r1 == .Sent
+    mn_route(mut p, true, move a1)
+    assert p.right.frames.len() == 1
+
+    // Duplicate of seq 0 must NOT trigger overrun.
+    let dup = mn_car_header(1, s0, 0, 0, 256)
+    dup.push_bytes([0x11u8; 256])
+    let dout: Vec<P2pAction> = []
+    mn_receive(mut p.b, false, dup.into_vec(), p.now, mut dout)
+    mn_route(mut p, false, move dout)
+    assert p.right.stream_reset.is_empty() && p.left.stream_reset.is_empty()
+
+    // In-order seq 1 of 1 byte overruns rx_max_data (256 + 1 > 256) -> rejected & stream reset.
+    let over = mn_car_header(1, s0, 1, 0, 1)
+    over.push_byte(0x99u8)
+    let oout: Vec<P2pAction> = []
+    mn_receive(mut p.b, false, over.into_vec(), p.now, mut oout)
+    mn_route(mut p, false, move oout)
+    assert p.right.frames.len() == 1
+    assert p.right.stream_reset == [(s0, MN_RST_FLOW_CONTROL)]
+    assert p.left.stream_reset == [(s0, MN_RST_FLOW_CONTROL)]
+
+    // Sibling stream still works normally.
+    let .Ok(s1) = mn_open_stream(mut p.a) else { assert false; return }
+    let (rs, as1) = mn_send(mut p.a, s1, [0x22u8; 64], p.now)
+    assert rs == .Sent
+    mn_route(mut p, true, move as1)
+    assert p.right.frames.len() == 2
+}}
+
+test "abort: direct-path ABORT is delivered even when SCTP cwnd and tx buffer are full" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_upgrade(mut p)
+
+    // Queue a large message and hold its UDP packets so SCTP has unsent/in-flight backlog.
+    let bulk = [0x77u8; 32768]
+    let (st, _held) = mn_send(mut p.a, 2, bulk, p.now)
+    assert st == .Sent
+    let .Some(s) = std.mem.take(mut p.a.sctp) else { assert false; return }
+    s.tx.cc.cwnd = 0
+    s.tx.peer_rwnd = 0
+    s.tx.max_tx_bytes = s.tx.buffered
+    assert s.tx.flight >= s.tx.cc.cwnd && s.tx.unsent < s.tx.queue.len()
+    p.a.sctp = .Some(move s)
+
+    let acts = mn_abort(mut p.a, .Revoked)
+    mn_route(mut p, true, move acts)
+    assert p.left.closed == .Some(.Revoked) && !p.left.retryable
+    assert p.right.closed == .Some(.Revoked) && !p.right.retryable
+}}
+
+test "path: direct failover to relay schedules backed-off re-probe and initiator-only NeedIceRestart" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    mn_upgrade(mut p)
+    assert mn_phase(p.a) == .Connected && mn_phase(p.b) == .Connected
+
+    // Detach direct on both sides while relay remains healthy (e.g. ConsentLost / transport failure).
+    let da: Vec<P2pAction> = []
+    let db: Vec<P2pAction> = []
+    mn_transport_failed(mut p.a, .IceFailed, p.now, mut da)
+    mn_transport_failed(mut p.b, .IceFailed, p.now, mut db)
+    mn_route(mut p, true, move da)
+    mn_route(mut p, false, move db)
+    assert mn_phase(p.a) == .RelayOnly && mn_phase(p.b) == .RelayOnly
+    assert p.left.restarts == 0 && p.right.restarts == 0
+
+    // Advance in 5s steps (under 15s clock_jump_threshold_ms) to 10s: not due yet.
+    for _ in 0u64..2 { mn_tick(mut p, mn_after_ms(p.now, 5000)) }
+    assert p.left.restarts == 0 && p.right.restarts == 0
+
+    // At +15s: initiator emits NeedIceRestart once; responder stays silent to avoid glare.
+    mn_tick(mut p, mn_after_ms(p.now, 5000))
+    assert p.left.restarts == 1 && p.right.restarts == 0
+
+    // Next attempt backs off to +30s (not at +25s, fires at +30s).
+    for _ in 0u64..5 { mn_tick(mut p, mn_after_ms(p.now, 5000)) }
+    assert p.left.restarts == 1
+    mn_tick(mut p, mn_after_ms(p.now, 5000))
+    assert p.left.restarts == 2 && p.right.restarts == 0
+}}
+
+test "signaling: simultaneous offer glare resolves cleanly and stale SDP o= versions are rejected" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_add_local_candidate(mut p.a, mn_cand(mn_test_addr(true, 44001), 0), p.now)
+    mn_add_local_candidate(mut p.b, mn_cand(mn_test_addr(false, 44002), 0), p.now)
+
+    // Both sides create an offer simultaneously.
+    let (off_a, _) = mn_create_offer(mut p.a, p.now)
+    let (off_b, _) = mn_create_offer(mut p.b, p.now)
+
+    // Initiator (impolite) rejects B's colliding offer and keeps awaiting_answer.
+    assert mn_on_offer(mut p.a, off_b, p.now) is .Err(.BadState)
+    assert p.a.awaiting_answer
+
+    // Responder (polite) yields its offer, accepts A's offer, and sends an answer.
+    let .Ok((ans_b, ba)) = mn_on_offer(mut p.b, off_a, p.now) else { assert false; return }
+    assert !p.b.awaiting_answer
+    mn_route(mut p, false, move ba)
+    let .Ok(aa) = mn_on_answer(mut p.a, ans_b, p.now) else { assert false; return }
+    mn_route(mut p, true, move aa)
+    assert p.a.client != p.b.client
+
+    // Replaying the already-accepted offer is rejected as stale.
+    assert mn_on_offer(mut p.b, off_a, p.now) is .Err(.BadState)
+
+    // After a new offer, replaying the old answer is rejected without clearing awaiting_answer.
+    let (off_a2, _) = mn_create_offer(mut p.a, p.now)
+    assert mn_on_answer(mut p.a, ans_b, p.now) is .Err(.BadState)
+    assert p.a.awaiting_answer
+    let .Ok((ans_b2, _)) = mn_on_offer(mut p.b, off_a2, p.now) else { assert false; return }
+    assert mn_on_answer(mut p.a, ans_b2, p.now) is .Ok(_)
+}}

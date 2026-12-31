@@ -226,8 +226,11 @@ priv fn mc_prng_refill(mut r: McPrng) {
     std.bytes.store_u32_le_slice(mut nonce, 8, (r.counter >> 32).to_u32())
     let ctr_lo: u32 = (r.counter & 0xffffffff).to_u32()
     std.crypto.chacha20_block(r.key, ctr_lo, nonce, mut r.buf)
+    // Fast-key-erasure ratchet: rekey from the first 32 bytes so past outputs stay unrecoverable.
+    let _ = std.slice.copy_bytes(mut r.key, r.buf[..32])
+    std.mem.volatile_zero(mut r.buf[..32])
     r.counter += 1
-    r.pos = 0
+    r.pos = 32
 }
 
 /// Fills `dst` with deterministic pseudorandom bytes.
@@ -239,6 +242,7 @@ pub fn McPrng.fill(mut r: McPrng, mut dst: [u8]) {
         let need: u64 = dst.len() - written
         let take: u64 = if avail < need { avail } else { need }
         let _ = std.slice.copy_bytes(mut dst[written..written + take], r.buf[r.pos..r.pos + take])
+        std.mem.volatile_zero(mut r.buf[r.pos..r.pos + take])
         r.pos += take
         written += take
     }
