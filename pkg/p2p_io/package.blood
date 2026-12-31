@@ -23,6 +23,6 @@ Package {
     ]
     batches: [
         Batch { name: "p2p_io", include: ["pkg/p2p_io/*.blood"], exclude: ["pkg/p2p_io/*_tests.blood"] }
-        Batch { name: "p2p_io-tests", marks: [.Leaf], include: ["pkg/p2p_io/*_tests.blood"] }
+        Batch { name: "p2p_io-tests", marks: [.Test, .Leaf], include: ["pkg/p2p_io/*_tests.blood"] }
     ]
 }

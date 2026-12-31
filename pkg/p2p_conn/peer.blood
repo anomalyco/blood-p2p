@@ -340,6 +340,7 @@ priv fn mn_sctp_out(mut c: P2pConn, move events: Vec<p2p_sctp.SctpOut>, now: u64
             }
         }
     }
+    if !c.raw && c.path.active != .None { mn_fc_flush_pending(mut c, now, mut out) }
     mn_check_drain(mut c, mut out)
 }
 
@@ -549,6 +550,9 @@ pub fn mn_on_timer(mut c: P2pConn, now_ns: u64) -> Vec<P2pAction> needs { crypto
         let retry = mn_car_collect_retransmits(mut c.carrier, now_ns)
         mn_replay(mut c, move retry, now_ns, mut out)
     }
+    if !c.raw && c.carrier.next_fc_rtx_ns is .Some(at) && now_ns >= at {
+        mn_fc_retry_pending(mut c, now_ns, mut out)
+    }
     out
 }
 
@@ -567,6 +571,7 @@ pub fn mn_next_deadline_ns(c: P2pConn) -> Option<u64> {
         if c.sctp is .Some(s) { next = mn_earlier(next, p2p_sctp.sc_next_deadline_ns(s)) }
     }
     if !mn_sctp_tx_busy(c) { next = mn_earlier(next, c.carrier.next_rtx_ns) }
+    next = mn_earlier(next, c.carrier.next_fc_rtx_ns)
     next = mn_earlier(next, c.relay.retry)
     // A normally scheduled idle timer must not look like a suspended process.
     let jump = c.path.cfg.clock_jump_threshold_ms.saturating_mul(1000000)

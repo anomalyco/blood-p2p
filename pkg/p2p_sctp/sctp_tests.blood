@@ -699,3 +699,20 @@ test "INIT-ACK initializes ssthresh, CookieWait rejects T=1 ABORT and P3 guards"
     let burst = sc_flush(mut a.tx, 13)
     assert burst.len() == 1 && p2p_core.mc_ct_eq(burst[0], a.tx.queue[2].packet)
 }}
+
+test "heartbeat misses reset on DATA liveness instead of aborting a live association" { provide { crypto.Unaudited } {
+    let (a, b) = sc_test_pair()
+    let now: u64 = 30000000005
+    for i in 0u64..10 {
+        let _hb = sc_on_timer(mut a, now)
+        assert a.state == .Established
+        let (st, pkts) = sc_send(mut b, 0, 53, [i.to_u8()], false, now)
+        assert st == .Sent && pkts.len() == 1
+        let _ = sc_on_packet(mut a, pkts[0], p2p_core.mc_sat_add(now, 1))
+        now = p2p_core.mc_sat_add(now, 30000000001)
+    }
+    assert a.state == .Established
+    let _ = sc_on_timer(mut a, now)
+    assert a.state == .Established && a.heartbeat_misses == 0
+}}
+

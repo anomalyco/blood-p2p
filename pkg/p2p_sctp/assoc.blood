@@ -333,6 +333,7 @@ pub fn sc_on_packet(mut a: ScAssoc, raw: [u8], now_ns: u64) -> Vec<SctpOut> need
     if !sc_tag_ok(a, pkt) { return [] }
     if a.finished { return sc_late_ack(a, pkt) }
     let data_packet = false
+    let liveness = false
     let ready: Vec<ScData> = []
     for item in mut pkt.chunks {
         let chunk = std.mem.replace(mut item, ScChunk.CookieAck)
@@ -375,11 +376,15 @@ pub fn sc_on_packet(mut a: ScAssoc, raw: [u8], now_ns: u64) -> Vec<SctpOut> need
                     out.push(.Closed { reason: "invalid fragmented message" })
                     return out
                 }
+                liveness = true
                 for msg in mut ready { sc_message(mut a, mut msg, now_ns, mut out) }
                 ready.clear()
             }
             .Sack(s) => {
-                if sc_live(a) { sc_ack(mut a.tx, s, now_ns) }
+                if sc_live(a) {
+                    sc_ack(mut a.tx, s, now_ns)
+                    liveness = true
+                }
             }
             .Heartbeat { ack, info } => {
                 if !sc_live(a) { continue }
@@ -405,6 +410,10 @@ pub fn sc_on_packet(mut a: ScAssoc, raw: [u8], now_ns: u64) -> Vec<SctpOut> need
         sc_emit(mut out, sc_retry(mut a, move updated, now_ns))
     }
     if sc_live(a) {
+        if liveness {
+            a.heartbeat_misses = 0
+            a.heartbeat_token.clear()
+        }
         a.heartbeat_at = .Some(p2p_core.mc_sat_add(now_ns, 30000000000))
         let _ = sc_enqueue_acks(mut a)
         sc_emit_all(mut out, sc_flush(mut a.tx, now_ns))
@@ -467,11 +476,13 @@ pub fn sc_on_timer(mut a: ScAssoc, now_ns: u64) -> Vec<SctpOut> {
         return out
     }
     if sc_live(a) && sc_due(a.heartbeat_at, now_ns) {
-        if a.heartbeat_misses >= a.tx.cc.max_rtx {
-            sc_expired(mut a, now_ns, mut out)
-            return out
+        if !a.heartbeat_token.is_empty() {
+            if a.heartbeat_misses >= a.tx.cc.max_rtx {
+                sc_expired(mut a, now_ns, mut out)
+                return out
+            }
+            a.heartbeat_misses += 1
         }
-        a.heartbeat_misses += 1
         let token = std.bytes.Bytes.new()
         token.push_u64_be(now_ns)
         a.heartbeat_token = token.into_vec()
