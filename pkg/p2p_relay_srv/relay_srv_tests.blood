@@ -450,3 +450,263 @@ test "cluster_io 3-node TCP loopback forwards signaling + 64 KiB binary, moves p
         assert p2p_relay.mr_cl_authed_count(c4.state) == 0 && c1.dropped_tx == 0
     }
 }
+
+test "ws_encode_close_payload encodes RFC 6455 status code and truncates reason on UTF-8 boundary" {
+    assert ws_close_code("duplicate_login") == 1008
+    assert ws_close_code("auth_failed") == 1008
+    assert ws_close_code("unauthenticated") == 1008
+    assert ws_close_code("too_large") == 1009
+    assert ws_close_code("idle_timeout") == 1000
+
+    let dup = ws_encode_close_payload(ws_close_code("duplicate_login"), "duplicate_login")
+    assert dup.len() == 17 && dup[0] == 0x03 && dup[1] == 0xF0
+    let dup_b = std.bytes.Bytes.new(); dup_b.push_bytes(dup[2..dup.len()])
+    let dup_reason = dup_b.into_str() catch { std.Malformed { .. } => { assert false; return } }
+    assert dup_reason == "duplicate_login"
+
+    let long_ascii = ""
+    for _ in 0u64..200 { long_ascii.push_byte('x') }
+    let trunc_a = ws_encode_close_payload(1008, long_ascii)
+    assert trunc_a.len() == 125
+
+    // 122 ASCII bytes + 3-byte UTF-8 euro sign (125 B total) must truncate to 122 B, not split the glyph.
+    let long_utf8 = ""
+    for _ in 0u64..122 { long_utf8.push_byte('a') }
+    long_utf8.push("€")
+    let trunc_u = ws_encode_close_payload(1008, long_utf8)
+    assert trunc_u.len() == 124
+    let tu_b = std.bytes.Bytes.new(); tu_b.push_bytes(trunc_u[2..trunc_u.len()])
+    let ok_utf8 = try { let _ = tu_b.into_str()?; true } catch { std.Malformed { .. } => false }
+    assert ok_utf8
+}
+
+priv fn mrst_tcp_pair(mut poller: std.sys.Poller, mut ct: ConnTable, now_ns: u64) -> Option<(std.os.Fd, u64)> needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 }) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => return .None }
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => return .None }
+    let started = std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port)) catch { std.sys.IoError { .. } => return .None }
+    let cli = match move started {
+        .Connected { fd } => fd
+        .InProgress { fd } => fd
+    }
+    let before = ct.slots.len() - ct.free.len()
+    for _ in 0u64..50 {
+        mrs_accept_conns(listener, true, mut ct, mut poller, now_ns)
+        if ct.slots.len() - ct.free.len() > before { break }
+    }
+    let _ = try { std.sys.Net.connect_finish(cli)?; true } catch { std.sys.IoError { .. } => false }
+    if ct.slots.len() - ct.free.len() <= before {
+        std.sys.Net.close_quiet(move cli)
+        return .None
+    }
+    // Find the newest occupied slot.
+    let found: Option<u64> = .None
+    for i in 0u64..ct.slots.len() {
+        if ct.slots[i] is .Some(_) { found = .Some(i) }
+    }
+    match found {
+        .Some(idx) => .Some((move cli, idx))
+        .None => { std.sys.Net.close_quiet(move cli); .None }
+    }
+}
+
+priv fn mrst_ct_drop(move ct: ConnTable, mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0u64..ct.slots.len() { mrs_conn_close(mut ct, i, mut sig, mut poller) }
+    let ConnTable { slots, .. } = move ct
+    slots.drain_with(|move opt| { match move opt { .Some(c) => mrs_conn_drop(move c), .None => () } })
+}
+
+test "conn_io sends close reason, sweeps stalled HttpHead/Closing, and drops overflowing relay_data" {
+    provide { std.os.Libc, std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let poller = std.sys.Poll.open() catch { _ => { assert false; return } }
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+        let sig = p2p_relay.mr_sig_new(mrst_sig_cfg(), [0x44; 32])
+        defer p2p_relay.mr_sig_wipe(mut sig)
+        let cluster = cluster_io_disabled()
+        defer cluster_io_close(move cluster, mut sig, mut poller)
+        let ct = mrs_ct_new(16)
+        defer mrst_ct_drop(move ct, mut sig, mut poller)
+
+        let t0: u64 = 1_000_000_000
+        // 1. Pre-upgrade HttpHead timeout (10 s, swept at most once per 1 s).
+        let .Some((cli_slow, idx_slow)) = mrst_tcp_pair(mut poller, mut ct, t0) else { assert false; return }
+        defer std.sys.Net.close_quiet(move cli_slow)
+        assert ct.timed_count == 1
+        mrs_ct_on_timer(mut ct, mut sig, mut poller, t0 + 9_000_000_000)
+        assert ct.slots[idx_slow] is .Some(_) && ct.timed_count == 1
+        mrs_ct_on_timer(mut ct, mut sig, mut poller, t0 + 10_000_000_000)
+        assert ct.slots[idx_slow] is .None && ct.timed_count == 0
+
+        // 2. Disconnect emits RFC 6455 close frame (1008 + "duplicate_login") and closes cleanly.
+        let t1: u64 = 20_000_000_000
+        let .Some((cli_dup, idx_dup)) = mrst_tcp_pair(mut poller, mut ct, t1) else { assert false; return }
+        defer std.sys.Net.close_quiet(move cli_dup)
+        let .Ok((peer_dup, _)) = p2p_relay.mr_sig_accept(mut sig, t1) else { assert false; return }
+        if std.mem.replace(mut ct.slots[idx_dup], .None) is .Some(c) {
+            c.phase = .WebSocket { peer: peer_dup }
+            mrs_dec_timed(mut ct)
+            mrs_bind_peer(mut ct, peer_dup, idx_dup)
+            mrs_conn_put(mut ct, idx_dup, move c)
+        }
+        assert ct.timed_count == 0
+        // Upgraded WebSocket is untouched by HttpHead sweep.
+        mrs_ct_on_timer(mut ct, mut sig, mut poller, t1 + 60_000_000_000)
+        assert ct.slots[idx_dup] is .Some(_)
+        p2p_relay.mr_sig_disconnect(mut sig, peer_dup)
+        mrs_dispatch_sig_outs(
+            mut ct,
+            [p2p_relay.SigOut.Disconnect { peer: peer_dup, reason: "duplicate_login" }],
+            mut sig, mut cluster, mut poller, t1 + 61_000_000_000,
+        )
+        assert ct.slots[idx_dup] is .None && ct.timed_count == 0
+        let rx = std.bytes.Bytes.with_capacity(64)
+        for _ in 0u64..50 {
+            let n = try { std.sys.Net.recv_upto(cli_dup, mut rx, 64)? } catch { std.sys.IoError { .. } => 0u64 }
+            if rx.len() >= 19 || (n == 0 && rx.len() > 0) { break }
+        }
+        assert rx.len() == 19
+        let rv = rx.view_of()
+        assert rv[0] == 0x88 && rv[1] == 17 && rv[2] == 0x03 && rv[3] == 0xF0
+        let gr_b = std.bytes.Bytes.new(); gr_b.push_bytes(rv[4..19])
+        let got_reason = gr_b.into_str() catch { std.Malformed { .. } => { assert false; return } }
+        assert got_reason == "duplicate_login"
+
+        // 3. TX overflow drops whole binary relay_data frames, preserves 64 KiB control reserve,
+        //    and sweeps a stuck .Closing connection after 5 s.
+        let t2: u64 = 100_000_000_000
+        let .Some((cli_vic, idx_vic)) = mrst_tcp_pair(mut poller, mut ct, t2) else { assert false; return }
+        defer std.sys.Net.close_quiet(move cli_vic)
+        let .Ok((peer_vic, _)) = p2p_relay.mr_sig_accept(mut sig, t2) else { assert false; return }
+        let seed_len = MRS_MAX_DATA_TX_BYTES - 100
+        if std.mem.replace(mut ct.slots[idx_vic], .None) is .Some(c) {
+            c.phase = .WebSocket { peer: peer_vic }
+            c.tx = std.bytes.Bytes.zeroed(seed_len)
+            mrs_dec_timed(mut ct)
+            mrs_bind_peer(mut ct, peer_vic, idx_vic)
+            mrs_conn_put(mut ct, idx_vic, move c)
+        }
+        let bin_flood = std.bytes.Bytes.zeroed(1024)
+        mrs_send_ws_peer(mut ct, peer_vic, WS_OP_BINARY, bin_flood.view_of(), mut sig, mut poller, t2)
+        assert ct.dropped_data_tx == 1
+        assert ct.slots[idx_vic] is .Some(cv) && cv.phase == (.WebSocket { peer: peer_vic }) && cv.tx.len() == seed_len
+
+        // Control/text signaling frame still fits in the reserved 64 KiB headroom.
+        let ctrl_json = "{\"type\":\"pong\"}"
+        mrs_send_ws_peer(mut ct, peer_vic, WS_OP_TEXT, std.bytes.of_str(ctrl_json), mut sig, mut poller, t2)
+        assert ct.slots[idx_vic] is .Some(cv2) && cv2.tx.len() == seed_len + 2 + ctrl_json.len()
+
+        // Close frame queues into reserve, enters .Closing, and is swept after 5 s if undrained.
+        p2p_relay.mr_sig_disconnect(mut sig, peer_vic)
+        mrs_dispatch_sig_outs(
+            mut ct,
+            [p2p_relay.SigOut.Disconnect { peer: peer_vic, reason: "duplicate_login" }],
+            mut sig, mut cluster, mut poller, t2,
+        )
+        assert ct.slots[idx_vic] is .Some(cv3) && (cv3.phase is .Closing { .. }) && ct.timed_count == 1
+        mrs_ct_on_timer(mut ct, mut sig, mut poller, t2 + 4_000_000_000)
+        assert ct.slots[idx_vic] is .Some(_)
+        mrs_ct_on_timer(mut ct, mut sig, mut poller, t2 + 5_000_000_000)
+        assert ct.slots[idx_vic] is .None && ct.timed_count == 0
+    }
+}
+
+test "turn_io skips socket sync when alloc_epoch is unchanged and returns 508 on relay bind failure" {
+    provide { std.sys.Host, PktInfoSys, crypto.awslc.Sys, crypto.awslc.Live } {
+        let poller = std.sys.Poll.open() catch { _ => { assert false; return } }
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+
+        // Occupy a single loopback UDP port so TurnIo's relay bind fails with EADDRINUSE.
+        let blocker = std.sys.bind_udp(mrs_sys_v4(0x7F00_0001, 0)) catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move blocker)
+        let busy_port = std.sys.Net.local_port(blocker) catch { _ => { assert false; return } }
+        assert busy_port != 0
+
+        let ip1 = p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] }
+        let cfg = RelayConfig {
+            public_ip: ip1,
+            turn_bind_ip: ip1,
+            hostname: "test-busy",
+            realm: MRS_DEFAULT_REALM.clone(),
+            turn_port: 0,
+            port_min: busy_port,
+            port_max: busy_port,
+            auth_secret: [0x11; 32],
+            nonce_secret: [0x22; 32],
+            listen_fds: false,
+            socket_path: "",
+            http_listen_addr: .None,
+            cluster: .None,
+        }
+        let .Ok(io) = turn_io_new(cfg, mut poller) else { assert false; return }
+        defer turn_io_close(move io, mut poller)
+        let port = io.turn_port
+
+        let cli = std.sys.bind_udp(mrs_sys_v4(0x7F00_0001, 0)) catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move cli)
+        let _ = try { std.sys.Net.set_nonblocking(cli, true)?; true } catch { std.sys.IoError { .. } => false }
+        let rx = std.bytes.Bytes.with_capacity(1500)
+
+        // Steady-state Binding + timer ticks perform zero socket-sync scans.
+        let bind_req = p2p_stun.ms_encode(p2p_stun.ms_make_binding_req([0x61; 12]))
+        let _ = std.sys.Net.send_to(cli, mrs_sys_v4(0x7F00_0001, port), bind_req) catch { _ => { assert false; return } }
+        turn_io_on_main_readable(mut io, mut poller)
+        turn_io_on_timer(mut io, mut poller)
+        assert io.sync_runs == 0
+        rx.clear()
+        let _ = std.sys.Net.recv_from(cli, mut rx, 1500) catch { _ => { assert false; return } }
+
+        // Unauthenticated Allocate -> 401 challenge, still zero sync runs.
+        let alloc_req = p2p_stun.ms_encode(p2p_stun.StunMsg {
+            class: p2p_stun.StunClass.Request,
+            method: p2p_stun.StunMethod.Allocate,
+            tx_id: [0x62; 12],
+            attrs: [p2p_stun.StunAttr.RequestedTransport { proto: p2p_stun.TURN_TRANSPORT_UDP }],
+        })
+        let _ = std.sys.Net.send_to(cli, mrs_sys_v4(0x7F00_0001, port), alloc_req) catch { _ => { assert false; return } }
+        turn_io_on_main_readable(mut io, mut poller)
+        assert io.sync_runs == 0
+        rx.clear()
+        let info_c = std.sys.Net.recv_from(cli, mut rx, 1500) catch { _ => { assert false; return } }
+        let chal = p2p_stun.ms_decode(rx.view_range(0, info_c.len)) catch { _ => { assert false; return } }
+        let .Some(nonce) = p2p_stun.ms_find_nonce(chal) else { assert false; return }
+
+        // Authenticated Allocate hits busy_port -> aborted and answered with signed 508, never Success.
+        let wall_s: u64 = turn_io_now_ns(mut io) / 1_000_000_000
+        let username = "${wall_s + 3600}:busyclient"
+        let mac = p2p_core.mc_hmac_sha1([0x11u8; 32], username)
+        defer p2p_core.mc_wipe(mut mac)
+        let pw = ""
+        std.enc.push_base64(mut pw, mac, 20, .Standard)
+        let key = p2p_stun.ms_long_term_key(username, MRS_DEFAULT_REALM, pw)
+        defer p2p_core.mc_wipe(mut key)
+        let auth_alloc = p2p_stun.ms_encode_signed(p2p_stun.StunMsg {
+            class: p2p_stun.StunClass.Request,
+            method: p2p_stun.StunMethod.Allocate,
+            tx_id: [0x63; 12],
+            attrs: [
+                p2p_stun.StunAttr.RequestedTransport { proto: p2p_stun.TURN_TRANSPORT_UDP },
+                p2p_stun.StunAttr.Username { value: username },
+                p2p_stun.StunAttr.Realm { value: MRS_DEFAULT_REALM.clone() },
+                p2p_stun.StunAttr.Nonce { value: nonce },
+            ],
+        }, .Some(key), true)
+        let _ = std.sys.Net.send_to(cli, mrs_sys_v4(0x7F00_0001, port), auth_alloc) catch { _ => { assert false; return } }
+        turn_io_on_main_readable(mut io, mut poller)
+        assert io.sync_runs == 1
+        assert p2p_relay.mr_turn_alloc_count(io.server) == 0
+        assert io.client_locals.is_empty() && io.port_to_sock.is_empty()
+
+        rx.clear()
+        let info_e = std.sys.Net.recv_from(cli, mut rx, 1500) catch { _ => { assert false; return } }
+        let raw_e = rx.view_range(0, info_e.len)
+        assert p2p_stun.ms_verify_integrity(raw_e, key)
+        let err_resp = p2p_stun.ms_decode(raw_e) catch { _ => { assert false; return } }
+        assert err_resp.class == p2p_stun.StunClass.Error && err_resp.tx_id == [0x63u8; 12]
+        assert p2p_stun.ms_find_error(err_resp) is .Some(p2p_stun.StunError { code: 508, .. })
+
+        // Subsequent timer tick does not rescan.
+        turn_io_on_timer(mut io, mut poller)
+        assert io.sync_runs == 1
+    }
+}

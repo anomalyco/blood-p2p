@@ -133,4 +133,50 @@ priv fn mr_turn_has_fp(msg: p2p_stun.StunMsg) -> bool {
     false
 }
 
+priv fn mr_turn_secret_nonzero(secret: [u8; 32]) -> bool {
+    let acc: u8 = 0
+    for i in 0u64..32 { acc = acc | secret[i] }
+    acc != 0
+}
+
+priv fn mr_turn_parse_expiry(username: str) -> Option<u64> {
+    if username.is_empty() { return .None }
+    let end: u64 = username.find(":") catch { std.NotFound => username.len() }
+    if end == 0 || end > 20 { return .None }
+    let acc: u64 = 0
+    for i in 0u64..end {
+        let b: u8 = username.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d: u64 = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 { return .None }
+        acc = acc * 10 + d
+    }
+    if acc == 0 { .None } else { .Some(acc) }
+}
+
+/// Removes the allocation owning `port` after a host relay-socket bind failure and returns a
+/// `508 Insufficient Capacity` Allocate error response (signed when the user's key is still valid).
+pub fn mr_turn_abort_alloc_port(mut s: TurnServer, port: u16, now_ns: u64) -> Option<TurnSrvOut> {
+    if port == 0 { return .None }
+    for i in 0u64..s.allocs.len() {
+        if s.allocs[i].occupied && s.allocs[i].relay_port == port {
+            let client = s.allocs[i].client
+            let tx_id = s.allocs[i].alloc_tx_id
+            let username = s.allocs[i].username.clone()
+            mr_turn_remove_alloc(mut s, i)
+            let resp = p2p_stun.ms_make_error_resp(p2p_stun.StunMethod.Allocate, tx_id, 508, "Insufficient Capacity")
+            let bytes: Vec<u8> = match mr_turn_find_user_key(s, username, now_ns) {
+                .Some(found_k) => {
+                    let k: [u8; 16] = found_k
+                    defer p2p_core.mc_wipe(mut k)
+                    p2p_stun.ms_encode_signed(resp, .Some(k), true)
+                }
+                .None => p2p_stun.ms_encode(resp)
+            }
+            return .Some(TurnSrvOut.SendClient { to: client, bytes })
+        }
+    }
+    .None
+}
+
 

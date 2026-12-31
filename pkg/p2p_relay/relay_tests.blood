@@ -1722,3 +1722,137 @@ test "signaling intrusive timer lists stay exact across touch and disconnect" { 
     assert o2.len() == 2 && (o2[1] is SigOut.Disconnect { peer: dp2, .. } && dp2 == p1)
     assert mr_sig_next_deadline_ns(s) is .None
 }}
+
+test "signaling enforces separate max_unauthed cap without locking out authenticated peers" { provide { crypto.Unaudited } {
+    assert mrt_sig_cfg().max_unauthed == MR_SIG_DEFAULT_MAX_UNAUTHED
+    let cfg = SigConfig {
+        max_peers: 5, max_queue_per_peer: 8, rate_burst: 20, rate_per_sec: 10,
+        auth_timeout_ms: 1_000, idle_timeout_ms: 10_000, max_unauthed: 2,
+    }
+    let s = mr_sig_new(cfg, [0x71; 32])
+    defer mr_sig_wipe(mut s)
+
+    // Two unauthenticated peers fill max_unauthed (2) while max_peers (5) still has room.
+    let .Ok((u1, u1_outs)) = mr_sig_accept(mut s, 0) else { assert false; return }
+    let .Ok((u2, _)) = mr_sig_accept(mut s, 10 * T_MS) else { assert false; return }
+    assert mr_sig_accept(mut s, 20 * T_MS) is .Err(p2p_core.P2pErr.Full)
+
+    // Authenticating u1 frees an unauthenticated slot so another peer can connect.
+    let ch1 = mrt_expect_json(u1_outs, 0, u1)?
+    let .Some(nh1) = ch1.nonce_hex else { assert false; return }
+    let .Some(n1) = mr_sig_decode_hex_32(nh1) else { assert false; return }
+    let seed1: [u8; 32] = [0x11; 32]
+    let a1 = mr_sig_msg("auth")
+    a1.peer_key_hex = .Some(p2p_core.mc_hex_encode(p2p_core.mc_ed25519_public(seed1)))
+    a1.sig_hex = .Some(p2p_core.mc_hex_encode(mr_sig_sign_challenge(seed1, n1)))
+    assert mrt_expect_json(mr_sig_on_text(mut s, u1, std.json.encode(a1), 30 * T_MS), 0, u1)?.kind == "authed"
+    assert mr_sig_authed_count(s) == 1
+
+    let .Ok((u3, _)) = mr_sig_accept(mut s, 40 * T_MS) else { assert false; return }
+    assert mr_sig_accept(mut s, 50 * T_MS) is .Err(p2p_core.P2pErr.Full)
+
+    // Disconnecting u2 frees an unauthenticated slot; authenticating two more still respects max_peers.
+    mr_sig_disconnect(mut s, u2)
+    let _ = mrt_auth_peer(mut s, [0x22; 32], 60 * T_MS)?
+    let _ = mrt_auth_peer(mut s, [0x33; 32], 70 * T_MS)?
+    let _ = mrt_auth_peer(mut s, [0x44; 32], 80 * T_MS)?
+    assert mr_sig_authed_count(s) == 4
+    // 4 authed + 1 unauthed (u3) == max_peers (5).
+    assert mr_sig_accept(mut s, 90 * T_MS) is .Err(p2p_core.P2pErr.Full)
+
+    // Expiring u3 frees the 5th slot.
+    let exp = mr_sig_on_timer(mut s, 1_040 * T_MS)
+    assert exp.len() == 2 && (exp[1] is SigOut.Disconnect { peer: dp, .. } && dp == u3)
+    assert mr_sig_accept(mut s, 1_050 * T_MS) is .Ok(_)
+}}
+
+test "pair_publish throttles full-table expiry sweeps under cap pressure" { provide { crypto.Unaudited } {
+    let cfg = SigConfig {
+        max_peers: 8, max_queue_per_peer: 8, rate_burst: 64, rate_per_sec: 64,
+        auth_timeout_ms: 5_000, idle_timeout_ms: 60_000,
+    }
+    let s = mr_sig_new(cfg, [0x72; 32])
+    defer mr_sig_wipe(mut s)
+    let (host, _) = mrt_auth_peer(mut s, [0x31; 32], 0)?
+    let host_pub = p2p_core.mc_ed25519_public([0x31u8; 32])
+    s.pairs.max_records = 2
+
+    // Insert A expiring at 10.0s and B expiring at 10.5s.
+    let (ma, _, _) = mrt_pair_pub_msg([0x01; 32], host_pub, 1, "open", 1)
+    let (mb, _, _) = mrt_pair_pub_msg([0x02; 32], host_pub, 1, "open", 1)
+    assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(ma), 9 * T_SEC), 0, host)?.kind == "pair_published"
+    assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(mb), 9 * T_SEC + 500 * T_MS), 0, host)?.kind == "pair_published"
+    assert s.pairs.prune_count == 0
+
+    // Before min_expires_ns (10.0s), repeated publishes at cap do zero full-table scans.
+    let (mc, _, _) = mrt_pair_pub_msg([0x03; 32], host_pub, 1, "open", 10)
+    for i in 0u64..5 {
+        let r = mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(mc), 9 * T_SEC + 600 * T_MS + i * T_MS), 0, host)?
+        assert r.code == .Some("table_full")
+    }
+    assert s.pairs.prune_count == 0
+
+    // At 10.0s, A is expired: exactly one sweep runs and C is inserted (next_cap_prune_ns = 11.0s).
+    assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(mc), 10 * T_SEC), 0, host)?.kind == "pair_published"
+    assert s.pairs.prune_count == 1
+
+    // Even after B expires at 10.5s, cap sweeps stay throttled until 11.0s.
+    let (md, _, _) = mrt_pair_pub_msg([0x04; 32], host_pub, 1, "open", 10)
+    for off in [500u64, 600u64, 999u64] {
+        let r = mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(md), 10 * T_SEC + off * T_MS), 0, host)?
+        assert r.code == .Some("table_full")
+    }
+    assert s.pairs.prune_count == 1
+
+    // At 11.0s the throttle expires, B is pruned, and D succeeds.
+    assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(md), 11 * T_SEC), 0, host)?.kind == "pair_published"
+    assert s.pairs.prune_count == 2
+}}
+
+test "TURN alloc_epoch tracks lifecycle and mr_turn_abort_alloc_port emits signed 508" { provide { crypto.Unaudited } {
+    let cfg = mrt_turn_cfg()
+    let srv = mr_turn_new(cfg, [])
+    defer mr_turn_wipe(mut srv)
+    assert mr_turn_alloc_epoch(srv) == 0
+    assert mr_turn_abort_alloc_port(mut srv, 0, 0) is .None
+    assert mr_turn_abort_alloc_port(mut srv, 50000, 0) is .None
+
+    let client = mrt_v4(203, 0, 113, 55, 51000)
+    let now: u64 = 1_700_000_000 * T_SEC
+    let username = "1700003600:abortpeer"
+    let mac = p2p_core.mc_hmac_sha1(cfg.auth_secret, username)
+    defer p2p_core.mc_wipe(mut mac)
+    let pw = ""
+    std.enc.push_base64(mut pw, mac, 20, .Standard)
+    let key = p2p_stun.ms_long_term_key(username, cfg.realm, pw)
+    defer p2p_core.mc_wipe(mut key)
+
+    let cli = p2p_stun.turn_new(p2p_core.AllocId { slot: 0, gen: 1 }, mrt_v4(198, 51, 100, 1, 3478), username, pw, [0x91; 32])
+    let req1 = mrt_client_send_pkt(p2p_stun.turn_start(mut cli, now))
+    let chal = mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, client, req1, now))
+    assert mr_turn_alloc_epoch(srv) == 0
+
+    let req2 = mrt_client_send_pkt(p2p_stun.turn_on_packet(mut cli, chal, now + T_MS))
+    let req2_msg = p2p_stun.ms_decode(req2)?
+    let _ = mr_turn_on_client_packet(mut srv, client, req2, now + 2 * T_MS)
+    assert mr_turn_alloc_count(srv) == 1 && mr_turn_alloc_epoch(srv) == 1
+
+    // Steady-state STUN Binding and timer tick do not bump alloc_epoch.
+    let bind_req = p2p_stun.ms_encode(p2p_stun.ms_make_binding_req([0x42; 12]))
+    let _ = mr_turn_on_client_packet(mut srv, client, bind_req, now + 3 * T_MS)
+    mr_turn_on_timer(mut srv, now + 4 * T_MS)
+    assert mr_turn_alloc_epoch(srv) == 1
+
+    let ports = mr_turn_active_ports(srv)
+    assert ports.len() == 1
+    let .Some(TurnSrvOut.SendClient { to, bytes }) = mr_turn_abort_alloc_port(mut srv, ports[0], now + 5 * T_MS) else {
+        assert false; return
+    }
+    assert to == client && mr_turn_alloc_count(srv) == 0 && mr_turn_alloc_epoch(srv) == 2
+    assert p2p_stun.ms_verify_integrity(bytes, key)
+    let err_msg = p2p_stun.ms_decode(bytes)?
+    assert err_msg.class == p2p_stun.StunClass.Error && err_msg.method == p2p_stun.StunMethod.Allocate
+    assert err_msg.tx_id == req2_msg.tx_id
+    assert p2p_stun.ms_find_error(err_msg) is .Some(p2p_stun.StunError { code: 508, .. })
+    assert mr_turn_abort_alloc_port(mut srv, ports[0], now + 6 * T_MS) is .None
+}}
