@@ -670,8 +670,10 @@ export class SignalClient {
       this._authed = false
       this.rejectPendingPair(new Error(`signal closed (${ev.code})`))
       if (ev.reason === "duplicate_login" || ev.reason === "auth_failed") {
+        const wasFatal = this.fatal
         this.fatal = true
-        this.rejectWaiters(new Error(`signal rejected: ${ev.reason}`))
+        this.rejectWaiters(new SignalRequestError(ev.reason, `signal closed (${ev.code})`))
+        if (!wasFatal) this.onError?.({ code: ev.reason, message: `signal closed (${ev.code})` })
       }
       if (wasAuthed) this.onStateChange?.(false)
       if (!this.closed && !this.fatal) {

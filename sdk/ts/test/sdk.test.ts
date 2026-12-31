@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { BROWSER_CHUNK_BYTES, splitChunks } from "../src/browser.ts"
+import { toArrayBuffer } from "bun:ffi"
+import { BROWSER_CHUNK_BYTES, bindBrowser, splitChunks, type BrowserConn } from "../src/browser.ts"
 import {
   CloseReason,
   ConnClosedError,
@@ -60,7 +61,7 @@ import {
   type InboundSignal,
 } from "../src/signal.ts"
 import { buildStunBindingRequest, parseStunBindingResponse } from "../src/stun.ts"
-import { MAX_RELAY_DATA_BYTES, toHex } from "../src/types.ts"
+import { MAX_RAW_FRAME_BYTES, MAX_RELAY_DATA_BYTES, toHex } from "../src/types.ts"
 import { startMockRelay, type MockRelay } from "./mock-relay.ts"
 
 const enc = new TextEncoder()
@@ -325,6 +326,62 @@ describe("SignalClient", () => {
     } finally {
       a.close()
       b.close()
+    }
+  })
+
+  test("duplicate_login close frame (1008 eviction and 4xxx) is fatal with no reconnect war", async () => {
+    const id = await identityFromSeed(randomSeed())
+    const c1Errors: string[] = []
+    let c1Opens = 0
+    const c1 = new SignalClient({
+      url: relay.url,
+      identity: id,
+      keepaliveMs: 0,
+      minBackoffMs: 15,
+      maxBackoffMs: 30,
+      createWebSocket: (u) => {
+        c1Opens++
+        return new WebSocket(u)
+      },
+      onError: (e) => c1Errors.push(e.code),
+    })
+    await c1.ready(2000)
+    expect(c1Opens).toBe(1)
+
+    const c2Errors: string[] = []
+    let c2Opens = 0
+    const c2 = new SignalClient({
+      url: relay.url,
+      identity: id,
+      keepaliveMs: 0,
+      minBackoffMs: 15,
+      maxBackoffMs: 30,
+      createWebSocket: (u) => {
+        c2Opens++
+        return new WebSocket(u)
+      },
+      onError: (e) => c2Errors.push(e.code),
+    })
+    try {
+      await c2.ready(2000)
+      await Bun.sleep(120)
+      expect(c1.authed).toBe(false)
+      expect(c1Opens).toBe(1)
+      expect(c1Errors).toEqual(["duplicate_login"])
+      await expect(c1.ready(200)).rejects.toThrow(/closed/)
+      expect(c2.authed).toBe(true)
+      expect(c2Opens).toBe(1)
+
+      // Also verify a 4xxx close code carrying reason "duplicate_login" is treated as fatal.
+      relay.kick(id.id, 4001, "duplicate_login")
+      await Bun.sleep(120)
+      expect(c2.authed).toBe(false)
+      expect(c2Opens).toBe(1)
+      expect(c2Errors).toEqual(["duplicate_login"])
+      await expect(c2.ready(200)).rejects.toThrow(/closed/)
+    } finally {
+      c1.close()
+      c2.close()
     }
   })
 })
@@ -1092,6 +1149,465 @@ describe("Pairing rendezvous (signal.ts) & @anomaly/p2p/pair (bun:ffi)", () => {
     } finally {
       await Promise.all([a.close(), b.close()])
       relay2.stop()
+    }
+  })
+
+  test("conflicting protocol to same peerKey throws/rejects instead of returning wrong conn; sequential reconnect works", async () => {
+    const a = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
+    const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
+    try {
+      const [ca, cb] = await Promise.all([
+        a.connect(b.id, { protocol: "opencode-pair/1", timeoutMs: 5_000 }),
+        b.accept(),
+      ])
+      expect(ca.protocol).toBe("opencode-pair/1")
+      expect(cb!.protocol).toBe("opencode-pair/1")
+
+      // Same protocol returns the existing connection.
+      expect(await a.connect(b.id, { protocol: "opencode-pair/1" })).toBe(ca)
+
+      // Different protocol (or omitted protocol) must never silently return opencode-pair/1.
+      await expect(a.connect(b.id, { protocol: "opencode-link/1" })).rejects.toThrow(/already open with protocol/)
+      await expect(a.connect(b.id)).rejects.toThrow(/already open with protocol/)
+
+      // Inbound offer with a conflicting protocol is rejected with Busy without tearing down cb.
+      const rejects: Array<{ reason: number; protocol?: string }> = []
+      const origOnSignal = (a.signal as unknown as { onSignal?: (m: InboundSignal) => void }).onSignal
+      ;(a.signal as unknown as { onSignal?: (m: InboundSignal) => void }).onSignal = (m) => {
+        if (m.type === "reject") rejects.push({ reason: m.reason, protocol: m.protocol })
+        origOnSignal?.(m)
+      }
+      a.signal.sendSignal({ type: "offer", to: b.id, sdp: "v=0\r\n", protocol: "opencode-http/1" })
+      await Bun.sleep(60)
+      expect(rejects).toEqual([{ reason: CloseReason.Busy, protocol: "opencode-http/1" }])
+      expect(ca.closed).toBe(false)
+      expect(cb!.closed).toBe(false)
+
+      // Sequential reconnect with a different protocol works once the first closes.
+      const cbClosed = new Promise<void>((resolve) => {
+        cb!.onClose(() => resolve())
+      })
+      await ca.abort(CloseReason.LocalClose)
+      await cbClosed
+
+      const [ca2, cb2] = await Promise.all([
+        a.connect(b.id, { protocol: "opencode-link/1", timeoutMs: 5_000 }),
+        b.accept(),
+      ])
+      expect(ca2.protocol).toBe("opencode-link/1")
+      expect(cb2!.protocol).toBe("opencode-link/1")
+      const s1 = ca2.openStream()
+      await s1.write(enc.encode("after-pair"))
+      const s2 = (await cb2!.acceptStream())!
+      expect(dec.decode((await s2.read())!)).toBe("after-pair")
+    } finally {
+      await Promise.all([a.close(), b.close()])
+    }
+  })
+
+  test("updateRelays invokes bp_conn_update_relay(..., 1) exactly once per swap, including overlapping swaps and close()", async () => {
+    const relay2 = startMockRelay()
+    const relay3 = startMockRelay()
+    const dead = startMockRelay()
+    const deadUrl = dead.url
+    dead.stop()
+
+    const a = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
+    const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
+    const updateCalls: number[] = []
+    const setReadyCalls: number[] = []
+    const origLib = a._lib
+    Object.defineProperty(a, "_lib", {
+      value: {
+        ...origLib,
+        bp_conn_update_relay(eng: bigint, conn: bigint, ready: number, now: bigint) {
+          updateCalls.push(ready)
+          return origLib.bp_conn_update_relay(eng, conn, ready, now)
+        },
+        bp_conn_set_relay_ready(eng: bigint, conn: bigint, ready: number, now: bigint) {
+          setReadyCalls.push(ready)
+          return origLib.bp_conn_set_relay_ready(eng, conn, ready, now)
+        },
+      },
+    })
+
+    try {
+      await Promise.all([a.connect(b.id, { timeoutMs: 5_000 }), b.accept()])
+      updateCalls.length = 0
+      setReadyCalls.length = 0
+
+      // Single swap: one 0, one 1, and zero spurious set_relay_ready calls from onStateChange.
+      await a.updateRelays([relay2.url])
+      expect(updateCalls).toEqual([0, 1])
+      expect(setReadyCalls).toEqual([])
+
+      // Overlapping swaps: only the winning swap (relay3) calls bp_conn_update_relay(..., 1).
+      updateCalls.length = 0
+      setReadyCalls.length = 0
+      const p1 = a.updateRelays([relay.url])
+      const p2 = a.updateRelays([relay3.url])
+      await Promise.all([p1, p2])
+      expect(a.signal.url).toBe(relay3.url)
+      expect(updateCalls.filter((r) => r === 1)).toEqual([1])
+      expect(setReadyCalls).toEqual([])
+
+      // close() while awaiting ready() rejects and never calls bp_conn_update_relay(..., 1).
+      updateCalls.length = 0
+      const pending = a.updateRelays([deadUrl])
+      await a.close()
+      await expect(pending).rejects.toThrow()
+      expect(updateCalls.filter((r) => r === 1)).toEqual([])
+    } finally {
+      await Promise.all([a.close(), b.close()])
+      relay2.stop()
+      relay3.stop()
+    }
+  })
+
+  test("simultaneous connect() (glare) resolves deterministically on relay-only and UDP", async () => {
+    for (const udp of [false, true]) {
+      const acceptedA: PeerConn[] = []
+      const acceptedB: PeerConn[] = []
+      const a = await bind({
+        secretKey: randomSeed(),
+        relayUrl: relay.url,
+        stunAddr: false,
+        udp,
+        bindHost: "127.0.0.1",
+        onConnection: (c) => acceptedA.push(c),
+      })
+      const b = await bind({
+        secretKey: randomSeed(),
+        relayUrl: relay.url,
+        stunAddr: false,
+        udp,
+        bindHost: "127.0.0.1",
+        onConnection: (c) => acceptedB.push(c),
+      })
+      try {
+        const [ca, cb] = await Promise.all([
+          a.connect(b.id, { protocol: "opencode-link/1", timeoutMs: 5_000 }),
+          b.connect(a.id, { protocol: "opencode-link/1", timeoutMs: 5_000 }),
+        ])
+        const aWins = a.id < b.id
+        expect(ca.isInitiator).toBe(aWins)
+        expect(cb.isInitiator).toBe(!aWins)
+        expect(ca.protocol).toBe("opencode-link/1")
+        expect(cb.protocol).toBe("opencode-link/1")
+        expect(acceptedA).toHaveLength(0)
+        expect(acceptedB).toHaveLength(0)
+
+        const sa = ca.openStream()
+        await sa.write(enc.encode("from-a"))
+        const rb = (await cb.acceptStream())!
+        expect(dec.decode((await rb.read())!)).toBe("from-a")
+
+        const sb = cb.openStream()
+        await sb.write(enc.encode("from-b"))
+        const ra = (await ca.acceptStream())!
+        expect(dec.decode((await ra.read())!)).toBe("from-b")
+      } finally {
+        await Promise.all([a.close(), b.close()])
+      }
+    }
+  })
+
+  test("createConn passes 64-byte (ed_seed || fresh rng) to bp_conn_new_ex and zeroizes scratch", async () => {
+    const seedA = randomSeed()
+    const a = await bind({ secretKey: seedA, relayUrl: relay.url, stunAddr: false, udp: false })
+    const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
+    const seenSeeds: Uint8Array[] = []
+    const origLib = a._lib
+    Object.defineProperty(a, "_lib", {
+      value: {
+        ...origLib,
+        bp_conn_new_ex(...args: Parameters<typeof origLib.bp_conn_new_ex>) {
+          expect(args[4]).toBe(64n)
+          seenSeeds.push(new Uint8Array(toArrayBuffer(args[3] as never, 0, 64)).slice())
+          return origLib.bp_conn_new_ex(...args)
+        },
+      },
+    })
+    try {
+      const [ca, cb] = await Promise.all([a.connect(b.id, { timeoutMs: 5_000 }), b.accept()])
+      const scratch = (a as unknown as { seed64: Uint8Array }).seed64
+      expect(scratch.every((x) => x === 0)).toBe(true)
+
+      const cbClosed = new Promise<void>((resolve) => cb!.onClose(() => resolve()))
+      await ca.abort(CloseReason.LocalClose)
+      await cbClosed
+
+      await Promise.all([a.connect(b.id, { timeoutMs: 5_000 }), b.accept()])
+      expect(seenSeeds).toHaveLength(2)
+      expect(toHex(seenSeeds[0]!.subarray(0, 32))).toBe(toHex(seedA))
+      expect(toHex(seenSeeds[1]!.subarray(0, 32))).toBe(toHex(seedA))
+      expect(toHex(seenSeeds[0]!.subarray(32, 64))).not.toBe(toHex(seenSeeds[1]!.subarray(32, 64)))
+      expect(scratch.every((x) => x === 0)).toBe(true)
+    } finally {
+      await Promise.all([a.close(), b.close()])
+    }
+  })
+})
+
+describe("BrowserEndpoint & BrowserConn", () => {
+  let relay: MockRelay
+  beforeAll(() => {
+    relay = startMockRelay()
+  })
+  afterAll(() => {
+    relay.stop()
+  })
+
+  class FakeDataChannel extends EventTarget {
+    label: string
+    binaryType = "blob"
+    bufferedAmount = 0
+    bufferedAmountLowThreshold = 0
+    readyState: "connecting" | "open" | "closing" | "closed" = "connecting"
+    onopen: (() => void) | null = null
+    onmessage: ((ev: { data: ArrayBuffer | string }) => void) | null = null
+    onclose: (() => void) | null = null
+    peer: FakeDataChannel | null = null
+    sent: Uint8Array[] = []
+
+    constructor(label: string) {
+      super()
+      this.label = label
+    }
+
+    open(): void {
+      if (this.readyState !== "connecting") return
+      this.readyState = "open"
+      this.onopen?.()
+    }
+
+    send(data: ArrayBufferView): void {
+      if (this.readyState !== "open") throw new Error("not open")
+      const copy = new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice()
+      this.sent.push(copy)
+      this.peer?.onmessage?.({ data: copy.buffer })
+    }
+
+    close(): void {
+      if (this.readyState === "closed") return
+      this.readyState = "closed"
+      this.onclose?.()
+      this.dispatchEvent(new Event("close"))
+    }
+  }
+
+  function installFakeRtc(opts?: { autoOpen?: boolean; maxMessageSize?: number }) {
+    const prev = (globalThis as Record<string, unknown>).RTCPeerConnection
+    const pcs = new Map<string, FakePc>()
+    let nextId = 1
+
+    class FakePc extends EventTarget {
+      id = `pc-${nextId++}`
+      iceGatheringState = "complete"
+      iceConnectionState = "new"
+      localDescription: { type: string; sdp: string } | null = null
+      remoteDescription: { type: string; sdp: string } | null = null
+      sctp: { maxMessageSize: number } | null =
+        opts?.maxMessageSize !== undefined ? { maxMessageSize: opts.maxMessageSize } : null
+      onicecandidate: ((ev: { candidate: null }) => void) | null = null
+      ondatachannel: ((ev: { channel: FakeDataChannel }) => void) | null = null
+      oniceconnectionstatechange: (() => void) | null = null
+      localDc: FakeDataChannel | null = null
+      remoteDc: FakeDataChannel | null = null
+      closed = false
+
+      constructor() {
+        super()
+        pcs.set(this.id, this)
+      }
+
+      createDataChannel(label: string): FakeDataChannel {
+        const dc = new FakeDataChannel(label)
+        this.localDc = dc
+        return dc
+      }
+
+      async createOffer(): Promise<{ type: string; sdp: string }> {
+        return { type: "offer", sdp: `v=0\r\nfake=${this.id}\r\n` }
+      }
+
+      async createAnswer(): Promise<{ type: string; sdp: string }> {
+        return { type: "answer", sdp: `v=0\r\nfake=${this.id}\r\n` }
+      }
+
+      async setLocalDescription(desc: { type: string; sdp: string }): Promise<void> {
+        this.localDescription = desc
+      }
+
+      async setRemoteDescription(desc: { type: string; sdp: string }): Promise<void> {
+        this.remoteDescription = desc
+        if (desc.type === "offer") {
+          const m = /fake=(pc-\d+)/.exec(desc.sdp)
+          const offerer = m ? pcs.get(m[1]!) : undefined
+          if (offerer?.localDc) {
+            const rdc = new FakeDataChannel(offerer.localDc.label)
+            rdc.peer = offerer.localDc
+            offerer.localDc.peer = rdc
+            this.remoteDc = rdc
+            this.ondatachannel?.({ channel: rdc })
+            if (opts?.autoOpen !== false) {
+              queueMicrotask(() => {
+                offerer.localDc?.open()
+                rdc.open()
+              })
+            }
+          }
+        }
+      }
+
+      async addIceCandidate(): Promise<void> {}
+
+      close(): void {
+        this.closed = true
+        this.iceConnectionState = "closed"
+      }
+    }
+
+    ;(globalThis as Record<string, unknown>).RTCPeerConnection = FakePc
+    return {
+      pcs,
+      restore() {
+        if (prev === undefined) delete (globalThis as Record<string, unknown>).RTCPeerConnection
+        else (globalThis as Record<string, unknown>).RTCPeerConnection = prev
+      },
+    }
+  }
+
+  test("protocol, inbound readiness, 1:1 unsplit framing, and maxMessageSize enforcement", async () => {
+    const rtc = installFakeRtc({ autoOpen: false, maxMessageSize: 131_072 })
+    const accepted: BrowserConn[] = []
+    const a = await bindBrowser({ secretKey: randomSeed(), relayUrl: relay.url, keepaliveMs: 0 })
+    const b = await bindBrowser({
+      secretKey: randomSeed(),
+      relayUrl: relay.url,
+      keepaliveMs: 0,
+      onConnection: (c) => accepted.push(c),
+    })
+    try {
+      await expect(a.connect(b.id, { protocol: "bad proto" })).rejects.toBeInstanceOf(RangeError)
+
+      const connectP = a.connect(b.id, { protocol: "opencode-link/1", timeoutMs: 2_000 })
+      await Bun.sleep(50)
+      // Inbound conn must NOT be delivered before its DataChannel opens.
+      expect(accepted).toHaveLength(0)
+
+      // Open both sides of the fake DataChannel.
+      const list = [...rtc.pcs.values()]
+      const offerer = list.find((p) => p.localDc !== null)!
+      const answerer = list.find((p) => p.remoteDc !== null)!
+      offerer.localDc!.open()
+      answerer.remoteDc!.open()
+
+      const ca = await connectP
+      await Bun.sleep(20)
+      expect(accepted).toHaveLength(1)
+      const cb = accepted[0]!
+      expect(ca.protocol).toBe("opencode-link/1")
+      expect(cb.protocol).toBe("opencode-link/1")
+      await cb.ready()
+
+      // Conflicting protocol on the same peer throws instead of returning ca.
+      await expect(a.connect(b.id, { protocol: "opencode-http/1" })).rejects.toThrow(/already open with protocol/)
+
+      // 100 KiB (> 60 KiB BROWSER_CHUNK_BYTES) is sent as ONE unsplit message.
+      const big = new Uint8Array(100 * 1024).fill(0xab)
+      await cb.send(big)
+      expect(answerer.remoteDc!.sent).toHaveLength(1)
+      expect(answerer.remoteDc!.sent[0]!.byteLength).toBe(big.byteLength)
+      const got = await ca.receive()
+      expect(got.byteLength).toBe(big.byteLength)
+
+      // Exceeding negotiated pc.sctp.maxMessageSize (128 KiB) throws RangeError.
+      await expect(ca.send(new Uint8Array(131_073))).rejects.toBeInstanceOf(RangeError)
+      // Exceeding MAX_RAW_FRAME_BYTES also throws RangeError even when sctp is unset.
+      offerer.sctp = null
+      await expect(ca.send(new Uint8Array(MAX_RAW_FRAME_BYTES + 1))).rejects.toBeInstanceOf(RangeError)
+    } finally {
+      a.close()
+      b.close()
+      rtc.restore()
+    }
+  })
+
+  test("inbound signaling reject fails pending connect with ConnClosedError and relayFallback enforces 64 KiB cap", async () => {
+    const rtc = installFakeRtc({ autoOpen: false })
+    const a = await bindBrowser({ secretKey: randomSeed(), relayUrl: relay.url, keepaliveMs: 0 })
+    const peerId = await identityFromSeed(randomSeed())
+    let nextReject: CloseReasonCode = CloseReason.Busy
+    const peer = new SignalClient({
+      url: relay.url,
+      identity: peerId,
+      keepaliveMs: 0,
+      onSignal: (msg) => {
+        if (msg.type === "offer") {
+          peer.sendSignal({ type: "reject", to: msg.from, reason: nextReject, protocol: msg.protocol })
+        }
+      },
+    })
+    const b = await bindBrowser({
+      secretKey: randomSeed(),
+      relayUrl: relay.url,
+      keepaliveMs: 0,
+      relayFallback: true,
+      acceptTimeoutMs: 60,
+    })
+    try {
+      await peer.ready(2_000)
+
+      const busyErr = await a.connect(peer.id, { protocol: "opencode-link/1", timeoutMs: 2_000 }).catch((e) => e)
+      expect(busyErr).toBeInstanceOf(ConnClosedError)
+      expect((busyErr as ConnClosedError).reason).toBe(CloseReason.Busy)
+      expect((busyErr as ConnClosedError).retryable).toBe(true)
+
+      nextReject = CloseReason.PolicyDenied
+      const deniedErr = await a.connect(peer.id, { protocol: "opencode-link/1", timeoutMs: 2_000 }).catch((e) => e)
+      expect(deniedErr).toBeInstanceOf(ConnClosedError)
+      expect((deniedErr as ConnClosedError).reason).toBe(CloseReason.PolicyDenied)
+      expect((deniedErr as ConnClosedError).retryable).toBe(false)
+
+      // Relay fallback activates on timeout, preserves 64 KiB as 1 frame, and rejects > 64 KiB.
+      const [ca, cb] = await Promise.all([
+        a.connect(b.id, { relayFallback: true, timeoutMs: 60 }),
+        b.accept(),
+      ])
+      expect(ca.mode).toBe("relay")
+      expect(cb!.mode).toBe("relay")
+      const full = new Uint8Array(MAX_RELAY_DATA_BYTES).fill(0x33)
+      await ca.send(full)
+      expect((await cb!.receive()).byteLength).toBe(MAX_RELAY_DATA_BYTES)
+      await expect(ca.send(new Uint8Array(MAX_RELAY_DATA_BYTES + 1))).rejects.toBeInstanceOf(RangeError)
+    } finally {
+      a.close()
+      b.close()
+      peer.close()
+      rtc.restore()
+    }
+  })
+
+  test("inbound connection whose DataChannel never opens times out without being delivered", async () => {
+    const rtc = installFakeRtc({ autoOpen: false })
+    const accepted: BrowserConn[] = []
+    const a = await bindBrowser({ secretKey: randomSeed(), relayUrl: relay.url, keepaliveMs: 0 })
+    const b = await bindBrowser({
+      secretKey: randomSeed(),
+      relayUrl: relay.url,
+      keepaliveMs: 0,
+      acceptTimeoutMs: 60,
+      onConnection: (c) => accepted.push(c),
+    })
+    try {
+      await expect(a.connect(b.id, { timeoutMs: 80 })).rejects.toThrow(/timed out/)
+      await Bun.sleep(40)
+      expect(accepted).toHaveLength(0)
+    } finally {
+      a.close()
+      b.close()
+      rtc.restore()
     }
   })
 })
