@@ -167,3 +167,174 @@ test "manual_rx_credit sender interoperates with auto-credit receiver" { provide
     }
     assert p.right.frames.len() == 6
 }}
+
+priv fn mft_push_actions(mut q: std.VecDeque<P2pAction>, move actions: Vec<P2pAction>) {
+    for a in mut actions {
+        let item = std.mem.replace(mut a, P2pAction.SendRelay { bytes: [] })
+        q.push_back(move item)
+    }
+}
+
+priv fn mft_drain_direct(mut p: MnPair, mut qa: std.VecDeque<P2pAction>, mut qb: std.VecDeque<P2pAction>) needs { crypto.Crypto } {
+    let steps: u64 = 0
+    while true {
+        steps += 1
+        assert steps < 200000
+        if qa.pop_front() is .Some(a) {
+            match move a {
+                .SendUdp { from, to, bytes } => {
+                    let .Some(source) = from else { assert false; return }
+                    mn_tally(mut p.left, bytes)
+                    let r = mn_on_udp(mut p.b, to, source, bytes, p.now)
+                    mft_push_actions(mut qb, move r)
+                }
+                .Event { ev } => mn_log(mut p.left, move ev)
+                .SendRelay { bytes } => { p2p_core.mc_wipe_vec(mut bytes); assert false; return }
+                .SendSignal { .. } => ()
+            }
+            continue
+        }
+        if qb.pop_front() is .Some(a) {
+            match move a {
+                .SendUdp { from, to, bytes } => {
+                    let .Some(source) = from else { assert false; return }
+                    mn_tally(mut p.right, bytes)
+                    let r = mn_on_udp(mut p.a, to, source, bytes, p.now)
+                    mft_push_actions(mut qa, move r)
+                }
+                .Event { ev } => mn_log(mut p.right, move ev)
+                .SendRelay { bytes } => { p2p_core.mc_wipe_vec(mut bytes); assert false; return }
+                .SendSignal { .. } => ()
+            }
+            continue
+        }
+        let done = if p.b.sctp is .Some(s) { s.tx.buffered == 0 && s.tx.queue.len() == 0 } else { true }
+        if done { break }
+        let .Some(at) = mn_earlier(mn_next_deadline_ns(p.a), mn_next_deadline_ns(p.b)) else { break }
+        p.now = std.num.max(at, p2p_core.mc_sat_add(p.now, 1000000))
+        let x = mn_on_timer(mut p.a, p.now)
+        let y = mn_on_timer(mut p.b, p.now)
+        mft_push_actions(mut qa, move x)
+        mft_push_actions(mut qb, move y)
+    }
+}
+
+test "manual_rx_credit: WINDOW_UPDATE dropped on full SCTP TX permanently stalls sender" { provide { crypto.Unaudited } {
+    let ca = mn_test_config(true)
+    ca.manual_rx_credit = true
+    ca.max_stream_rx_bytes = 8388608
+    let cb = mn_test_config(false)
+    cb.manual_rx_credit = true
+    cb.max_stream_rx_bytes = 1024
+    let p = mn_pair(ca, cb)
+    defer mn_test_wipe(mut p)
+    mn_upgrade(mut p)
+
+    let .Ok(s0) = mn_open_stream(mut p.a) else { assert false; return }
+    let .Ok(sb) = mn_open_stream(mut p.b) else { assert false; return }
+    // Flush any setup control bytes (initial WINDOW_UPDATE) and ACK them so B's TX queue starts empty.
+    for _ in 0u64..16 {
+        if p.b.sctp is .Some(s) && s.tx.buffered == 0 && s.tx.queue.len() == 0 { break }
+        mn_advance(mut p)
+    }
+    let buffered0 = if p.b.sctp is .Some(s) { s.tx.buffered } else { 99999999u64 }
+    assert buffered0 == 0
+
+    // Fill B's 4 MiB SCTP TX queue with carrier frames to A, holding every UDP datagram so no SACK can free it yet.
+    let qa: std.VecDeque<P2pAction> = std.VecDeque.new()
+    let qb: std.VecDeque<P2pAction> = std.VecDeque.new()
+    let big = [0x5au8; 65497]
+    for _ in 0u64..64 {
+        let (st, acts) = mn_send(mut p.b, sb, big, p.now)
+        assert st == .Sent
+        mft_push_actions(mut qb, move acts)
+    }
+    let tail = [0x5au8; 1586]
+    let (st_tail, acts_tail) = mn_send(mut p.b, sb, tail, p.now)
+    assert st_tail == .Sent
+    mft_push_actions(mut qb, move acts_tail)
+    let .Some(sfull) = p.b.sctp else { assert false; return }
+    assert sfull.tx.buffered == 4194304
+
+    // A fills B's 1024-byte per-stream RX window.
+    let (st_a, acts_a) = mn_send(mut p.a, s0, [0x41u8; 1024], p.now)
+    assert st_a == .Sent
+    mn_route(mut p, true, move acts_a)
+    assert p.right.frames.len() == 1 && p.right.frames[0].len() == 1024
+
+    // B consumes all delivered bytes, but the resulting WINDOW_UPDATE hits the full SCTP TX queue and is dropped.
+    let wu = mn_stream_rx_consumed(mut p.b, s0, 1024, p.now)
+    assert wu.is_empty()
+    let .Some(ib) = mn_st_find(p.b.carrier, s0) else { assert false; return }
+    assert p.b.carrier.streams[ib].rx_max_data == 2048
+    assert p.b.carrier.streams[ib].rx_win_pending && !p.b.carrier.streams[ib].rx_win_sent
+
+    // Drain B's SCTP TX queue completely by routing data, SACKs and timers.
+    mft_drain_direct(mut p, mut qa, mut qb)
+    let .Some(sempty) = p.b.sctp else { assert false; return }
+    assert sempty.tx.buffered == 0 && sempty.tx.queue.len() == 0
+
+    // After B's TX queue drains, the replenished credit must reach A so A can keep sending.
+    let .Some(ia) = mn_st_find(p.a.carrier, s0) else { assert false; return }
+    assert p.a.carrier.streams[ia].tx_max_data == 2048
+    let (next, _next_actions) = mn_send(mut p.a, s0, [0x42u8; 1], p.now)
+    assert next == .Sent
+    for _ in 0u64..16 { mn_advance(mut p) }
+    let (still, _still_actions) = mn_send(mut p.a, s0, [0x43u8; 1], p.now)
+    assert still == .Sent
+}}
+
+test "manual_rx_credit: WINDOW_UPDATE dropped on relay is re-emitted on probe" { provide { crypto.Unaudited } {
+    let ca = mn_test_config(true)
+    ca.manual_rx_credit = true
+    ca.max_stream_rx_bytes = 1024
+    let cb = mn_test_config(false)
+    cb.manual_rx_credit = true
+    cb.max_stream_rx_bytes = 1024
+    let p = mn_pair(ca, cb)
+    defer mn_test_wipe(mut p)
+    mft_connect_relay(mut p)
+
+    let .Ok(s0) = mn_open_stream(mut p.a) else { assert false; return }
+    let (st, acts) = mn_send(mut p.a, s0, [0x41u8; 1024], p.now)
+    assert st == .Sent
+    for item in mut acts {
+        let act = std.mem.replace(mut item, P2pAction.SendRelay { bytes: [] })
+        match move act {
+            .SendRelay { bytes } => {
+                let r = mn_on_relay_data(mut p.b, bytes, p.now)
+                mn_route(mut p, false, move r)
+            }
+            .SendUdp { bytes, .. } => { p2p_core.mc_wipe_vec(mut bytes); assert false }
+            .SendSignal { .. } => ()
+            .Event { ev } => mn_log(mut p.left, move ev)
+        }
+    }
+    assert p.right.frames.len() == 1
+    let .Some(ia) = mn_st_find(p.a.carrier, s0) else { assert false; return }
+    assert p.a.carrier.streams[ia].tx_max_data == 1024
+
+    // B consumes the full window; drop the WINDOW_UPDATE carrying the new 2048-byte ceiling.
+    let wu = mn_stream_rx_consumed(mut p.b, s0, 1024, p.now)
+    assert wu.len() == 1
+    for item in mut wu {
+        let act = std.mem.replace(mut item, P2pAction.SendRelay { bytes: [] })
+        match move act {
+            .SendRelay { bytes } => p2p_core.mc_wipe_vec(mut bytes)
+            .SendUdp { bytes, .. } => { p2p_core.mc_wipe_vec(mut bytes); assert false }
+            .SendSignal { .. } => ()
+            .Event { ev } => mn_log(mut p.left, move ev)
+        }
+    }
+    let (blocked, _blocked_acts) = mn_send(mut p.a, s0, [0x42u8; 1], p.now)
+    assert blocked == .Full
+
+    // A relay probe re-emits the idempotent WINDOW_UPDATE and unblocks A.
+    mn_tick(mut p, p.now + 5000000000)
+    assert p.a.carrier.streams[ia].tx_max_data == 2048
+    let (ok, more) = mn_send(mut p.a, s0, [0x42u8; 1], p.now)
+    assert ok == .Sent
+    mn_route(mut p, true, move more)
+    assert p.right.frames.len() == 2
+}}
+

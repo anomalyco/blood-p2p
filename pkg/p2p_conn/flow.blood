@@ -219,39 +219,131 @@ priv fn mn_fc_on_window_update(mut cs: CarrierState, flags: u8, sid: u16, max_da
 }
 
 /// Checks whether `streams[i]` should emit a `WINDOW_UPDATE` after `rx_consumed_bytes` advances.
-priv fn mn_fc_maybe_update(mut cs: CarrierState, i: u64) -> Option<Vec<u8>> {
-    if !cs.manual_rx_credit && !cs.peer_wants_fc { return .None }
-    if cs.streams[i].remote_fin || cs.streams[i].remote_reset { return .None }
+priv fn mn_fc_maybe_update(mut cs: CarrierState, i: u64) -> bool {
+    if !cs.manual_rx_credit && !cs.peer_wants_fc { return false }
+    if cs.streams[i].remote_fin || cs.streams[i].remote_reset { return false }
     let win = mn_st_rx_window(cs)
     let consumed = cs.streams[i].rx_consumed_bytes
     let delivered = cs.streams[i].rx_delivered_bytes
     let cur = cs.streams[i].rx_max_data
     let next = p2p_core.mc_sat_add(consumed, win)
-    if next <= cur { return .None }
+    if next <= cur { return false }
     let step = std.num.max(1u64, win / 4)
     let rem = p2p_core.mc_sat_sub(cur, delivered)
     let low_and_drained = consumed == delivered && rem < std.num.min(win, MN_WIN_MIN_HEADROOM)
     if next - cur >= step || low_and_drained {
         cs.streams[i].rx_max_data = next
-        cs.streams[i].rx_win_sent = true
-        return .Some(mn_car_encode_window_update(cs.streams[i].id, next, false))
+        cs.streams[i].rx_win_pending = true
+        return true
     }
-    .None
+    false
+}
+
+priv fn mn_fc_has_pending(cs: CarrierState) -> bool {
+    if cs.init_win_pending { return true }
+    for st in cs.streams { if st.rx_win_pending { return true } }
+    false
+}
+
+priv fn mn_fc_sync_rtx(mut cs: CarrierState, now: u64) {
+    if !mn_fc_has_pending(cs) {
+        cs.next_fc_rtx_ns = .None
+        cs.fc_rtx_ms = 0
+        return
+    }
+    if cs.next_fc_rtx_ns is .None {
+        if cs.fc_rtx_ms < 50 { cs.fc_rtx_ms = 50 }
+        cs.next_fc_rtx_ns = .Some(mn_after_ms(now, cs.fc_rtx_ms))
+    }
+}
+
+/// Attempts to send the per-stream `WINDOW_UPDATE` on `streams[i]`. Clears
+/// `rx_win_pending` and marks `rx_win_sent` only after `mn_write` returns `.Sent`.
+priv fn mn_fc_send_stream_update(mut c: P2pConn, i: u64, now: u64, mut out: Vec<P2pAction>) -> bool needs { crypto.Crypto } {
+    if i >= c.carrier.streams.len() { return false }
+    if c.carrier.streams[i].remote_fin || c.carrier.streams[i].remote_reset {
+        c.carrier.streams[i].rx_win_pending = false
+        mn_fc_sync_rtx(mut c.carrier, now)
+        return true
+    }
+    c.carrier.streams[i].rx_win_pending = true
+    if c.phase == .Closed || c.raw || c.path.active == .None {
+        mn_fc_sync_rtx(mut c.carrier, now)
+        return false
+    }
+    let frame = mn_car_encode_window_update(c.carrier.streams[i].id, c.carrier.streams[i].rx_max_data, false)
+    let status = mn_write(mut c, c.path.via_channel, move frame, now, mut out)
+    if c.phase == .Closed || i >= c.carrier.streams.len() { return false }
+    if status == .Sent {
+        c.carrier.streams[i].rx_win_pending = false
+        c.carrier.streams[i].rx_win_sent = true
+    }
+    mn_fc_sync_rtx(mut c.carrier, now)
+    status == .Sent
+}
+
+priv fn mn_fc_try_init_update(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) -> bool needs { crypto.Crypto } {
+    c.carrier.init_win_pending = true
+    if c.phase == .Closed || c.raw || c.path.active == .None {
+        mn_fc_sync_rtx(mut c.carrier, now)
+        return false
+    }
+    let frame = mn_car_encode_window_update(0, mn_st_rx_window(c.carrier), true)
+    let status = mn_write(mut c, c.path.via_channel, move frame, now, mut out)
+    if status == .Sent { c.carrier.init_win_pending = false }
+    mn_fc_sync_rtx(mut c.carrier, now)
+    status == .Sent
+}
+
+/// Re-sends pending `WINDOW_UPDATE` frames once a path/TX slot is available.
+priv fn mn_fc_flush_pending(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+    if c.phase == .Closed || c.raw || c.path.active == .None || !mn_fc_has_pending(c.carrier) { return }
+    if c.carrier.init_win_pending {
+        let _ = mn_fc_try_init_update(mut c, now, mut out)
+    }
+    let n = c.carrier.streams.len()
+    for i in 0u64..n {
+        if c.phase == .Closed || c.path.active == .None || i >= c.carrier.streams.len() { break }
+        if c.carrier.streams[i].rx_win_pending {
+            if !mn_fc_send_stream_update(mut c, i, now, mut out) { break }
+        }
+    }
+    mn_fc_sync_rtx(mut c.carrier, now)
+}
+
+priv fn mn_fc_retry_pending(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+    if c.phase == .Closed || c.raw {
+        c.carrier.next_fc_rtx_ns = .None
+        c.carrier.fc_rtx_ms = 0
+        return
+    }
+    mn_fc_flush_pending(mut c, now, mut out)
+    if mn_fc_has_pending(c.carrier) {
+        let cur = std.num.max(50u64, if c.carrier.fc_rtx_ms == 0 { 50u64 } else { c.carrier.fc_rtx_ms })
+        let d = std.num.min(MN_RTO_MS, cur.saturating_mul(2))
+        c.carrier.fc_rtx_ms = d
+        c.carrier.next_fc_rtx_ns = .Some(mn_after_ms(now, d))
+    } else {
+        c.carrier.fc_rtx_ms = 0
+        c.carrier.next_fc_rtx_ns = .None
+    }
 }
 
 /// Accounts for `delivered_bytes` newly delivered in-order on `sid`.
 /// Auto-credits when `manual_rx_credit` is `false` (only emitting when `peer_wants_fc`).
-priv fn mn_fc_on_delivered(mut cs: CarrierState, sid: u16, delivered_bytes: u64) -> Option<Vec<u8>> {
+priv fn mn_fc_on_delivered(mut cs: CarrierState, sid: u16, delivered_bytes: u64) -> Option<u16> {
     if delivered_bytes == 0 { return .None }
     let .Some(i) = mn_st_find(cs, sid) else { return .None }
     cs.streams[i].rx_delivered_bytes = p2p_core.mc_sat_add(cs.streams[i].rx_delivered_bytes, delivered_bytes)
     if !cs.manual_rx_credit {
         cs.streams[i].rx_consumed_bytes = cs.streams[i].rx_delivered_bytes
-        return mn_fc_maybe_update(mut cs, i)
+        if mn_fc_maybe_update(mut cs, i) { return .Some(sid) }
+        return .None
     }
-    if !cs.streams[i].rx_win_sent && !cs.streams[i].remote_fin && !cs.streams[i].remote_reset {
-        cs.streams[i].rx_win_sent = true
-        return .Some(mn_car_encode_window_update(sid, cs.streams[i].rx_max_data, false))
+    if !cs.streams[i].rx_win_sent && !cs.streams[i].rx_win_pending
+        && !cs.streams[i].remote_fin && !cs.streams[i].remote_reset {
+        cs.streams[i].rx_win_pending = true
+        return .Some(sid)
     }
     .None
 }
@@ -259,19 +351,36 @@ priv fn mn_fc_on_delivered(mut cs: CarrierState, sid: u16, delivered_bytes: u64)
 /// Collects idempotent `WINDOW_UPDATE` frames to send on path activation / switch.
 priv fn mn_fc_emit_on_switch(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     if !c.carrier.manual_rx_credit && !c.carrier.peer_wants_fc { return }
-    let via = c.path.via_channel
     if c.carrier.manual_rx_credit {
-        let init = mn_car_encode_window_update(0, mn_st_rx_window(c.carrier), true)
-        let _ = mn_write(mut c, via, move init, now, mut out)
+        let _ = mn_fc_try_init_update(mut c, now, mut out)
     }
-    let updates: Vec<Vec<u8>> = []
-    for st in c.carrier.streams {
+    let n = c.carrier.streams.len()
+    for i in 0u64..n {
+        if c.phase == .Closed || i >= c.carrier.streams.len() { break }
+        let st = c.carrier.streams[i]
         if !st.remote_fin && !st.remote_reset && st.rx_delivered_bytes > 0 {
-            updates.push(mn_car_encode_window_update(st.id, st.rx_max_data, false))
+            let _ = mn_fc_send_stream_update(mut c, i, now, mut out)
         }
     }
-    for u in mut updates {
-        let _ = mn_write(mut c, via, std.mem.take(mut u), now, mut out)
+    mn_fc_sync_rtx(mut c.carrier, now)
+}
+
+/// Re-emits idempotent `WINDOW_UPDATE` frames on relay probes because the relay
+/// may drop binary `relay_data` frames without notifying the sender.
+priv fn mn_fc_reemit_relay(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+    if c.raw || c.path.active != .Relay || c.path.via_channel { return }
+    if !c.carrier.manual_rx_credit && !c.carrier.peer_wants_fc { return }
+    if c.carrier.manual_rx_credit {
+        let _ = mn_fc_try_init_update(mut c, now, mut out)
+    }
+    let n = c.carrier.streams.len()
+    for i in 0u64..n {
+        if c.phase == .Closed || i >= c.carrier.streams.len() { break }
+        let st = c.carrier.streams[i]
+        if !st.remote_fin && !st.remote_reset && st.rx_delivered_bytes > 0
+            && st.rx_max_data > st.rx_delivered_bytes {
+            let _ = mn_fc_send_stream_update(mut c, i, now, mut out)
+        }
     }
 }
 
@@ -285,10 +394,8 @@ pub fn mn_stream_rx_consumed(mut c: P2pConn, stream_id: u16, bytes: u64, now_ns:
     let delivered = c.carrier.streams[i].rx_delivered_bytes
     let next = std.num.min(delivered, p2p_core.mc_sat_add(c.carrier.streams[i].rx_consumed_bytes, bytes))
     c.carrier.streams[i].rx_consumed_bytes = next
-    if mn_fc_maybe_update(mut c.carrier, i) is .Some(frame) {
-        if c.path.active != .None {
-            let _ = mn_write(mut c, c.path.via_channel, move frame, now_ns, mut out)
-        }
+    if mn_fc_maybe_update(mut c.carrier, i) || c.carrier.streams[i].rx_win_pending {
+        let _ = mn_fc_send_stream_update(mut c, i, now_ns, mut out)
     }
     out
 }

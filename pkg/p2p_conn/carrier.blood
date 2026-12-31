@@ -37,6 +37,9 @@ pub struct CarrierState {
     priv manual_rx_credit: bool
     priv peer_wants_fc: bool
     priv peer_init_rx_win: Option<u64>
+    priv init_win_pending: bool
+    priv next_fc_rtx_ns: Option<u64>
+    priv fc_rtx_ms: u64
 }
 
 pub struct CarrierRx {
@@ -65,6 +68,7 @@ pub fn mn_car_new(max_tx_bytes: u64, max_rx_bytes: u64) -> CarrierState {
         remote_half_closed: false, local_half_closed: false, half_close_sent: false, half_close_acked: false,
         remote_end_set: false, remote_fence: [], next_local_stream: 0, rr_cursor: 0, next_done_seq: 0,
         manual_rx_credit: false, peer_wants_fc: false, peer_init_rx_win: .None,
+        init_win_pending: false, next_fc_rtx_ns: .None, fc_rtx_ms: 0,
     }
 }
 
@@ -534,6 +538,9 @@ priv fn mn_car_wipe(mut cs: CarrierState) {
     cs.remote_half_closed = true
     cs.remote_end_set = true
     cs.next_rtx_ns = .None
+    cs.init_win_pending = false
+    cs.next_fc_rtx_ns = .None
+    cs.fc_rtx_ms = 0
 }
 
 priv fn mn_phys_stream(c: P2pConn, s: p2p_sctp.ScAssoc, ctrl: u16, data: [u8]) -> (u16, bool) {
@@ -632,8 +639,10 @@ priv fn mn_receive(mut c: P2pConn, channel: bool, raw: [u8], now: u64, mut out: 
     if rx.stream_half_closed is .Some(stream_id) { mn_event(mut out, .StreamHalfClosed { stream_id }) }
     if rx.stream_reset is .Some((stream_id, code)) { mn_event(mut out, .StreamReset { stream_id, code }) }
     if rx.half_closed { mn_event(mut out, .HalfClosed) }
-    if deliv_bytes > 0 && mn_fc_on_delivered(mut c.carrier, std.bytes.load_u16_be(raw, 4), deliv_bytes) is .Some(wu) {
-        let _ = mn_write(mut c, channel, move wu, now, mut out)
+    if deliv_bytes > 0 && mn_fc_on_delivered(mut c.carrier, std.bytes.load_u16_be(raw, 4), deliv_bytes) is .Some(sid) {
+        if mn_st_find(c.carrier, sid) is .Some(i) {
+            let _ = mn_fc_send_stream_update(mut c, i, now, mut out)
+        }
     }
     if std.mem.take(mut rx.ack_bytes) is .Some(ack) {
         let _ = mn_write(mut c, channel, move ack, now, mut out)

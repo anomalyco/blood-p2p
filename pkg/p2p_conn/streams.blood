@@ -55,6 +55,7 @@ pub struct CarrierStream {
     priv rx_consumed_bytes: u64
     priv rx_max_data: u64
     priv rx_win_sent: bool
+    priv rx_win_pending: bool
 }
 
 priv fn mn_st_new(id: u16, local: bool) -> CarrierStream {
@@ -67,6 +68,7 @@ priv fn mn_st_new(id: u16, local: bool) -> CarrierStream {
         done: false, done_seq: 0,
         tx_sent_bytes: 0, tx_max_data: 0, tx_fc_active: false, tx_win_seen: false,
         rx_delivered_bytes: 0, rx_consumed_bytes: 0, rx_max_data: 0, rx_win_sent: false,
+        rx_win_pending: false,
     }
 }
 
