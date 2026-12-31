@@ -1,9 +1,10 @@
 # `@anomaly/p2p`
 
-Minimal, zero-dependency TypeScript SDK for `blood-p2p`:
+Minimal, zero-dependency TypeScript SDK for `blood-p2p` (ABI `1.1.0`, `0x00010100`):
 
-- `@anomaly/p2p` / `@anomaly/p2p/signal` — shared WebSocket signaling + binary `relay_data` client (`0x01 || peer_key[32] || payload[..<=65536]`) with WebCrypto Ed25519 challenge auth (`blood-p2p.v1.sig-auth || nonce[32]`), keepalive pings, and equal-jittered exponential backoff. Runs in Bun, Node, and modern browsers (no `bun:ffi` or `node:*` imports).
-- `@anomaly/p2p/ffi` + `@anomaly/p2p/bun` — native Bun endpoint over `libblood_p2p.{so,dylib,dll}` via `bun:ffi`, using reused caller-owned scratch buffers for `bp_conn_send_batch` and `bp_conn_poll_batch`, `Bun.udpSocket` (`sendMany`), a single timer driven by `bp_conn_next_deadline_ns`, and RFC 5389 STUN `srflx` discovery (`@anomaly/p2p/stun`).
+- `@anomaly/p2p` / `@anomaly/p2p/signal` — shared WebSocket signaling + binary `relay_data` client (`0x01 || peer_key[32] || payload[..<=65536]`) with WebCrypto Ed25519 challenge auth (`blood-p2p.v1.sig-auth || nonce[32]`), `pair_publish` / `pair_lookup` rendezvous (`blood-p2p.v1.pair-pub`, WebCrypto Ed25519 signing and verification), keepalive pings, and equal-jittered exponential backoff. Runs in Bun, Node, and modern browsers (no `bun:ffi` or `node:*` imports).
+- `@anomaly/p2p/ffi` + `@anomaly/p2p/bun` — native Bun endpoint over `libblood_p2p.{so,dylib,dll}` via `bun:ffi`, using reused caller-owned scratch buffers for `bp_conn_send_batch` and `bp_conn_poll_batch`, IPv4 + optional IPv6 `Bun.udpSocket` (with `from`-address steering), trickle ICE, local ICE restart (`ep.onNetworkChange()` / `conn.restartIce()` / `NeedIceRestart`), native `expectedPeerKey` pinning and `ConnConfig` TLV knobs, `conn.stats()` (`bp_conn_stats`) and `conn.pathInfo()` / `conn.describe()` (`bp_conn_describe`), a single timer driven by `bp_conn_next_deadline_ns`, and RFC 5389 STUN `srflx` discovery (`@anomaly/p2p/stun`) with `related` `raddr`/`rport`.
+- `@anomaly/p2p/pair` — thin typed Bun-FFI wrapper over `p2p_pair` (`opencode-pair/1`): `encodePairCode`, `parsePairCode`, `hashPairCode`, `lookupBuckets`, `deriveLookupKey` (RFC 9106 Argon2id), `PairJoiner`, and `PairTable` (generation-stamped handles, single-guess SPAKE2, MAC-authenticated `EnrollReq`/`EnrollResp`, secret zeroization on `free()` / `wipe()`).
 - `@anomaly/p2p/browser` — thin `RTCPeerConnection` wrapper (DataChannel `"p2p"`, default `stun:p2p.anoma.ly:3478`, optional TURN `iceServers`, 60 KiB chunking, trickle ICE, ICE restart, optional raw binary WS `relayFallback`).
 
 ## Install
@@ -54,21 +55,35 @@ const carrier: Link.Carrier = {
 }
 ```
 
-Unlike `iroh`'s byte stream, `PeerStream` is already message-framed (no 2-byte length prefix needed). In carrier mode the max single frame is `MAX_FRAME_BYTES = 65_497` (`65536 - 25` relay AEAD `- 14` carrier header).
+Unlike `iroh`'s byte stream, `PeerStream` is already message-framed (no 2-byte length prefix needed). In carrier mode the max single frame is `MAX_FRAME_BYTES = 65_497` (`65536 - 25` relay AEAD `- 14` carrier header); oversized frames return `BP_ERR_INVALID_FORMAT` (`-8`) from `bp_conn_send` / `bp_conn_send_batch` and throw `RangeError` in `PeerConn`.
+
+### Connection options, telemetry & ICE restart
+
+- `bind({ connConfig, ipv6, bindHostV6, bindPortV6, ... })` and `ep.connect(peerKey, { expectedPeerKey, connConfig, ... })` pass `expectedPeerKey` (defaults to `peerKey` in carrier mode; `false` disables native pinning) and `P2pConfig` TLV knobs (`maxTxBytes`, `maxRxBytes`, `maxStreamTxBytes`, `maxStreamRxBytes`, `maxStreams`, `drainTimeoutMs`, `idleTimeoutMs`, `requireDtlsCookie`, `dtlsMtu`, `dataChannelLabel`, `probeIntervalMs`, `minSwitchDwellMs`, `failoverMisses`, `clockJumpThresholdMs`, `hysteresisMs`, `lanPreferMs`) to `bp_conn_new_ex`.
+- `conn.stats()` returns combined SDK-tracked and native `bp_conn_stats` counters (JSON-safe `number`s; use `decodeConnStats` in `@anomaly/p2p/ffi` for exact `bigint` timestamps).
+- `conn.describe()` returns a `Link.Carrier`-compatible `CarrierDescription` backed by `bp_conn_describe`; `conn.pathInfo()` returns the full `PathInfo` (`mode`, `phase`, `rttMs`, `iceGen`, `unackedBytes`, `peerKey`, `localAddr`, `remoteAddr`).
+- `ep.onNetworkChange()` refreshes local IPv4/IPv6 interfaces, triggers `bp_conn_on_network_change` + `bp_conn_replace_local_candidates` on live connections, and trickles the refreshed candidate set. `conn.restartIce()` restarts a single connection (also triggered automatically on `BP_ACT_EVENT_NEED_ICE_RESTART`).
+- `ep.signal` exposes the underlying `SignalClient` (including `pairPublish` and `pairLookup`).
+
+## Four-word pairing (`opencode-pair/1`)
+
+```ts
+import { encodePairCode, lookupBuckets, deriveLookupKey, PairTable, PairJoiner } from "@anomaly/p2p/pair"
+
+const code = encodePairCode()
+const [bucket] = lookupBuckets()
+const lk = deriveLookupKey(code, bucket)
+await hostEp.signal.pairPublish({ lookupKey: lk.seed, seq: 1, status: "open", ttlSecs: 300 })
+
+const found = await joinerEp.signal.pairLookup(lk.publicKey) // verifies Ed25519 sig under lookup_pub
+// Then dial found.peerKeyHex and exchange PairJoiner / PairTable frames over a PeerStream.
+lk.wipe()
+```
 
 ## Browser mode & `raw_datachannel_mode`
 
-`BrowserEndpoint` (`src/browser.ts`) talks plain WebRTC DataChannel `"p2p"` without `p2p_conn`'s carrier or relay-AEAD envelope. Pair it with `rawDataChannel: true` on the native `PeerEndpoint` and run an end-to-end encrypted layer such as OpenCode's Noise XX `Link` on top (especially if enabling `relayFallback: true`). Pass `gatherTimeoutMs: 1500` when dialing a `p2p_ffi` peer so ICE candidates are embedded in the SDP until `bp_conn_on_remote_candidate` is exported.
+`BrowserEndpoint` (`src/browser.ts`) talks plain WebRTC DataChannel `"p2p"` without `p2p_conn`'s carrier or relay-AEAD envelope. Pair it with `rawDataChannel: true` on the native `PeerEndpoint` and run an end-to-end encrypted layer such as OpenCode's Noise XX `Link` on top (especially if enabling `relayFallback: true`). Inbound trickle ICE `candidate` messages are handled directly by `src/bun.ts` via `bp_conn_on_remote_candidate`.
 
-## `p2p_ffi` gaps noted
+## Runtime scope
 
-`bp_conn_on_relay` and `raw_datachannel_mode` (`raw_dc` on `bp_conn_new`) are already exported. The remaining gaps in `pkg/p2p_ffi` (left untouched here):
-
-1. **`bp_conn_stats` / `bp_conn_describe`** — `mn_stats` (`ConnStats`) and `mn_describe` (`PathInfo`) are not exported. `conn.stats()` reports SDK-tracked byte/frame/packet counters plus `mode`, `phase`, and `rttMs` from `Connected`/`PathChanged` events.
-2. **`bp_conn_on_remote_candidate`** — `mn_on_remote_candidate` is not exported, so inbound trickle ICE `candidate` messages are ignored by `src/bun.ts`; candidates must be present in the SDP offer/answer.
-3. **`bp_conn_on_network_change` / `bp_conn_replace_local_candidates`** — not exported; `NeedIceRestart` cannot trigger a local ICE restart yet (remote `ice_restart` offers are handled via `bp_conn_on_offer`).
-4. **`bp_conn_add_candidate` `related` address & IPv6** — always sets `related: .None` (so `Srflx` candidates don't carry their local `raddr`/`rport` base for `mi_base`), and both `bp_conn_add_candidate` and `bp_conn_on_udp_v4` are IPv4-only (no `bp_conn_on_udp_v6`).
-5. **`expected_peer_key` & `P2pConfig` knobs** — `bp_conn_new` does not accept `expected_peer_key` or buffer/timeout config. `src/bun.ts` enforces peer-key pinning in carrier mode on `BP_ACT_EVENT_CONNECTED` and aborts with `CloseReason.IdentityMismatch` on mismatch.
-6. **`BP_ACT_SEND_UDP` omits `from`** — only `to` is encoded, so multi-homed hosts cannot steer outbound packets to a specific interface socket.
-7. **Oversized `mn_send` returns `BP_ERR_FULL`** — in carrier mode, frames `> 65_497` bytes return `Full` rather than `InvalidFormat`; `src/bun.ts` rejects them up front with `RangeError` so `write()` never stalls on backpressure.
-8. **No Node native FFI** — `src/bun.ts` uses `bun:ffi` and `Bun.udpSocket`. `src/signal.ts` works in Node directly; native Node support would need an N-API/koffi or WASM32 wrapper.
+- **Node native FFI is intentionally out of scope.** `@anomaly/p2p` targets Bun (via `bun:ffi` and `Bun.udpSocket`), browsers (via `RTCPeerConnection`), and C/Blood/WASM32 callers. `@anomaly/p2p` and `@anomaly/p2p/signal` still run directly in Node using standard WebSocket and WebCrypto.

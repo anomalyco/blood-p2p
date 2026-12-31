@@ -455,7 +455,7 @@ priv fn mn_try_send(mut c: P2pConn, stream_id: u16, bytes: [u8], now_ns: u64) ->
         return (status, out)
     }
     // Every accepted envelope has to fit on the fallback path too.
-    if bytes.len() > mn_message_limit(c) - MN_HEADER { return (.Full, []) }
+    if bytes.len() > mn_message_limit(c) - MN_HEADER { return (.InvalidFormat, []) }
     let via = c.path.via_channel
     match mn_car_enqueue_inner(mut c.carrier, stream_id, bytes, now_ns) {
         .Err(status) => (status, [])

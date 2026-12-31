@@ -24,17 +24,37 @@ import {
   BP_ACT_SEND_RELAY,
   BP_ACT_SEND_SIGNAL,
   BP_ACT_SEND_UDP,
+  BP_ERR_INVALID_FORMAT,
   SendBatchWriter,
   decodePollBatch,
   formatIpv4Be,
+  formatIpv6,
+  loadBloodP2p,
   parseIpv4Be,
+  parseIpv6,
+  slicePtr,
 } from "../src/ffi.ts"
 import {
+  PairError,
+  PairJoiner,
+  PairTable,
+  deriveLookupKey,
+  encodePairCode,
+  hashPairCode,
+  lookupBuckets,
+  parsePairCode,
+} from "../src/pair.ts"
+import {
+  PAIR_STATUS_BYTE,
   SignalClient,
+  SignalRequestError,
+  buildPairPublishMessage,
   decodeRelayFrame,
   encodeRelayFrame,
   identityFromSeed,
   jitteredBackoffMs,
+  signPairPublish,
+  verifyPairRecord,
   type InboundSignal,
 } from "../src/signal.ts"
 import { buildStunBindingRequest, parseStunBindingResponse } from "../src/stun.ts"
@@ -76,6 +96,11 @@ describe("FFI batch codec & IPv4 helpers", () => {
     expect(parseIpv4Be("::1")).toBeNull()
     expect(formatIpv4Be(0x7f00_0001)).toBe("127.0.0.1")
     expect(formatIpv4Be(0xffff_ffff)).toBe("255.255.255.255")
+    expect(formatIpv6(parseIpv6("::1")!)).toBe("::1")
+    expect(formatIpv6(parseIpv6("fd00:0:0:0::2%eth0")!)).toBe("fd00::2")
+    expect(formatIpv6(parseIpv6("::")!)).toBe("::")
+    expect(parseIpv6("127.0.0.1")).toBeNull()
+    expect(parseIpv6("fd00:::1")).toBeNull()
   })
 
   test("SendBatchWriter packs, refuses overflow when non-empty, grows when empty, and compacts", () => {
@@ -112,8 +137,14 @@ describe("FFI batch codec & IPv4 helpers", () => {
       pos += 7 + payload.byteLength
     }
 
-    const udp = new Uint8Array([4, 127, 0, 0, 1, 0x10, 0xe1, 0xaa, 0xbb])
+    // ABI 1.1: [to: sockaddr][from: opt_sockaddr][bytes]
+    const udp = new Uint8Array([4, 127, 0, 0, 1, 0x10, 0xe1, 4, 10, 0, 0, 2, 0x13, 0x88, 0xaa, 0xbb])
     put(BP_ACT_SEND_UDP, 0, udp)
+    const udp6 = new Uint8Array(19 + 1 + 2)
+    udp6[0] = 6; udp6[16] = 1; udp6[17] = 0x20; udp6[18] = 0xfb // ::1:8443
+    udp6[19] = 0 // from = None
+    udp6[20] = 0xcc; udp6[21] = 0xdd
+    put(BP_ACT_SEND_UDP, 0, udp6)
     put(BP_ACT_SEND_RELAY, 0, enc.encode("rel"))
     const connPk = new Uint8Array(34)
     connPk[0] = 4 // direct-lan
@@ -139,7 +170,10 @@ describe("FFI batch codec & IPv4 helpers", () => {
 
     const seen: string[] = []
     const count = decodePollBatch(buf, view, pos, {
-      onSendUdpV4: (ip, port, d) => seen.push(`udp:${formatIpv4Be(ip)}:${port}:${toHex(d)}`),
+      onSendUdpV4: (ip, port, d, fIp, fPort) =>
+        seen.push(`udp:${formatIpv4Be(ip)}:${port}:from=${fIp === null ? "none" : `${formatIpv4Be(fIp)}:${fPort}`}:${toHex(d)}`),
+      onSendUdpV6: (ip, port, d, fIp) =>
+        seen.push(`udp6:[${formatIpv6(ip)}]:${port}:from=${fIp ? formatIpv6(fIp) : "none"}:${toHex(d)}`),
       onSendRelay: (d) => seen.push(`relay:${dec.decode(d)}`),
       onConnected: (m, pk) => seen.push(`conn:${m}:${pk ? pk[0]!.toString(16) : "none"}`),
       onPathChanged: (m, rtt) => seen.push(`path:${m}:${rtt}`),
@@ -153,9 +187,10 @@ describe("FFI batch codec & IPv4 helpers", () => {
       onStreamReset: (sid, code) => seen.push(`rst:${sid}:${code}`),
     })
 
-    expect(count).toBe(12)
+    expect(count).toBe(13)
     expect(seen).toEqual([
-      "udp:127.0.0.1:4321:aabb",
+      "udp:127.0.0.1:4321:from=10.0.0.2:5000:aabb",
+      "udp6:[::1]:8443:from=none:ccdd",
       "relay:rel",
       "conn:direct-lan:cd",
       "path:direct-v4:42",
@@ -478,4 +513,223 @@ describe("Bun native PeerEndpoint (bun:ffi)", () => {
       await Promise.all([a.close(), b.close()])
     }
   }, 60_000)
+})
+
+describe("Pairing rendezvous (signal.ts) & @anomaly/p2p/pair (bun:ffi)", () => {
+  let relay: MockRelay
+  beforeAll(() => {
+    relay = startMockRelay()
+  })
+  afterAll(() => {
+    relay.stop()
+  })
+
+  test("buildPairPublishMessage matches exact 63-byte wire layout and status bytes", async () => {
+    const hostPub = new Uint8Array(32).fill(0xab)
+    const mOpen = buildPairPublishMessage(0x0102_0304_0506_0708n, "open", hostPub)
+    expect(mOpen.byteLength).toBe(63)
+    expect(dec.decode(mOpen.subarray(0, 21))).toBe("blood-p2p.v1.pair-pub")
+    expect(mOpen[21]).toBe(0x00)
+    expect(toHex(mOpen.subarray(22, 30))).toBe("0102030405060708")
+    expect(mOpen[30]).toBe(PAIR_STATUS_BYTE.open)
+    expect(mOpen[30]).toBe(0x01)
+    expect(mOpen.subarray(31)).toEqual(hostPub)
+    expect(buildPairPublishMessage(1, "used", hostPub)[30]).toBe(0x02)
+    expect(buildPairPublishMessage(2, "closed", hostPub)[30]).toBe(0x03)
+
+    const lookupId = await identityFromSeed(randomSeed())
+    const sig = await signPairPublish(lookupId, 7, "open", hostPub)
+    expect(await verifyPairRecord({ lookupPub: lookupId.publicKey, peerKey: hostPub, seq: 7, status: "open", sig })).toBe(true)
+    expect(await verifyPairRecord({ lookupPub: lookupId.publicKey, peerKey: hostPub, seq: 8, status: "open", sig })).toBe(false)
+    expect(await verifyPairRecord({ lookupPub: lookupId.publicKey, peerKey: hostPub, seq: 7, status: "used", sig })).toBe(false)
+  })
+
+  test("SignalClient pairPublish / pairLookup + stale_seq + not_found + TTL clamp", async () => {
+    const hostId = await identityFromSeed(randomSeed())
+    const joinerId = await identityFromSeed(randomSeed())
+    const lookupSeed = randomSeed()
+    const lookupId = await identityFromSeed(lookupSeed)
+    const host = new SignalClient({ url: relay.url, identity: hostId, keepaliveMs: 0 })
+    const joiner = new SignalClient({ url: relay.url, identity: joinerId, keepaliveMs: 0 })
+    try {
+      await Promise.all([host.ready(), joiner.ready()])
+      expect(await joiner.pairLookup(lookupId.publicKey)).toBeNull()
+
+      const pub1 = await host.pairPublish({ lookupKey: lookupSeed, seq: 1, status: "open", ttlSecs: 999 })
+      expect(pub1).toEqual({ lookupPubHex: lookupId.id, seq: 1, status: "open", ttlSecs: 300 })
+
+      const found = await joiner.pairLookup(lookupId.id)
+      expect(found).not.toBeNull()
+      expect(found!.peerKeyHex).toBe(hostId.id)
+      expect(found!.status).toBe("open")
+      expect(found!.seq).toBe(1)
+
+      await expect(host.pairPublish({ lookupKey: lookupId, seq: 1, status: "used" })).rejects.toBeInstanceOf(SignalRequestError)
+
+      const pub2 = await host.pairPublish({ lookupKey: lookupId, seq: 2, status: "used", ttlSecs: 60 })
+      expect(pub2.status).toBe("used")
+      expect((await joiner.pairLookup(lookupId.publicKey))?.status).toBe("used")
+    } finally {
+      host.close()
+      joiner.close()
+    }
+  })
+
+  test("pair.ts code, Argon2id lookup key, full SPAKE2 round-trip, wrong-code burn, and handle reuse", async () => {
+    const code = encodePairCode(new Uint8Array([0x12, 0x34, 0x56, 0x78, 0x9a, 0xb0]))
+    expect(code.split("-")).toHaveLength(4)
+    expect(parsePairCode(`https://opencode.ai/auth/connect/${code.toUpperCase()}?a=1`)).toBe(code)
+    expect(hashPairCode(code)).toEqual(hashPairCode(code.replaceAll("-", " ")))
+    expect(() => parsePairCode("bad-word-list-zzzz")).toThrow(PairError)
+    expect(lookupBuckets(43_200)).toEqual([2n, 1n, 3n])
+
+    const lk = deriveLookupKey(code, 2n, { memKib: 64, iterations: 1, parallelism: 1 })
+    const hostId = await identityFromSeed(randomSeed())
+    const joinerId = await identityFromSeed(randomSeed())
+    const table = new PairTable(2)
+    try {
+      const pid = table.insert({ code, lookupPub: lk.publicKey, hostPub: hostId.publicKey, nowNs: 1000n })
+      expect(table.state(pid)).toBe("pending")
+
+      const { joiner, hello } = PairJoiner.start({
+        code,
+        lookupPub: lk.publicKey,
+        joinerPub: joinerId.publicKey,
+        hostPub: hostId.publicKey,
+      })
+      try {
+        const { pairId, hostHello } = table.claimHello(joinerId.publicKey, hello, { nowNs: 1001n })
+        expect(pairId).toBe(pid)
+        expect(table.state(pid)).toBe("claimed")
+
+        const jConf = joiner.recvHello(hostId.publicKey, hostHello)
+        const hConf = table.recvConfirm(pid, joinerId.publicKey, jConf, 1002n)
+        joiner.recvConfirm(hostId.publicKey, hConf)
+        expect(joiner.state).toBe("confirmed")
+        expect(table.state(pid)).toBe("confirmed")
+
+        const reqFrame = joiner.sendEnroll({
+          ed25519Pub: joinerId.publicKey,
+          role: "worker",
+          name: "laptop",
+          platform: "linux",
+        })
+        const gotReq = table.recvEnroll(pid, joinerId.publicKey, reqFrame, 1003n)
+        expect(gotReq).toEqual({
+          ed25519Pub: joinerId.publicKey,
+          role: "worker",
+          name: "laptop",
+          platform: "linux",
+        })
+
+        const respFrame = table.sendEnrollResp(
+          pid,
+          {
+            serverPub: hostId.publicKey,
+            deviceId: "dev_42",
+            assignedName: "laptop",
+            relayUrls: ["wss://p2p.anoma.ly/ws"],
+          },
+          1004n,
+        )
+        const gotResp = joiner.recvEnrollResp(hostId.publicKey, respFrame)
+        expect(gotResp).toEqual({
+          serverPub: hostId.publicKey,
+          deviceId: "dev_42",
+          assignedName: "laptop",
+          relayUrls: ["wss://p2p.anoma.ly/ws"],
+        })
+        expect(joiner.state).toBe("completed")
+        expect(table.state(pid)).toBe("completed")
+      } finally {
+        joiner.free()
+      }
+      expect(() => joiner.state).toThrow(PairError)
+
+      expect(table.prune(1005n)).toBe(1)
+      const pid2 = table.insert({ code, lookupPub: lk.publicKey, hostPub: hostId.publicKey, nowNs: 1006n })
+      expect(pid2).not.toBe(pid)
+      expect(table.cancel(pid)).toBe(false)
+
+      // Wrong code burns pid2.
+      const wrongCode = encodePairCode(new Uint8Array([0xfe, 0xdc, 0xba, 0x98, 0x76, 0x50]))
+      const bad = PairJoiner.start({
+        code: wrongCode,
+        lookupPub: lk.publicKey,
+        joinerPub: joinerId.publicKey,
+        hostPub: hostId.publicKey,
+      })
+      try {
+        const claimed = table.claimHello(joinerId.publicKey, bad.hello, { nowNs: 1007n })
+        const badConf = bad.joiner.recvHello(hostId.publicKey, claimed.hostHello)
+        expect(() => table.recvConfirm(pid2, joinerId.publicKey, badConf, 1008n)).toThrow(PairError)
+        expect(table.state(pid2)).toBe("burned")
+      } finally {
+        bad.joiner.free()
+      }
+    } finally {
+      table.free()
+      lk.wipe()
+      expect(lk.seed.every((b) => b === 0)).toBe(true)
+    }
+  })
+
+  test("expectedPeerKey pinning, stats/pathInfo, oversized FFI send, and onNetworkChange + trickle ICE", async () => {
+    const a = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, bindHost: "127.0.0.1" })
+    const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, bindHost: "127.0.0.1" })
+    try {
+      // Wrong expectedPeerKey fails with IdentityMismatch inside p2p_conn.
+      const wrongKey = (await identityFromSeed(randomSeed())).publicKey
+      let caught: unknown
+      try {
+        await a.connect(b.id, { expectedPeerKey: wrongKey, timeoutMs: 5000 })
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeInstanceOf(ConnClosedError)
+      expect((caught as ConnClosedError).reason).toBe(CloseReason.IdentityMismatch)
+      // Drain and abort B's half of the rejected attempt before re-dialing.
+      const staleB = await b.accept()
+      staleB?.abort(CloseReason.Aborted)
+
+      // Fresh pinned connection with connConfig.
+      const acceptP = b.accept()
+      const ca = await a.connect(b.id, { connConfig: { idleTimeoutMs: 45_000, requireDtlsCookie: true } })
+      const cb = (await acceptP)!
+      await Promise.all([waitForDirect(ca), waitForDirect(cb)])
+
+      // Native bp_conn_send rejects oversized carrier frame with BP_ERR_INVALID_FORMAT (-8).
+      const lib = loadBloodP2p()
+      const huge = new Uint8Array(MAX_FRAME_BYTES + 1)
+      expect(lib.bp_conn_send(a._engine, ca._handle, 0, slicePtr(huge), BigInt(huge.byteLength), process.hrtime.bigint())).toBe(BP_ERR_INVALID_FORMAT)
+
+      // stats() + pathInfo() + JSON-safety.
+      const st = ca.stats()
+      expect(st.directUpgrades).toBeGreaterThanOrEqual(1)
+      expect(st.firstConnectedNs).not.toBeNull()
+      expect(st.firstDirectNs).not.toBeNull()
+      expect(st.txFullCount).toBe(0)
+      expect(() => JSON.stringify(st)).not.toThrow()
+
+      const info = ca.pathInfo()
+      expect(isDirectMode(info.mode)).toBe(true)
+      expect(info.peerKey ? toHex(info.peerKey) : null).toBe(b.id)
+      expect(info.localAddr?.ip).toBe("127.0.0.1")
+      expect(info.remoteAddr?.ip).toBe("127.0.0.1")
+
+      // Local ICE restart via onNetworkChange() + trickle candidate delivery back to direct.
+      const prevGen = info.iceGen
+      a.onNetworkChange()
+      expect(ca.stats().iceRestarts).toBe(1)
+      expect(ca.pathInfo().iceGen).toBeGreaterThan(prevGen)
+      await Promise.all([waitForDirect(ca), waitForDirect(cb)])
+
+      const sa = ca.openStream()
+      await sa.write(enc.encode("after-restart"))
+      const sb = (await cb.acceptStream())!
+      expect(dec.decode((await sb.read())!)).toBe("after-restart")
+    } finally {
+      await Promise.all([a.close(), b.close()])
+    }
+  })
 })

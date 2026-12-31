@@ -913,8 +913,8 @@ test "relay boundaries: reject a low-order Init, enforce the migratable cap and 
     mn_relay(mut p)
     let data = std.bytes.Bytes.with_capacity(65498)
     for _ in 0u64..65498 { data.push_byte(4) }
-    let (full, none) = mn_send(mut p.a, 0, data, 1)
-    assert full == .Full && none.is_empty()
+    let (over, none) = mn_send(mut p.a, 0, data, 1)
+    assert over == .InvalidFormat && none.is_empty() && mn_stats(p.a).tx_full_count == 0
     p.a.relay.tx_seq = std.u64.MAX - 2
     let (ok, frames) = mn_send(mut p.a, 0, data.view_of()[..65497], 1)
     assert ok == .Sent && mn_wire(frames, 3).len() == p2p_relay.MR_SIG_MAX_RELAY_DATA

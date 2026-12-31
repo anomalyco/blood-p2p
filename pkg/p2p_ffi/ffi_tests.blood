@@ -63,7 +63,7 @@ priv fn t_bytes_eq(a: [u8], b: [u8]) -> bool {
 
 test "ffi: version, engine bounds, and handle lifecycle" {
     assert main() == 0i32
-    assert bp_version() == 0x00010000u32
+    assert bp_version() == 0x00010100u32
     assert bp_engine_new(0u32) == 0u64
     assert bp_engine_new(65536u32) == 0u64
     assert bp_engine_free(0u64) == p2p_ffi_core.BP_ERR_INVALID
@@ -122,8 +122,9 @@ test "ffi: batched codec round-trips all 9 action kinds" {
     v6_oct[15u64] = 1u8
     let v6 = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V6 { octets: v6_oct }, port: 8443u16 }
 
+    let v4_from = p2p_core.SocketAddr { ip: p2p_core.IpAddr.from_v4_u32(0x0a000001u32), port: 9999u16 }
     q.push_back(.SendUdp { from: .None, to: v4, bytes: t_vec("u4") })
-    q.push_back(.SendUdp { from: .None, to: v6, bytes: t_vec("u6") })
+    q.push_back(.SendUdp { from: .Some(v4_from), to: v6, bytes: t_vec("u6") })
     q.push_back(.SendRelay { bytes: t_vec("rel") })
     q.push_back(.Event { ev: .Connected { mode: .DirectLan, peer_key: .Some(pk) } })
     q.push_back(.Event { ev: .Connected { mode: .Relay, peer_key: .None } })
@@ -142,19 +143,22 @@ test "ffi: batched codec round-trips all 9 action kinds" {
     let raw = out.view_range(0u64, n.to_u64())
     let pos: u64 = 0u64
 
-    // 1. SendUdp v4
-    assert raw[pos] == p2p_ffi_core.BP_ACT_SEND_UDP && t_get_u16_le(raw, pos + 1u64) == 0u16 && t_get_u32_le(raw, pos + 3u64) == 9u32
+    // 1. SendUdp v4 (from = None -> 1 byte 0x00)
+    assert raw[pos] == p2p_ffi_core.BP_ACT_SEND_UDP && t_get_u16_le(raw, pos + 1u64) == 0u16 && t_get_u32_le(raw, pos + 3u64) == 10u32
     assert raw[pos + 7u64] == 4u8 && raw[pos + 8u64] == 127u8 && raw[pos + 11u64] == 1u8
     assert t_get_u16_be(raw, pos + 12u64) == 4321u16
-    assert t_bytes_eq(raw[pos + 14u64..pos + 16u64], "u4")
-    pos += 16u64
+    assert raw[pos + 14u64] == 0u8
+    assert t_bytes_eq(raw[pos + 15u64..pos + 17u64], "u4")
+    pos += 17u64
 
-    // 2. SendUdp v6
-    assert raw[pos] == p2p_ffi_core.BP_ACT_SEND_UDP && t_get_u32_le(raw, pos + 3u64) == 21u32
+    // 2. SendUdp v6 (from = Some(10.0.0.1:9999) -> 7 bytes)
+    assert raw[pos] == p2p_ffi_core.BP_ACT_SEND_UDP && t_get_u32_le(raw, pos + 3u64) == 28u32
     assert raw[pos + 7u64] == 6u8 && raw[pos + 23u64] == 1u8
     assert t_get_u16_be(raw, pos + 24u64) == 8443u16
-    assert t_bytes_eq(raw[pos + 26u64..pos + 28u64], "u6")
-    pos += 28u64
+    assert raw[pos + 26u64] == 4u8 && raw[pos + 27u64] == 10u8 && raw[pos + 30u64] == 1u8
+    assert t_get_u16_be(raw, pos + 31u64) == 9999u16
+    assert t_bytes_eq(raw[pos + 33u64..pos + 35u64], "u6")
+    pos += 35u64
 
     // 3. SendRelay
     assert raw[pos] == p2p_ffi_core.BP_ACT_SEND_RELAY && t_get_u32_le(raw, pos + 3u64) == 3u32
@@ -302,11 +306,11 @@ test "ffi: send_batch validates framing and stops cleanly on Full" { provide { c
     t_push_frame(mut mixed, 40u16, "after")
     assert bp_conn_send_batch(eng, c, mixed.view_of(), 3u64) == 2i32
 
-    // First frame alone hitting Full returns 0 (0 accepted).
+    // First frame alone exceeding the 65_497-byte carrier limit returns BP_ERR_INVALID_FORMAT.
     let tail = std.bytes.Bytes.new()
     t_push_frame(mut tail, 30u16, huge.view_of())
-    assert bp_conn_send_batch(eng, c, tail.view_of(), 3u64) == 0i32
-    assert bp_conn_send(eng, c, 30u16, huge.view_of(), 3u64) == p2p_ffi_core.BP_ERR_FULL
+    assert bp_conn_send_batch(eng, c, tail.view_of(), 3u64) == p2p_ffi_core.BP_ERR_INVALID_FORMAT
+    assert bp_conn_send(eng, c, 30u16, huge.view_of(), 3u64) == p2p_ffi_core.BP_ERR_INVALID_FORMAT
 
     // Confirm only the 2 accepted data frames (plus Connected event + ID proof) were queued, not "ok" or "after".
     let poll = std.bytes.Bytes.zeroed(4096u64)
@@ -625,3 +629,388 @@ test "bp_conn stream lifecycle exports and event batch encoding" {
     assert v[14] == p2p_ffi_core.BP_ACT_EVENT_STREAM_RESET && v[15] == 2u8 && v[17] == 2u8
     assert v[21] == 1u8 && v[22] == 2u8
 }
+
+priv fn t_push_u64_le(mut b: std.bytes.Bytes, v: u64) {
+    for i in 0u64..8u64 { b.push_byte(((v >> (i * 8u64)) & 0xffu64).to_u8()) }
+}
+
+priv fn t_push_u16_str(mut b: std.bytes.Bytes, s: str) {
+    t_push_u16_le(mut b, s.len().to_u16())
+    b.push_str(s)
+}
+
+priv fn t_push_tlv_u64(mut b: std.bytes.Bytes, tag: u8, v: u64) {
+    b.push_byte(tag)
+    t_push_u16_le(mut b, 8u16)
+    t_push_u64_le(mut b, v)
+}
+
+priv fn t_seed64(ed_tag: u8, rng_tag: u8) -> [u8; 64] {
+    let s: [u8; 64] = [0u8; 64]
+    for i in 0u64..32u64 {
+        s[i] = ed_tag.wrapping_add(i.to_u8())
+        s[32u64 + i] = rng_tag.wrapping_add(i.to_u8())
+    }
+    s
+}
+
+test "ffi: bp_conn_new_ex expected_peer_key pinning and cfg_tlv" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
+    let eng = bp_engine_new(8u32)
+    assert eng != 0u64
+    defer { let _ = bp_engine_free(eng) }
+
+    let empty: [u8; 0] = []
+    let sa = t_seed64(11u8, 21u8)
+    let sb = t_seed64(31u8, 41u8)
+    let ed_a = t_seed(11u8)
+    let ed_b = t_seed(31u8)
+    let pk_a = p2p_core.mc_ed25519_public(ed_a)
+    let pk_b = p2p_core.mc_ed25519_public(ed_b)
+
+    // Invalid pin length and invalid TLV rejected.
+    let bad_pk: [u8; 16] = [1u8; 16]
+    assert bp_conn_new_ex(eng, 1u32, 0u32, sa, bad_pk, empty, T_SECS, 1u64) == 0u64
+    let bad_tlv: [u8; 4] = [99u8, 1u8, 0u8, 0u8]
+    assert bp_conn_new_ex(eng, 1u32, 0u32, sa, empty, bad_tlv, T_SECS, 1u64) == 0u64
+    let trunc_tlv: [u8; 2] = [1u8, 8u8]
+    assert bp_conn_new_ex(eng, 1u32, 0u32, sa, empty, trunc_tlv, T_SECS, 1u64) == 0u64
+
+    // Wrong expected_peer_key closes with IdentityMismatch (7) inside p2p_conn.
+    let wrong_pk: [u8; 32] = [0x55u8; 32]
+    let a_bad = bp_conn_new_ex(eng, 1u32, 0u32, sa, wrong_pk, empty, T_SECS, 1u64)
+    let b_bad = bp_conn_new_ex(eng, 0u32, 0u32, sb, pk_a, empty, T_SECS, 1u64)
+    assert a_bad != 0u64 && b_bad != 0u64
+    assert bp_conn_set_relay_ready(eng, a_bad, 1u32, 2u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_set_relay_ready(eng, b_bad, 1u32, 2u64) == p2p_ffi_core.BP_OK
+    let saw_mismatch: bool = false
+    let buf = std.bytes.Bytes.zeroed(8192u64)
+    for _ in 0u64..6u64 {
+        let da = buf.slice_mut(0u64, 8192u64)
+        let na = bp_conn_poll_batch(eng, a_bad, mut da)
+        if na > 0i32 {
+            let raw = buf.view_range(0u64, na.to_u64())
+            let pos: u64 = 0u64
+            while pos < raw.len() {
+                let k = raw[pos]
+                let l = t_get_u32_le(raw, pos + 3u64).to_u64()
+                if k == p2p_ffi_core.BP_ACT_SEND_RELAY {
+                    let _ = bp_conn_on_relay(eng, b_bad, raw[pos + 7u64..pos + 7u64 + l], 2u64)
+                } else if k == p2p_ffi_core.BP_ACT_EVENT_CLOSED && raw[pos + 7u64] == 7u8 {
+                    saw_mismatch = true
+                }
+                pos += 7u64 + l
+            }
+        }
+        let db = buf.slice_mut(0u64, 8192u64)
+        let nb = bp_conn_poll_batch(eng, b_bad, mut db)
+        if nb > 0i32 {
+            let raw = buf.view_range(0u64, nb.to_u64())
+            let pos: u64 = 0u64
+            while pos < raw.len() {
+                let k = raw[pos]
+                let l = t_get_u32_le(raw, pos + 3u64).to_u64()
+                if k == p2p_ffi_core.BP_ACT_SEND_RELAY {
+                    let _ = bp_conn_on_relay(eng, a_bad, raw[pos + 7u64..pos + 7u64 + l], 2u64)
+                }
+                pos += 7u64 + l
+            }
+        }
+    }
+    assert saw_mismatch
+    assert bp_conn_phase(eng, a_bad) == 5i32
+
+    // Matching expected_peer_key + small max_tx_bytes TLV exercises real Full backpressure + stats/describe.
+    let tlv = std.bytes.Bytes.new()
+    t_push_tlv_u64(mut tlv, p2p_ffi_core.BP_CFG_MAX_TX_BYTES, 16u64)
+    t_push_tlv_u64(mut tlv, p2p_ffi_core.BP_CFG_IDLE_TIMEOUT_MS, 45000u64)
+    tlv.push_byte(p2p_ffi_core.BP_CFG_REQUIRE_DTLS_COOKIE)
+    t_push_u16_le(mut tlv, 1u16)
+    tlv.push_byte(1u8)
+    let a = bp_conn_new_ex(eng, 1u32, 0u32, sa, pk_b, tlv.view_of(), T_SECS, 10u64)
+    let b = bp_conn_new_ex(eng, 0u32, 0u32, sb, pk_a, empty, T_SECS, 10u64)
+    assert a != 0u64 && b != 0u64
+    assert bp_conn_set_relay_ready(eng, a, 1u32, 20u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_set_relay_ready(eng, b, 1u32, 20u64) == p2p_ffi_core.BP_OK
+    t_pump_relay(eng, a, b, 20u64, 6u64)
+    assert bp_conn_phase(eng, a) == 2i32
+
+    // 10-byte frame fits in 16-byte max_tx_bytes; second 10-byte frame hits real Full (0 in batch, -4 in send).
+    assert bp_conn_send(eng, a, 0u16, "0123456789", 21u64) == p2p_ffi_core.BP_OK
+    let fb = std.bytes.Bytes.new()
+    t_push_frame(mut fb, 0u16, "abcdefghij")
+    assert bp_conn_send_batch(eng, a, fb.view_of(), 21u64) == 0i32
+    assert bp_conn_send(eng, a, 0u16, "abcdefghij", 21u64) == p2p_ffi_core.BP_ERR_FULL
+
+    // bp_conn_stats checks (82 bytes, BUF_TOO_SMALL on 81).
+    let tiny_st: [u8; 81] = [0u8; 81]
+    assert bp_conn_stats(eng, a, mut tiny_st) == p2p_ffi_core.BP_ERR_BUF_TOO_SMALL
+    let st: [u8; 82] = [0u8; 82]
+    assert bp_conn_stats(eng, a, mut st) == 82i32
+    assert t_get_u64_le(st, 24u64) == 10u64 // bytes_tx_relay
+    assert st[48u64] == 1u8 && t_get_u64_le(st, 49u64) == 20u64 // first_connected_ns
+    assert st[57u64] == 0u8 // first_direct_ns absent
+    assert t_get_u64_le(st, 74u64) == 2u64 // tx_full_count
+
+    // bp_conn_describe checks (mode=Relay, phase=RelayOnly, unacked=10, peer_key=pk_b, no direct addrs).
+    let tiny_d: [u8; 10] = [0u8; 10]
+    assert bp_conn_describe(eng, a, mut tiny_d) == p2p_ffi_core.BP_ERR_BUF_TOO_SMALL
+    let desc: [u8; 97] = [0u8; 97]
+    let dn = bp_conn_describe(eng, a, mut desc)
+    assert dn == 61i32 // 26 + 33 + 1 + 1
+    assert desc[0u64] == 1u8 && desc[1u64] == 2u8
+    assert t_get_u64_le(desc, 18u64) == 10u64
+    assert desc[26u64] == 1u8 && t_bytes_eq(desc[27u64..59u64], pk_b)
+    assert desc[59u64] == 0u8 && desc[60u64] == 0u8
+}}
+
+test "ffi: IPv6 candidates, related raddr/rport, trickle ICE, replace_local_candidates, and network change" {
+    let eng = bp_engine_new(4u32)
+    assert eng != 0u64
+    defer { let _ = bp_engine_free(eng) }
+
+    let empty: [u8; 0] = []
+    let a = bp_conn_new(eng, 1u32, 0u32, t_seed(61u8), T_SECS, 100u64)
+    let b = bp_conn_new(eng, 0u32, 0u32, t_seed(62u8), T_SECS, 100u64)
+
+    // Srflx with related base address + IPv6 host candidate.
+    let v4_pub: [u8; 4] = [203u8, 0u8, 113u8, 10u8]
+    let v4_base: [u8; 4] = [192u8, 168u8, 1u8, 5u8]
+    let v6_a: [u8; 16] = [0u8; 16]
+    v6_a[0u64] = 0xfdu8; v6_a[15u64] = 1u8
+    let v6_b: [u8; 16] = [0u8; 16]
+    v6_b[0u64] = 0xfdu8; v6_b[15u64] = 2u8
+
+    // Mismatched related args rejected.
+    assert bp_conn_add_candidate_ex(eng, a, v4_pub, 5000u16, 1u8, empty, 4000u16, 100u64) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_conn_add_candidate_ex(eng, a, v4_pub, 5000u16, 1u8, v4_base, 0u16, 100u64) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_conn_add_candidate_ex(eng, a, v4_pub, 5000u16, 1u8, v4_base, 4000u16, 100u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_add_candidate_ex(eng, a, v6_a, 6000u16, 0u8, empty, 0u16, 100u64) == p2p_ffi_core.BP_OK
+
+    let off = std.bytes.Bytes.zeroed(4096u64)
+    let off_dst = off.slice_mut(0u64, 4096u64)
+    let on = bp_conn_create_offer(eng, a, 100u64, mut off_dst)
+    assert on > 0i32
+    let off_str = std.bytes.to_str(off.view_range(0u64, on.to_u64())) ?? ""
+    assert off_str.contains("raddr 192.168.1.5 rport 4000")
+
+    // Answer without B's candidate, then trickle B's IPv6 candidate into A.
+    let ans = std.bytes.Bytes.zeroed(4096u64)
+    let ans_dst = ans.slice_mut(0u64, 4096u64)
+    let an = bp_conn_on_offer(eng, b, off.view_range(0u64, on.to_u64()), 100u64, mut ans_dst)
+    assert an > 0i32
+    assert bp_conn_on_answer(eng, a, ans.view_range(0u64, an.to_u64()), 100u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_add_candidate_ex(eng, b, v6_b, 6001u16, 0u8, empty, 0u16, 100u64) == p2p_ffi_core.BP_OK
+
+    // Drain initial signals from A, then trickle IPv6 candidate and verify SendUdp v6 with `from` is emitted.
+    let poll = std.bytes.Bytes.zeroed(8192u64)
+    let pd0 = poll.slice_mut(0u64, 8192u64)
+    let _ = bp_conn_poll_batch(eng, a, mut pd0)
+    let bad_utf8: [u8; 2] = [0xffu8, 0xfeu8]
+    assert bp_conn_on_remote_candidate(eng, a, bad_utf8, 100u64) == p2p_ffi_core.BP_ERR_INVALID_FORMAT
+    let cand_line = "candidate:f1 1 udp 2130706431 fd00::2 6001 typ host"
+    assert bp_conn_on_remote_candidate(eng, a, cand_line, 100_000_000u64) == p2p_ffi_core.BP_OK
+
+    let pd1 = poll.slice_mut(0u64, 8192u64)
+    let pn1 = bp_conn_poll_batch(eng, a, mut pd1)
+    assert pn1 > 0i32
+    let raw = poll.view_range(0u64, pn1.to_u64())
+    let pos: u64 = 0u64
+    let saw_v6_stun: bool = false
+    while pos < raw.len() {
+        let k = raw[pos]
+        let l = t_get_u32_le(raw, pos + 3u64).to_u64()
+        let p = pos + 7u64
+        if k == p2p_ffi_core.BP_ACT_SEND_UDP && raw[p] == 6u8 && l > 38u64 {
+            assert t_bytes_eq(raw[p + 1u64..p + 17u64], v6_b)
+            assert t_get_u16_be(raw, p + 17u64) == 6001u16
+            // `from` is A's IPv6 host candidate fd00::1:6000.
+            assert raw[p + 19u64] == 6u8
+            assert t_bytes_eq(raw[p + 20u64..p + 36u64], v6_a)
+            assert t_get_u16_be(raw, p + 36u64) == 6000u16
+            let pkt = raw[p + 38u64..p + l]
+            // Deliver into B via bp_conn_on_udp_v6 (and verify bad IP length rejected).
+            assert bp_conn_on_udp_v6(eng, b, v4_base, 6001u16, v6_a, 6000u16, pkt, 100_000_001u64) == p2p_ffi_core.BP_ERR_INVALID
+            assert bp_conn_on_udp_v6(eng, b, v6_b, 6001u16, v6_a, 6000u16, pkt, 100_000_001u64) == p2p_ffi_core.BP_OK
+            saw_v6_stun = true
+        }
+        pos += 7u64 + l
+    }
+    assert saw_v6_stun
+
+    // replace_local_candidates rejects malformed input and accepts valid packed records.
+    let bad_cands: [u8; 2] = [0u8, 4u8]
+    assert bp_conn_replace_local_candidates(eng, a, bad_cands, 200_000_000u64) == p2p_ffi_core.BP_ERR_INVALID_FORMAT
+    let rep = std.bytes.Bytes.new()
+    rep.push_byte(0u8) // Host
+    rep.push_byte(4u8); rep.push_bytes([10u8, 0u8, 0u8, 9u8]); rep.push_byte(0x1bu8); rep.push_byte(0x58u8) // 7000
+    rep.push_byte(0u8) // no related
+    assert bp_conn_replace_local_candidates(eng, a, rep.view_of(), 200_000_000u64) == p2p_ffi_core.BP_OK
+
+    // bp_conn_on_network_change: invalid short pwd rejected; BUF_TOO_SMALL caches and retries cleanly.
+    let rst = std.bytes.Bytes.zeroed(4096u64)
+    let rst_dst = rst.slice_mut(0u64, 4096u64)
+    assert bp_conn_on_network_change(eng, a, "ufragNew", "short", 77u64, 200_000_001u64, mut rst_dst) == p2p_ffi_core.BP_ERR_INVALID
+    let tiny: [u8; 8] = [0u8; 8]
+    let new_pwd = "newIcePassword0123456789abcdef"
+    assert bp_conn_on_network_change(eng, a, "ufragNew", new_pwd, 77u64, 200_000_001u64, mut tiny) == p2p_ffi_core.BP_ERR_BUF_TOO_SMALL
+    let rst_dst2 = rst.slice_mut(0u64, 4096u64)
+    let rn = bp_conn_on_network_change(eng, a, "ufragNew", new_pwd, 77u64, 200_000_001u64, mut rst_dst2)
+    assert rn > 0i32
+    let rst_str = std.bytes.to_str(rst.view_range(0u64, rn.to_u64())) ?? ""
+    assert rst_str.contains("a=ice-ufrag:ufragNew")
+
+    // Only 1 ICE restart was recorded despite the BUF_TOO_SMALL retry.
+    let st: [u8; 82] = [0u8; 82]
+    assert bp_conn_stats(eng, a, mut st) == 82i32
+    assert t_get_u32_le(st, 8u64) == 1u32
+}
+
+test "ffi: bp_pair_* full SPAKE2 round-trip, wrong-code burn, and handle reuse rejection" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
+    // 1. Code encode / parse / hash / buckets / Argon2id lookup key.
+    let ent: [u8; 6] = [0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9au8, 0xb0u8]
+    let code_buf: [u8; 64] = [0u8; 64]
+    let cn = bp_pair_code_encode(ent, mut code_buf)
+    assert cn > 0i32
+    let code = code_buf[0u64..cn.to_u64()]
+    let code_str = std.bytes.to_str(code) ?? ""
+    let url = "https://example.com/auth/connect/${code_str}?x=1#frag"
+    let parsed_buf: [u8; 64] = [0u8; 64]
+    let pn = bp_pair_code_parse(url, mut parsed_buf)
+    assert pn == cn && t_bytes_eq(parsed_buf[0u64..pn.to_u64()], code)
+    assert bp_pair_code_parse("not-a-real-word", mut parsed_buf) == p2p_ffi_core.BP_ERR_INVALID_FORMAT
+
+    let h1: [u8; 32] = [0u8; 32]
+    let h2: [u8; 32] = [0u8; 32]
+    assert bp_pair_code_hash(code, mut h1) == 32i32
+    assert bp_pair_code_hash(url, mut h2) == 32i32
+    assert t_bytes_eq(h1, h2)
+
+    let bbuf: [u8; 24] = [0u8; 24]
+    assert bp_pair_lookup_buckets(43200u64, 0u64, mut bbuf) == 24i32
+    assert t_get_u64_le(bbuf, 0u64) == 2u64
+    assert t_get_u64_le(bbuf, 8u64) == 1u64
+    assert t_get_u64_le(bbuf, 16u64) == 3u64
+
+    let lk: [u8; 96] = [0u8; 96]
+    defer p2p_core.mc_wipe(mut lk)
+    // Fast Argon2id params (64 KiB, t=1, p=1) for unit test speed.
+    assert bp_pair_derive_lookup_key(code, 2u64, 64u32, 1u32, 1u32, mut lk) == 96i32
+    let lookup_pub = lk[32u64..64u64]
+    let lk_seed: [u8; 32] = [0u8; 32]
+    defer p2p_core.mc_wipe(mut lk_seed)
+    let _ = std.slice.copy_bytes(mut lk_seed, lk[0u64..32u64])
+    assert t_bytes_eq(p2p_core.mc_ed25519_public(lk_seed), lookup_pub)
+
+    let host_pub = p2p_core.mc_ed25519_public(t_seed(71u8))
+    let joiner_pub = p2p_core.mc_ed25519_public(t_seed(72u8))
+    let x_rand = t_seed64(81u8, 82u8)
+    let y_rand = t_seed64(83u8, 84u8)
+    let nonce_a = t_seed(85u8)
+    let nonce_b = t_seed(86u8)
+
+    // 2. Full SPAKE2 + EnrollReq/EnrollResp round-trip via PendingTable + JoinerSession.
+    let tbl = bp_pair_table_new(2u32)
+    let tbl2 = bp_pair_table_new(1u32)
+    assert tbl != 0u64 && tbl2 != 0u64
+    defer {
+        let _ = bp_pair_table_free(tbl)
+        let _ = bp_pair_table_free(tbl2)
+    }
+
+    let id_buf: [u8; 8] = [0u8; 8]
+    assert bp_pair_table_insert(tbl, code, lookup_pub, host_pub, 0u64, 1000u64, mut id_buf) == 8i32
+    let pid = t_get_u64_le(id_buf, 0u64)
+    assert bp_pair_table_state(tbl, pid) == 0i32 // Pending
+    // Cross-table pair_id rejected.
+    assert bp_pair_table_state(tbl2, pid) == p2p_ffi_core.BP_ERR_INVALID
+
+    let jstart: [u8; 106] = [0u8; 106]
+    assert bp_pair_joiner_start(code, lookup_pub, joiner_pub, host_pub, x_rand, nonce_a, mut jstart) == 106i32
+    let jh = t_get_u64_le(jstart, 0u64)
+    defer { let _ = bp_pair_joiner_free(jh) }
+    assert bp_pair_joiner_state(jh) == 0i32 // AwaitingHostHello
+    let j_hello = jstart[8u64..106u64]
+
+    let claim: [u8; 74] = [0u8; 74]
+    assert bp_pair_table_claim_hello(tbl, joiner_pub, j_hello, y_rand, nonce_b, 1001u64, mut claim) == 74i32
+    assert t_get_u64_le(claim, 0u64) == pid
+    assert bp_pair_table_state(tbl, pid) == 1i32 // Claimed
+    let h_hello = claim[8u64..74u64]
+
+    // Second claim while Claimed is rejected with BP_ERR_CLAIMED.
+    let claim2: [u8; 74] = [0u8; 74]
+    assert bp_pair_table_claim_hello(tbl, joiner_pub, j_hello, y_rand, nonce_b, 1001u64, mut claim2) == p2p_ffi_core.BP_ERR_CLAIMED
+
+    let j_conf: [u8; 34] = [0u8; 34]
+    assert bp_pair_joiner_recv_hello(jh, host_pub, h_hello, mut j_conf) == 34i32
+    let h_conf: [u8; 34] = [0u8; 34]
+    assert bp_pair_table_recv_confirm(tbl, pid, joiner_pub, j_conf, 1002u64, mut h_conf) == 34i32
+    assert bp_pair_joiner_recv_confirm(jh, host_pub, h_conf) == p2p_ffi_core.BP_OK
+    assert bp_pair_joiner_state(jh) == 2i32 && bp_pair_table_state(tbl, pid) == 2i32
+
+    let req = std.bytes.Bytes.new()
+    req.push_bytes(joiner_pub)
+    t_push_u16_str(mut req, "worker")
+    t_push_u16_str(mut req, "dev-box")
+    t_push_u16_str(mut req, "linux")
+    let req_wire = std.bytes.Bytes.zeroed(256u64)
+    let rw_dst = req_wire.slice_mut(0u64, 256u64)
+    let rwn = bp_pair_joiner_send_enroll(jh, req.view_of(), mut rw_dst)
+    assert rwn > 0i32
+
+    let req_dec = std.bytes.Bytes.zeroed(256u64)
+    let rd_dst = req_dec.slice_mut(0u64, 256u64)
+    let rdn = bp_pair_table_recv_enroll(tbl, pid, joiner_pub, req_wire.view_range(0u64, rwn.to_u64()), 1003u64, mut rd_dst)
+    assert rdn == req.len().to_i32()
+    assert t_bytes_eq(req_dec.view_range(0u64, rdn.to_u64()), req.view_of())
+
+    let resp = std.bytes.Bytes.new()
+    resp.push_bytes(host_pub)
+    t_push_u16_str(mut resp, "dev_1")
+    t_push_u16_str(mut resp, "dev-box")
+    t_push_u16_le(mut resp, 1u16)
+    t_push_u16_str(mut resp, "wss://p2p.anoma.ly/ws")
+    let resp_wire = std.bytes.Bytes.zeroed(256u64)
+    let sw_dst = resp_wire.slice_mut(0u64, 256u64)
+    let swn = bp_pair_table_send_enroll_resp(tbl, pid, resp.view_of(), 1004u64, mut sw_dst)
+    assert swn > 0i32
+
+    let resp_dec = std.bytes.Bytes.zeroed(256u64)
+    let sd_dst = resp_dec.slice_mut(0u64, 256u64)
+    let sdn = bp_pair_joiner_recv_enroll_resp(jh, host_pub, resp_wire.view_range(0u64, swn.to_u64()), mut sd_dst)
+    assert sdn == resp.len().to_i32()
+    assert t_bytes_eq(resp_dec.view_range(0u64, sdn.to_u64()), resp.view_of())
+    assert bp_pair_joiner_state(jh) == 4i32 && bp_pair_table_state(tbl, pid) == 4i32
+
+    // Freed joiner handle rejected on reuse.
+    assert bp_pair_joiner_free(jh) == p2p_ffi_core.BP_OK
+    assert bp_pair_joiner_free(jh) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_pair_joiner_state(jh) == p2p_ffi_core.BP_ERR_INVALID
+
+    // Prune completed slot, re-insert into same slot, verify stale pid rejected.
+    assert bp_pair_table_prune(tbl, 1005u64) == 1i32
+    assert bp_pair_table_insert(tbl, code, lookup_pub, host_pub, 5000u64, 1006u64, mut id_buf) == 8i32
+    let pid2 = t_get_u64_le(id_buf, 0u64)
+    assert pid2 != pid && (pid2 & 0xffffu64) == (pid & 0xffffu64)
+    assert bp_pair_table_state(tbl, pid) == p2p_ffi_core.BP_ERR_NOT_FOUND
+    assert bp_pair_table_cancel(tbl, pid) == p2p_ffi_core.BP_ERR_NOT_FOUND
+
+    // 3. Wrong code with same lookup_pub fails confirmation with BP_ERR_AUTH and burns pid2.
+    let wrong_ent: [u8; 6] = [0xfeu8, 0xdcu8, 0xbau8, 0x98u8, 0x76u8, 0x50u8]
+    let wcode_buf: [u8; 64] = [0u8; 64]
+    let wcn = bp_pair_code_encode(wrong_ent, mut wcode_buf)
+    let wcode = wcode_buf[0u64..wcn.to_u64()]
+    let wstart: [u8; 106] = [0u8; 106]
+    assert bp_pair_joiner_start(wcode, lookup_pub, joiner_pub, host_pub, x_rand, nonce_a, mut wstart) == 106i32
+    let wjh = t_get_u64_le(wstart, 0u64)
+    defer { let _ = bp_pair_joiner_free(wjh) }
+    assert bp_pair_table_claim_hello(tbl, joiner_pub, wstart[8u64..106u64], y_rand, nonce_b, 1007u64, mut claim) == 74i32
+    assert bp_pair_joiner_recv_hello(wjh, host_pub, claim[8u64..74u64], mut j_conf) == 34i32
+    assert bp_pair_table_recv_confirm(tbl, pid2, joiner_pub, j_conf, 1008u64, mut h_conf) == p2p_ffi_core.BP_ERR_AUTH
+    assert bp_pair_table_state(tbl, pid2) == 5i32 // Burned
+
+    // Freed table handle rejected on reuse.
+    assert bp_pair_table_free(tbl) == p2p_ffi_core.BP_OK
+    assert bp_pair_table_free(tbl) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_pair_table_prune(tbl, 2000u64) == p2p_ffi_core.BP_ERR_INVALID
+}}

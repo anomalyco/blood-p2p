@@ -424,7 +424,7 @@ test "mv_router_expiry_delay_and_filters" { provide { crypto.awslc.Sys, crypto.a
     let big = Vec.with_capacity<u8>(65498)
     for _ in 0u64..65498 { big.push(0x5a) }
     let (over, over_out) = p2p_conn.mn_send(mut p1, 1, big, 2)
-    assert over == .Full && over_out.is_empty()
+    assert over == .InvalidFormat && over_out.is_empty()
     let (exact, exact_out) = p2p_conn.mn_send(mut p1, 1, big[..65497], 3)
     assert exact == .Sent && exact_out.len() == 1
     let .Some(w) = mv_relay_wire(exact_out, 3) else { assert false; return }
