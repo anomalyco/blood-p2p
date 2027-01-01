@@ -10,7 +10,10 @@ priv fn mn_ice_config(role: p2p_ice.IceRole, ufrag: str, pwd: str, tie_breaker: 
 }
 
 pub fn mn_add_local_candidate(mut c: P2pConn, cand: p2p_ice.Candidate, now_ns: u64) {
-    if c.phase != .Closed { p2p_ice.mi_add_local_candidate(mut c.ice, cand, now_ns) }
+    if c.phase != .Closed {
+        p2p_ice.mi_add_local_candidate(mut c.ice, cand, now_ns)
+        mn_reprobe_arm(mut c, now_ns)
+    }
 }
 
 priv fn mn_sdp(mut c: P2pConn, role: p2p_ice.SetupRole, kind: str, mut out: Vec<P2pAction>) -> str {

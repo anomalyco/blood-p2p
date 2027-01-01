@@ -256,3 +256,42 @@ test "signaling: simultaneous offer glare resolves cleanly and stale SDP o= vers
     let .Ok((ans_b2, _)) = mn_on_offer(mut p.b, off_a2, p.now) else { assert false; return }
     assert mn_on_answer(mut p.a, ans_b2, p.now) is .Ok(_)
 }}
+
+test "path: initial relay-only with local candidates arms backed-off initiator NeedIceRestart" { provide { crypto.Unaudited } {
+    // A connection that starts on relay while UDP is blocked (never previously
+    // direct, so had_failover is false) must still emit backed-off
+    // NeedIceRestart on the initiator when it has local ICE candidates.
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_add_local_candidate(mut p.a, mn_cand(mn_test_addr(true, 44101), 0), p.now)
+    mn_add_local_candidate(mut p.b, mn_cand(mn_test_addr(false, 44102), 0), p.now)
+    mn_relay(mut p)
+    assert mn_phase(p.a) == .RelayOnly && mn_phase(p.b) == .RelayOnly
+    assert !p.a.path.had_failover && !p.b.path.had_failover
+    assert p.left.restarts == 0 && p.right.restarts == 0
+
+    for _ in 0u64..2 { mn_tick(mut p, mn_after_ms(p.now, 5000)) }
+    assert p.left.restarts == 0 && p.right.restarts == 0
+
+    mn_tick(mut p, mn_after_ms(p.now, 5000))
+    assert p.left.restarts == 1 && p.right.restarts == 0
+
+    // Next attempt backs off to +30s.
+    for _ in 0u64..5 { mn_tick(mut p, mn_after_ms(p.now, 5000)) }
+    assert p.left.restarts == 1
+    mn_tick(mut p, mn_after_ms(p.now, 5000))
+    assert p.left.restarts == 2 && p.right.restarts == 0
+
+    // A relay-only connection with no local ICE candidates stays silent until a
+    // local candidate is attached, then arms the re-probe.
+    let q = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut q)
+    mn_relay(mut q)
+    for _ in 0u64..4 { mn_tick(mut q, mn_after_ms(q.now, 5000)) }
+    assert q.left.restarts == 0 && q.right.restarts == 0
+    mn_add_local_candidate(mut q.a, mn_cand(mn_test_addr(true, 44103), 0), q.now)
+    for _ in 0u64..2 { mn_tick(mut q, mn_after_ms(q.now, 5000)) }
+    assert q.left.restarts == 0
+    mn_tick(mut q, mn_after_ms(q.now, 5000))
+    assert q.left.restarts == 1 && q.right.restarts == 0
+}}

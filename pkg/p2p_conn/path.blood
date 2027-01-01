@@ -163,7 +163,8 @@ priv const MN_REPROBE_MIN_MS: u64 = 15000
 priv const MN_REPROBE_MAX_MS: u64 = 300000
 
 priv fn mn_reprobe_arm(mut c: P2pConn, now: u64) {
-    if c.raw || c.phase != .RelayOnly || !c.path.had_failover || c.path.direct_up
+    let can_probe = c.path.had_failover || !c.ice.local_candidates.is_empty()
+    if c.raw || c.phase != .RelayOnly || !can_probe || c.path.direct_up
         || !c.path.relay_up || c.path.cfg.probe_interval_ms == 0 { return }
     if c.direct_reprobe is .Some(_) { return }
     if c.direct_reprobe_ms == 0 {
