@@ -21,8 +21,8 @@ pub const ME_DEFAULT_KEEPALIVE_MS: u64 = 30_000
 pub const ME_DEFAULT_MIN_BACKOFF_MS: u64 = 250
 /// Default maximum reconnect backoff.
 pub const ME_DEFAULT_MAX_BACKOFF_MS: u64 = 30_000
-/// Default per-stream receive high-water mark (4 MiB, matching `p2p_conn` for high-BDP WAN links).
-pub const ME_DEFAULT_RX_HIGH_WATER: u64 = 4_194_304
+/// Default per-stream receive high-water mark.
+pub const ME_DEFAULT_RX_HIGH_WATER: u64 = 2_097_152
 /// Default maximum concurrent connections.
 pub const ME_DEFAULT_MAX_CONNS: u64 = 256
 /// Default outbound connect timeout.
@@ -92,7 +92,7 @@ pub struct ConnOptions {
     path: p2p_conn.PathConfig
 }
 
-/// Builds connection options with manual RX credit and the 4 MiB stream RX high-water mark.
+/// Builds connection options with manual RX credit and the 2 MiB stream RX high-water mark.
 pub fn me_conn_options() -> ConnOptions {
     ConnOptions {
         max_tx_bytes: 8_388_608,

@@ -85,6 +85,7 @@ priv fn mn_pace_send_frame(mut c: P2pConn, i: u64, idx: u64, move bytes: Vec<u8>
     if status != .Sent { return false }
     let epoch = c.carrier.relay_epoch
     mn_pace_mark_sent_idx(mut c.carrier, i, idx, epoch, wire)
+    if idx == 0 { c.carrier.streams[i].rtx_head = false }
     c.pace.in_flight_bytes = p2p_core.mc_sat_add(c.pace.in_flight_bytes, wire)
     true
 }
@@ -101,7 +102,22 @@ priv fn mn_relay_pump(mut c: P2pConn, now_ns: u64, mut out: Vec<P2pAction>) need
             }
         }
     }
-    let blocked = false
+    // Retransmission heads are exempt from the congestion window, so repair
+    // them before ordinary DATA on other streams can set the global block.
+    let blocked = for i in 0u64..n {
+        let st = c.carrier.streams[i]
+        if !st.rtx_head || mn_st_next_unsent_idx(st, epoch) != .Some(0) { continue }
+        let .Some(tx) = st.unacked.get(0) else { continue }
+        if tx.bytes.len() > mn_message_limit(c) {
+            mn_emit_abort(mut c, .Transient, mut out)
+            mn_finish(mut c, .Transient, mut out)
+            return
+        }
+        let wire = mn_relay_wire_len(tx.bytes.len())
+        if !mn_pace_can_send_data(mut c.pace, wire, now_ns, true) { break true }
+        let bytes = tx.bytes.clone()
+        if !mn_pace_send_frame(mut c, i, 0, move bytes, wire, now_ns, mut out) { break true }
+    } else { false }
     while !blocked {
         let progressed = false
         for i in 0u64..n {
@@ -114,8 +130,7 @@ priv fn mn_relay_pump(mut c: P2pConn, now_ns: u64, mut out: Vec<P2pAction>) need
                 return
             }
             let wire = mn_relay_wire_len(tx.bytes.len())
-            let head = idx == 0 && c.carrier.streams[i].rtx_head
-            if !mn_pace_can_send_data(mut c.pace, wire, now_ns, head) {
+            if !mn_pace_can_send_data(mut c.pace, wire, now_ns, false) {
                 blocked = true
             } else {
                 let bytes = tx.bytes.clone()

@@ -388,11 +388,11 @@ pub fn me_turn_next_deadline_ns(tm: TurnMux) -> Option<u64> {
     if tm.client is .Some(c) { p2p_stun.turn_next_deadline_ns(c) } else { .None }
 }
 pub fn me_turn_relayed(tm: TurnMux) -> Option<p2p_core.SocketAddr> { tm.relayed }
-priv fn me_turn_queued_len(tm: TurnMux) -> u64 { tm.queued.len() }
-pub fn me_turn_send_to_peer(mut tm: TurnMux, peer: p2p_core.SocketAddr, data: [u8], now_ns: u64,) -> Vec<p2p_stun.TurnOut> {
+priv fn me_turn_send_to_peer_ex(mut tm: TurnMux, peer: p2p_core.SocketAddr, data: [u8], now_ns: u64,) -> (bool, Vec<p2p_stun.TurnOut>) {
     let taken = std.mem.replace(mut tm.client, .None)
-    let c = match move taken { .Some(x) => x, .None => return [] }
+    let c = match move taken { .Some(x) => x, .None => return (false, []) }
     let out: Vec<p2p_stun.TurnOut> = []
+    let accepted = false
     if !p2p_stun.turn_has_permission(c, peer.ip, now_ns) {
         if !tm.pending_perm_ips.contains(peer.ip) {
             let req = p2p_stun.turn_ensure_permission(mut c, peer, now_ns)
@@ -400,7 +400,7 @@ pub fn me_turn_send_to_peer(mut tm: TurnMux, peer: p2p_core.SocketAddr, data: [u
             me_turn_append(mut out, mut req)
             if emitted { tm.pending_perm_ips.push(peer.ip) }
         }
-        let _ = me_turn_queue(mut tm, peer, data)
+        accepted = me_turn_queue(mut tm, peer, data)
     } else {
         if p2p_core.mc_demux(data) == p2p_core.DemuxKind.Dtls {
             let has_chan = p2p_stun.turn_channel_for(c, peer) is .Some(_)
@@ -412,9 +412,14 @@ pub fn me_turn_send_to_peer(mut tm: TurnMux, peer: p2p_core.SocketAddr, data: [u
             }
         }
         let sent = p2p_stun.turn_send_to_peer(mut c, peer, data, now_ns)
+        accepted = me_turn_outs_have_send(sent.view_of())
         me_turn_append(mut out, mut sent)
     }
     tm.client = .Some(move c)
+    (accepted, out)
+}
+pub fn me_turn_send_to_peer(mut tm: TurnMux, peer: p2p_core.SocketAddr, data: [u8], now_ns: u64,) -> Vec<p2p_stun.TurnOut> {
+    let (_, out) = me_turn_send_to_peer_ex(mut tm, peer, data, now_ns)
     out
 }
 pub fn me_turn_close(mut tm: TurnMux, now_ns: u64) -> Vec<p2p_stun.TurnOut> {

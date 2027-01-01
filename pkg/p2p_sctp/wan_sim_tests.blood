@@ -410,7 +410,7 @@ priv fn wan_odd_tail_run() -> WanResult needs { crypto.Crypto } {
         warm += 1
     }
     assert sim.a.tx.cc.srtt == 170_000_000
-    assert sim.a.tx.cc.rto == 320_000_000
+    assert sim.a.tx.cc.rto == 390_000_000
     // Reset transfer bookkeeping; keep association state and RTT estimates.
     sim.delivered_bytes = 0
     sim.app_sent = 0
@@ -489,4 +489,22 @@ test "wan_170ms_odd_tail_no_spurious_t3" { provide { crypto.Unaudited } {
     let r = wan_odd_tail_run()
     assert r.completed
     assert r.t3_timeouts == 0
+}}
+
+test "wan_200ms_peer_delayed_sack_no_spurious_t3" { provide { crypto.Unaudited } {
+    let (a, b) = wan_pair()
+    for _ in 0u64..30 { sc_sample(mut a.tx.cc, 170_000_000) }
+    assert a.tx.cc.rto == 390_000_000
+    let t: u64 = 1_000_000_000
+    let (res, packets) = sc_send(mut a, 0, PPID_BINARY, "abc", false, t)
+    assert res == .Sent && packets.len() == 1
+    let at_b = p2p_core.mc_sat_add(t, 85_000_000)
+    let _ = sc_on_packet(mut b, packets[0], at_b)
+    let sack = sc_ack_packet(mut b)
+    let sack_at = p2p_core.mc_sat_add(t, 370_000_000)
+    assert sc_on_timer(mut a, p2p_core.mc_sat_add(t, 369_000_000)).is_empty()
+    assert a.tx.timeouts == 0 && a.tx.flight != 0
+    let _ = sc_on_packet(mut a, sack, sack_at)
+    assert a.tx.timeouts == 0 && a.tx.flight == 0 && a.tx.t3 is .None
+    assert sc_on_timer(mut a, p2p_core.mc_sat_add(t, 390_000_000)).is_empty()
 }}

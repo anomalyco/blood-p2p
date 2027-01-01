@@ -851,8 +851,9 @@ priv fn rp_check_cursor(c: P2pConn) -> u64 {
         let has_unsent = mn_st_has_unsent_tx(st, epoch)
         let first_some = first is .Some(_)
         assert has_unsent == first_some
+        assert st.sent_end <= st.unacked.len()
         if epoch != 0 && st.sent_epoch == epoch {
-            assert st.rtx_lo <= st.rtx_hi && st.rtx_hi <= st.sent_end && st.sent_end <= st.unacked.len()
+            assert st.rtx_lo <= st.rtx_hi && st.rtx_hi <= st.sent_end
             if st.rtx_lo == st.rtx_hi { assert st.rtx_lo == 0 }
             assert st.sent_wire == sum
             total = p2p_core.mc_sat_add(total, sum)
@@ -1139,6 +1140,101 @@ priv fn rp_route_big(mut p: MnPair, left: bool, move actions: Vec<P2pAction>) ne
         }
     }
 }
+
+test "relay pace: first-RTO head repair on a later stream is not blocked by an earlier unsent tail" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    let payload = [0x41u8; 4]
+    let wire = mn_relay_wire_len(MN_HEADER + 4)
+    for _ in 0u64..4 { assert mn_car_enqueue(mut p.a.carrier, 0u16, payload, p.now) is .Ok(_) }
+    for _ in 0u64..2 { assert mn_car_enqueue(mut p.a.carrier, 1u16, payload, p.now) is .Ok(_) }
+    p.a.pace.cwnd_bytes = wire * 4
+    p.a.pace.ssthresh_bytes = p.a.pace.max_cwnd_bytes
+    p.a.pace.min_cwnd_bytes = wire
+    p.a.pace.paused = false
+    p.a.pace.in_flight_bytes = 0
+    rp_pump_pace(mut p.a, p.now)
+    assert p.a.carrier.streams.len() == 2
+    assert p.a.carrier.streams[0].sent_end == 2 && p.a.carrier.streams[1].sent_end == 2
+    assert mn_st_next_unsent_idx(p.a.carrier.streams[0], p.a.carrier.relay_epoch) == .Some(2)
+    assert p.a.pace.in_flight_bytes == wire * 4
+    p.a.carrier.streams[0].next_rtx_ns = .Some(mn_after_ms(p.now, 1000))
+    p.a.carrier.streams[1].next_rtx_ns = .Some(mn_after_ms(p.now, 1))
+    mn_car_sync_rtx(mut p.a.carrier)
+    let at = mn_after_ms(p.now, 1)
+    let out = mn_on_timer(mut p.a, at)
+    let sends = 0u64
+    for act in out {
+        if act is .SendRelay { .. } { sends += 1 }
+    }
+    assert sends == 1
+    assert !p.a.carrier.streams[1].rtx_head
+    assert mn_st_is_sent_at(p.a.carrier.streams[1], p.a.carrier.relay_epoch, 0)
+    assert mn_st_next_unsent_idx(p.a.carrier.streams[1], p.a.carrier.relay_epoch) == .None
+    assert mn_st_next_unsent_idx(p.a.carrier.streams[0], p.a.carrier.relay_epoch) == .Some(2)
+    let _ = rp_check_cursor(p.a)
+}}
+
+test "relay pace: retransmission head exemption clears on send and ACK so fresh DATA stays congestion-controlled" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    let payload = [0x42u8; 4]
+    let wire = mn_relay_wire_len(MN_HEADER + 4)
+    for _ in 0u64..2 { assert mn_car_enqueue(mut p.a.carrier, 0u16, payload, p.now) is .Ok(_) }
+    for _ in 0u64..2 { assert mn_car_enqueue(mut p.a.carrier, 1u16, payload, p.now) is .Ok(_) }
+    p.a.pace.cwnd_bytes = wire * 3
+    p.a.pace.ssthresh_bytes = p.a.pace.max_cwnd_bytes
+    p.a.pace.min_cwnd_bytes = wire
+    p.a.pace.paused = false
+    p.a.pace.in_flight_bytes = 0
+    rp_pump_pace(mut p.a, p.now)
+    assert p.a.carrier.streams[0].sent_end == 2 && p.a.carrier.streams[1].sent_end == 1
+    assert mn_st_next_unsent_idx(p.a.carrier.streams[1], p.a.carrier.relay_epoch) == .Some(1)
+    assert p.a.pace.in_flight_bytes == wire * 3
+    p.a.carrier.streams[0].next_rtx_ns = .Some(mn_after_ms(p.now, 1000))
+    p.a.carrier.streams[1].next_rtx_ns = .Some(mn_after_ms(p.now, 1))
+    mn_car_sync_rtx(mut p.a.carrier)
+    let at = mn_after_ms(p.now, 1)
+    let out = mn_on_timer(mut p.a, at)
+    let sends = 0u64
+    for act in out {
+        if act is .SendRelay { .. } { sends += 1 }
+    }
+    assert sends == 1
+    assert p.a.carrier.streams[1].sent_end == 1 && !p.a.carrier.streams[1].rtx_head
+    rp_ack_frame(mut p.a, 1u16, 1u32, at)
+    assert p.a.carrier.streams[1].unacked.len() == 1
+    assert !p.a.carrier.streams[1].rtx_head
+    assert mn_st_next_unsent_idx(p.a.carrier.streams[1], p.a.carrier.relay_epoch) == .Some(0)
+    assert !mn_st_is_sent_at(p.a.carrier.streams[1], p.a.carrier.relay_epoch, 0)
+    let _ = rp_check_cursor(p.a)
+}}
+
+test "relay pace cursor: epoch-mismatched ACK clears stale sent cursor" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    let payload = [0x43u8; 4]
+    let wire = mn_relay_wire_len(MN_HEADER + 4)
+    for _ in 0u64..6 { assert mn_car_enqueue(mut p.a.carrier, 4u16, payload, p.now) is .Ok(_) }
+    p.a.pace.cwnd_bytes = wire * 6
+    p.a.pace.ssthresh_bytes = p.a.pace.max_cwnd_bytes
+    p.a.pace.min_cwnd_bytes = wire
+    p.a.pace.paused = false
+    p.a.pace.in_flight_bytes = 0
+    rp_pump_pace(mut p.a, p.now)
+    assert p.a.carrier.streams[0].sent_end == 6
+    p.a.carrier.relay_epoch = p.a.carrier.relay_epoch.saturating_add(1)
+    p.a.pace.in_flight_bytes = 0
+    rp_ack_frame(mut p.a, 4u16, 2u32, p.now)
+    let st = p.a.carrier.streams[0]
+    assert st.unacked.len() == 4
+    assert st.sent_epoch == 0 && st.sent_end == 0 && st.sent_wire == 0
+    assert st.rtx_lo == 0 && st.rtx_hi == 0
+    let _ = rp_check_cursor(p.a)
+}}
 
 test "relay pace cursor: 4096 pre-auth buffered frames pump end-to-end in order" { provide { crypto.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))

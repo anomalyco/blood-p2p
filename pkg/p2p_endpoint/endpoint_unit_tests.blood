@@ -1370,6 +1370,46 @@ test "ep_unit_turn_mux_handles_queue_flush_channel_and_wipe" {
     }
 }
 
+test "ep_unit_turn_send_reports_peer_acceptance_and_queue_full_rejection" {
+    provide { std.sys.Dns.Memory, crypto.Unaudited } {
+        std.sys.DnsTable.set("turn.example", ["203.0.113.10"])
+        let t: u64 = 40 * 1000 * 1000 * 1000
+        let ms = ME_NS_PER_MS
+        let client = meut_v4(192, 0, 2, 10, 51000)
+        let cfg = TurnConfig { server: "turn.example:3478", username: "alice", password: "test-pass" }
+        let tm = me_turn_new(.Some(cfg), [0x6bu8; 32])
+        defer me_turn_wipe(mut tm)
+        let srv = p2p_relay.mr_turn_new(meut_turn_srv_cfg(), meut_turn_users())
+        defer p2p_relay.mr_turn_wipe(mut srv)
+        let start = me_turn_start(mut tm, t)
+        let (round1, _) = meut_turn_round(mut tm, mut srv, client, start, t + ms)
+        let _ = meut_turn_round(mut tm, mut srv, client, round1, t + 2 * ms)
+        let peer_a = meut_v4(192, 0, 2, 101, 6001)
+        let (first_ok, first_outs) = me_turn_send_to_peer_ex(mut tm, peer_a, [0x01u8], t + 10 * ms)
+        assert first_ok && !first_outs.is_empty()
+        let (second_ok, second_outs) = me_turn_send_to_peer_ex(mut tm, peer_a, [0x02u8], t + 10 * ms)
+        assert second_ok && second_outs.is_empty()
+        for i in 0u64..14u64 {
+            let (ok, outs) = me_turn_send_to_peer_ex(mut tm, peer_a, [i.to_u8()], t + 10 * ms)
+            assert ok && outs.is_empty()
+        }
+        let last_octets = [102u8, 103u8, 104u8]
+        for pi in 0u64..3u64 {
+            let p = meut_v4(192, 0, 2, last_octets[pi], 6002u16 + pi.to_u16())
+            for i in 0u64..16u64 {
+                let (ok, outs) = me_turn_send_to_peer_ex(mut tm, p, [i.to_u8()], t + 10 * ms)
+                assert ok
+                if i == 0 { assert !outs.is_empty() } else { assert outs.is_empty() }
+            }
+        }
+        assert tm.queued.len() == 64
+        let peer_e = meut_v4(192, 0, 2, 105, 6005)
+        let (fifth_ok, fifth_outs) = me_turn_send_to_peer_ex(mut tm, peer_e, [0x55u8], t + 10 * ms)
+        assert !fifth_ok
+        assert me_turn_outs_have_send(fifth_outs.view_of())
+    }
+}
+
 priv fn meut_sig_decode(json: str) -> Option<p2p_relay.SigMsg> {
     let m: p2p_relay.SigMsg = std.json.decode<p2p_relay.SigMsg>(json) catch {
         std.json.Bad { .. } => return .None

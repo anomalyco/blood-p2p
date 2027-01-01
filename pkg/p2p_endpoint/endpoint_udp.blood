@@ -270,9 +270,8 @@ pub fn me_dispatch(mut ep: Endpoint, mut entry: ConnEntry, move actions: Vec<p2p
                 let buf = bytes
                 let ta_opt = me_turn_relayed(ep.turn)
                 if ta_opt is .Some(ta) && from == .Some(ta) {
-                    let q_before = me_turn_queued_len(ep.turn)
-                    let outs = me_turn_send_to_peer(mut ep.turn, to, buf.view_of(), now_ns)
-                    if !outs.is_empty() || me_turn_queued_len(ep.turn) > q_before {
+                    let (accepted, outs) = me_turn_send_to_peer_ex(mut ep.turn, to, buf.view_of(), now_ns)
+                    if accepted {
                         entry.udp_packets_tx = p2p_core.mc_sat_add(entry.udp_packets_tx, 1)
                         me_demux_note_outbound_turn(mut ep.demux, entry.id, .Some(ta), to, buf.view_of())
                     }

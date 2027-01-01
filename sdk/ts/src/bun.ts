@@ -955,6 +955,7 @@ export class PeerConn {
     if (this._closed || this._handle === 0n || this.txQueues.size === 0) return false
     const now = nowNs()
     let sentAny = false
+    let touchedNative = false
     for (const [streamId, q] of [...this.txQueues.entries()]) {
       if (this._closed || this._handle === 0n) break
       let streamSent = false
@@ -964,6 +965,7 @@ export class PeerConn {
         // Zero-copy probe/send for the first item and for large frames (>= 16 KiB) so a full
         // TX window never triggers a wasted 512 KiB memcpy into the batch scratch buffer.
         if (!streamSent || head.data.byteLength >= 16 * 1024 || q.items.length - q.head === 1) {
+          touchedNative = true
           const rc = this.ep._lib.bp_conn_send(
             this.ep._engine,
             this._handle,
@@ -1004,6 +1006,7 @@ export class PeerConn {
           if (item.data.byteLength >= 16 * 1024 || !writer.push(streamId, item.data)) break
           end++
         }
+        touchedNative = true
         const rc = this.ep._lib.bp_conn_send_batch(
           this.ep._engine,
           this._handle,
@@ -1051,7 +1054,7 @@ export class PeerConn {
         q.head = 0
       }
     }
-    return sentAny
+    return sentAny || touchedNative
   }
 
   /** @internal */
@@ -2209,7 +2212,7 @@ export class PeerEndpoint {
     if (!conn || conn.closed || conn.rawDataChannel || conn._handle === 0n) return
     this._lib.bp_conn_on_relay_bp(this._engine, conn._handle, bp.flags, bp.availBytes, nowNs())
     this._pollAndSchedule(conn, true)
-    if ((bp.flags & RELAY_BP_FLAG_RESUME) !== 0 && !conn.closed) conn._flushTx()
+    if ((bp.flags & RELAY_BP_FLAG_RESUME) !== 0 && !conn.closed) this._pollAndSchedule(conn, true)
   }
 
   private handleSignalError(err: SignalError): void {

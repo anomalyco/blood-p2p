@@ -162,13 +162,12 @@ priv fn mn_path_deadline(ps: PathState) -> Option<u64> {
 priv const MN_REPROBE_MIN_MS: u64 = 15000
 priv const MN_REPROBE_MAX_MS: u64 = 300000
 
-priv fn mn_reprobe_arm(mut c: P2pConn, now: u64) {
-    mn_reprobe_arm_inner(mut c, now, false)
+priv fn mn_reprobe_eligible(c: P2pConn) -> bool {
+    c.path.had_failover || (c.direct_failed && !c.ice.local_candidates.is_empty())
 }
 
-priv fn mn_reprobe_arm_inner(mut c: P2pConn, now: u64, allow_initial: bool) {
-    let eligible = c.path.had_failover || (allow_initial && !c.ice.local_candidates.is_empty())
-    if c.raw || c.phase != .RelayOnly || !eligible || c.path.direct_up
+priv fn mn_reprobe_arm(mut c: P2pConn, now: u64) {
+    if c.raw || c.phase != .RelayOnly || !mn_reprobe_eligible(c) || c.path.direct_up
         || !c.path.relay_up || c.path.cfg.probe_interval_ms == 0 { return }
     if c.direct_reprobe is .Some(_) { return }
     if c.direct_reprobe_ms == 0 {
@@ -179,7 +178,7 @@ priv fn mn_reprobe_arm_inner(mut c: P2pConn, now: u64, allow_initial: bool) {
 
 priv fn mn_reprobe_step(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     let .Some(at) = c.direct_reprobe else { return }
-    if c.raw || c.phase != .RelayOnly || c.path.direct_up || !c.path.relay_up || c.path.cfg.probe_interval_ms == 0 {
+    if c.raw || c.phase != .RelayOnly || !mn_reprobe_eligible(c) || c.path.direct_up || !c.path.relay_up || c.path.cfg.probe_interval_ms == 0 {
         c.direct_reprobe = .None
         return
     }
@@ -207,6 +206,7 @@ priv fn mn_switched(mut c: P2pConn, mode: p2p_core.PathMode, now: u64, mut out: 
         c.phase = if c.path.via_channel { .Connected } else if mode == .Relay { .RelayOnly } else { .Connecting }
     }
     if c.path.via_channel {
+        c.direct_failed = false
         c.direct_reprobe = .None
         c.direct_reprobe_ms = 0
     } else if mode == .Relay {
@@ -302,12 +302,13 @@ priv fn mn_transport_failed(mut c: P2pConn, reason: CloseReason, now: u64, mut o
         mn_finish(mut c, reason, mut out)
         return
     }
+    c.direct_failed = true
     mn_forget_transport(mut c)
     mn_detach(mut c, now, mut out)
     if !c.relay.ready && c.announced && c.phase != .Draining {
         mn_event(mut out, .NeedIceRestart)
     } else {
-        mn_reprobe_arm_inner(mut c, now, true)
+        mn_reprobe_arm(mut c, now)
     }
 }
 

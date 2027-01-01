@@ -231,7 +231,7 @@ test "three distinct gap reports fast retransmit the missing TSN before T3" { pr
             assert sc_on_packet(mut a, sack, i + 30).len() == 0
         } else {
             assert p2p_core.mc_ct_eq(sc_test_packet(ev), packets[1])
-            assert a.tx.cc.recovery is .Some(_) && a.tx.cc.ssthresh == 8400 && a.tx.cc.cwnd == 8400
+            assert a.tx.cc.recovery is .Some(_) && a.tx.cc.ssthresh == 4640 && a.tx.cc.cwnd == 4640
             let fixed = sc_on_packet(mut b, sc_test_packet(ev), 60)
             assert fixed.len() == 5
             let _ = sc_on_packet(mut a, sc_test_packet(fixed), 61)
@@ -242,6 +242,29 @@ test "three distinct gap reports fast retransmit the missing TSN before T3" { pr
     let _ = sc_on_packet(mut a, ack, 200000080)
     assert a.tx.queue.len() == 0 && a.tx.cc.recovery is .None && a.tx.t3 is .None
 }}
+
+priv fn sc_test_fast_loss_cwnd(n: u64) -> u64 {
+    let h = ScHeader { src_port: 5000, dst_port: 5000, vtag: 7 }
+    let tx = sc_tx(100, 1000, 262144)
+    tx.cc.cwnd = 100000
+    assert sc_enqueue(mut tx, h, 0, 53, sc_test_data(n * 972), false)
+    let sent = sc_flush(mut tx, 10)
+    assert sent.len() == n
+    let lost: u32 = 99
+    let s1 = ScSack { cum_tsn_ack: lost, a_rwnd: 262144, gap_blocks: [(2, 2)], dup_tsns: [] }
+    sc_ack(mut tx, s1, 20)
+    let s2 = ScSack { cum_tsn_ack: lost, a_rwnd: 262144, gap_blocks: [(2, 3)], dup_tsns: [] }
+    sc_ack(mut tx, s2, 30)
+    let s3 = ScSack { cum_tsn_ack: lost, a_rwnd: 262144, gap_blocks: [(2, 4)], dup_tsns: [] }
+    sc_ack(mut tx, s3, 40)
+    tx.cc.cwnd
+}
+
+test "fast loss clamps FlightSize consistently at 6 and 7 full packets" {
+    let c6 = sc_test_fast_loss_cwnd(6)
+    let c7 = sc_test_fast_loss_cwnd(7)
+    assert c6 == 4000 && c7 == 4000 && c6 <= c7
+}
 
 test "T3 backs off, Karn excludes retransmissions, recovery and retransmission limit" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
@@ -470,9 +493,9 @@ test "first and second RTT samples, slow start growth, saturating handshake time
     sc_increase(mut cc, 3480, true, 1000)
     assert cc.cwnd == 13920
     sc_sample(mut cc, 100000000)
-    assert cc.srtt == 100000000 && cc.rttvar == 50000000 && cc.rto == 300000000
+    assert cc.srtt == 100000000 && cc.rttvar == 50000000 && cc.rto == 320000000
     sc_sample(mut cc, 140000000)
-    assert cc.srtt == 105000000 && cc.rttvar == 47500000 && cc.rto == 295000000
+    assert cc.srtt == 105000000 && cc.rttvar == 47500000 && cc.rto == 325000000
     let a = sc_new(true, [99u8; 32])
     let init = sc_connect(mut a, std.u64.MAX - 1)
     let .Some(deadline) = sc_next_deadline_ns(a) else { assert false; return }
@@ -769,34 +792,53 @@ test "CUBIC integer curve helpers: K, 0.4*dt^3, plateau and convex probing" {
 test "CUBIC loss: beta 0.7, fast convergence, recovery point and RTO backoff reset" {
     let cc = sc_cong(1160, 262144)
     cc.cwnd = 12000
-    sc_cubic_on_loss(mut cc, true, 77)
+    sc_cubic_on_loss(mut cc, true, 77, 12000)
     assert cc.ssthresh == 8400 && cc.cwnd == 8400 && cc.recovery is .Some(77)
-    assert cc.cubic.w_max == 12000 && cc.cubic.last_w_max == 12000 && cc.cubic.had_loss
+    assert cc.cubic.w_max == 12000 && cc.cubic.cwnd_prior == 12000
     let fc = sc_cong(1160, 262144)
     fc.cwnd = 12000
-    fc.cubic.last_w_max = 20000
-    sc_cubic_on_loss(mut fc, true, 5)
-    assert fc.cubic.last_w_max == 12000 && fc.cubic.w_max == 10200
+    fc.cubic.w_max = 20000
+    sc_cubic_on_loss(mut fc, true, 5, 12000)
+    assert fc.cubic.w_max == 10200 && fc.cubic.cwnd_prior == 12000
     assert fc.ssthresh == 8400 && fc.cwnd == 8400
     let floor = sc_cong(1160, 262144)
     floor.cwnd = 2000
-    sc_cubic_on_loss(mut floor, true, 1)
+    sc_cubic_on_loss(mut floor, true, 1, 2000)
     assert floor.ssthresh == 4640 && floor.cwnd == 4640
     let rto = sc_cong(1160, 262144)
     rto.cwnd = 40000
     rto.rto = 1000000000
     rto.cubic.w_max = 50000
-    rto.cubic.last_w_max = 50000
+    rto.cubic.cwnd_prior = 40000
     rto.cubic.origin_bytes = 50000
     rto.cubic.k_ms = 7000
-    sc_cubic_on_loss(mut rto, false, 3)
+    rto.cubic.w_est = 42000
+    rto.cubic.w_est_rem = 123
+    rto.cubic.w_est_scaled = true
+    rto.cubic.idle_since_ns = .Some(9)
+    sc_cubic_on_loss(mut rto, false, 3, 40000)
     assert rto.cwnd == 1160 && rto.ssthresh == 28000 && rto.recovery is .None
-    assert rto.cubic.w_max == 0 && rto.cubic.last_w_max == 0
-    assert rto.cubic.origin_bytes == 0 && rto.cubic.k_ms == 0 && rto.cubic.had_loss
+    assert rto.cubic.w_max == 0 && rto.cubic.cwnd_prior == 0
+    assert rto.cubic.origin_bytes == 0 && rto.cubic.k_ms == 0
+    assert rto.cubic.w_est == 0 && rto.cubic.w_est_rem == 0 && !rto.cubic.w_est_scaled
+    assert rto.cubic.idle_since_ns is .None
     assert rto.rto == 2000000000
     rto.rto = 10000000000
-    sc_cubic_on_loss(mut rto, false, 3)
+    sc_cubic_on_loss(mut rto, false, 3, 40000)
     assert rto.rto == 10000000000
+}
+
+test "CUBIC fast convergence compares effective W_max across repeated losses" {
+    let cc = sc_cong(1000, 262144)
+    cc.cwnd = 100000
+    sc_cubic_on_loss(mut cc, true, 1, 100000)
+    assert cc.cubic.w_max == 100000 && cc.cubic.cwnd_prior == 100000
+    cc.cwnd = 80000
+    sc_cubic_on_loss(mut cc, true, 2, 80000)
+    assert cc.cubic.w_max == 68000 && cc.cubic.cwnd_prior == 80000
+    cc.cwnd = 75000
+    sc_cubic_on_loss(mut cc, true, 3, 75000)
+    assert cc.cubic.w_max == 75000 && cc.cubic.cwnd_prior == 75000
 }
 
 test "CUBIC congestion avoidance: Reno-friendly W_est, concave and convex epochs" {
@@ -804,8 +846,7 @@ test "CUBIC congestion avoidance: Reno-friendly W_est, concave and convex epochs
     cc.cwnd = 100000
     cc.ssthresh = 10000
     cc.cubic.w_max = 100000
-    cc.cubic.last_w_max = 100000
-    cc.cubic.had_loss = true
+    cc.cubic.cwnd_prior = 200000
     cc.srtt = 100000000
     sc_increase(mut cc, 1000, true, 1000000000)
     assert cc.cwnd == 100005 && cc.cubic.w_est == 100005 && cc.cubic.w_est_rem == 500000
@@ -819,12 +860,43 @@ test "CUBIC congestion avoidance: Reno-friendly W_est, concave and convex epochs
     cc2.cwnd = 70000
     cc2.ssthresh = 10000
     cc2.cubic.w_max = 100000
-    cc2.cubic.last_w_max = 100000
-    cc2.cubic.had_loss = true
+    cc2.cubic.cwnd_prior = 100000
     cc2.srtt = 100000000
     sc_increase(mut cc2, 1000, true, 1000000000)
     assert cc2.cubic.k_ms == 4217 && cc2.cubic.origin_bytes == 100000
-    assert cc2.cwnd == 70029 && cc2.cubic.cubic_rem == 58000
+    assert cc2.cwnd == 70007 && cc2.cubic.cubic_rem == 0
+    assert cc2.cubic.w_est == 70007
+    sc_increase(mut cc2, 1000, true, 2000000000)
+    assert cc2.cwnd == 70262 && cc2.cubic.cubic_rem == 28215
+    assert cc2.cubic.w_est == 70015
+}
+
+test "CUBIC Reno-friendly alpha returns to one once W_est reaches cwnd_prior" {
+    let cc = sc_cong(1160, 262144)
+    cc.cwnd = 11600
+    sc_cubic_on_loss(mut cc, true, 5, 11600)
+    assert cc.cwnd == 8120 && cc.cubic.cwnd_prior == 11600
+    cc.recovery = .None
+    cc.srtt = 1000000
+    sc_increase(mut cc, 1160, true, 1000000000)
+    assert cc.cubic.w_est_scaled && cc.cubic.w_est == 8207 && cc.cubic.w_est_rem == 100920
+    let now_ns: u64 = 1000000000
+    let guard: u64 = 0
+    while cc.cubic.w_est_scaled && guard < 200 {
+        now_ns += 1000000
+        sc_increase(mut cc, 1160, true, now_ns)
+        guard += 1
+    }
+    assert !cc.cubic.w_est_scaled && cc.cubic.w_est >= cc.cubic.cwnd_prior && guard < 200
+    let cwnd_before = std.num.max(1u64, cc.cwnd)
+    let w_before = cc.cubic.w_est
+    let rem_before = cc.cubic.w_est_rem
+    now_ns += 1000000
+    sc_increase(mut cc, 1160, true, now_ns)
+    let est_num = p2p_core.mc_sat_add(rem_before, 1160u64 * 1160)
+    let est_den = cwnd_before
+    assert cc.cubic.w_est == std.num.min(SC_MAX_CWND, p2p_core.mc_sat_add(w_before, est_num / est_den))
+    assert cc.cubic.w_est_rem == est_num % est_den && !cc.cubic.w_est_scaled
 }
 
 test "CUBIC app-limited epoch shift and idle resumption" {
@@ -837,17 +909,28 @@ test "CUBIC app-limited epoch shift and idle resumption" {
     sc_increase(mut cc, 1000, false, 1500000000)
     assert cc.cwnd == 50000 && cc.cubic.epoch_start_ns == .Some(1500000000)
     assert cc.cubic.last_ack_ns == .Some(1500000000)
+    let h = ScHeader { src_port: 5000, dst_port: 5000, vtag: 7 }
     let tx = sc_tx(10, 1000, 262144)
     tx.cc.cwnd = 50000
     tx.cc.ssthresh = 10000
-    tx.cc.srtt = 100000000
+    tx.cc.srtt = 1000000
     tx.cc.cubic.epoch_start_ns = .Some(1000000000)
-    tx.cc.cubic.last_ack_ns = .Some(1000000000)
-    let _ = sc_flush(mut tx, 1100000000)
+    assert sc_enqueue(mut tx, h, 0, 53, "a", false)
+    let first = sc_flush(mut tx, 1000000000)
+    assert first.len() == 1 && tx.flight != 0
+    let first_ack = ScSack { cum_tsn_ack: 10, a_rwnd: 262144, gap_blocks: [], dup_tsns: [] }
+    sc_ack(mut tx, first_ack, 1000000000)
+    assert tx.flight == 0 && tx.cc.cubic.idle_since_ns == .Some(1000000000)
     assert tx.cc.cubic.epoch_start_ns == .Some(1000000000)
-    let _ = sc_flush(mut tx, 2000000000)
-    assert tx.cc.cubic.epoch_start_ns == .Some(2000000000)
-    assert tx.cc.cubic.last_ack_ns == .Some(2000000000)
+    assert sc_enqueue(mut tx, h, 0, 53, "b", false)
+    let resumed = sc_flush(mut tx, 1100000000)
+    assert resumed.len() == 1
+    assert tx.cc.cubic.epoch_start_ns == .Some(1100000000)
+    assert tx.cc.cubic.idle_since_ns is .None
+    assert tx.cc.cubic.last_ack_ns == .Some(1100000000)
+    let second_ack = ScSack { cum_tsn_ack: 11, a_rwnd: 262144, gap_blocks: [], dup_tsns: [] }
+    sc_ack(mut tx, second_ack, 1101000000)
+    assert tx.cc.cubic.epoch_start_ns == .Some(1101000000)
 }
 
 test "ABC slow start and HyStart++ Conservative Slow Start divisor four" {
@@ -874,9 +957,10 @@ test "HyStart++ round RTT rise enters CSS, RTT drop reverts and five CSS rounds 
     assert cc.hs.window_end == 200 && cc.hs.sample_count == 1 && !cc.hs.in_css
     for _ in 0u64..7 { sc_hystart_on_ack(mut cc, 120000000, 100, 200) }
     assert cc.hs.in_css && cc.hs.css_baseline_min_rtt == 120000000
-    assert cc.hs.css_rounds == 0 && cc.hs.sample_count == 0
-    assert cc.hs.last_round_min_rtt == 120000000 && cc.hs.cur_round_min_rtt == std.u64.MAX
-    for _ in 0u64..8 { sc_hystart_on_ack(mut cc, 110000000, 100, 200) }
+    assert cc.hs.css_rounds == 0 && cc.hs.sample_count == 8
+    assert cc.hs.last_round_min_rtt == 100000000 && cc.hs.cur_round_min_rtt == 120000000
+    assert cc.hs.window_end == 200
+    sc_hystart_on_ack(mut cc, 110000000, 100, 200)
     assert !cc.hs.in_css && cc.hs.css_baseline_min_rtt == std.u64.MAX && cc.hs.css_rounds == 0
     let cc2 = sc_cong(1000, 262144)
     cc2.cwnd = 20000
@@ -884,8 +968,9 @@ test "HyStart++ round RTT rise enters CSS, RTT drop reverts and five CSS rounds 
     sc_hystart_on_ack(mut cc2, 120000000, 100, 200)
     for _ in 0u64..7 { sc_hystart_on_ack(mut cc2, 120000000, 100, 200) }
     assert cc2.hs.in_css && cc2.hs.css_rounds == 0 && cc2.hs.window_end == 200
+    assert cc2.hs.sample_count == 8 && cc2.hs.cur_round_min_rtt == 120000000
     sc_hystart_on_ack(mut cc2, 120000000, 100, 200)
-    assert cc2.hs.sample_count == 1
+    assert cc2.hs.sample_count == 9 && cc2.hs.in_css
     sc_hystart_on_ack(mut cc2, 120000000, 200, 300)
     assert cc2.hs.css_rounds == 1 && cc2.hs.in_css && cc2.hs.sample_count == 1
     sc_hystart_on_ack(mut cc2, 120000000, 300, 400)
@@ -904,14 +989,14 @@ test "HyStart++ round RTT rise enters CSS, RTT drop reverts and five CSS rounds 
     assert cc3.hs.cur_round_min_rtt == 120000000
 }
 
-test "RTO has a 150 ms delayed-SACK floor on high-RTT paths" {
-    assert SC_RTO_ACK_DELAY_FLOOR_NS == 150000000
+test "RTO has a 220 ms delayed-SACK floor on high-RTT paths" {
+    assert SC_RTO_ACK_DELAY_FLOOR_NS == 220000000
     let cc = sc_cong(1160, 262144)
     for _ in 0u64..30 { sc_sample(mut cc, 170000000) }
-    assert cc.srtt == 170000000 && cc.rto == 320000000
+    assert cc.srtt == 170000000 && cc.rto == 390000000
     let cc2 = sc_cong(1160, 262144)
     for _ in 0u64..30 { sc_sample(mut cc2, 250000000) }
-    assert cc2.srtt == 250000000 && cc2.rto == 400000000
+    assert cc2.srtt == 250000000 && cc2.rto == 470000000
     let cc3 = sc_cong(1160, 262144)
     sc_sample(mut cc3, 5000000)
     assert cc3.rto == cc3.rto_min && cc3.rto == 250000000
@@ -976,6 +1061,54 @@ test "pacer arms pace_at, drains on sc_on_timer and sends T3 probe immediately" 
     let probe = sc_test_packets(sc_on_timer(mut p, 2000000))
     assert probe.len() == 1 && p2p_core.mc_ct_eq(probe[0], sent[0])
 }}
+
+test "pre-SACK receive-window-limited ACK does not grow cwnd" {
+    let h = ScHeader { src_port: 5000, dst_port: 5000, vtag: 7 }
+    let tx = sc_tx(10, 1000, 7776)
+    assert tx.cc.cwnd == 10000
+    tx.cc.ssthresh = 20000
+    assert sc_enqueue(mut tx, h, 0, 53, sc_test_data(8748), false)
+    let burst = sc_flush(mut tx, 100)
+    assert burst.len() == 8 && tx.outstanding == 7776
+    let sack = ScSack { cum_tsn_ack: 11, a_rwnd: 7776, gap_blocks: [], dup_tsns: [] }
+    sc_ack(mut tx, sack, 200)
+    assert tx.cc.cwnd == 10000 && tx.outstanding == 5832
+}
+
+test "pacer refills whole seconds by earned rate, not a full quantum" {
+    let h = ScHeader { src_port: 5000, dst_port: 5000, vtag: 7 }
+    let tx = sc_tx(10, 1000, 262144)
+    tx.cc.cwnd = 10000
+    tx.cc.ssthresh = 10000
+    tx.cc.srtt = 6250000000
+    assert sc_enqueue(mut tx, h, 0, 53, sc_test_data(20000), false)
+    let first = sc_flush(mut tx, 0)
+    assert first.len() == 4
+    let second = sc_flush(mut tx, 1000000000)
+    assert second.len() == 2
+}
+
+test "clock rollback rebases pacer and CUBIC epoch without stalling" {
+    let h = ScHeader { src_port: 5000, dst_port: 5000, vtag: 7 }
+    let tx = sc_tx(10, 1160, 262144)
+    tx.cc.cwnd = 100000
+    tx.cc.ssthresh = 10000
+    tx.cc.srtt = 100000000
+    assert sc_enqueue(mut tx, h, 0, 53, sc_test_data(45280), false)
+    let first = sc_flush(mut tx, 100000000000)
+    assert first.len() == 4
+    let rolled = sc_flush(mut tx, 1000000000)
+    assert rolled.len() == 0 && tx.pace_last_ns == 1000000000
+    let resumed = sc_flush(mut tx, 2000000000)
+    assert resumed.len() == 4
+    let cc = sc_cong(1000, 262144)
+    cc.cwnd = 50000
+    cc.ssthresh = 10000
+    cc.srtt = 100000000
+    cc.cubic.epoch_start_ns = .Some(100000000000)
+    sc_increase(mut cc, 1000, false, 1000000000)
+    assert cc.cubic.epoch_start_ns == .Some(1000000000)
+}
 
 test "8 MiB default rwnd advertised in INIT, INIT-ACK and SACK" { provide { crypto.Unaudited } {
     assert SC_DEFAULT_RWND == 8388608

@@ -28,15 +28,16 @@ priv const SC_PACE_MIN_WAIT_NS: u64 = 250_000
 
 struct ScCubic {
     w_max: u64
-    last_w_max: u64
+    cwnd_prior: u64
     origin_bytes: u64
     k_ms: u64
     epoch_start_ns: Option<u64>
     last_ack_ns: Option<u64>
     w_est: u64
     w_est_rem: u64
+    w_est_scaled: bool
     cubic_rem: u64
-    had_loss: bool
+    idle_since_ns: Option<u64>
 }
 
 @derive(Copy)
@@ -53,9 +54,9 @@ struct ScHyStart {
 
 priv fn sc_cubic_new() -> ScCubic {
     ScCubic {
-        w_max: 0, last_w_max: 0, origin_bytes: 0, k_ms: 0,
+        w_max: 0, cwnd_prior: 0, origin_bytes: 0, k_ms: 0,
         epoch_start_ns: .None, last_ack_ns: .None, w_est: 0, w_est_rem: 0,
-        cubic_rem: 0, had_loss: false,
+        w_est_scaled: false, cubic_rem: 0, idle_since_ns: .None,
     }
 }
 
@@ -101,31 +102,32 @@ priv fn sc_cubic_w(origin_bytes: u64, k_ms: u64, t_ms: u64, mtu: u64) -> u64 {
     }
 }
 
-priv fn sc_cubic_on_loss(mut c: ScCong, fast: bool, highest: u32) {
+priv fn sc_cubic_on_loss(mut c: ScCong, fast: bool, highest: u32, flight_size: u64) {
     c.hs = sc_hystart_new()
     c.partial_bytes_acked = 0
     c.cubic.epoch_start_ns = .None
     c.cubic.w_est = 0
     c.cubic.w_est_rem = 0
+    c.cubic.w_est_scaled = false
     c.cubic.cubic_rem = 0
-    c.cubic.had_loss = true
+    c.cubic.idle_since_ns = .None
     if fast {
-        if c.cubic.last_w_max > 0 && c.cwnd < c.cubic.last_w_max {
-            c.cubic.last_w_max = c.cwnd
-            c.cubic.w_max = c.cwnd.saturating_mul(SC_CUBIC_FC_NUM) / SC_CUBIC_FC_DEN
+        let eff = std.num.min(c.cwnd, flight_size)
+        c.cubic.cwnd_prior = c.cwnd
+        if c.cubic.w_max > 0 && eff < c.cubic.w_max {
+            c.cubic.w_max = eff.saturating_mul(SC_CUBIC_FC_NUM) / SC_CUBIC_FC_DEN
         } else {
-            c.cubic.last_w_max = c.cwnd
-            c.cubic.w_max = c.cwnd
+            c.cubic.w_max = eff
         }
-        c.ssthresh = std.num.max(c.cwnd.saturating_mul(SC_CUBIC_BETA_NUM) / SC_CUBIC_BETA_DEN, 4 * c.mtu)
+        c.ssthresh = std.num.max(eff.saturating_mul(SC_CUBIC_BETA_NUM) / SC_CUBIC_BETA_DEN, 4 * c.mtu)
         c.cwnd = c.ssthresh
         c.recovery = .Some(highest)
     } else {
+        c.cubic.cwnd_prior = 0
         c.ssthresh = std.num.max(c.cwnd.saturating_mul(SC_CUBIC_BETA_NUM) / SC_CUBIC_BETA_DEN, 4 * c.mtu)
         c.cwnd = c.mtu
         c.recovery = .None
         c.cubic.w_max = 0
-        c.cubic.last_w_max = 0
         c.cubic.origin_bytes = 0
         c.cubic.k_ms = 0
         c.rto = std.num.min(c.rto.saturating_add(c.rto), c.rto_max)
@@ -162,10 +164,6 @@ priv fn sc_hystart_on_ack(mut cc: ScCong, sample_ns: u64, cum_ack: u32, highest_
                 cc.hs.in_css = true
                 cc.hs.css_baseline_min_rtt = cc.hs.cur_round_min_rtt
                 cc.hs.css_rounds = 0
-                cc.hs.window_end = highest_sent
-                cc.hs.last_round_min_rtt = cc.hs.cur_round_min_rtt
-                cc.hs.cur_round_min_rtt = std.u64.MAX
-                cc.hs.sample_count = 0
             }
         } else if cc.hs.cur_round_min_rtt < cc.hs.css_baseline_min_rtt {
             cc.hs.in_css = false
@@ -180,6 +178,9 @@ priv fn sc_hystart_on_ack(mut cc: ScCong, sample_ns: u64, cum_ack: u32, highest_
 priv fn sc_increase(mut c: ScCong, acked: u64, cwnd_limited: bool, now_ns: u64) {
     let prev_ack = c.cubic.last_ack_ns
     c.cubic.last_ack_ns = .Some(now_ns)
+    if c.cubic.epoch_start_ns is .Some(es) && now_ns < es {
+        c.cubic.epoch_start_ns = .Some(now_ns)
+    }
     if c.recovery is .Some(_) || acked == 0 { return }
     if !cwnd_limited {
         if c.cubic.epoch_start_ns is .Some(es) && prev_ack is .Some(pa) && now_ns > pa {
@@ -203,6 +204,7 @@ priv fn sc_increase(mut c: ScCong, acked: u64, cwnd_limited: bool, now_ns: u64) 
         c.cubic.cubic_rem = 0
         c.cubic.w_est = c.cwnd
         c.cubic.w_est_rem = 0
+        c.cubic.w_est_scaled = false
         if c.cwnd < c.cubic.w_max {
             c.cubic.k_ms = sc_cubic_k_ms(c.cubic.w_max - c.cwnd, c.mtu)
             c.cubic.origin_bytes = c.cubic.w_max
@@ -215,15 +217,24 @@ priv fn sc_increase(mut c: ScCong, acked: u64, cwnd_limited: bool, now_ns: u64) 
     let t_ms = p2p_core.mc_sat_sub(now_ns, es) / SC_NS_PER_MS
     let rtt_ms = std.num.max(1u64, c.srtt / SC_NS_PER_MS)
     let t_next_ms = p2p_core.mc_sat_add(t_ms, rtt_ms)
+    let w_cubic_now = sc_cubic_w(c.cubic.origin_bytes, c.cubic.k_ms, t_ms, c.mtu)
     let w_cubic_next = sc_cubic_w(c.cubic.origin_bytes, c.cubic.k_ms, t_next_ms, c.mtu)
     let cwnd = std.num.max(1u64, c.cwnd)
-    let a_num: u64 = if c.cubic.had_loss { SC_CUBIC_ALPHA_NUM } else { 1u64 }
-    let a_den: u64 = if c.cubic.had_loss { SC_CUBIC_ALPHA_DEN } else { 1u64 }
+    let use_alpha = c.cubic.cwnd_prior > 0 && c.cubic.w_est < c.cubic.cwnd_prior
+    if c.cubic.w_est_scaled && !use_alpha {
+        c.cubic.w_est_rem = c.cubic.w_est_rem / SC_CUBIC_ALPHA_DEN
+        c.cubic.w_est_scaled = false
+    } else if !c.cubic.w_est_scaled && use_alpha {
+        c.cubic.w_est_rem = c.cubic.w_est_rem.saturating_mul(SC_CUBIC_ALPHA_DEN)
+        c.cubic.w_est_scaled = true
+    }
+    let a_num: u64 = if use_alpha { SC_CUBIC_ALPHA_NUM } else { 1u64 }
+    let a_den: u64 = if use_alpha { SC_CUBIC_ALPHA_DEN } else { 1u64 }
     let est_num = p2p_core.mc_sat_add(c.cubic.w_est_rem, a_num.saturating_mul(c.mtu).saturating_mul(acked))
     let est_den = std.num.max(1u64, a_den.saturating_mul(cwnd))
     c.cubic.w_est = std.num.min(SC_MAX_CWND, p2p_core.mc_sat_add(c.cubic.w_est, est_num / est_den))
     c.cubic.w_est_rem = est_num % est_den
-    if w_cubic_next < c.cubic.w_est {
+    if w_cubic_now < c.cubic.w_est {
         if c.cubic.w_est > cwnd { c.cwnd = std.num.min(SC_MAX_CWND, c.cubic.w_est) }
     } else {
         let target = std.num.clamp(w_cubic_next, cwnd, p2p_core.mc_sat_add(cwnd, cwnd / 2))

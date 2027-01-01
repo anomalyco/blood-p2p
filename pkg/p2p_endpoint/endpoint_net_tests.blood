@@ -1747,13 +1747,9 @@ test "ep_net_carrier_upgrade_multistream_and_credit" {
         let rl = ment_relay_new(ment_sig_cfg(p2p_relay.MR_SIG_DEFAULT_MAX_TX_BUF))?
         defer ment_relay_close(move rl)
         let url = ment_relay_url(rl)
-        let cfg_a = ment_cfg([0x41; 32], [url.clone()], true)
-        cfg_a.rx_high_water_bytes = 2_097_152
-        let cfg_b = ment_cfg([0x42; 32], [url.clone()], true)
-        cfg_b.rx_high_water_bytes = 2_097_152
-        let a = ment_bind_auth(mut rl, cfg_a)?
+        let a = ment_bind_auth(mut rl, ment_cfg([0x41; 32], [url.clone()], true))?
         defer me_close(move a, .None, 0u64)
-        let b = ment_bind_auth(mut rl, cfg_b)?
+        let b = ment_bind_auth(mut rl, ment_cfg([0x42; 32], [url.clone()], true))?
         defer me_close(move b, .None, 0u64)
         let ids = ment_connect_pair(mut rl, mut a, mut b, "stream/1", false)
         assert ids is .Some(_)

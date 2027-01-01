@@ -141,6 +141,7 @@ pub struct P2pConn {
     priv relay_probe: Option<u64>
     priv direct_reprobe: Option<u64>
     priv direct_reprobe_ms: u64
+    priv direct_failed: bool
 }
 
 priv fn mn_certificate(mut rng: p2p_core.McPrng, secs: u64) -> p2p_core.McDtlsCert {
@@ -197,7 +198,7 @@ pub fn mn_new(cfg: P2pConfig, seed: [u8; 32], now_secs: u64, now_ns: u64) -> P2p
         relay: mn_empty_relay(), relay_pending: .None, relay_pending_after: 0,
         stats: std.Default.default(), was_direct: false,
         relay_verified: false, direct_probe: .None, relay_probe: .None,
-        direct_reprobe: .None, direct_reprobe_ms: 0,
+        direct_reprobe: .None, direct_reprobe_ms: 0, direct_failed: false,
     }
     if c.cert.cert_der.is_empty() || !proto_ok { mn_wipe(mut c) }
     c
@@ -242,6 +243,7 @@ pub fn mn_wipe(mut c: P2pConn) {
     c.drain_deadline = .None
     c.direct_reprobe = .None
     c.direct_reprobe_ms = 0
+    c.direct_failed = false
     mn_relay_reset(mut c)
     c.phase = .Closed
 }
@@ -614,6 +616,7 @@ priv fn mn_pace_on_tx_acked(mut cs: CarrierState, i: u64, frame_len: u64) {
     if i < cs.streams.len() {
         cs.streams[i].dup_acks = 0
         cs.streams[i].dup_ack_seq = 0
+        cs.streams[i].rtx_head = false
         if cs.relay_epoch != 0 && cs.streams[i].sent_epoch == cs.relay_epoch {
             let was_sent = mn_st_is_sent_at(cs.streams[i], cs.relay_epoch, 0)
             cs.streams[i].sent_end = p2p_core.mc_sat_sub(cs.streams[i].sent_end, 1)
@@ -628,6 +631,8 @@ priv fn mn_pace_on_tx_acked(mut cs: CarrierState, i: u64, frame_len: u64) {
                 cs.streams[i].sent_wire = p2p_core.mc_sat_sub(cs.streams[i].sent_wire, w)
                 cs.last_acked_relay_wire = p2p_core.mc_sat_add(cs.last_acked_relay_wire, w)
             }
+        } else if cs.streams[i].sent_epoch != 0 {
+            mn_st_clear_sent(mut cs.streams[i])
         }
         if cs.streams[i].unacked.is_empty() {
             cs.streams[i].rto_count = 0
