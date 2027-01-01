@@ -2,14 +2,6 @@
 /// `crypto.awslc.Live` backend (AWS-LC v5.19.0 + phc-winner-argon2 20190702).
 namespace p2p_verify
 
-priv fn mva_hex32(s: str) -> [u8; 32] fails { p2p_core.P2pErr } {
-    let v = p2p_core.mc_hex_decode(s)?
-    if v.len() != 32 { fail .InvalidFormat }
-    let out: [u8; 32] = [0u8; 32]
-    let _ = std.slice.copy_bytes(mut out, v.view_of())
-    out
-}
-
 priv fn mva_hex64(s: str) -> [u8; 64] fails { p2p_core.P2pErr } {
     let v = p2p_core.mc_hex_decode(s)?
     if v.len() != 64 { fail .InvalidFormat }
@@ -152,49 +144,6 @@ test "awslc: AES-128-GCM and DTLS 1.2 handshake + record round-trip" {
     }
 }
 
-test "awslc: p2p_pair RFC 9106 Argon2id 16 MiB vector and full SPAKE2 session" {
-    provide { crypto.awslc.Sys, crypto.awslc.Live } {
-        let code = "violin-garden-tiger-lamp"
-        let lcfg = p2p_pair.mp_lookup_config_default()
-        let lk = p2p_pair.mp_derive_lookup_key(code, 83266u64, lcfg)?
-        defer lk.wipe()
-        assert std.enc.hex_str(lk.seed) == "ecddacb225777daadae21100391144cbae1b5d63ab875c04131f97306e77b28d"
-        assert std.enc.hex_str(lk.pub_key) == "ea8a27e19c2ada458273b48f58509d62654ac8596a1f37c4479d62e4867852ac"
-        assert std.enc.hex_str(lk.key_hash) == "82aed4bbe8f4e23c8c355fc43f19c8478a193e991058273ccaf1df93fbb2223e"
-
-        // Full opencode-pair/1 SPAKE2 + HMAC-authenticated enrollment against pinned vectors.
-        let cfg = p2p_pair.mp_pair_config_default()
-        let joiner_pub = p2p_core.mc_ed25519_public([0x11u8; 32])
-        let host_pub = p2p_core.mc_ed25519_public([0x22u8; 32])
-        let x_rand = mva_hex64("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")?
-        let y_rand = mva_hex64("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f")?
-        let nonce_a = mva_hex32("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")?
-        let nonce_b = mva_hex32("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2")?
-
-        let host = p2p_pair.mp_host_new(code, lk.pub_key, host_pub, 1_000_000_000u64, cfg)?
-        defer host.wipe()
-        let (joiner, f_jh) = p2p_pair.mp_joiner_start(code, lk.pub_key, joiner_pub, host_pub, x_rand, nonce_a, cfg)?
-        defer joiner.wipe()
-        let f_hh = p2p_pair.mp_host_accept_hello(mut host, joiner_pub, f_jh.view_of(), y_rand, nonce_b, 2_000_000_000u64)?
-        let f_jc = p2p_pair.mp_joiner_recv_hello(mut joiner, host_pub, f_hh.view_of())?
-        assert std.enc.hex_str(f_jc.view_of()) == "0103f2121e9f0be522f0cd4e798363cd3fe46cab65439021b01bffbc214fb7dc8028"
-        let f_hc = p2p_pair.mp_host_recv_confirm(mut host, joiner_pub, f_jc.view_of(), 3_000_000_000u64)?
-        assert std.enc.hex_str(f_hc.view_of()) == "010477025ca7f54c651d3c5be12d082f73fc644a70c443ea6fd114221cbc2918f7b0"
-        p2p_pair.mp_joiner_recv_confirm(mut joiner, host_pub, f_hc.view_of())?
-
-        let req = p2p_pair.EnrollReq { ed25519_pub: joiner_pub, role: "worker", name: "gpu-box", platform: "linux-x86_64" }
-        let f_er = p2p_pair.mp_joiner_send_enroll(mut joiner, req)?
-        assert std.enc.hex_str(f_er.view_of()) == "0105d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370006776f726b657200076770752d626f78000c6c696e75782d7838365f36345f4d69b02c0da56753a3b32d2371907a81494973eb189d9f234ebd269c121059"
-        let got_req = p2p_pair.mp_host_recv_enroll(mut host, joiner_pub, f_er.view_of(), 4_000_000_000u64)?
-        assert got_req.role == "worker" && got_req.name == "gpu-box"
-        let resp = p2p_pair.EnrollResp { server_pub: host_pub, device_id: "gpu-box", assigned_name: "gpu-box", relay_urls: ["wss://relay-us.example/ws", "wss://relay-eu.example/ws"], server_name: "", ext: [] }
-        let f_es = p2p_pair.mp_host_send_enroll_resp(mut host, resp, 5_000_000_000u64)?
-        let got_resp = p2p_pair.mp_joiner_recv_enroll_resp(mut joiner, host_pub, f_es.view_of())?
-        assert got_resp.device_id == "gpu-box" && got_resp.relay_urls.len() == 2u64
-        assert host.state() is .Completed && joiner.state() is .Completed
-    }
-}
-
 test "awslc: p2p_pair opencode-pair-token/1 full session against pinned vectors" {
     provide { crypto.awslc.Sys, crypto.awslc.Live } {
         let token = "https://opencode.ai/pair#ABEiM0RVZneImaq7zN3u_w"
@@ -215,6 +164,35 @@ test "awslc: p2p_pair opencode-pair-token/1 full session against pinned vectors"
         let (joiner, req_frame) = p2p_pair.mp_token_joiner_start(token, joiner_sk, req, rand_j)?
         defer joiner.wipe()
         assert std.enc.hex_str(req_frame.view_of()) == "01011b3279662b096b5ba8dce449406b90c6d396d68d3fe5346ce2b58102df0b3ca9a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a18f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f1eb6bceddcf0133b2f4259d6b9801088ef0f7dd5dd4a1f55211beda1064d5d5b2f358c55800ac327a792e623cb54a18b3170b43cd42795b275ff50b7621df096f8f2a6fc99a189d06c2758757f3138db63cfae8f6c33aaa25fa0413ee7cecca80bfa3ba43b9382b033f36d3cbab95e83aa28f45152659d22b7f6db20c3eb0b07e58b7a1d2128cc120cd3341ab2cba4daf3163bf436"
+
+        // AWS-LC accepts trivial (A = I, R = I, S = 0) directly; verify token pairing rejects it
+        // with BadSignature even inside a validly AEAD-sealed TokenReq, without consuming the slot.
+        let id_pt: [u8; 32] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let triv_sig: [u8; 64] = [0u8; 64]
+        let _ = std.slice.copy_bytes(mut triv_sig[0..32], id_pt)
+        let req_aad = req_frame.view_of()[0..p2p_pair.MP_TOKEN_REQ_AAD_LEN]
+        let info = std.bytes.Bytes.with_capacity(p2p_pair.MP_TOKEN_REQ_INFO.len() + 65)
+        info.push_str(p2p_pair.MP_TOKEN_REQ_INFO)
+        info.push_bytes(req_aad[34..98])
+        info.push_byte(1u8)
+        let k_full = p2p_core.mc_hmac_sha256(keys.psk, info.view_of())
+        defer p2p_core.mc_wipe(mut k_full)
+        let k_req: [u8; 16] = [0u8; 16]
+        defer p2p_core.mc_wipe(mut k_req)
+        let _ = std.slice.copy_bytes(mut k_req, k_full[0..16])
+        let triv_body = p2p_pair.mp_encode_enroll_req_body(p2p_pair.EnrollReq {
+            ed25519_pub: id_pt, role: "client", name: "triv", platform: "test",
+        })?
+        let triv_pt = std.bytes.Bytes.with_capacity(triv_body.len() + 64)
+        triv_pt.push_bytes(triv_body.view_of())
+        triv_pt.push_bytes(triv_sig)
+        let triv_ct = std.bytes.Bytes.with_capacity(triv_pt.len() + 16)
+        p2p_core.mc_aes128_gcm_seal(k_req, [0u8; 12], req_aad, triv_pt.view_of(), mut triv_ct)?
+        let triv_frame = std.bytes.Bytes.with_capacity(req_aad.len() + triv_ct.len())
+        triv_frame.push_bytes(req_aad)
+        triv_frame.push_bytes(triv_ct.view_of())
+        assert (try p2p_pair.mp_token_table_claim_and_verify(mut table, triv_frame.view_of(), 1_500_000_000u64)) is .Err(p2p_pair.PairErr.BadSignature)
+        assert p2p_pair.mp_token_table_state(table, id) == .Some(.Pending)
 
         let (cid, got_req) = p2p_pair.mp_token_table_claim_and_verify(mut table, req_frame.view_of(), 2_000_000_000u64)?
         assert cid == id && got_req.role == "client"

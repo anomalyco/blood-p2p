@@ -11,7 +11,7 @@ import {
   type PathMode,
 } from "./types.ts"
 
-export const BP_VERSION = 0x0001_0200
+export const BP_VERSION = 0x0002_0000
 export const BP_NO_DEADLINE = 0xffff_ffff_ffff_ffffn
 
 export const BP_OK = 0
@@ -26,11 +26,6 @@ export const BP_ERR_INVALID_FORMAT = -8
 export const BP_ERR_OVERFLOW = -9
 export const BP_ERR_INTERNAL = -10
 export const BP_ERR_NOT_FOUND = -11
-export const BP_ERR_AUTH = -12
-export const BP_ERR_IDENTITY = -13
-export const BP_ERR_EXPIRED = -14
-export const BP_ERR_BURNED = -15
-export const BP_ERR_CLAIMED = -16
 
 export const BP_CAND_HOST = 0
 export const BP_CAND_SRFLX = 1
@@ -116,28 +111,6 @@ const SYMBOLS = {
   bp_conn_phase: { args: [U64, U64], returns: I32 },
   bp_conn_stats: { args: [U64, U64, PTR, U64], returns: I32 },
   bp_conn_describe: { args: [U64, U64, PTR, U64], returns: I32 },
-  bp_pair_code_encode: { args: [PTR, U64, PTR, U64], returns: I32 },
-  bp_pair_code_parse: { args: [PTR, U64, PTR, U64], returns: I32 },
-  bp_pair_code_hash: { args: [PTR, U64, PTR, U64], returns: I32 },
-  bp_pair_lookup_buckets: { args: [U64, U64, PTR, U64], returns: I32 },
-  bp_pair_derive_lookup_key: { args: [PTR, U64, U64, U32, U32, U32, PTR, U64], returns: I32 },
-  bp_pair_joiner_start: { args: [PTR, U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64], returns: I32 },
-  bp_pair_joiner_recv_hello: { args: [U64, PTR, U64, PTR, U64, PTR, U64], returns: I32 },
-  bp_pair_joiner_recv_confirm: { args: [U64, PTR, U64, PTR, U64], returns: I32 },
-  bp_pair_joiner_send_enroll: { args: [U64, PTR, U64, PTR, U64], returns: I32 },
-  bp_pair_joiner_recv_enroll_resp: { args: [U64, PTR, U64, PTR, U64, PTR, U64], returns: I32 },
-  bp_pair_joiner_state: { args: [U64], returns: I32 },
-  bp_pair_joiner_free: { args: [U64], returns: I32 },
-  bp_pair_table_new: { args: [U32], returns: U64 },
-  bp_pair_table_free: { args: [U64], returns: I32 },
-  bp_pair_table_insert: { args: [U64, PTR, U64, PTR, U64, PTR, U64, U64, U64, PTR, U64], returns: I32 },
-  bp_pair_table_claim_hello: { args: [U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64, U64, PTR, U64], returns: I32 },
-  bp_pair_table_recv_confirm: { args: [U64, U64, PTR, U64, PTR, U64, U64, PTR, U64], returns: I32 },
-  bp_pair_table_recv_enroll: { args: [U64, U64, PTR, U64, PTR, U64, U64, PTR, U64], returns: I32 },
-  bp_pair_table_send_enroll_resp: { args: [U64, U64, PTR, U64, U64, PTR, U64], returns: I32 },
-  bp_pair_table_state: { args: [U64, U64], returns: I32 },
-  bp_pair_table_cancel: { args: [U64, U64], returns: I32 },
-  bp_pair_table_prune: { args: [U64, U64], returns: I32 },
   bp_accept_new: { args: [PTR, U64], returns: U64 },
   bp_accept_free: { args: [U64], returns: I32 },
   bp_accept_admit: { args: [U64, PTR, U64, U64, U64, PTR, U64], returns: I32 },
@@ -353,7 +326,7 @@ export interface ConnConfig {
 
 /** Configuration for `bp_accept_new` (mirrors `p2p_conn.AcceptConfig`). */
 export interface AcceptPoolConfig {
-  /** Per-protocol pending handshake caps (e.g. `{ "opencode-pair/1": 16, "opencode-http/1": 128 }`). */
+  /** Per-protocol pending handshake caps (e.g. `{ "opencode-pair-token/1": 16, "opencode-http/1": 128 }`). */
   readonly budgets: Readonly<Record<string, number>>
   /** Global pending handshake cap across all protocols (default `256`). */
   readonly maxTotal?: number

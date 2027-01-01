@@ -10,6 +10,15 @@ priv struct BmAcceptPool {
     pool: p2p_conn.AcceptPool
 }
 
+priv fn bp_read_u16_str(src: [u8], at: u64) -> Option<(str, u64)> {
+    if at > src.len() || src.len() - at < 2u64 { return .None }
+    let len: u64 = bp_get_u16_le(src, at).to_u64()
+    let start = at + 2u64
+    if len > src.len() - start { return .None }
+    let s = std.bytes.to_str(src[start..start + len]) catch { std.Malformed { .. } => return .None }
+    .Some((s.clone(), start + len))
+}
+
 /// Decodes `[max_total: u64_le][max_per_source: u64_le][ttl_ms: u64_le][count: u16_le]`
 /// followed by `([proto_len: u16_le][proto: ascii][max_pending: u64_le])*count`.
 priv fn bp_decode_accept_cfg(src: [u8]) -> Option<p2p_conn.AcceptConfig> {
