@@ -28,7 +28,7 @@ verification / host adapters (8 packages):
                                  |         |        \        /      (also uses ice & stun)
                                  |         |         p2p_stun
                                   \        |            /
-                                   +---> p2p_core <----+         p2p_pair (standalone, deps: [])
+                                   +---> p2p_core <----+         p2p_pair (standalone, deps: [crypto])
 ```
 
 | Package | Layer | Role |
@@ -40,14 +40,14 @@ verification / host adapters (8 packages):
 | `p2p_ice` | Core | RFC 8445/8838 dual-stack ICE, trickle, 487 role conflict, `prflx` discovery, RFC 7675 consent, ICE restart, DataChannel SDP codec |
 | `p2p_relay` | Core | Ed25519 challenge-auth signaling, binary WS `relay_data`, cross-box cluster protocol, and RFC 8656 TURN server |
 | `p2p_conn` | Core | Unified `Link.Carrier`: encrypted relay carrier, lossless relay-to-direct upgrade, multi-stream framing, failover, `AcceptPool`, `ConnTable` |
-| `p2p_pair` | Core | Four-word BIP-39 pairing, Argon2id lookup key, RFC 9382 SPAKE2 over `edwards25519`, single-guess FSM, MAC'd enrollment (`opencode-pair/1`) |
+| `p2p_pair` | Core | 22-char 128-bit token pairing, HKDF-SHA256, ephemeral X25519 + PSK AES-128-GCM, strict Ed25519 PoP, single-use `TokenTable` (`opencode-pair-token/1`) |
 | `p2p_verify` | Verify | BFS model checking, Tarjan liveness, real-code conformance, deterministic NAT/WAN simulator, fuzzing, and 33-mutant `break_gate` |
 | `p2p_io` | Host | Single-poll OS IPv4/IPv6 UDP, clock, and random adapter; builds the `p2p-peer` CLI (`control`, `doctor`, SDP interop) |
 | `p2p_endpoint` | Host | Reusable pure-Blood `Endpoint` runtime library (zero FFI, no `entry`, `needs { crypto.Crypto }`): shared IPv4/IPv6 UDP mux, STUN `srflx` + trickle ICE + refresh, optional TURN, `ws://`/`wss://` signaling, negotiated relay limits + `relay_bp`, carrier & `raw_datachannel` modes |
 | `p2p_probe` | Host | Standalone `p2p-probe` CLI (`listen`, `dial`, `keygen`, `stun`) wrapping `p2p_endpoint` with `crypto.awslc.Live` |
 | `p2p_ffi_core` | Host | Shared, backend-agnostic handle registry and batched wire codec (zero FFI, `needs { crypto.Crypto }`) |
-| `p2p_ffi` | Host | Native batched C ABI (24 `bp_*` exports, `--rt-prefix`, `cdylib`/`staticlib`) backed by `crypto.awslc.Live` |
-| `p2p_ffi_wasm` | Host | 0-import `wasm32-unknown-unknown` cdylib (24 `bp_*` exports) backed by `crypto.Unaudited` |
+| `p2p_ffi` | Host | Native batched C ABI (39 `bp_*` exports, ABI `2.0.0`, `--rt-prefix`, `cdylib`/`staticlib`) backed by `crypto.awslc.Live` |
+| `p2p_ffi_wasm` | Host | 0-import `wasm32-unknown-unknown` cdylib (39 `bp_*` exports, ABI `2.0.0`) backed by `crypto.Unaudited` |
 | `p2p_relay_srv` | Host | Deployable `p2p-relay` binary: STUN/TURN UDP (with Linux `IP_PKTINFO`), HTTP `/health`, WebSocket `/ws`, and `wg0` cluster TCP |
 
 **Sans-IO contract:** Core packages accept explicit `now_ns`, packets, commands, and caller-seeded
@@ -60,8 +60,8 @@ from `.Fs` (zero `Fs`/`TlsRoots` calls exist in core).
 **Crypto backend split (`crypto.Crypto`):** Core packages stay zero-FFI by declaring
 `needs { crypto.Crypto }` (from `pkg/crypto`, `caps: []`) for every operation `crypto.Crypto`
 covers: `HMAC-SHA256` (including TLS 1.2 PRF-SHA256 and `p2p_pair` HKDF-SHA256), `Ed25519`
-(`public_key`, `sign`, `verify`), `AES-128-GCM` (`p2p_core` and DTLS 1.2 `0xC02B`), and
-`Argon2id` (`p2p_pair` lookup key derivation, empty secret/AD). Native entry points (`p2p_io`,
+(`public_key`, `sign`, `verify`), and `AES-128-GCM` (`p2p_core`, DTLS 1.2 `0xC02B`, and
+`p2p_pair`). Native entry points (`p2p_io`,
 `p2p_relay_srv`, `p2p_ffi`, and `p2p_verify`) wire `crypto.awslc.Sys` + `crypto.awslc.Live`
 (pinned, SHA-256-verified, symbol-prefixed static archives for AWS-LC `v5.19.0` and
 `phc-winner-argon2` `20190702` across all 8 native targets; no dynamic `libcrypto`). Because
@@ -72,9 +72,9 @@ core unit tests (and pure `verify.Sut` trait `apply` impls in `p2p_verify`) also
 without rejecting small-order/identity public keys, `mc_ed25519_verify` keeps a strict pre-check
 rejecting `y >= p`, `-0`, all 8 small-order torsion points (on both `A` and `R`), and `S >= L`.
 Operations not in `crypto.Crypto` remain in pure Blood: `X25519`, NIST `P-256` (`pkg/tls`),
-`ChaCha20-Poly1305`, `HMAC-SHA1`, `MD5` (TURN RFC 8656), raw `edwards25519` curve ops in
-`p2p_pair/ed25519_group.blood`, and non-secret `SHA-1`/`SHA-256`/`SHA-512`. Every handle is generation-stamped (`ConnId`, `PeerId`,
-`StreamId`, `AllocId`, `PairId`), every deadline saturates at `u64::MAX`, queues are bounded with
+`ChaCha20-Poly1305`, `HMAC-SHA1`, `MD5` (TURN RFC 8656), and non-secret
+`SHA-1`/`SHA-256`/`SHA-512`. Every handle is generation-stamped (`ConnId`, `PeerId`,
+`StreamId`, `AllocId`, `TokenPairId`), every deadline saturates at `u64::MAX`, queues are bounded with
 explicit `SendResult.Full`, and secrets are zeroized via `defer`/`errdefer`.
 
 ## 3. How a connection works
@@ -84,13 +84,12 @@ explicit `SendResult.Full`, and secrets are zeroized via `defer`/`errdefer`.
    signs `blood-p2p.v1.dtls-bind || role || fp_local || fp_remote` to pin its Ed25519 key to the
    DTLS SHA-256 certificate fingerprint. On the relay path, the key is pinned to the ephemeral
    handshake transcript. Existing `iroh` device keys migrate without re-pairing.
-2. **Pairing (optional, `opencode-pair/1`):** `p2p_pair` encodes 44 bits of entropy as 4 BIP-39
-   words (5 min default TTL), derives an Ed25519 lookup key via RFC 9106 Argon2id (16 MiB, `t=2`,
-   `p=1`, 6-hour UTC bucket; joiners check `[cur, prev, next]`), runs RFC 9382 SPAKE2 over
-   `edwards25519` with a single-guess claim-before-answer state machine, and exchanges
-   HMAC-authenticated `EnrollReq`/`EnrollResp` frames. The server-side `pair_publish`/`pair_lookup`
-   rendezvous hook is specified in [`PAIRING.md`](PAIRING.md) §7.1 and is not yet wired into
-   `p2p_relay` on `dev`.
+2. **Pairing (optional, `opencode-pair-token/1`):** `p2p_pair` (and `@anomaly/p2p/pair-token` in
+   pure WebCrypto) encodes 128 bits of entropy as a canonical 22-char unpadded base64url token
+   (5 min default TTL), derives an Ed25519 lookup key and independent PSK via RFC 5869 HKDF-SHA256
+   (no UTC bucket), resolves the host via `p2p_relay`'s `pair_publish`/`pair_lookup` rendezvous,
+   and completes a 1-RTT (2-message) ephemeral X25519 + PSK AES-128-GCM + strict Ed25519
+   proof-of-possession `EnrollReq`/`EnrollResp` exchange (see [`PAIRING.md`](PAIRING.md)).
 3. **Signaling / doorbell:** Peers connect to `wss://p2p.anoma.ly/ws` (dev:
    `wss://p2p.dev.anoma.ly/ws`) and complete an Ed25519 challenge-response (`challenge` -> `auth` ->
    `authed`). JSON text frames (capped at 192 KiB) carry `offer`, `answer`, `ice_restart`,
@@ -114,7 +113,7 @@ explicit `SendResult.Full`, and secrets are zeroized via `defer`/`errdefer`.
    (512 KiB default) and round-robin replay. `mn_close` drains queued TX with a bounded deadline;
    `mn_abort` terminates immediately. `CloseReason` separates `Revoked` and `PolicyDenied`
    (non-retryable) from `Transient` (retryable). `AcceptPool` caps pre-handshake slots per
-   protocol (`opencode-pair/1`, `opencode-link/1`, `opencode-http/1`, `opencode-peer/1`), source,
+   protocol (`opencode-pair-token/1`, `opencode-link/1`, `opencode-http/1`, `opencode-peer/1`), source,
    and TTL.
 6. **Failover & ICE restart:** Keepalive probes and RFC 7675 consent freshness monitor the direct
    path. If it drops, `p2p_conn` fails back to the relay immediately (bypassing dwell) and replays
@@ -199,14 +198,14 @@ refreshed every 10 s from `/run/inferno/peers.hosts` or set via `CLUSTER_PEERS`)
   authentication, but it is custom protocol glue; replacing or formally aligning it with a standard
   Noise pattern should be weighed before 1.0 and external audit.
 - **Pre-1.0 / unaudited notice:** `blood-p2p` is pre-1.0 alpha. Its custom protocol and crypto
-  glue (including `p2p_dtls`, `p2p_conn`'s relay handshake, and `p2p_pair`'s `edwards25519` /
-  `opencode-pair/1` composition) has **not** yet been independently audited by an external firm.
+  glue (including `p2p_dtls`, `p2p_conn`'s relay handshake, and `p2p_pair`'s
+  `opencode-pair-token/1` composition) has **not** yet been independently audited by an external firm.
 
 ## 7. Related docs
 
 - [`INTERFACE.md`](INTERFACE.md) — locked `v0.1` `p2p_core` contract and sans-IO conventions.
 - [`RELAY_WIRE.md`](RELAY_WIRE.md) — WebSocket signaling, binary `relay_data`, and `wg0` cluster wire formats.
-- [`PAIRING.md`](PAIRING.md) — `p2p_pair` (`opencode-pair/1`) spec, test vectors, and `pair_publish`/`pair_lookup` hook.
+- [`PAIRING.md`](PAIRING.md) — `p2p_pair` (`opencode-pair-token/1`) spec, test vectors, and `pair_publish`/`pair_lookup` rendezvous.
 - [`SOUNDNESS.md`](SOUNDNESS.md) — safety invariants (I1–I16) and formal/DST verification ledger.
 - [`INTEROP.md`](INTEROP.md) — live wire interop (OpenSSL, `str0m`, Chromium/Brave, Safari/WebKit 26.2) and `netns` receipts.
 - [`PATCHBAY_SCENARIOS.md`](PATCHBAY_SCENARIOS.md) — `patchbay` NAT/WAN scenarios and `iroh` 1.7 parity suite.

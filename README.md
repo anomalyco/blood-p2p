@@ -16,7 +16,7 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture and design over
   - `pkg/p2p_ice` — RFC 8445/8838 dual-stack ICE + trickle + 487 role conflict + `prflx` discovery + RFC 7675 consent freshness + ICE restart + RFC 4566/8841 WebRTC DataChannel SDP codec.
   - `pkg/p2p_relay` — Ed25519 challenge-auth signaling server (`@derive(std.Json)`), binary WebSocket `relay_data` frames, cross-box cluster forwarding protocol ([`docs/RELAY_WIRE.md`](docs/RELAY_WIRE.md)), and RFC 8656 TURN server (stateless expiring nonces, private-IP/`::ffff:` SSRF blocking, 3x anti-amplification).
   - `pkg/p2p_conn` — unified `Link.Carrier` layer (ephemeral X25519+Ed25519 forward-secret relay handshake + AEAD-encrypted relay carrier frames, zero-loss/dup/reorder upgrade to direct via sequence-numbered envelope, independent multi-stream bi-streams, `raw_datachannel_mode` for plain `RTCDataChannel`, immediate failover back to relay, ICE restart, clock-jump detection, acknowledged half-close/SHUTDOWN TX drain + hard `mn_abort`, `AcceptPool`, Ed25519 identity pinning, path telemetry `mn_stats`, generation-stamped `ConnTable`).
-  - `pkg/p2p_pair` — four-word BIP-39 pairing, RFC 9106 Argon2id lookup key derivation, RFC 9382 SPAKE2 over `edwards25519`, single-guess claim-before-answer state machine, and MAC-authenticated device enrollment (`opencode-pair/1`, [`docs/PAIRING.md`](docs/PAIRING.md)).
+  - `pkg/p2p_pair` — 22-char 128-bit token pairing (`opencode-pair-token/1`): RFC 5869 HKDF-SHA256 key derivation, ephemeral X25519 + PSK AES-128-GCM, strict Ed25519 proof-of-possession, and anti-griefing single-use `TokenTable` ([`docs/PAIRING.md`](docs/PAIRING.md)).
 - **Verification & host adapters:**
   - `pkg/p2p_verify` — exhaustive BFS model checking, Tarjan temporal liveness, real-code conformance, deterministic 16-cell NAT + 6 extended NAT + 9-rung degradation simulator, differential codec/tamper + structure-aware fuzzing, and 33-mutant `break_gate` suite (using Blood's `pkg/verify`).
   - `pkg/p2p_io` — thin single-poll OS IPv4/IPv6 UDP/Clock/Random adapter (`p2p_io.main` builds the `p2p-peer` live WebRTC interop CLI).
@@ -35,8 +35,8 @@ Requires Blood `v0.0.28` (see `workspace.blood` and `scripts/blood-rev`). First-
 
 Core packages call Blood's capability-free `crypto.Crypto` service (`needs { crypto.Crypto }`) for all covered operations. Native entry points (`p2p_io`, `p2p_relay_srv`, `p2p_ffi`, and `p2p_verify`) wire `crypto.awslc.Live` (statically linked, symbol-prefixed AWS-LC `v5.19.0` + `phc-winner-argon2` `20190702`, no dynamic `libcrypto`); `p2p_ffi_wasm` and pure core unit tests wire `crypto.Unaudited`.
 
-- **Via `crypto.Crypto` (AWS-LC + Argon2 on native):** `HMAC-SHA256` (including TLS 1.2 PRF-SHA256 and HKDF-SHA256 in `p2p_pair`), `Ed25519` (with a strict pre-check in `mc_ed25519_verify` rejecting `y >= p`, `-0`, all 8 small-order torsion points on `A` and `R`, and `S >= L`), `AES-128-GCM` (DTLS 1.2 `0xC02B`), and `Argon2id` (`p2p_pair` lookup key derivation).
-- **Remaining in pure Blood (`std.crypto` / `pkg/tls` / `p2p_pair`, not in `crypto.Crypto`):** `X25519`, NIST `P-256` (ECDH/ECDSA via `pkg/tls`), `ChaCha20-Poly1305` (and `McPrng` ChaCha20 block), `HMAC-SHA1`, `MD5` (TURN RFC 8656), raw `edwards25519` group ops in `p2p_pair/ed25519_group.blood`, and non-secret `SHA-1`/`SHA-256`/`SHA-512`.
+- **Via `crypto.Crypto` (AWS-LC on native):** `HMAC-SHA256` (including TLS 1.2 PRF-SHA256 and HKDF-SHA256 in `p2p_pair`), `Ed25519` (with a strict pre-check in `mc_ed25519_verify` and `p2p_pair` rejecting `y >= p`, `-0`, all 8 small-order torsion points on `A` and `R`, and `S >= L`), and `AES-128-GCM` (DTLS 1.2 `0xC02B` and `p2p_pair`).
+- **Remaining in pure Blood (`std.crypto` / `pkg/tls`, not in `crypto.Crypto`):** `X25519`, NIST `P-256` (ECDH/ECDSA via `pkg/tls`), `ChaCha20-Poly1305` (and `McPrng` ChaCha20 block), `HMAC-SHA1`, `MD5` (TURN RFC 8656), and non-secret `SHA-1`/`SHA-256`/`SHA-512`.
 
 ### Linux and macOS
 
@@ -95,7 +95,7 @@ Notes on Windows:
 - [`docs/DESIGN.md`](docs/DESIGN.md) — canonical architecture, connection lifecycle, clustering, deployment, and tradeoffs.
 - [`docs/INTERFACE.md`](docs/INTERFACE.md) — locked `v0.1` contract for `p2p_core` and sans-IO conventions.
 - [`docs/RELAY_WIRE.md`](docs/RELAY_WIRE.md) — WebSocket signaling, binary `relay_data`, and `wg0` cluster wire formats.
-- [`docs/PAIRING.md`](docs/PAIRING.md) — `p2p_pair` (`opencode-pair/1`) four-word SPAKE2 pairing spec and rendezvous hook.
+- [`docs/PAIRING.md`](docs/PAIRING.md) — `p2p_pair` (`opencode-pair-token/1`) 128-bit token pairing spec and relay rendezvous.
 - [`docs/SOUNDNESS.md`](docs/SOUNDNESS.md) — safety invariants (I1–I16) and verification ledger.
 - [`docs/PATCHBAY_SCENARIOS.md`](docs/PATCHBAY_SCENARIOS.md) — `iroh/tests/patchbay/` scenarios, extended NAT/WAN cells, and Iroh 1.7 parity.
 - [`docs/INTEROP.md`](docs/INTEROP.md) — live interop (including Safari/WebKit 26.2) and Linux `netns` receipts and harnesses.

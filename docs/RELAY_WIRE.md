@@ -59,7 +59,7 @@ reject an `authed` message missing any field or carrying an out-of-range value):
 
 ### Pairing rendezvous (`pair_publish` / `pair_lookup`)
 
-Two authenticated JSON signaling messages (see `docs/PAIRING.md` §7.1), sharing the per-peer
+Two authenticated JSON signaling messages (see `docs/PAIRING.md` §5), sharing the per-peer
 token-bucket rate limit:
 
 - **`pair_publish`** (host -> relay): `{ type: "pair_publish", lookup_pub_hex, seq, status, peer_key_hex, ttl_secs, sig_hex }`

@@ -1,0 +1,266 @@
+/// Cross-language test vectors (`vectors/token-pair-v1.json`) and negative tests for
+/// `opencode-pair-token/1`.
+namespace p2p_pair
+
+priv fn mvt_hex(s: str) -> Vec<u8> fails { PairErr } {
+    let out = std.bytes.Bytes.new()
+    try {
+        let _ = out.push_hex_decoded(s)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidFrame
+    }
+    out.into_vec()
+}
+
+priv fn mvt_hex32(s: str) -> [u8; 32] fails { PairErr } {
+    let v = mvt_hex(s)?
+    if v.len() != 32 { fail .InvalidFrame }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, v.view_of())
+    out
+}
+
+priv fn mtt_hex16(s: str) -> [u8; 16] fails { PairErr } {
+    let v: Vec<u8> = mvt_hex(s)?
+    if v.len() != 16 { fail .InvalidFrame }
+    let out: [u8; 16] = [0u8; 16]
+    let _ = std.slice.copy_bytes(mut out, v.view_of())
+    out
+}
+
+priv fn mtt_rand64(a: [u8; 32], b: [u8; 32]) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    let _ = std.slice.copy_bytes(mut out[0..32], a)
+    let _ = std.slice.copy_bytes(mut out[32..64], b)
+    out
+}
+
+test "token: encode, canonical base64url, and URL parsing (vectors/token-pair-v1.json)" {
+    let b1 = mtt_hex16("00112233445566778899aabbccddeeff")?
+    let b2 = mtt_hex16("fbfefdfcfbfaf9f8f7f6f5f4f3f2f1f2")?
+    let b0 = [0u8; 16]
+    let bf = [0xffu8; 16]
+
+    assert mp_encode_token(b1) == "ABEiM0RVZneImaq7zN3u_w"
+    assert mp_encode_token(b2) == "-_79_Pv6-fj39vX08_Lx8g"
+    assert mp_encode_token(b0) == "AAAAAAAAAAAAAAAAAAAAAA"
+    assert mp_encode_token(bf) == "_____________________w"
+
+    // Valid inputs and URL forms.
+    assert mp_ct_eq(mp_parse_token("ABEiM0RVZneImaq7zN3u_w")?, b1)
+    assert mp_ct_eq(mp_parse_token("  \tABEiM0RVZneImaq7zN3u_w\r\n ")?, b1)
+    assert mp_ct_eq(mp_parse_token("https://opencode.ai/pair#ABEiM0RVZneImaq7zN3u_w")?, b1)
+    assert mp_ct_eq(mp_parse_token("https://opencode.ai#ABEiM0RVZneImaq7zN3u_w")?, b1)
+    assert mp_ct_eq(mp_parse_token("https://opencode.ai/pair/ignored?x=1#ABEiM0RVZneImaq7zN3u_w")?, b1)
+    assert mp_ct_eq(mp_parse_token("https://host.example/auth/connect/ABEiM0RVZneImaq7zN3u_w?x=1")?, b1)
+    assert mp_ct_eq(mp_parse_token("https://host.example/auth/connect/ABEiM0RVZneImaq7zN3u_w/")?, b1)
+    assert mp_ct_eq(mp_parse_token("https://host.example/auth/connect/ABEiM0RVZneImaq7zN3u_w#")?, b1)
+    assert mp_ct_eq(mp_parse_token("/auth/connect/-_79_Pv6-fj39vX08_Lx8g?a=b")?, b2)
+    assert mp_ct_eq(mp_parse_token("AAAAAAAAAAAAAAAAAAAAAA")?, b0)
+    assert mp_ct_eq(mp_parse_token("_____________________w")?, bf)
+
+    // Invalid and non-canonical inputs.
+    assert (try mp_parse_token("")) is .Err(PairErr.InvalidToken)
+    assert (try mp_parse_token("   ")) is .Err(PairErr.InvalidToken)
+    assert (try mp_parse_token("ABEiM0RVZneImaq7zN3u_")) is .Err(PairErr.InvalidToken)
+    assert (try mp_parse_token("ABEiM0RVZneImaq7zN3u_wA")) is .Err(PairErr.InvalidToken)
+    assert (try mp_parse_token("ABEiM0RVZneImaq7zN3u_w==")) is .Err(PairErr.InvalidToken)
+    assert (try mp_parse_token("ABEiM0RVZneImaq7zN3u_B")) is .Err(PairErr.InvalidToken)
+    assert (try mp_parse_token("AAAAAAAAAAAAAAAAAAAAAB")) is .Err(PairErr.InvalidToken)
+    assert (try mp_parse_token("AAAAAAAAAAAAAAAAAAAAAP")) is .Err(PairErr.InvalidToken)
+    assert (try mp_parse_token("AAAAAAAAAAAAAAAAAAAAAR")) is .Err(PairErr.InvalidToken)
+    assert (try mp_parse_token("AAAAAAAAAAAAAAAAAAAAA+")) is .Err(PairErr.InvalidToken)
+    assert (try mp_parse_token("AAAAAAAAAAAAAAAAAAAAA/")) is .Err(PairErr.InvalidToken)
+    assert (try mp_parse_token("https://ABEiM0RVZneImaq7zN3u_w")) is .Err(PairErr.InvalidToken)
+    assert (try mp_parse_token("https://opencode.ai/pair#short")) is .Err(PairErr.InvalidToken)
+    assert (try mp_parse_token("#ABEiM0RVZneImaq7zN3u_w")) is .Err(PairErr.InvalidToken)
+    assert (try mp_parse_token("AAAAAAAAAAAAAAAAAAAAAé")) is .Err(PairErr.NonAscii)
+}
+
+test "token: full and minimal session match vectors/token-pair-v1.json byte-for-byte" { provide { crypto.Unaudited } {
+    let token = "ABEiM0RVZneImaq7zN3u_w"
+    let keys = mp_derive_token_keys(token)?
+    defer keys.wipe()
+    assert std.enc.hex_str(keys.lookup_seed) == "527fb8b1665243184ef3e589189d609e23ad7839a2aada44e4b1864eb8c9783c"
+    assert std.enc.hex_str(keys.lookup_pub) == "e1f2514d9cd8c996e55415dab659abd005600b67a6bc9d7170ccdb995c4d648a"
+    assert std.enc.hex_str(keys.lookup_hash) == "1b3279662b096b5ba8dce449406b90c6d396d68d3fe5346ce2b58102df0b3ca9"
+    assert std.enc.hex_str(keys.psk) == "e394e2d4d2dc5f29b2bdbc34b48255aeffb6419bbe98d5e3210558cba710099a"
+
+    let joiner_sk: [u8; 32] = [0x11u8; 32]
+    let server_sk: [u8; 32] = [0x22u8; 32]
+    let joiner_pub = mp_token_ed_pub(joiner_sk)?
+    let server_pub = mp_token_ed_pub(server_sk)?
+    let nonce_j = mvt_hex32("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")?
+    let eph_j_sk = mvt_hex32("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
+    let nonce_h = mvt_hex32("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2")?
+    let eph_h_sk = mvt_hex32("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")?
+    let rand_j = mtt_rand64(nonce_j, eph_j_sk)
+    let rand_h = mtt_rand64(nonce_h, eph_h_sk)
+
+    let req = EnrollReq {
+        ed25519_pub: joiner_pub,
+        role: "client",
+        name: "web-browser",
+        platform: "browser-webrtc",
+    }
+    let (joiner, req_frame) = mp_token_joiner_start(token, joiner_sk, req, rand_j)?
+    defer joiner.wipe()
+    let want_req = "01011b3279662b096b5ba8dce449406b90c6d396d68d3fe5346ce2b58102df0b3ca9a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a18f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f1eb6bceddcf0133b2f4259d6b9801088ef0f7dd5dd4a1f55211beda1064d5d5b2f358c55800ac327a792e623cb54a18b3170b43cd42795b275ff50b7621df096f8f2a6fc99a189d06c2758757f3138db63cfae8f6c33aaa25fa0413ee7cecca80bfa3ba43b9382b033f36d3cbab95e83aa28f45152659d22b7f6db20c3eb0b07e58b7a1d2128cc120cd3341ab2cba4daf3163bf436"
+    assert std.enc.hex_str(req_frame.view_of()) == want_req
+
+    let table = mp_token_table_new(MP_DEFAULT_MAX_ACTIVE)
+    defer table.wipe()
+    let (id, ik) = mp_token_table_insert(mut table, token, 0u64, 1_000_000_000u64)?
+    ik.wipe()
+    assert mp_token_table_state(table, id) == .Some(.Pending)
+    assert mp_token_table_active_count(table) == 1u64
+
+    let (cid, got_req) = mp_token_table_claim_and_verify(mut table, req_frame.view_of(), 2_000_000_000u64)?
+    assert cid == id
+    assert got_req.role == "client" && got_req.name == "web-browser" && got_req.platform == "browser-webrtc"
+    assert mp_ct_eq(got_req.ed25519_pub, joiner_pub)
+    assert mp_token_table_state(table, id) == .Some(.Claimed)
+
+    // Replay while claimed fails with AlreadyClaimed.
+    assert (try mp_token_table_claim_and_verify(mut table, req_frame.view_of(), 2_500_000_000u64)) is .Err(PairErr.AlreadyClaimed)
+
+    let resp = EnrollResp {
+        server_pub,
+        device_id: "dev_01",
+        assigned_name: "web-browser-1",
+        relay_urls: ["wss://relay-us.example/ws", "wss://relay-eu.example/ws"],
+        server_name: "home-box",
+        ext: [0x01u8, 0x02u8, 0xcau8, 0xfeu8],
+    }
+    let resp_frame = mp_token_table_finish_resp(mut table, id, server_sk, resp, rand_h, 3_000_000_000u64)?
+    let want_resp = "0102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd16625450136cb3c78e33a9d7d4ef5773002abd1c1fd10a96cae61299012ab45306938cb1b87123ac4a090505b528c3eecc5475d520c4395d4ed460567f6b32776fd27f7bea7644d724bac686f90ed42fbed3cf5f62af0b43edd4a6a650c82cb7d5617c13dba158a9ae7a0862086ad9fc4cdf6e97b88d1b04ea8175b7ee996b6a9f63a60d06586d1c5ee9eead51a5999aeb15b91061aeb8f94950a4989d473d63637629393ffda0a1066cffa4f1c524042b83c2da415be6f96c14bece150c098aade00d39b473148329ce11b945cf4883670d"
+    assert std.enc.hex_str(resp_frame.view_of()) == want_resp
+    assert mp_token_table_state(table, id) == .Some(.Completed)
+    assert mp_token_table_active_count(table) == 0u64
+
+    // Replay after completion (before prune) fails with AlreadyClaimed; after prune, UnknownLookup.
+    assert (try mp_token_table_claim_and_verify(mut table, req_frame.view_of(), 3_500_000_000u64)) is .Err(PairErr.AlreadyClaimed)
+    assert mp_token_table_prune(mut table, 4_000_000_000u64) == 1u64
+    assert (try mp_token_table_claim_and_verify(mut table, req_frame.view_of(), 4_000_000_000u64)) is .Err(PairErr.UnknownLookup)
+
+    let got_resp = mp_token_joiner_finish(mut joiner, resp_frame.view_of())?
+    assert joiner.state() is .Completed
+    assert mp_ct_eq(got_resp.server_pub, server_pub)
+    assert got_resp.device_id == "dev_01"
+    assert got_resp.assigned_name == "web-browser-1"
+    assert got_resp.relay_urls.len() == 2u64
+    assert got_resp.server_name == "home-box"
+    assert std.enc.hex_str(got_resp.ext.view_of()) == "0102cafe"
+
+    // Replay of TokenResp is rejected.
+    assert (try mp_token_joiner_finish(mut joiner, resp_frame.view_of())) is .Err(PairErr.BadState)
+
+    // Minimal session (no server_name, no ext, empty relay_urls).
+    let token2 = "-_79_Pv6-fj39vX08_Lx8g"
+    let (j2, req2) = mp_token_joiner_start(token2, joiner_sk, EnrollReq {
+        ed25519_pub: joiner_pub, role: "worker", name: "", platform: "",
+    }, rand_j)?
+    defer j2.wipe()
+    assert std.enc.hex_str(req2.view_of()) == "010113717730544e500e7c14c68adc4dc36fdb8c630bef27a1bd5d20dea90ca1863fa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a18f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f4740f65d32a91637915fe02ae67915c5e232ed2b1f2234ee45d0bceaf5b640196c2360d50ee5dbef5e9dec1c69d25f501b7d24cf02343be3d97bdcf16bcea16875dff5b6f1f8833036c6ac3cc39c80b17cbc018eed91c9594a7698506ce0b5e45d11014b7a5ddb4688ea0b7e51e7ce7a943ac6df76f02b2de1a523ee"
+    let (id2, ik2) = mp_token_table_insert(mut table, token2, 0u64, 5_000_000_000u64)?
+    ik2.wipe()
+    // Reused slot 0 must have a bumped generation stamp.
+    assert id2.slot == id.slot && id2.gen > id.gen
+    let (cid2, _) = mp_token_table_claim_and_verify(mut table, req2.view_of(), 5_100_000_000u64)?
+    let resp2 = mp_token_table_finish_resp(mut table, cid2, server_sk, EnrollResp {
+        server_pub, device_id: "w1", assigned_name: "", relay_urls: [], server_name: "", ext: [],
+    }, rand_h, 5_200_000_000u64)?
+    assert std.enc.hex_str(resp2.view_of()) == "0102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd1662542db9e668d5e16c3a5b8504625d3e855b7dcd6503fbc539e31b050f4949e94eac394638562734d627468ddb356a57b2f115b78e41be3e166b034bf4656a9685a7976511d670d0ce8291eea6045f53dd54e5ed6e1e021ca5ed8297bba3140374debe91569321f823f68dd2107d711ceeb00706a0b0ac1e7783"
+    let got2 = mp_token_joiner_finish(mut j2, resp2.view_of())?
+    assert got2.device_id == "w1" && got2.server_name == "" && got2.ext.is_empty()
+}}
+
+test "token: anti-griefing, tampered frames, bad sigs, low-order X25519, expiry, and capacity" { provide { crypto.Unaudited } {
+    let token = "ABEiM0RVZneImaq7zN3u_w"
+    let other_token = "-_79_Pv6-fj39vX08_Lx8g"
+    let joiner_sk: [u8; 32] = [0x11u8; 32]
+    let server_sk: [u8; 32] = [0x22u8; 32]
+    let joiner_pub = mp_token_ed_pub(joiner_sk)?
+    let server_pub = mp_token_ed_pub(server_sk)?
+    let nonce_j = mvt_hex32("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")?
+    let eph_j_sk = mvt_hex32("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
+    let rand_j = mtt_rand64(nonce_j, eph_j_sk)
+    let req = EnrollReq { ed25519_pub: joiner_pub, role: "client", name: "web-browser", platform: "browser-webrtc" }
+
+    let table = mp_token_table_new(1u64)
+    defer table.wipe()
+    let (id, ik) = mp_token_table_insert(mut table, token, 1000u64, 100u64)?
+    ik.wipe()
+
+    // Duplicate and capacity checks.
+    assert (try mp_token_table_insert(mut table, token, 1000u64, 100u64)) is .Err(PairErr.AlreadyClaimed)
+    assert (try mp_token_table_insert(mut table, other_token, 1000u64, 100u64)) is .Err(PairErr.Full)
+
+    let (j_ok, valid_req) = mp_token_joiner_start(token, joiner_sk, req, rand_j)?
+    defer j_ok.wipe()
+    let (j_wrong, wrong_req) = mp_token_joiner_start(other_token, joiner_sk, req, rand_j)?
+    defer j_wrong.wipe()
+
+    // Wrong token -> UnknownLookup, does NOT burn.
+    assert (try mp_token_table_claim_and_verify(mut table, wrong_req.view_of(), 200u64)) is .Err(PairErr.UnknownLookup)
+    // Wrong token ciphertext pasted under the valid lookup_hash -> BadMac, does NOT burn.
+    let spoof = wrong_req.clone()
+    let _ = std.slice.copy_bytes(mut spoof[2..34], valid_req.view_of()[2..34])
+    assert (try mp_token_table_claim_and_verify(mut table, spoof.view_of(), 200u64)) is .Err(PairErr.BadMac)
+    // Tampered ciphertext and tampered AAD -> BadMac, does NOT burn.
+    let bad_ct = valid_req.clone()
+    bad_ct[bad_ct.len() - 1] = bad_ct[bad_ct.len() - 1] ^ 1u8
+    assert (try mp_token_table_claim_and_verify(mut table, bad_ct.view_of(), 200u64)) is .Err(PairErr.BadMac)
+    let bad_aad = valid_req.clone()
+    bad_aad[34] = bad_aad[34] ^ 1u8
+    assert (try mp_token_table_claim_and_verify(mut table, bad_aad.view_of(), 200u64)) is .Err(PairErr.BadMac)
+    // Bad joiner_sig (valid AEAD) -> BadSignature, does NOT burn.
+    let bad_jsig = mvt_hex("01011b3279662b096b5ba8dce449406b90c6d396d68d3fe5346ce2b58102df0b3ca9a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a18f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f1eb6bceddcf0133b2f4259d6b9801088ef0f7dd5dd4a1f55211beda1064d5d5b2f358c55800ac327a792e623cb54a18b3170b43cd42795b275ff50b7621df096f8f2a6fc99a189d06c2758757f3138db63cfae8f6c33aaa25fa0413ee7cecca80bfa3ba43b9382b033f36d3cbab95e83aa28f45152659d22b7f6db20c3eb0b07e58b7a1d20b93a59687f429e71b408795c2a2aaadf")?
+    assert (try mp_token_table_claim_and_verify(mut table, bad_jsig.view_of(), 200u64)) is .Err(PairErr.BadSignature)
+    // Low-order (all-zero) eph_j with valid AEAD + valid joiner_sig -> InvalidPoint, does NOT burn.
+    let low_ephj = mvt_hex("01011b3279662b096b5ba8dce449406b90c6d396d68d3fe5346ce2b58102df0b3ca9a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1000000000000000000000000000000000000000000000000000000000000000059676530595a9cd4166c6d3c945c40d99fbcf96eeb3f8269094ba2337fb50ef9b21e0b08a6f96b1e09666b5b998bc278573d3a9af653757dde0bb2ed6f5f888dbe129798a8a5e3262e577db2038ef9baad35ebfe7d5b514e7795bf8df919e6806fbaef7ebc034717b3cabef07d42097bca050f2af082a629ef1e323374eb59b90344e15951be588beacf3212e953ddee569440d107")?
+    assert (try mp_token_table_claim_and_verify(mut table, low_ephj.view_of(), 200u64)) is .Err(PairErr.InvalidPoint)
+    // Oversized & truncated frames.
+    let huge: Vec<u8> = []
+    for _i in 0u64..(MP_TOKEN_REQ_MAX_LEN + 1) { huge.push(0u8) }
+    assert (try mp_token_table_claim_and_verify(mut table, huge.view_of(), 200u64)) is .Err(PairErr.TooLarge)
+    assert (try mp_token_table_claim_and_verify(mut table, b"short", 200u64)) is .Err(PairErr.InvalidFrame)
+
+    // Still Pending! Valid TokenReq now succeeds.
+    assert mp_token_table_state(table, id) == .Some(.Pending)
+    let (cid, _) = mp_token_table_claim_and_verify(mut table, valid_req.view_of(), 300u64)?
+    assert cid == id
+
+    // Mismatched server_pub rejected.
+    let bad_resp_id = EnrollResp { server_pub: joiner_pub, device_id: "d", assigned_name: "", relay_urls: [], server_name: "", ext: [] }
+    assert (try mp_token_table_finish_resp(mut table, id, server_sk, bad_resp_id, rand_j, 400u64)) is .Err(PairErr.IdentityMismatch)
+    // Cancel works and is idempotent.
+    assert mp_token_table_cancel(mut table, id)
+    assert !mp_token_table_cancel(mut table, id)
+
+    // Exact-boundary TTL expiry (100 + 1000 = 1100).
+    let (eid, ek) = mp_token_table_insert(mut table, token, 1000u64, 100u64)?
+    ek.wipe()
+    assert (try mp_token_table_claim_and_verify(mut table, valid_req.view_of(), 1100u64)) is .Err(PairErr.Expired)
+    assert mp_token_table_state(table, eid) == .Some(.Expired)
+
+    // Joiner negative cases: bad host_sig, low-order eph_h, tampered resp ciphertext, mismatched joiner_pub.
+    let bad_hsig = mvt_hex("0102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd16625450136cb3c78e33a9d7d4ef5773002abd1c1fd10a96cae61299012ab45306938cb1b87123ac4a090505b528c3eecc5475d520c4395d4ed460567f6b32776fd27f7bea7644d724bac686f90ed42fbed3cf5f62af0b43edd4a6a650c82cb7d5617c13dba158a9ae7a0862086ad9fc4cdf6e97b88d1b04ea8175b7ee996b6a9f63a60d06586d1c5ee9eead51a5999aeb15b91061aeb8f94950a4989d473d63637629393ffda0a1066cffa4f1c524042b83c2da415be6f96c14bece150c098aade18c92b80f1288e30db51d58f12d63b2d1")?
+    assert (try mp_token_joiner_finish(mut j_ok, bad_hsig.view_of())) is .Err(PairErr.BadSignature)
+    assert j_ok.state() is .Failed
+
+    let (j_low, _) = mp_token_joiner_start(token, joiner_sk, req, rand_j)?
+    defer j_low.wipe()
+    let low_ephh = mvt_hex("0102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2000000000000000000000000000000000000000000000000000000000000000050136cb3c78e33a9d7d4ef5773002abd1c1fd10a96cae61299012ab45306938cb1b87123ac4a090505b528c3eecc5475d520c4395d4ed460567f6b32776fd27f7bea7644d724bac686f90ed42fbed3cf5f62af0b43edd4a6a650c82cb7d5617c13dba158a9ae7a0862086ad9fc4cdf6e97b88d1b04ea8175b7ee996b6a9f63a60d06586d1c5ee9eead51a5999aeb15b91061aeb8f94950a4989d473d63637629393ffda0a1066cffa4f1c524042b83c2da415be6f96c14bece150c098aade00d39b473148329ce11b945cf4883670d")?
+    assert (try mp_token_joiner_finish(mut j_low, low_ephh.view_of())) is .Err(PairErr.InvalidPoint)
+    assert j_low.state() is .Failed
+
+    let (j_tam, _) = mp_token_joiner_start(token, joiner_sk, req, rand_j)?
+    defer j_tam.wipe()
+    let tam_resp = bad_hsig.clone()
+    tam_resp[tam_resp.len() - 1] = tam_resp[tam_resp.len() - 1] ^ 1u8
+    assert (try mp_token_joiner_finish(mut j_tam, tam_resp.view_of())) is .Err(PairErr.BadMac)
+
+    let bad_req_id = EnrollReq { ed25519_pub: server_pub, role: "client", name: "", platform: "" }
+    assert (try mp_token_joiner_start(token, joiner_sk, bad_req_id, rand_j)) is .Err(PairErr.IdentityMismatch)
+}}

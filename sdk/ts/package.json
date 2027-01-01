@@ -34,9 +34,9 @@
       "types": "./dist/ffi.d.ts",
       "default": "./dist/ffi.js"
     },
-    "./pair": {
-      "types": "./dist/pair.d.ts",
-      "default": "./dist/pair.js"
+    "./pair-token": {
+      "types": "./dist/pair-token.d.ts",
+      "default": "./dist/pair-token.js"
     },
     "./stun": {
       "types": "./dist/stun.d.ts",

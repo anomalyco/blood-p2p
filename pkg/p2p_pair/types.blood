@@ -1,19 +1,10 @@
 /// Shared constants, error domain, generation-stamped handles, and small pure helpers for `p2p_pair`.
 namespace p2p_pair
 
-/// ALPN / protocol identifier for `opencode-pair/1`.
-pub const MP_PAIR_ALPN: str = "opencode-pair/1"
-
-/// Wire framing version byte for `opencode-pair/1`.
-pub const MP_WIRE_VERSION: u8 = 1
-
-/// Default pairing code lifetime: 5 minutes in nanoseconds.
+/// Default pairing token lifetime: 5 minutes in nanoseconds.
 pub const MP_DEFAULT_TTL_NS: u64 = 300_000_000_000
 
-/// Default UTC rendezvous bucket width: 6 hours in seconds.
-pub const MP_BUCKET_SECS: u64 = 21_600
-
-/// Default maximum number of concurrently active pending pairing codes on a host.
+/// Default maximum number of concurrently active pending pairing tokens on a host.
 pub const MP_DEFAULT_MAX_ACTIVE: u64 = 8
 
 /// Error domain for all `p2p_pair` operations.
@@ -21,31 +12,25 @@ pub const MP_DEFAULT_MAX_ACTIVE: u64 = 8
 pub enum PairErr {
     /// Input contained a non-ASCII byte (`>= 0x80`).
     NonAscii
-    /// Pairing code did not contain exactly four words (or had empty `-` segments).
-    WrongWordCount
-    /// Word at 0-based position `pos` is not in the BIP-39 English wordlist.
-    UnknownWord { pos: u8 }
-    /// Invalid configuration or KDF parameter (e.g. `bucket_secs == 0` or invalid Argon2id cost).
+    /// Pairing token is not a canonical 22-character unpadded base64url encoding of 16 bytes.
+    InvalidToken
+    /// Invalid configuration or cryptographic backend parameter.
     InvalidParams
-    /// Ed25519 point is non-canonical (`y >= p` or `-0`), off-curve, identity, small-order, or mixed-order.
+    /// X25519 peer public key is low-order (all-zero shared secret).
     InvalidPoint
-    /// Scalar is non-canonical (`>= L`) or zero where a non-zero scalar is required.
-    InvalidScalar
-    /// Incoming `JoinerHello` named a `lookup_pub` that does not match any pending code (does not burn).
+    /// Incoming `TokenReq` named a `lookup_hash` that does not match any pending token.
     UnknownLookup
-    /// Pending pairing code was already claimed by an earlier `JoinerHello`.
+    /// Pending pairing token was already claimed or completed (or duplicate insert).
     AlreadyClaimed
-    /// Pending pairing code was burned after a failed attempt or explicit cancellation.
-    Burned
-    /// Pending pairing code reached or passed its TTL deadline.
+    /// Pending pairing token reached or passed its TTL deadline.
     Expired
     /// Operation is not permitted in the session's current state.
     BadState
-    /// SPAKE2 key confirmation MAC did not match.
-    BadConfirm
-    /// Enrollment message HMAC-SHA256 did not match.
+    /// AES-128-GCM authentication tag did not match.
     BadMac
-    /// Peer transport `remote_id` or enrollment identity key did not match the bound identity.
+    /// Ed25519 proof-of-possession signature failed strict verification.
+    BadSignature
+    /// Enrollment identity key did not match the signing key.
     IdentityMismatch
     /// Malformed, truncated, wrong-version, wrong-type, or non-UTF-8 wire frame.
     InvalidFrame
@@ -55,24 +40,20 @@ pub enum PairErr {
     Full
 }
 
-/// Generation-stamped handle referencing a slot in `PendingTable`.
+/// Generation-stamped handle referencing a slot in `TokenTable`.
 @derive(Copy, Eq, Show)
-pub struct PairId {
+pub struct TokenPairId {
     pub slot: u32
     pub gen: u64
 }
 
 /// Returns true iff `id` carries a non-zero generation stamp.
 @inline
-pub fn PairId.is_valid(id: PairId) -> bool { id.gen >= 1 }
+pub fn TokenPairId.is_valid(id: TokenPairId) -> bool { id.gen >= 1 }
 
 /// Constant-time byte slice equality (delegates to `std.crypto.ct_eq`).
 @inline
 pub fn mp_ct_eq(a: [u8], b: [u8]) -> bool { std.crypto.ct_eq(a, b) }
-
-/// DSE-proof volatile zeroization of a byte slice.
-@inline
-pub fn mp_wipe(mut buf: [u8]) { std.mem.volatile_zero(mut buf) }
 
 /// Volatile-zeroes a `Vec<u8>`'s full backing buffer and leaves it empty.
 @inline
@@ -81,20 +62,6 @@ pub fn mp_wipe_vec(mut v: Vec<u8>) { std.crypto.Wipe.wipe_in_place(mut v) }
 /// Saturating unsigned addition for monotonic timestamps and deadlines.
 @inline
 pub fn mp_sat_add(a: u64, b: u64) -> u64 { a.saturating_add(b) }
-
-/// Appends RFC 9382 §3.2 `len(S) || S` (8-byte little-endian byte length followed by `S`).
-@inline
-pub fn mp_push_lp(mut out: std.bytes.Bytes, data: [u8]) {
-    out.push_u64_le(data.len())
-    out.push_bytes(data)
-}
-
-/// Appends RFC 9382 §3.2 `len(S) || S` for a UTF-8 string `s`.
-@inline
-pub fn mp_push_lp_str(mut out: std.bytes.Bytes, s: str) {
-    out.push_u64_le(s.len())
-    out.push_str(s)
-}
 
 /// Copies 32 bytes from `src[off..off + 32]` into a fixed `[u8; 32]`.
 pub fn mp_copy32(src: [u8], off: u64) -> [u8; 32] fails { PairErr } {

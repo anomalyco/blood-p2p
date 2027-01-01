@@ -2,7 +2,7 @@
 
 Standalone, pure-Blood P2P transport replacing `iroh` with first-class browser WebRTC peers
 (STUN/TURN, ICE + Trickle + Restart + Consent, DTLS 1.2, SCTP + DCEP + 60 KiB chunking,
-relay-first -> direct path migration, Ed25519 identity pinning, four-word SPAKE2 pairing,
+relay-first -> direct path migration, Ed25519 identity pinning, 128-bit token pairing,
 `Link.Carrier` contract).
 
 ## Hard invariants
@@ -23,7 +23,7 @@ relay-first -> direct path migration, Ed25519 identity pinning, four-word SPAKE2
   - Zero `blood lint` findings (0 errors, 0 warnings, 0 advice, 0 `unused_needs`).
   - Keep every production `.blood` file `<= 680` lines.
   - Saturate every deadline (`now_ns + ttl_ns`); never wrap.
-  - Generation-stamp every slot/handle ID (`ConnId`, `PeerId`, `StreamId`, `AllocId`, `PairId`); never bare indices.
+  - Generation-stamp every slot/handle ID (`ConnId`, `PeerId`, `StreamId`, `AllocId`, `TokenPairId`); never bare indices.
   - Zeroize all secret keys, nonces, and handshake/master secrets via `defer` / `errdefer`.
   - Keep tracked files free of private hostnames, home paths, accounts, and secrets.
 - **No external network/clock in core tests:** all `p2p_*` core tests run under `TestTier.Pure`

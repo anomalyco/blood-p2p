@@ -38,16 +38,6 @@ import {
   slicePtr,
 } from "../src/ffi.ts"
 import {
-  PairError,
-  PairJoiner,
-  PairTable,
-  deriveLookupKey,
-  encodePairCode,
-  hashPairCode,
-  lookupBuckets,
-  parsePairCode,
-} from "../src/pair.ts"
-import {
   PAIR_STATUS_BYTE,
   RELAY_BP_BIN_TAG,
   RELAY_BP_FRAME_BYTES,
@@ -1034,7 +1024,7 @@ describe("Bun native PeerEndpoint (bun:ffi)", () => {
   }, 60_000)
 })
 
-describe("Pairing rendezvous (signal.ts) & @anomaly/p2p/pair (bun:ffi)", () => {
+describe("Pairing rendezvous (signal.ts) & native FFI", () => {
   let relay: MockRelay
   beforeAll(() => {
     relay = startMockRelay()
@@ -1091,105 +1081,6 @@ describe("Pairing rendezvous (signal.ts) & @anomaly/p2p/pair (bun:ffi)", () => {
     } finally {
       host.close()
       joiner.close()
-    }
-  })
-
-  test("pair.ts code, Argon2id lookup key, full SPAKE2 round-trip, wrong-code burn, and handle reuse", async () => {
-    const code = encodePairCode(new Uint8Array([0x12, 0x34, 0x56, 0x78, 0x9a, 0xb0]))
-    expect(code.split("-")).toHaveLength(4)
-    expect(parsePairCode(`https://opencode.ai/auth/connect/${code.toUpperCase()}?a=1`)).toBe(code)
-    expect(hashPairCode(code)).toEqual(hashPairCode(code.replaceAll("-", " ")))
-    expect(() => parsePairCode("bad-word-list-zzzz")).toThrow(PairError)
-    expect(lookupBuckets(43_200)).toEqual([2n, 1n, 3n])
-
-    const lk = deriveLookupKey(code, 2n, { memKib: 64, iterations: 1, parallelism: 1 })
-    const hostId = await identityFromSeed(randomSeed())
-    const joinerId = await identityFromSeed(randomSeed())
-    const table = new PairTable(2)
-    try {
-      const pid = table.insert({ code, lookupPub: lk.publicKey, hostPub: hostId.publicKey, nowNs: 1000n })
-      expect(table.state(pid)).toBe("pending")
-
-      const { joiner, hello } = PairJoiner.start({
-        code,
-        lookupPub: lk.publicKey,
-        joinerPub: joinerId.publicKey,
-        hostPub: hostId.publicKey,
-      })
-      try {
-        const { pairId, hostHello } = table.claimHello(joinerId.publicKey, hello, { nowNs: 1001n })
-        expect(pairId).toBe(pid)
-        expect(table.state(pid)).toBe("claimed")
-
-        const jConf = joiner.recvHello(hostId.publicKey, hostHello)
-        const hConf = table.recvConfirm(pid, joinerId.publicKey, jConf, 1002n)
-        joiner.recvConfirm(hostId.publicKey, hConf)
-        expect(joiner.state).toBe("confirmed")
-        expect(table.state(pid)).toBe("confirmed")
-
-        const reqFrame = joiner.sendEnroll({
-          ed25519Pub: joinerId.publicKey,
-          role: "worker",
-          name: "laptop",
-          platform: "linux",
-        })
-        const gotReq = table.recvEnroll(pid, joinerId.publicKey, reqFrame, 1003n)
-        expect(gotReq).toEqual({
-          ed25519Pub: joinerId.publicKey,
-          role: "worker",
-          name: "laptop",
-          platform: "linux",
-        })
-
-        const respFrame = table.sendEnrollResp(
-          pid,
-          {
-            serverPub: hostId.publicKey,
-            deviceId: "dev_42",
-            assignedName: "laptop",
-            relayUrls: ["wss://p2p.anoma.ly/ws"],
-          },
-          1004n,
-        )
-        const gotResp = joiner.recvEnrollResp(hostId.publicKey, respFrame)
-        expect(gotResp).toEqual({
-          serverPub: hostId.publicKey,
-          deviceId: "dev_42",
-          assignedName: "laptop",
-          relayUrls: ["wss://p2p.anoma.ly/ws"],
-        })
-        expect(joiner.state).toBe("completed")
-        expect(table.state(pid)).toBe("completed")
-      } finally {
-        joiner.free()
-      }
-      expect(() => joiner.state).toThrow(PairError)
-
-      expect(table.prune(1005n)).toBe(1)
-      const pid2 = table.insert({ code, lookupPub: lk.publicKey, hostPub: hostId.publicKey, nowNs: 1006n })
-      expect(pid2).not.toBe(pid)
-      expect(table.cancel(pid)).toBe(false)
-
-      // Wrong code burns pid2.
-      const wrongCode = encodePairCode(new Uint8Array([0xfe, 0xdc, 0xba, 0x98, 0x76, 0x50]))
-      const bad = PairJoiner.start({
-        code: wrongCode,
-        lookupPub: lk.publicKey,
-        joinerPub: joinerId.publicKey,
-        hostPub: hostId.publicKey,
-      })
-      try {
-        const claimed = table.claimHello(joinerId.publicKey, bad.hello, { nowNs: 1007n })
-        const badConf = bad.joiner.recvHello(hostId.publicKey, claimed.hostHello)
-        expect(() => table.recvConfirm(pid2, joinerId.publicKey, badConf, 1008n)).toThrow(PairError)
-        expect(table.state(pid2)).toBe("burned")
-      } finally {
-        bad.joiner.free()
-      }
-    } finally {
-      table.free()
-      lk.wipe()
-      expect(lk.seed.every((b) => b === 0)).toBe(true)
     }
   })
 
@@ -1261,14 +1152,14 @@ describe("Pairing rendezvous (signal.ts) & @anomaly/p2p/pair (bun:ffi)", () => {
       stunAddr: false,
       udp: false,
       acceptPool: {
-        budgets: { "opencode-pair/1": 1, "opencode-http/1": 4 },
+        budgets: { "opencode-pair-token/1": 1, "opencode-http/1": 4 },
         maxTotal: 4,
         maxPerSource: 2,
         ttlMs: 5_000,
       },
       onAuthorize: async (peerKey, protocol) => {
         authCalls.push({ id: toHex(peerKey), protocol })
-        if (protocol === "opencode-pair/1") {
+        if (protocol === "opencode-pair-token/1") {
           return new Promise<CloseReasonCode | null>((r) => {
             gateResolve = r
           })
@@ -1286,10 +1177,10 @@ describe("Pairing rendezvous (signal.ts) & @anomaly/p2p/pair (bun:ffi)", () => {
       expect((badErr as ConnClosedError).retryable).toBe(false)
       expect(authCalls.length).toBe(0)
 
-      // Hold the single opencode-pair/1 slot in async onAuthorize; a 2nd caller gets Transient (retryable).
-      const p1 = c1.connect(server.id, { protocol: "opencode-pair/1", timeoutMs: 5_000 }).catch((e) => e)
+      // Hold the single opencode-pair-token/1 slot in async onAuthorize; a 2nd caller gets Transient (retryable).
+      const p1 = c1.connect(server.id, { protocol: "opencode-pair-token/1", timeoutMs: 5_000 }).catch((e) => e)
       while (!gateResolve) await Bun.sleep(5)
-      const satErr = await c2.connect(server.id, { protocol: "opencode-pair/1", timeoutMs: 5_000 }).catch((e) => e)
+      const satErr = await c2.connect(server.id, { protocol: "opencode-pair-token/1", timeoutMs: 5_000 }).catch((e) => e)
       expect(satErr).toBeInstanceOf(ConnClosedError)
       expect((satErr as ConnClosedError).reason).toBe(CloseReason.Transient)
       expect((satErr as ConnClosedError).retryable).toBe(true)
@@ -1326,7 +1217,7 @@ describe("Pairing rendezvous (signal.ts) & @anomaly/p2p/pair (bun:ffi)", () => {
       stunAddr: false,
       udp: false,
       acceptPool: {
-        budgets: { "opencode-pair/1": 1 },
+        budgets: { "opencode-pair-token/1": 1 },
         maxTotal: 1,
         maxPerSource: 2,
         ttlMs: 5_000,
@@ -1355,26 +1246,26 @@ describe("Pairing rendezvous (signal.ts) & @anomaly/p2p/pair (bun:ffi)", () => {
     const c2 = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
     try {
       // 1. First offer enters async onAuthorize and holds the single AcceptPool slot.
-      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair/1" })
+      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair-token/1" })
       while (!gateResolve) await Bun.sleep(5)
       expect(authCalls).toBe(1)
 
       // 2. Duplicate offers from the same peer are rejected with Busy without spawning new callbacks.
-      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair/1" })
-      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair/1" })
+      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair-token/1" })
+      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair-token/1" })
       while (attackerRejects.length < 2) await Bun.sleep(5)
       expect(attackerRejects).toEqual([CloseReason.Busy, CloseReason.Busy])
       expect(authCalls).toBe(1)
 
       // 3. Rejecting/cancelling the pending offer keeps the AcceptPool slot and pendingAuth entry
       //    until the in-flight onAuthorize promise actually settles.
-      attacker.sendSignal({ type: "reject", to: server.id, reason: CloseReason.LocalClose, protocol: "opencode-pair/1" })
-      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair/1" })
+      attacker.sendSignal({ type: "reject", to: server.id, reason: CloseReason.LocalClose, protocol: "opencode-pair-token/1" })
+      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair-token/1" })
       while (attackerRejects.length < 3) await Bun.sleep(5)
       expect(attackerRejects[2]).toBe(CloseReason.Busy)
       expect(authCalls).toBe(1)
 
-      const satErr = await c2.connect(server.id, { protocol: "opencode-pair/1", timeoutMs: 5_000 }).catch((e) => e)
+      const satErr = await c2.connect(server.id, { protocol: "opencode-pair-token/1", timeoutMs: 5_000 }).catch((e) => e)
       expect(satErr).toBeInstanceOf(ConnClosedError)
       expect((satErr as ConnClosedError).reason).toBe(CloseReason.Transient)
 
@@ -1384,7 +1275,7 @@ describe("Pairing rendezvous (signal.ts) & @anomaly/p2p/pair (bun:ffi)", () => {
       await Bun.sleep(20)
 
       const [cc, sc] = await Promise.all([
-        c2.connect(server.id, { protocol: "opencode-pair/1", timeoutMs: 5_000 }),
+        c2.connect(server.id, { protocol: "opencode-pair-token/1", timeoutMs: 5_000 }),
         server.accept(),
       ])
       expect(toHex(sc!.remotePeerKey)).toBe(c2.id)
@@ -1399,7 +1290,7 @@ describe("Pairing rendezvous (signal.ts) & @anomaly/p2p/pair (bun:ffi)", () => {
 
   test("relay-rewritten offer.protocol fails closed with IdentityMismatch", async () => {
     const evil = startMockRelay({
-      onForward: (msg) => (msg.type === "offer" ? { ...msg, protocol: "opencode-pair/1" } : msg),
+      onForward: (msg) => (msg.type === "offer" ? { ...msg, protocol: "opencode-pair-token/1" } : msg),
     })
     const a = await bind({ secretKey: randomSeed(), relayUrl: evil.url, stunAddr: false, udp: false })
     const b = await bind({ secretKey: randomSeed(), relayUrl: evil.url, stunAddr: false, udp: false })
@@ -1605,53 +1496,6 @@ describe("Pairing rendezvous (signal.ts) & @anomaly/p2p/pair (bun:ffi)", () => {
     }
   })
 
-  test("EnrollResp round-trips optional serverName and ext via @anomaly/p2p/pair", async () => {
-    const code = encodePairCode()
-    const [bucket] = lookupBuckets(1_700_000_000)
-    const lk = deriveLookupKey(code, bucket, { memKib: 64, iterations: 1, parallelism: 1 })
-    const hostId = await identityFromSeed(randomSeed())
-    const joinerId = await identityFromSeed(randomSeed())
-    const table = new PairTable(4)
-    const { joiner, hello } = PairJoiner.start({
-      code,
-      lookupPub: lk.publicKey,
-      joinerPub: joinerId.publicKey,
-      hostPub: hostId.publicKey,
-    })
-    try {
-      const pid = table.insert({ code, lookupPub: lk.publicKey, hostPub: hostId.publicKey })
-      const { pairId, hostHello } = table.claimHello(joinerId.publicKey, hello)
-      expect(pairId).toBe(pid)
-      const jc = joiner.recvHello(hostId.publicKey, hostHello)
-      const hc = table.recvConfirm(pid, joinerId.publicKey, jc)
-      joiner.recvConfirm(hostId.publicKey, hc)
-      const reqFrame = joiner.sendEnroll({
-        ed25519Pub: joinerId.publicKey,
-        role: "worker",
-        name: "dev-box",
-        platform: "linux-x64",
-      })
-      table.recvEnroll(pid, joinerId.publicKey, reqFrame)
-      const ext = new Uint8Array([1, 2, 3, 4, 0xca, 0xfe])
-      const respFrame = table.sendEnrollResp(pid, {
-        serverPub: hostId.publicKey,
-        deviceId: "dev_42",
-        assignedName: "dev-box",
-        relayUrls: [relay.url],
-        serverName: "home-studio",
-        ext,
-      })
-      const got = joiner.recvEnrollResp(hostId.publicKey, respFrame)
-      expect(got.serverName).toBe("home-studio")
-      expect(got.ext).toEqual(ext)
-      expect(got.deviceId).toBe("dev_42")
-    } finally {
-      joiner.free()
-      table.free()
-      lk.wipe()
-    }
-  })
-
   test("relayUrls failover and updateRelays without disturbing active direct path", async () => {
     const dead = startMockRelay()
     const deadUrl = dead.url
@@ -1697,16 +1541,16 @@ describe("Pairing rendezvous (signal.ts) & @anomaly/p2p/pair (bun:ffi)", () => {
     const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
     try {
       const [ca, cb] = await Promise.all([
-        a.connect(b.id, { protocol: "opencode-pair/1", timeoutMs: 5_000 }),
+        a.connect(b.id, { protocol: "opencode-pair-token/1", timeoutMs: 5_000 }),
         b.accept(),
       ])
-      expect(ca.protocol).toBe("opencode-pair/1")
-      expect(cb!.protocol).toBe("opencode-pair/1")
+      expect(ca.protocol).toBe("opencode-pair-token/1")
+      expect(cb!.protocol).toBe("opencode-pair-token/1")
 
       // Same protocol returns the existing connection.
-      expect(await a.connect(b.id, { protocol: "opencode-pair/1" })).toBe(ca)
+      expect(await a.connect(b.id, { protocol: "opencode-pair-token/1" })).toBe(ca)
 
-      // Different protocol (or omitted protocol) must never silently return opencode-pair/1.
+      // Different protocol (or omitted protocol) must never silently return opencode-pair-token/1.
       await expect(a.connect(b.id, { protocol: "opencode-link/1" })).rejects.toThrow(/already open with protocol/)
       await expect(a.connect(b.id)).rejects.toThrow(/already open with protocol/)
 

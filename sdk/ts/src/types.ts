@@ -161,6 +161,26 @@ export class StreamResetError extends Error {
   }
 }
 
+/** Joiner's device enrollment payload (`role` is an open string, e.g. `"worker"` or `"client"`). */
+export interface EnrollReq {
+  readonly ed25519Pub: Uint8Array
+  readonly role: string
+  readonly name: string
+  readonly platform: string
+}
+
+/** Host's device enrollment reply payload. */
+export interface EnrollResp {
+  readonly serverPub: Uint8Array
+  readonly deviceId: string
+  readonly assignedName: string
+  readonly relayUrls: readonly string[]
+  /** Optional human-readable server/host name (UTF-8, `<= 128` bytes, authenticated). */
+  readonly serverName?: string
+  /** Optional trailing versioned extension bytes (`<= 1024` bytes, authenticated). */
+  readonly ext?: Uint8Array
+}
+
 export interface CarrierDescription {
   readonly type: "blood-p2p"
   readonly route?: { readonly path: "relayed" | "direct"; readonly rtt: number }

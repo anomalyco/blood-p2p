@@ -63,7 +63,7 @@ priv fn t_bytes_eq(a: [u8], b: [u8]) -> bool {
 
 test "ffi: version, engine bounds, and handle lifecycle" {
     assert main() == 0i32
-    assert bp_version() == 0x00010200u32
+    assert bp_version() == 0x00020000u32
     assert bp_engine_new(0u32) == 0u64
     assert bp_engine_new(65536u32) == 0u64
     assert bp_engine_free(0u64) == p2p_ffi_core.BP_ERR_INVALID
@@ -639,11 +639,6 @@ priv fn t_push_u64_le(mut b: std.bytes.Bytes, v: u64) {
     for i in 0u64..8u64 { b.push_byte(((v >> (i * 8u64)) & 0xffu64).to_u8()) }
 }
 
-priv fn t_push_u16_str(mut b: std.bytes.Bytes, s: str) {
-    t_push_u16_le(mut b, s.len().to_u16())
-    b.push_str(s)
-}
-
 priv fn t_push_tlv_u64(mut b: std.bytes.Bytes, tag: u8, v: u64) {
     b.push_byte(tag)
     t_push_u16_le(mut b, 8u16)
@@ -869,156 +864,6 @@ test "ffi: IPv6 candidates, related raddr/rport, trickle ICE, replace_local_cand
     assert bp_conn_stats(eng, a, mut st) == 82i32
     assert t_get_u32_le(st, 8u64) == 1u32
 }
-
-test "ffi: bp_pair_* full SPAKE2 round-trip, wrong-code burn, and handle reuse rejection" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
-    // 1. Code encode / parse / hash / buckets / Argon2id lookup key.
-    let ent: [u8; 6] = [0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9au8, 0xb0u8]
-    let code_buf: [u8; 64] = [0u8; 64]
-    let cn = bp_pair_code_encode(ent, mut code_buf)
-    assert cn > 0i32
-    let code = code_buf[0u64..cn.to_u64()]
-    let code_str = std.bytes.to_str(code) ?? ""
-    let url = "https://example.com/auth/connect/${code_str}?x=1#frag"
-    let parsed_buf: [u8; 64] = [0u8; 64]
-    let pn = bp_pair_code_parse(url, mut parsed_buf)
-    assert pn == cn && t_bytes_eq(parsed_buf[0u64..pn.to_u64()], code)
-    assert bp_pair_code_parse("not-a-real-word", mut parsed_buf) == p2p_ffi_core.BP_ERR_INVALID_FORMAT
-
-    let h1: [u8; 32] = [0u8; 32]
-    let h2: [u8; 32] = [0u8; 32]
-    assert bp_pair_code_hash(code, mut h1) == 32i32
-    assert bp_pair_code_hash(url, mut h2) == 32i32
-    assert t_bytes_eq(h1, h2)
-
-    let bbuf: [u8; 24] = [0u8; 24]
-    assert bp_pair_lookup_buckets(43200u64, 0u64, mut bbuf) == 24i32
-    assert t_get_u64_le(bbuf, 0u64) == 2u64
-    assert t_get_u64_le(bbuf, 8u64) == 1u64
-    assert t_get_u64_le(bbuf, 16u64) == 3u64
-
-    let lk: [u8; 96] = [0u8; 96]
-    defer p2p_core.mc_wipe(mut lk)
-    // Fast Argon2id params (64 KiB, t=1, p=1) for unit test speed.
-    assert bp_pair_derive_lookup_key(code, 2u64, 64u32, 1u32, 1u32, mut lk) == 96i32
-    let lookup_pub = lk[32u64..64u64]
-    let lk_seed: [u8; 32] = [0u8; 32]
-    defer p2p_core.mc_wipe(mut lk_seed)
-    let _ = std.slice.copy_bytes(mut lk_seed, lk[0u64..32u64])
-    assert t_bytes_eq(p2p_core.mc_ed25519_public(lk_seed), lookup_pub)
-
-    let host_pub = p2p_core.mc_ed25519_public(t_seed(71u8))
-    let joiner_pub = p2p_core.mc_ed25519_public(t_seed(72u8))
-    let x_rand = t_seed64(81u8, 82u8)
-    let y_rand = t_seed64(83u8, 84u8)
-    let nonce_a = t_seed(85u8)
-    let nonce_b = t_seed(86u8)
-
-    // 2. Full SPAKE2 + EnrollReq/EnrollResp round-trip via PendingTable + JoinerSession.
-    let tbl = bp_pair_table_new(2u32)
-    let tbl2 = bp_pair_table_new(1u32)
-    assert tbl != 0u64 && tbl2 != 0u64
-    defer {
-        let _ = bp_pair_table_free(tbl)
-        let _ = bp_pair_table_free(tbl2)
-    }
-
-    let id_buf: [u8; 8] = [0u8; 8]
-    assert bp_pair_table_insert(tbl, code, lookup_pub, host_pub, 0u64, 1000u64, mut id_buf) == 8i32
-    let pid = t_get_u64_le(id_buf, 0u64)
-    assert bp_pair_table_state(tbl, pid) == 0i32 // Pending
-    // Cross-table pair_id rejected.
-    assert bp_pair_table_state(tbl2, pid) == p2p_ffi_core.BP_ERR_INVALID
-
-    let jstart: [u8; 106] = [0u8; 106]
-    assert bp_pair_joiner_start(code, lookup_pub, joiner_pub, host_pub, x_rand, nonce_a, mut jstart) == 106i32
-    let jh = t_get_u64_le(jstart, 0u64)
-    defer { let _ = bp_pair_joiner_free(jh) }
-    assert bp_pair_joiner_state(jh) == 0i32 // AwaitingHostHello
-    let j_hello = jstart[8u64..106u64]
-
-    let claim: [u8; 74] = [0u8; 74]
-    assert bp_pair_table_claim_hello(tbl, joiner_pub, j_hello, y_rand, nonce_b, 1001u64, mut claim) == 74i32
-    assert t_get_u64_le(claim, 0u64) == pid
-    assert bp_pair_table_state(tbl, pid) == 1i32 // Claimed
-    let h_hello = claim[8u64..74u64]
-
-    // Second claim while Claimed is rejected with BP_ERR_CLAIMED.
-    let claim2: [u8; 74] = [0u8; 74]
-    assert bp_pair_table_claim_hello(tbl, joiner_pub, j_hello, y_rand, nonce_b, 1001u64, mut claim2) == p2p_ffi_core.BP_ERR_CLAIMED
-
-    let j_conf: [u8; 34] = [0u8; 34]
-    assert bp_pair_joiner_recv_hello(jh, host_pub, h_hello, mut j_conf) == 34i32
-    let h_conf: [u8; 34] = [0u8; 34]
-    assert bp_pair_table_recv_confirm(tbl, pid, joiner_pub, j_conf, 1002u64, mut h_conf) == 34i32
-    assert bp_pair_joiner_recv_confirm(jh, host_pub, h_conf) == p2p_ffi_core.BP_OK
-    assert bp_pair_joiner_state(jh) == 2i32 && bp_pair_table_state(tbl, pid) == 2i32
-
-    let req = std.bytes.Bytes.new()
-    req.push_bytes(joiner_pub)
-    t_push_u16_str(mut req, "worker")
-    t_push_u16_str(mut req, "dev-box")
-    t_push_u16_str(mut req, "linux")
-    let req_wire = std.bytes.Bytes.zeroed(256u64)
-    let rw_dst = req_wire.slice_mut(0u64, 256u64)
-    let rwn = bp_pair_joiner_send_enroll(jh, req.view_of(), mut rw_dst)
-    assert rwn > 0i32
-
-    let req_dec = std.bytes.Bytes.zeroed(256u64)
-    let rd_dst = req_dec.slice_mut(0u64, 256u64)
-    let rdn = bp_pair_table_recv_enroll(tbl, pid, joiner_pub, req_wire.view_range(0u64, rwn.to_u64()), 1003u64, mut rd_dst)
-    assert rdn == req.len().to_i32()
-    assert t_bytes_eq(req_dec.view_range(0u64, rdn.to_u64()), req.view_of())
-
-    let resp = std.bytes.Bytes.new()
-    resp.push_bytes(host_pub)
-    t_push_u16_str(mut resp, "dev_1")
-    t_push_u16_str(mut resp, "dev-box")
-    t_push_u16_le(mut resp, 1u16)
-    t_push_u16_str(mut resp, "wss://p2p.anoma.ly/ws")
-    let resp_wire = std.bytes.Bytes.zeroed(256u64)
-    let sw_dst = resp_wire.slice_mut(0u64, 256u64)
-    let swn = bp_pair_table_send_enroll_resp(tbl, pid, resp.view_of(), 1004u64, mut sw_dst)
-    assert swn > 0i32
-
-    let resp_dec = std.bytes.Bytes.zeroed(256u64)
-    let sd_dst = resp_dec.slice_mut(0u64, 256u64)
-    let sdn = bp_pair_joiner_recv_enroll_resp(jh, host_pub, resp_wire.view_range(0u64, swn.to_u64()), mut sd_dst)
-    assert sdn == resp.len().to_i32()
-    assert t_bytes_eq(resp_dec.view_range(0u64, sdn.to_u64()), resp.view_of())
-    assert bp_pair_joiner_state(jh) == 4i32 && bp_pair_table_state(tbl, pid) == 4i32
-
-    // Freed joiner handle rejected on reuse.
-    assert bp_pair_joiner_free(jh) == p2p_ffi_core.BP_OK
-    assert bp_pair_joiner_free(jh) == p2p_ffi_core.BP_ERR_INVALID
-    assert bp_pair_joiner_state(jh) == p2p_ffi_core.BP_ERR_INVALID
-
-    // Prune completed slot, re-insert into same slot, verify stale pid rejected.
-    assert bp_pair_table_prune(tbl, 1005u64) == 1i32
-    assert bp_pair_table_insert(tbl, code, lookup_pub, host_pub, 5000u64, 1006u64, mut id_buf) == 8i32
-    let pid2 = t_get_u64_le(id_buf, 0u64)
-    assert pid2 != pid && (pid2 & 0xffffu64) == (pid & 0xffffu64)
-    assert bp_pair_table_state(tbl, pid) == p2p_ffi_core.BP_ERR_NOT_FOUND
-    assert bp_pair_table_cancel(tbl, pid) == p2p_ffi_core.BP_ERR_NOT_FOUND
-
-    // 3. Wrong code with same lookup_pub fails confirmation with BP_ERR_AUTH and burns pid2.
-    let wrong_ent: [u8; 6] = [0xfeu8, 0xdcu8, 0xbau8, 0x98u8, 0x76u8, 0x50u8]
-    let wcode_buf: [u8; 64] = [0u8; 64]
-    let wcn = bp_pair_code_encode(wrong_ent, mut wcode_buf)
-    let wcode = wcode_buf[0u64..wcn.to_u64()]
-    let wstart: [u8; 106] = [0u8; 106]
-    assert bp_pair_joiner_start(wcode, lookup_pub, joiner_pub, host_pub, x_rand, nonce_a, mut wstart) == 106i32
-    let wjh = t_get_u64_le(wstart, 0u64)
-    defer { let _ = bp_pair_joiner_free(wjh) }
-    assert bp_pair_table_claim_hello(tbl, joiner_pub, wstart[8u64..106u64], y_rand, nonce_b, 1007u64, mut claim) == 74i32
-    assert bp_pair_joiner_recv_hello(wjh, host_pub, claim[8u64..74u64], mut j_conf) == 34i32
-    assert bp_pair_table_recv_confirm(tbl, pid2, joiner_pub, j_conf, 1008u64, mut h_conf) == p2p_ffi_core.BP_ERR_AUTH
-    assert bp_pair_table_state(tbl, pid2) == 5i32 // Burned
-
-    // Freed table handle rejected on reuse.
-    assert bp_pair_table_free(tbl) == p2p_ffi_core.BP_OK
-    assert bp_pair_table_free(tbl) == p2p_ffi_core.BP_ERR_INVALID
-    assert bp_pair_table_prune(tbl, 2000u64) == p2p_ffi_core.BP_ERR_INVALID
-}}
 
 test "ffi: 32-byte seed derives distinct ICE creds per connection in one engine" {
     let eng = bp_engine_new(4u32)

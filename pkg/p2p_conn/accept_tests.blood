@@ -3,7 +3,7 @@ namespace p2p_conn
 test "AcceptPool enforces unknown PolicyDenied, per-protocol isolation, source cap, and TTL eviction" {
     let pool = mn_accept_new(AcceptConfig {
         budgets: [
-            ProtoBudget { protocol: "opencode-pair/1", max_pending: 2 },
+            ProtoBudget { protocol: "opencode-pair-token/1", max_pending: 2 },
             ProtoBudget { protocol: "opencode-link/1", max_pending: 3 },
         ],
         max_total: 4,
@@ -16,10 +16,10 @@ test "AcceptPool enforces unknown PolicyDenied, per-protocol isolation, source c
     assert mn_accept_admit(mut pool, "unknown/1", 1, 100) == .Rejected { reason: .PolicyDenied }
 
     // Fill pairing budget; 3rd pairing attempt is rejected as Transient.
-    let .Accepted { token: t1 } = mn_accept_admit(mut pool, "opencode-pair/1", 10, 100) else { assert false; return }
-    let .Accepted { token: t2 } = mn_accept_admit(mut pool, "opencode-pair/1", 11, 200) else { assert false; return }
-    assert mn_accept_admit(mut pool, "opencode-pair/1", 12, 200) == .Rejected { reason: .Transient }
-    assert mn_accept_pending(pool, "opencode-pair/1") == 2
+    let .Accepted { token: t1 } = mn_accept_admit(mut pool, "opencode-pair-token/1", 10, 100) else { assert false; return }
+    let .Accepted { token: t2 } = mn_accept_admit(mut pool, "opencode-pair-token/1", 11, 200) else { assert false; return }
+    assert mn_accept_admit(mut pool, "opencode-pair-token/1", 12, 200) == .Rejected { reason: .Transient }
+    assert mn_accept_pending(pool, "opencode-pair-token/1") == 2
 
     // Saturated pairing budget does NOT starve opencode-link/1 reconnects.
     let .Accepted { token: t3 } = mn_accept_admit(mut pool, "opencode-link/1", 20, 200) else { assert false; return }
@@ -38,14 +38,14 @@ test "AcceptPool enforces unknown PolicyDenied, per-protocol isolation, source c
     // Advance past t2/t3/t4/t5 TTL (200 + 1000 = 1200): all 4 expire cleanly.
     assert mn_accept_evict(mut pool, 1200) == 4
     assert mn_accept_total(pool) == 0
-    assert mn_accept_pending(pool, "opencode-pair/1") == 0
+    assert mn_accept_pending(pool, "opencode-pair-token/1") == 0
     assert mn_accept_pending(pool, "opencode-link/1") == 0
     assert !mn_accept_release(mut pool, t2) && !mn_accept_release(mut pool, t3)
     assert !mn_accept_release(mut pool, t4) && !mn_accept_release(mut pool, t5)
 
     // Defaults cover all 4 OpenCode protocols.
     let def = mn_accept_new(mn_accept_opencode_defaults())
-    assert mn_accept_allows(def, "opencode-pair/1")
+    assert mn_accept_allows(def, "opencode-pair-token/1")
     assert mn_accept_allows(def, "opencode-link/1")
     assert mn_accept_allows(def, "opencode-http/1")
     assert mn_accept_allows(def, "opencode-peer/1")
