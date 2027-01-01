@@ -1,0 +1,608 @@
+/// Pure sans-I/O full-strength 128-bit token pairing (`opencode-pair-token/1`).
+///
+/// Uses 22-char canonical unpadded base64url tokens, RFC 5869 HKDF-SHA256 key derivation
+/// (no Argon2id, no UTC bucket), ephemeral X25519 + PSK AES-128-GCM, and strict Ed25519
+/// proof-of-possession signatures in a 2-message (1-RTT) single-use enrollment flow.
+/// Safe over unauthenticated transports (e.g. raw WebRTC DataChannel or raw WS relay fallback).
+namespace p2p_pair
+
+/// ALPN / protocol identifier for `opencode-pair-token/1`.
+pub const MP_TOKEN_PAIR_ALPN: str = "opencode-pair-token/1"
+
+/// Wire framing version byte for `opencode-pair-token/1`.
+pub const MP_TOKEN_WIRE_VERSION: u8 = 1
+
+/// `TokenReq` message kind byte (joiner -> host).
+pub const MP_TOKEN_MSG_REQ: u8 = 1
+
+/// `TokenResp` message kind byte (host -> joiner).
+pub const MP_TOKEN_MSG_RESP: u8 = 2
+
+/// Raw pairing token entropy length in bytes (128 bits).
+pub const MP_TOKEN_BYTES: u64 = 16
+
+/// Canonical unpadded base64url pairing token length in ASCII characters.
+pub const MP_TOKEN_LEN: u64 = 22
+
+/// `TokenReq` header / AAD length: `version(1) || kind(1) || lookup_hash(32) || nonce_j(32) || eph_j(32)`.
+pub const MP_TOKEN_REQ_AAD_LEN: u64 = 98
+
+/// `TokenResp` header / AAD length: `version(1) || kind(1) || nonce_h(32) || eph_h(32)`.
+pub const MP_TOKEN_RESP_AAD_LEN: u64 = 66
+
+/// AES-128-GCM authentication tag length in bytes.
+pub const MP_TOKEN_TAG_LEN: u64 = 16
+
+/// Ed25519 signature length in bytes.
+pub const MP_TOKEN_SIG_LEN: u64 = 64
+
+/// Minimum valid `TokenReq` wire frame length in bytes.
+pub const MP_TOKEN_REQ_MIN_LEN: u64 = MP_TOKEN_REQ_AAD_LEN + MP_MIN_ENROLL_REQ_BODY_LEN + MP_TOKEN_SIG_LEN + MP_TOKEN_TAG_LEN
+
+/// Maximum valid `TokenReq` wire frame length in bytes.
+pub const MP_TOKEN_REQ_MAX_LEN: u64 = MP_TOKEN_REQ_AAD_LEN + MP_MAX_ENROLL_REQ_BODY_LEN + MP_TOKEN_SIG_LEN + MP_TOKEN_TAG_LEN
+
+/// Minimum valid `TokenResp` wire frame length in bytes.
+pub const MP_TOKEN_RESP_MIN_LEN: u64 = MP_TOKEN_RESP_AAD_LEN + MP_MIN_ENROLL_RESP_BODY_LEN + MP_TOKEN_SIG_LEN + MP_TOKEN_TAG_LEN
+
+/// Maximum valid `TokenResp` wire frame length in bytes.
+pub const MP_TOKEN_RESP_MAX_LEN: u64 = MP_TOKEN_RESP_AAD_LEN + MP_MAX_ENROLL_RESP_BODY_LEN + MP_TOKEN_SIG_LEN + MP_TOKEN_TAG_LEN
+
+pub const MP_TOKEN_SALT: str = "opencode-pair-token.v1.salt"
+pub const MP_TOKEN_LOOKUP_INFO: str = "opencode-pair-token.v1.lookup"
+pub const MP_TOKEN_LOOKUP_HASH_DOMAIN: str = "opencode-pair-token.v1.lookup-hash"
+pub const MP_TOKEN_PSK_INFO: str = "opencode-pair-token.v1.psk"
+pub const MP_TOKEN_REQ_INFO: str = "opencode-pair-token.v1.req"
+pub const MP_TOKEN_RESP_INFO: str = "opencode-pair-token.v1.resp"
+pub const MP_TOKEN_TRANSCRIPT_DOMAIN: str = "opencode-pair-token.v1.transcript"
+pub const MP_TOKEN_JOINER_SIG_DOMAIN: str = "opencode-pair-token.v1.joiner-sig"
+pub const MP_TOKEN_HOST_SIG_DOMAIN: str = "opencode-pair-token.v1.host-sig"
+
+priv const MP_B64URL_ALPHA: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+@inline
+priv fn mp_b64url_val(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { (b - 'A').to_i32() }
+    else if b >= 'a' && b <= 'z' { (b - 'a' + 26u8).to_i32() }
+    else if b >= '0' && b <= '9' { (b - '0' + 52u8).to_i32() }
+    else if b == '-' { 62i32 }
+    else if b == '_' { 63i32 }
+    else { -1i32 }
+}
+
+/// Encodes a 16-byte (128-bit) token as a canonical 22-character unpadded base64url string.
+pub fn mp_encode_token(token: [u8; 16]) -> str {
+    let out: str = ""
+    for g in 0u64..5 {
+        let off: u64 = g * 3
+        let b0: u32 = token[off].to_u32()
+        let b1: u32 = token[off + 1].to_u32()
+        let b2: u32 = token[off + 2].to_u32()
+        let v: u32 = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(MP_B64URL_ALPHA.byte(((v >> 18) & 0x3fu32).to_u64()) & 0x7fu8)
+        out.push_byte(MP_B64URL_ALPHA.byte(((v >> 12) & 0x3fu32).to_u64()) & 0x7fu8)
+        out.push_byte(MP_B64URL_ALPHA.byte(((v >> 6) & 0x3fu32).to_u64()) & 0x7fu8)
+        out.push_byte(MP_B64URL_ALPHA.byte((v & 0x3fu32).to_u64()) & 0x7fu8)
+    }
+    let last: u32 = token[15].to_u32()
+    out.push_byte(MP_B64URL_ALPHA.byte(((last >> 2) & 0x3fu32).to_u64()) & 0x7fu8)
+    out.push_byte(MP_B64URL_ALPHA.byte(((last & 0x03u32) << 4).to_u64()) & 0x7fu8)
+    out
+}
+
+/// Extracts the `[start, end)` candidate token span from a trimmed ASCII string.
+/// For URLs/paths (containing `'/'`), prefers a non-empty `#fragment`; otherwise strips
+/// `?query` and `#fragment`, strips trailing `'/'`, and takes the final path segment.
+/// Rejects scheme-only URLs without a path or non-empty fragment (e.g. `https://<token>`).
+priv fn mp_extract_token_span(input: str, lo: u64, hi: u64) -> (u64, u64) fails { PairErr } {
+    let has_slash: bool = false
+    let has_scheme: bool = false
+    let scheme_end: u64 = 0
+    let hash_pos: Option<u64> = .None
+    let i: u64 = lo
+    while i < hi {
+        let b: u8 = input.byte(i)
+        if b == '/' { has_slash = true }
+        if b == '#' && hash_pos is .None { hash_pos = .Some(i) }
+        if !has_scheme && i + 2 < hi
+            && b == ':' && input.byte(i + 1) == '/' && input.byte(i + 2) == '/' {
+            has_scheme = true
+            scheme_end = i + 3
+        }
+        i += 1
+    }
+    if !has_slash { return (lo, hi) }
+    if hash_pos is .Some(hp) {
+        if hp + 1 < hi { return (hp + 1, hi) }
+    }
+    let end: u64 = hi
+    let j: u64 = lo
+    while j < end {
+        let b: u8 = input.byte(j)
+        if b == '?' || b == '#' {
+            end = j
+            break
+        }
+        j += 1
+    }
+    let min_end: u64 = if has_scheme && scheme_end <= end { scheme_end } else { lo }
+    while end > min_end && input.byte(end - 1) == '/' { end -= 1 }
+    let last_slash: u64 = lo
+    let found_slash: bool = false
+    let k: u64 = lo
+    while k < end {
+        if input.byte(k) == '/' {
+            last_slash = k
+            found_slash = true
+        }
+        k += 1
+    }
+    if !found_slash { fail .InvalidToken }
+    if has_scheme && last_slash < scheme_end { fail .InvalidToken }
+    (last_slash + 1, end)
+}
+
+/// Parses and strictly validates a 22-character canonical unpadded base64url pairing token
+/// (or a URL such as `https://opencode.ai/pair#<token>` or `https://host/auth/connect/<token>?x=1`).
+/// Rejects non-ASCII bytes, wrong lengths, padding, invalid characters, and non-zero trailing 4 bits.
+pub fn mp_parse_token(input: str) -> [u8; 16] fails { PairErr } {
+    let n: u64 = input.len()
+    for i in 0u64..n {
+        if input.byte(i) >= 0x80 { fail .NonAscii }
+    }
+    let lo: u64 = 0
+    while lo < n && mp_is_ascii_ws(input.byte(lo)) { lo += 1 }
+    let hi: u64 = n
+    while hi > lo && mp_is_ascii_ws(input.byte(hi - 1)) { hi -= 1 }
+    if lo >= hi { fail .InvalidToken }
+
+    let (seg_lo, seg_hi) = mp_extract_token_span(input, lo, hi)?
+    if seg_hi - seg_lo != MP_TOKEN_LEN { fail .InvalidToken }
+
+    let vals: [u8; 22] = [0u8; 22]
+    defer std.mem.volatile_zero(mut vals)
+    for i in 0u64..MP_TOKEN_LEN {
+        let v: i32 = mp_b64url_val(input.byte(seg_lo + i))
+        if v < 0i32 { fail .InvalidToken }
+        vals[i] = v.to_u8()
+    }
+    // 22 * 6 = 132 bits for 128-bit token: the low 4 bits of char 21 must be zero.
+    if (vals[21] & 0x0fu8) != 0u8 { fail .InvalidToken }
+
+    let out: [u8; 16] = [0u8; 16]
+    for g in 0u64..5 {
+        let ci: u64 = g * 4
+        let bi: u64 = g * 3
+        let v: u32 = (vals[ci].to_u32() << 18)
+            | (vals[ci + 1].to_u32() << 12)
+            | (vals[ci + 2].to_u32() << 6)
+            | vals[ci + 3].to_u32()
+        out[bi] = ((v >> 16) & 0xffu32).to_u8()
+        out[bi + 1] = ((v >> 8) & 0xffu32).to_u8()
+        out[bi + 2] = (v & 0xffu32).to_u8()
+    }
+    out[15] = ((vals[20] << 2) | (vals[21] >> 4))
+    out
+}
+
+/// Derived rendezvous lookup keypair, storage hash, and independent 256-bit PSK for a pairing token.
+/// Intentionally non-`Copy`; callers should wipe via `defer keys.wipe()`.
+pub struct TokenKeys {
+    pub lookup_seed: [u8; 32]
+    pub lookup_pub: [u8; 32]
+    pub lookup_hash: [u8; 32]
+    pub psk: [u8; 32]
+}
+
+/// Volatile-zeroes `lookup_seed` and `psk`.
+pub fn TokenKeys.wipe(mut k: TokenKeys) {
+    std.mem.volatile_zero(mut k.lookup_seed)
+    std.mem.volatile_zero(mut k.psk)
+}
+
+/// Computes `SHA-256("opencode-pair-token.v1.lookup-hash" || 0x00 || lookup_pub)`.
+pub fn mp_token_lookup_hash(lookup_pub: [u8; 32]) -> [u8; 32] {
+    let buf = std.bytes.Bytes.with_capacity(MP_TOKEN_LOOKUP_HASH_DOMAIN.len() + 33)
+    buf.push_str(MP_TOKEN_LOOKUP_HASH_DOMAIN)
+    buf.push_byte(0u8)
+    buf.push_bytes(lookup_pub)
+    std.crypto.sha256(buf.view_of())
+}
+
+/// Derives `TokenKeys` from raw 16-byte token entropy using RFC 5869 HKDF-SHA256.
+pub fn mp_derive_token_keys_bytes(token: [u8; 16]) -> TokenKeys needs { crypto.Crypto } fails { PairErr } {
+    let prk: [u8; 32] = mp_hmac_sha256(MP_TOKEN_SALT, token)?
+    defer std.mem.volatile_zero(mut prk)
+    let lookup_seed: [u8; 32] = mp_hkdf_expand_32(prk, MP_TOKEN_LOOKUP_INFO)?
+    errdefer std.mem.volatile_zero(mut lookup_seed)
+    let lookup_pub: [u8; 32] = match try crypto.Crypto.ed25519_public_key(lookup_seed) {
+        .Ok(pk) => pk,
+        .Err(_) => fail .InvalidParams,
+    }
+    let lookup_hash: [u8; 32] = mp_token_lookup_hash(lookup_pub)
+    let psk: [u8; 32] = mp_hkdf_expand_32(prk, MP_TOKEN_PSK_INFO)?
+    TokenKeys { lookup_seed, lookup_pub, lookup_hash, psk }
+}
+
+/// Parses `token` (22-char base64url or URL) and derives its `TokenKeys`.
+pub fn mp_derive_token_keys(token: str) -> TokenKeys needs { crypto.Crypto } fails { PairErr } {
+    let raw: [u8; 16] = mp_parse_token(token)?
+    defer std.mem.volatile_zero(mut raw)
+    mp_derive_token_keys_bytes(raw)?
+}
+
+@inline
+priv fn mp_hkdf_expand_16(prk: [u8; 32], info: [u8]) -> [u8; 16] needs { crypto.Crypto } fails { PairErr } {
+    let full: [u8; 32] = mp_hkdf_expand_32(prk, info)?
+    defer std.mem.volatile_zero(mut full)
+    let out: [u8; 16] = [0u8; 16]
+    let _ = std.slice.copy_bytes(mut out, full[0..16])
+    out
+}
+
+priv fn mp_token_req_key(psk: [u8; 32], nonce_j: [u8; 32], eph_j: [u8; 32]) -> [u8; 16] needs { crypto.Crypto } fails { PairErr } {
+    let info = std.bytes.Bytes.with_capacity(MP_TOKEN_REQ_INFO.len() + 64)
+    defer info.zeroize()
+    info.push_str(MP_TOKEN_REQ_INFO)
+    info.push_bytes(nonce_j)
+    info.push_bytes(eph_j)
+    mp_hkdf_expand_16(psk, info.view_of())?
+}
+
+priv fn mp_token_resp_key(psk: [u8; 32], dh: [u8; 32], th: [u8; 32]) -> [u8; 16] needs { crypto.Crypto } fails { PairErr } {
+    let prk: [u8; 32] = mp_hmac_sha256(psk, dh)?
+    defer std.mem.volatile_zero(mut prk)
+    let info = std.bytes.Bytes.with_capacity(MP_TOKEN_RESP_INFO.len() + 32)
+    defer info.zeroize()
+    info.push_str(MP_TOKEN_RESP_INFO)
+    info.push_bytes(th)
+    mp_hkdf_expand_16(prk, info.view_of())?
+}
+
+priv fn mp_token_transcript_hash(req_frame: [u8], resp_aad: [u8]) -> [u8; 32] {
+    let buf = std.bytes.Bytes.with_capacity(MP_TOKEN_TRANSCRIPT_DOMAIN.len() + 1 + req_frame.len() + resp_aad.len())
+    buf.push_str(MP_TOKEN_TRANSCRIPT_DOMAIN)
+    buf.push_byte(0u8)
+    buf.push_bytes(req_frame)
+    buf.push_bytes(resp_aad)
+    std.crypto.sha256(buf.view_of())
+}
+
+priv fn mp_token_joiner_sig_msg(req_aad: [u8], enroll_req_bytes: [u8]) -> Vec<u8> {
+    let inner = std.bytes.Bytes.with_capacity(req_aad.len() + enroll_req_bytes.len())
+    defer inner.zeroize()
+    inner.push_bytes(req_aad)
+    inner.push_bytes(enroll_req_bytes)
+    let digest: [u8; 32] = std.crypto.sha256(inner.view_of())
+    let out = std.bytes.Bytes.with_capacity(MP_TOKEN_JOINER_SIG_DOMAIN.len() + 33)
+    out.push_str(MP_TOKEN_JOINER_SIG_DOMAIN)
+    out.push_byte(0u8)
+    out.push_bytes(digest)
+    out.into_vec()
+}
+
+priv fn mp_token_host_sig_msg(th: [u8; 32], enroll_resp_bytes: [u8]) -> Vec<u8> {
+    let digest: [u8; 32] = std.crypto.sha256(enroll_resp_bytes)
+    let out = std.bytes.Bytes.with_capacity(MP_TOKEN_HOST_SIG_DOMAIN.len() + 65)
+    out.push_str(MP_TOKEN_HOST_SIG_DOMAIN)
+    out.push_byte(0u8)
+    out.push_bytes(th)
+    out.push_bytes(digest)
+    out.into_vec()
+}
+
+priv fn mp_token_x25519_shared(secret: [u8; 32], peer: [u8; 32]) -> [u8; 32] fails { PairErr } {
+    let out: [u8; 32] = [0u8; 32]
+    errdefer std.mem.volatile_zero(mut out)
+    try {
+        std.crypto.x25519_shared_into(secret, peer, mut out)?
+    } catch {
+        std.crypto.X25519Error.LowOrderPoint => fail .InvalidPoint
+    }
+    let zero: [u8; 32] = [0u8; 32]
+    if mp_ct_eq(out, zero) { fail .InvalidPoint }
+    out
+}
+
+/// Checks whether `peer` is a non-low-order X25519 public key (clamped scalar is a multiple of 8).
+priv fn mp_token_x25519_check_peer(peer: [u8; 32]) fails { PairErr } {
+    let probe: [u8; 32] = [0x01u8; 32]
+    let shared: [u8; 32] = mp_token_x25519_shared(probe, peer)?
+    std.mem.volatile_zero(mut shared)
+}
+
+priv fn mp_token_ed_pub(seed: [u8; 32]) -> [u8; 32] needs { crypto.Crypto } fails { PairErr } {
+    match try crypto.Crypto.ed25519_public_key(seed) {
+        .Ok(pk) => pk,
+        .Err(_) => fail .InvalidParams,
+    }
+}
+
+priv fn mp_token_ed_sign(seed: [u8; 32], msg: [u8]) -> [u8; 64] needs { crypto.Crypto } fails { PairErr } {
+    match try crypto.Crypto.ed25519_sign(seed, msg) {
+        .Ok(sig) => sig,
+        .Err(_) => fail .InvalidParams,
+    }
+}
+
+/// Strict Ed25519 verification: rejects non-canonical `S >= L`, non-canonical `y >= p`, `-0`,
+/// off-curve, identity, small-order, and mixed-order points on both `pub_key` and `R` before
+/// delegating to `crypto.Crypto.ed25519_verify` (guards against backends like AWS-LC accepting `A = I`).
+priv fn mp_token_ed_verify_strict(pub_key: [u8; 32], msg: [u8], sig: [u8; 64]) -> bool needs { crypto.Crypto } {
+    let r: [u8; 32] = [0u8; 32]
+    let s: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut r, sig[0..32])
+    let _ = std.slice.copy_bytes(mut s, sig[32..64])
+    if !mp_ed_scalar_is_canonical(s) { return false }
+    if !mp_ed_validate_pubkey(pub_key) || !mp_ed_validate_pubkey(r) { return false }
+    crypto.Crypto.ed25519_verify(pub_key, msg, sig)
+}
+
+priv fn mp_token_aead_seal(key: [u8; 16], aad: [u8], plain: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { PairErr } {
+    let nonce: [u8; 12] = [0u8; 12]
+    let out: Vec<u8> = []
+    match try crypto.Crypto.aes_gcm_seal_into(key, nonce, aad, plain, mut out) {
+        .Ok(()) => out,
+        .Err(_) => {
+            mp_wipe_vec(mut out)
+            fail .InvalidParams
+        }
+    }
+}
+
+priv fn mp_token_aead_open(key: [u8; 16], aad: [u8], sealed: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { PairErr } {
+    let nonce: [u8; 12] = [0u8; 12]
+    let out: Vec<u8> = []
+    match try crypto.Crypto.aes_gcm_open_into(key, nonce, aad, sealed, mut out) {
+        .Ok(()) => out,
+        .Err(_) => {
+            mp_wipe_vec(mut out)
+            fail .BadMac
+        }
+    }
+}
+
+/// Validates `TokenReq` framing bounds/header and returns its `lookup_hash` without decrypting.
+pub fn mp_token_peek_lookup_hash(req_frame: [u8]) -> [u8; 32] fails { PairErr } {
+    if req_frame.len() > MP_TOKEN_REQ_MAX_LEN { fail .TooLarge }
+    if req_frame.len() < MP_TOKEN_REQ_MIN_LEN { fail .InvalidFrame }
+    if req_frame[0] != MP_TOKEN_WIRE_VERSION || req_frame[1] != MP_TOKEN_MSG_REQ {
+        fail .InvalidFrame
+    }
+    mp_copy32(req_frame, 2)?
+}
+
+/// Verifies and decrypts a `TokenReq` under `psk`, returning `(eph_j, EnrollReq)`.
+/// Does not mutate any caller state; callers must only consume a pending token after this succeeds.
+priv fn mp_token_verify_req(psk: [u8; 32], req_frame: [u8]) -> ([u8; 32], EnrollReq) needs { crypto.Crypto } fails { PairErr } {
+    let _ = mp_token_peek_lookup_hash(req_frame)?
+    let req_aad: [u8] = req_frame[0..MP_TOKEN_REQ_AAD_LEN]
+    let req_ct: [u8] = req_frame[MP_TOKEN_REQ_AAD_LEN..req_frame.len()]
+    let nonce_j: [u8; 32] = mp_copy32(req_aad, 34)?
+    let eph_j: [u8; 32] = mp_copy32(req_aad, 66)?
+
+    let k_req: [u8; 16] = mp_token_req_key(psk, nonce_j, eph_j)?
+    defer std.mem.volatile_zero(mut k_req)
+    let pt: Vec<u8> = mp_token_aead_open(k_req, req_aad, req_ct)?
+    defer mp_wipe_vec(mut pt)
+    if pt.len() < MP_MIN_ENROLL_REQ_BODY_LEN + MP_TOKEN_SIG_LEN { fail .InvalidFrame }
+
+    let body_end: u64 = pt.len() - MP_TOKEN_SIG_LEN
+    let body: [u8] = pt.view_of()[0..body_end]
+    let sig: [u8; 64] = [0u8; 64]
+    let _ = std.slice.copy_bytes(mut sig, pt.view_of()[body_end..pt.len()])
+
+    let req: EnrollReq = mp_decode_enroll_req_body(body)?
+    let sig_msg: Vec<u8> = mp_token_joiner_sig_msg(req_aad, body)
+    defer mp_wipe_vec(mut sig_msg)
+    if !mp_token_ed_verify_strict(req.ed25519_pub, sig_msg.view_of(), sig) {
+        fail .BadSignature
+    }
+    mp_token_x25519_check_peer(eph_j)?
+    (eph_j, req)
+}
+
+/// Builds an encrypted, forward-secret, host-signed `TokenResp` frame.
+/// `rand64` supplies `nonce_h = rand64[0..32]` and `eph_h_sk = rand64[32..64]`.
+priv fn mp_token_build_resp(
+    psk: [u8; 32],
+    eph_j: [u8; 32],
+    req_frame: [u8],
+    server_sk: [u8; 32],
+    resp: EnrollResp,
+    rand64: [u8; 64],
+) -> Vec<u8> needs { crypto.Crypto } fails { PairErr } {
+    let server_pub: [u8; 32] = mp_token_ed_pub(server_sk)?
+    if !mp_ct_eq(resp.server_pub, server_pub) { fail .IdentityMismatch }
+
+    let nonce_h: [u8; 32] = mp_copy32(rand64, 0)?
+    let eph_h_sk: [u8; 32] = mp_copy32(rand64, 32)?
+    defer std.mem.volatile_zero(mut nonce_h)
+    defer std.mem.volatile_zero(mut eph_h_sk)
+
+    let eph_h: [u8; 32] = std.crypto.x25519_public(eph_h_sk)
+    let dh: [u8; 32] = mp_token_x25519_shared(eph_h_sk, eph_j)?
+    defer std.mem.volatile_zero(mut dh)
+
+    let aad_buf = std.bytes.Bytes.with_capacity(MP_TOKEN_RESP_AAD_LEN)
+    aad_buf.push_byte(MP_TOKEN_WIRE_VERSION)
+    aad_buf.push_byte(MP_TOKEN_MSG_RESP)
+    aad_buf.push_bytes(nonce_h)
+    aad_buf.push_bytes(eph_h)
+    let resp_aad: [u8] = aad_buf.view_of()
+
+    let th: [u8; 32] = mp_token_transcript_hash(req_frame, resp_aad)
+    let k_resp: [u8; 16] = mp_token_resp_key(psk, dh, th)?
+    defer std.mem.volatile_zero(mut k_resp)
+
+    let body: Vec<u8> = mp_encode_enroll_resp_body(resp)?
+    defer mp_wipe_vec(mut body)
+    let sig_msg: Vec<u8> = mp_token_host_sig_msg(th, body.view_of())
+    defer mp_wipe_vec(mut sig_msg)
+    let host_sig: [u8; 64] = mp_token_ed_sign(server_sk, sig_msg.view_of())?
+
+    let pt = std.bytes.Bytes.with_capacity(body.len() + MP_TOKEN_SIG_LEN)
+    defer pt.zeroize()
+    pt.push_bytes(body.view_of())
+    pt.push_bytes(host_sig)
+
+    let ct: Vec<u8> = mp_token_aead_seal(k_resp, resp_aad, pt.view_of())?
+    let frame = std.bytes.Bytes.with_capacity(MP_TOKEN_RESP_AAD_LEN + ct.len())
+    frame.push_bytes(resp_aad)
+    frame.push_bytes(ct.view_of())
+    frame.into_vec()
+}
+
+/// Lifecycle state of a joiner-side `opencode-pair-token/1` session.
+@derive(Copy, Eq, Show)
+pub enum TokenJoinerState {
+    AwaitingResp
+    Completed
+    Failed
+}
+
+/// Joiner-side single-use `opencode-pair-token/1` session. Non-`Copy`; wipe via `defer j.wipe()`.
+pub struct TokenJoiner {
+    priv state: TokenJoinerState
+    priv psk: [u8; 32]
+    priv eph_j_sk: [u8; 32]
+    priv req_frame: Vec<u8>
+}
+
+/// Returns the current `TokenJoinerState`.
+@inline
+pub fn TokenJoiner.state(j: TokenJoiner) -> TokenJoinerState { j.state }
+
+/// Volatile-zeroes all secret material (`psk`, `eph_j_sk`, and saved `req_frame`).
+pub fn TokenJoiner.wipe(mut j: TokenJoiner) {
+    std.mem.volatile_zero(mut j.psk)
+    std.mem.volatile_zero(mut j.eph_j_sk)
+    mp_wipe_vec(mut j.req_frame)
+}
+
+priv fn mp_token_joiner_fail(mut j: TokenJoiner) {
+    j.wipe()
+    j.state = .Failed
+}
+
+/// Starts a joiner session from pre-derived `TokenKeys`, returning `(session, token_req_frame)`.
+/// `rand64` supplies `nonce_j = rand64[0..32]` and `eph_j_sk = rand64[32..64]`.
+pub fn mp_token_joiner_start_keys(
+    keys: TokenKeys,
+    joiner_sk: [u8; 32],
+    req: EnrollReq,
+    rand64: [u8; 64],
+) -> (TokenJoiner, Vec<u8>) needs { crypto.Crypto } fails { PairErr } {
+    let joiner_pub: [u8; 32] = mp_token_ed_pub(joiner_sk)?
+    if !mp_ct_eq(req.ed25519_pub, joiner_pub) { fail .IdentityMismatch }
+
+    let nonce_j: [u8; 32] = mp_copy32(rand64, 0)?
+    let eph_j_sk: [u8; 32] = mp_copy32(rand64, 32)?
+    defer std.mem.volatile_zero(mut nonce_j)
+    errdefer std.mem.volatile_zero(mut eph_j_sk)
+
+    let eph_j: [u8; 32] = std.crypto.x25519_public(eph_j_sk)
+    let aad_buf = std.bytes.Bytes.with_capacity(MP_TOKEN_REQ_AAD_LEN)
+    aad_buf.push_byte(MP_TOKEN_WIRE_VERSION)
+    aad_buf.push_byte(MP_TOKEN_MSG_REQ)
+    aad_buf.push_bytes(keys.lookup_hash)
+    aad_buf.push_bytes(nonce_j)
+    aad_buf.push_bytes(eph_j)
+    let req_aad: [u8] = aad_buf.view_of()
+
+    let k_req: [u8; 16] = mp_token_req_key(keys.psk, nonce_j, eph_j)?
+    defer std.mem.volatile_zero(mut k_req)
+
+    let body: Vec<u8> = mp_encode_enroll_req_body(req)?
+    defer mp_wipe_vec(mut body)
+    let sig_msg: Vec<u8> = mp_token_joiner_sig_msg(req_aad, body.view_of())
+    defer mp_wipe_vec(mut sig_msg)
+    let joiner_sig: [u8; 64] = mp_token_ed_sign(joiner_sk, sig_msg.view_of())?
+
+    let pt = std.bytes.Bytes.with_capacity(body.len() + MP_TOKEN_SIG_LEN)
+    defer pt.zeroize()
+    pt.push_bytes(body.view_of())
+    pt.push_bytes(joiner_sig)
+
+    let ct: Vec<u8> = mp_token_aead_seal(k_req, req_aad, pt.view_of())?
+    let frame_buf = std.bytes.Bytes.with_capacity(MP_TOKEN_REQ_AAD_LEN + ct.len())
+    frame_buf.push_bytes(req_aad)
+    frame_buf.push_bytes(ct.view_of())
+    let frame: Vec<u8> = frame_buf.into_vec()
+    let saved: Vec<u8> = frame.clone()
+    let sess = TokenJoiner {
+        state: .AwaitingResp,
+        psk: keys.psk,
+        eph_j_sk,
+        req_frame: saved,
+    }
+    (sess, frame)
+}
+
+/// Parses `token`, derives `TokenKeys`, and starts a joiner session returning `(session, token_req_frame)`.
+/// `rand64` supplies `nonce_j = rand64[0..32]` and `eph_j_sk = rand64[32..64]`.
+pub fn mp_token_joiner_start(
+    token: str,
+    joiner_sk: [u8; 32],
+    req: EnrollReq,
+    rand64: [u8; 64],
+) -> (TokenJoiner, Vec<u8>) needs { crypto.Crypto } fails { PairErr } {
+    let keys: TokenKeys = mp_derive_token_keys(token)?
+    defer keys.wipe()
+    mp_token_joiner_start_keys(keys, joiner_sk, req, rand64)?
+}
+
+priv fn mp_token_joiner_finish_inner(
+    j: TokenJoiner,
+    resp_frame: [u8],
+) -> EnrollResp needs { crypto.Crypto } fails { PairErr } {
+    if resp_frame.len() > MP_TOKEN_RESP_MAX_LEN { fail .TooLarge }
+    if resp_frame.len() < MP_TOKEN_RESP_MIN_LEN { fail .InvalidFrame }
+    if resp_frame[0] != MP_TOKEN_WIRE_VERSION || resp_frame[1] != MP_TOKEN_MSG_RESP {
+        fail .InvalidFrame
+    }
+    let resp_aad: [u8] = resp_frame[0..MP_TOKEN_RESP_AAD_LEN]
+    let resp_ct: [u8] = resp_frame[MP_TOKEN_RESP_AAD_LEN..resp_frame.len()]
+    let eph_h: [u8; 32] = mp_copy32(resp_aad, 34)?
+
+    let dh: [u8; 32] = mp_token_x25519_shared(j.eph_j_sk, eph_h)?
+    defer std.mem.volatile_zero(mut dh)
+    let th: [u8; 32] = mp_token_transcript_hash(j.req_frame.view_of(), resp_aad)
+    let k_resp: [u8; 16] = mp_token_resp_key(j.psk, dh, th)?
+    defer std.mem.volatile_zero(mut k_resp)
+
+    let pt: Vec<u8> = mp_token_aead_open(k_resp, resp_aad, resp_ct)?
+    defer mp_wipe_vec(mut pt)
+    if pt.len() < MP_MIN_ENROLL_RESP_BODY_LEN + MP_TOKEN_SIG_LEN { fail .InvalidFrame }
+
+    let body_end: u64 = pt.len() - MP_TOKEN_SIG_LEN
+    let body: [u8] = pt.view_of()[0..body_end]
+    let sig: [u8; 64] = [0u8; 64]
+    let _ = std.slice.copy_bytes(mut sig, pt.view_of()[body_end..pt.len()])
+
+    let resp: EnrollResp = mp_decode_enroll_resp_body(body)?
+    let sig_msg: Vec<u8> = mp_token_host_sig_msg(th, body)
+    defer mp_wipe_vec(mut sig_msg)
+    if !mp_token_ed_verify_strict(resp.server_pub, sig_msg.view_of(), sig) {
+        fail .BadSignature
+    }
+    resp
+}
+
+/// Verifies and decrypts `TokenResp`, checks `host_sig` strictly against `resp.server_pub`,
+/// wipes all session secrets, and transitions to `Completed` (or `Failed` on error).
+/// Any subsequent call fails with `.BadState` (no replay).
+pub fn mp_token_joiner_finish(
+    mut j: TokenJoiner,
+    resp_frame: [u8],
+) -> EnrollResp needs { crypto.Crypto } fails { PairErr } {
+    if !(j.state is .AwaitingResp) { fail .BadState }
+    let resp: EnrollResp = try {
+        mp_token_joiner_finish_inner(j, resp_frame)?
+    } catch {
+        e => { mp_token_joiner_fail(mut j); fail e }
+    }
+    j.wipe()
+    j.state = .Completed
+    resp
+}

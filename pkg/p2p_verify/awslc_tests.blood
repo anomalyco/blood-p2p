@@ -194,3 +194,43 @@ test "awslc: p2p_pair RFC 9106 Argon2id 16 MiB vector and full SPAKE2 session" {
         assert host.state() is .Completed && joiner.state() is .Completed
     }
 }
+
+test "awslc: p2p_pair opencode-pair-token/1 full session against pinned vectors" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let token = "https://opencode.ai/pair#ABEiM0RVZneImaq7zN3u_w"
+        let joiner_sk: [u8; 32] = [0x11u8; 32]
+        let server_sk: [u8; 32] = [0x22u8; 32]
+        let joiner_pub = p2p_core.mc_ed25519_public(joiner_sk)
+        let server_pub = p2p_core.mc_ed25519_public(server_sk)
+        let rand_j = mva_hex64("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
+        let rand_h = mva_hex64("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")?
+
+        let table = p2p_pair.mp_token_table_new(4u64)
+        defer table.wipe()
+        let (id, keys) = p2p_pair.mp_token_table_insert(mut table, token, 0u64, 1_000_000_000u64)?
+        defer keys.wipe()
+        assert std.enc.hex_str(keys.lookup_hash) == "1b3279662b096b5ba8dce449406b90c6d396d68d3fe5346ce2b58102df0b3ca9"
+
+        let req = p2p_pair.EnrollReq { ed25519_pub: joiner_pub, role: "client", name: "web-browser", platform: "browser-webrtc" }
+        let (joiner, req_frame) = p2p_pair.mp_token_joiner_start(token, joiner_sk, req, rand_j)?
+        defer joiner.wipe()
+        assert std.enc.hex_str(req_frame.view_of()) == "01011b3279662b096b5ba8dce449406b90c6d396d68d3fe5346ce2b58102df0b3ca9a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a18f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f1eb6bceddcf0133b2f4259d6b9801088ef0f7dd5dd4a1f55211beda1064d5d5b2f358c55800ac327a792e623cb54a18b3170b43cd42795b275ff50b7621df096f8f2a6fc99a189d06c2758757f3138db63cfae8f6c33aaa25fa0413ee7cecca80bfa3ba43b9382b033f36d3cbab95e83aa28f45152659d22b7f6db20c3eb0b07e58b7a1d2128cc120cd3341ab2cba4daf3163bf436"
+
+        let (cid, got_req) = p2p_pair.mp_token_table_claim_and_verify(mut table, req_frame.view_of(), 2_000_000_000u64)?
+        assert cid == id && got_req.role == "client"
+        let resp = p2p_pair.EnrollResp {
+            server_pub,
+            device_id: "dev_01",
+            assigned_name: "web-browser-1",
+            relay_urls: ["wss://relay-us.example/ws", "wss://relay-eu.example/ws"],
+            server_name: "home-box",
+            ext: [0x01u8, 0x02u8, 0xcau8, 0xfeu8],
+        }
+        let resp_frame = p2p_pair.mp_token_table_finish_resp(mut table, id, server_sk, resp, rand_h, 3_000_000_000u64)?
+        assert std.enc.hex_str(resp_frame.view_of()) == "0102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd16625450136cb3c78e33a9d7d4ef5773002abd1c1fd10a96cae61299012ab45306938cb1b87123ac4a090505b528c3eecc5475d520c4395d4ed460567f6b32776fd27f7bea7644d724bac686f90ed42fbed3cf5f62af0b43edd4a6a650c82cb7d5617c13dba158a9ae7a0862086ad9fc4cdf6e97b88d1b04ea8175b7ee996b6a9f63a60d06586d1c5ee9eead51a5999aeb15b91061aeb8f94950a4989d473d63637629393ffda0a1066cffa4f1c524042b83c2da415be6f96c14bece150c098aade00d39b473148329ce11b945cf4883670d"
+
+        let got_resp = p2p_pair.mp_token_joiner_finish(mut joiner, resp_frame.view_of())?
+        assert got_resp.server_name == "home-box" && std.enc.hex_str(got_resp.ext.view_of()) == "0102cafe"
+        assert joiner.state() is .Completed
+    }
+}

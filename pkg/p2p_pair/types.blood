@@ -25,6 +25,8 @@ pub enum PairErr {
     WrongWordCount
     /// Word at 0-based position `pos` is not in the BIP-39 English wordlist.
     UnknownWord { pos: u8 }
+    /// Pairing token is not a canonical 22-character unpadded base64url encoding of 16 bytes.
+    InvalidToken
     /// Invalid configuration or KDF parameter (e.g. `bucket_secs == 0` or invalid Argon2id cost).
     InvalidParams
     /// Ed25519 point is non-canonical (`y >= p` or `-0`), off-curve, identity, small-order, or mixed-order.
@@ -43,8 +45,10 @@ pub enum PairErr {
     BadState
     /// SPAKE2 key confirmation MAC did not match.
     BadConfirm
-    /// Enrollment message HMAC-SHA256 did not match.
+    /// Enrollment message HMAC-SHA256 or AES-128-GCM authentication tag did not match.
     BadMac
+    /// Ed25519 proof-of-possession signature failed strict verification.
+    BadSignature
     /// Peer transport `remote_id` or enrollment identity key did not match the bound identity.
     IdentityMismatch
     /// Malformed, truncated, wrong-version, wrong-type, or non-UTF-8 wire frame.
@@ -65,6 +69,17 @@ pub struct PairId {
 /// Returns true iff `id` carries a non-zero generation stamp.
 @inline
 pub fn PairId.is_valid(id: PairId) -> bool { id.gen >= 1 }
+
+/// Generation-stamped handle referencing a slot in `TokenTable`.
+@derive(Copy, Eq, Show)
+pub struct TokenPairId {
+    pub slot: u32
+    pub gen: u64
+}
+
+/// Returns true iff `id` carries a non-zero generation stamp.
+@inline
+pub fn TokenPairId.is_valid(id: TokenPairId) -> bool { id.gen >= 1 }
 
 /// Constant-time byte slice equality (delegates to `std.crypto.ct_eq`).
 @inline

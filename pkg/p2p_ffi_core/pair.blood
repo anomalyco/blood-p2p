@@ -20,14 +20,14 @@ priv struct BmPairTable {
 
 priv fn bp_map_pair_err(e: p2p_pair.PairErr) -> i32 {
     match e {
-        .NonAscii | .WrongWordCount | .UnknownWord { .. } | .InvalidFrame | .TooLarge => BP_ERR_INVALID_FORMAT
+        .NonAscii | .WrongWordCount | .UnknownWord { .. } | .InvalidToken | .InvalidFrame | .TooLarge => BP_ERR_INVALID_FORMAT
         .InvalidParams | .InvalidPoint | .InvalidScalar => BP_ERR_INVALID
         .UnknownLookup => BP_ERR_NOT_FOUND
         .AlreadyClaimed => BP_ERR_CLAIMED
         .Burned => BP_ERR_BURNED
         .Expired => BP_ERR_EXPIRED
         .BadState => BP_ERR_BAD_STATE
-        .BadConfirm | .BadMac => BP_ERR_AUTH
+        .BadConfirm | .BadMac | .BadSignature => BP_ERR_AUTH
         .IdentityMismatch => BP_ERR_IDENTITY
         .Full => BP_ERR_FULL
     }

@@ -173,3 +173,93 @@ TTL-capped in-memory map keyed by `lookup_pub_hex`, max TTL 300 s, per-peer rate
   (and to the `--guard` list if desired). `scripts/check-all.sh` already includes `pkg/p2p_pair`
   in `CORE_PKGS`.
 - `scripts/build-windows.ps1`: add `'pkg/p2p_pair'` to the package list (lines ~262–272).
+
+## 8. Full-strength token pairing — `opencode-pair-token/1` (`token.blood`, `token_table.blood`)
+
+Alongside `opencode-pair/1` (4-word human-typed SPAKE2), `p2p_pair` and `@anomaly/p2p/pair-token`
+provide a 128-bit, 2-message (1-RTT) token pairing protocol for environments without Argon2id or
+SPAKE2 (such as browsers using plain WebCrypto — zero WASM, zero FFI, zero relay changes).
+
+| | `opencode-pair/1` | `opencode-pair-token/1` |
+|---|---|---|
+| Secret | 4 BIP-39 words (44 bits) | 22-char unpadded base64url (128 bits) |
+| KDF | Argon2id (16 MiB, `t=2`) + 6 h UTC bucket | HKDF-SHA256 (no bucket) |
+| Key exchange | RFC 9382 SPAKE2 (`edwards25519`) | PSK + ephemeral X25519 |
+| Round trips | 3 (6 messages) | 1 (2 messages) |
+| Claim policy | Claim-before-answer (single guess) | Claim-on-valid-`TokenReq` (anti-griefing) |
+| TS entrypoint | `@anomaly/p2p/pair` (Bun FFI) | `@anomaly/p2p/pair-token` (pure WebCrypto) |
+
+### 8.1 Token format
+
+- 16 random bytes (128 bits) encoded as 22-character unpadded base64url (`A-Za-z0-9-_`, no `=`).
+- `mp_parse_token` / `parsePairToken` rejects non-ASCII bytes (`>= 0x80`), trims ASCII whitespace,
+  and for URLs/paths (containing `/`) prefers a non-empty `#fragment` (e.g.
+  `https://opencode.ai/pair#<token>`), otherwise strips `?query`/`#fragment` and trailing `/` and
+  takes the final path segment (e.g. `https://host/auth/connect/<token>?x=1`; scheme-only URLs like
+  `https://<token>` are rejected).
+- Strictly requires length `22`, valid base64url characters, and **zero unused trailing 4 bits** in
+  the 22nd character (`A`, `Q`, `g`, or `w`) so encodings are canonical and non-malleable.
+
+### 8.2 Key derivation (RFC 5869 HKDF-SHA256)
+
+```text
+prk         = HMAC-SHA256(key = "opencode-pair-token.v1.salt", data = token[16])
+lookup_seed = HKDF-Expand(prk, "opencode-pair-token.v1.lookup", 32)
+lookup_pub  = Ed25519.public(lookup_seed)
+lookup_hash = SHA-256("opencode-pair-token.v1.lookup-hash" || 0x00 || lookup_pub)
+psk         = HKDF-Expand(prk, "opencode-pair-token.v1.psk", 32)
+```
+
+`lookup_seed` / `lookup_pub` plug directly into the existing `pair_publish` / `pair_lookup` relay
+messages with zero relay changes. Hosts index pending entries by `lookup_hash` (never storing the
+raw token), and `psk` is domain-separated from `lookup_seed`.
+
+### 8.3 Wire format & 1-RTT flow
+
+Safe over unauthenticated transports (such as a browser `raw_datachannel_mode` DataChannel or raw
+WebSocket `relayFallback` through an untrusted relay). `EnrollReq` and `EnrollResp` reuse the exact
+unframed body encodings and bounds from §4 (`wire.blood`), including optional trailing `server_name`
+and `ext`.
+
+1. **`TokenReq` (joiner -> host, `217..=536` B):**
+   ```text
+   req_aad    = 0x01 || 0x01 || lookup_hash[32] || nonce_j[32] || eph_j[32]   // 98 B
+   k_req      = HKDF-Expand(psk, "opencode-pair-token.v1.req" || nonce_j || eph_j, 16)
+   joiner_sig = Ed25519.sign(joiner_sk,
+                  "opencode-pair-token.v1.joiner-sig" || 0x00 || SHA-256(req_aad || enroll_req_body))
+   req_ct     = AES-128-GCM(key = k_req, nonce = 0^12, aad = req_aad,
+                  pt = enroll_req_body || joiner_sig[64])
+   frame      = req_aad || req_ct
+   ```
+   - `TokenReq` is encrypted under `psk` so the relay never observes `ed25519_pub`, `role`, `name`,
+     or `platform`.
+   - **Anti-griefing:** the host only transitions `Pending -> Claimed` **after** AES-128-GCM
+     decryption, `EnrollReq` decoding, strict Ed25519 `joiner_sig` verification, and the
+     non-low-order `eph_j` check all succeed. Junk/wrong-token requests never burn a valid token.
+     Once claimed (or completed), replays fail with `AlreadyClaimed` (or `UnknownLookup` after prune).
+
+2. **`TokenResp` (host -> joiner, `185..=9820` B):**
+   ```text
+   resp_aad = 0x01 || 0x02 || nonce_h[32] || eph_h[32]                        // 66 B
+   dh       = X25519(eph_h_sk, eph_j)                                         // reject all-zero
+   th       = SHA-256("opencode-pair-token.v1.transcript" || 0x00 || req_aad || req_ct || resp_aad)
+   k_resp   = HKDF-Expand(HKDF-Extract(salt = psk, ikm = dh),
+                "opencode-pair-token.v1.resp" || th, 16)
+   host_sig = Ed25519.sign(server_sk,
+                "opencode-pair-token.v1.host-sig" || 0x00 || th || SHA-256(enroll_resp_body))
+   resp_ct  = AES-128-GCM(key = k_resp, nonce = 0^12, aad = resp_aad,
+                pt = enroll_resp_body || host_sig[64])
+   frame    = resp_aad || resp_ct
+   ```
+   - Forward-secret under ephemeral X25519 `dh` combined with `psk`, and bound to the exact
+     `TokenReq` via `th`.
+   - The joiner rejects low-order `eph_h`, verifies AES-128-GCM and strict `host_sig` against
+     `enroll_resp.server_pub`, wipes all session secrets, and transitions to `Completed` (or
+     `Failed` on error) so a second `TokenResp` is always rejected.
+
+- Default TTL is 5 minutes (`MP_DEFAULT_TTL_NS` / `TOKEN_PAIR_DEFAULT_TTL_MS`), saturating on
+  overflow. `mn_accept_opencode_defaults()` registers `opencode-pair-token/1` with
+  `max_pending: 16`.
+- Cross-language byte-identical test vectors live in `vectors/token-pair-v1.json` and are verified
+  by `pkg/p2p_pair/token_tests.blood`, `pkg/p2p_verify/awslc_tests.blood`, and
+  `sdk/ts/test/token-pair.test.ts`.
