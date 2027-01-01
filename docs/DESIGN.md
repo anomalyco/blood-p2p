@@ -43,7 +43,7 @@ verification / host adapters (8 packages):
 | `p2p_pair` | Core | 22-char 128-bit token pairing, HKDF-SHA256, ephemeral X25519 + PSK AES-128-GCM, strict Ed25519 PoP, single-use `TokenTable` (`opencode-pair-token/1`) |
 | `p2p_verify` | Verify | BFS model checking, Tarjan liveness, real-code conformance, deterministic NAT/WAN simulator, fuzzing, and 33-mutant `break_gate` |
 | `p2p_io` | Host | Single-poll OS IPv4/IPv6 UDP, clock, and random adapter; builds the `p2p-peer` CLI (`control`, `doctor`, SDP interop) |
-| `p2p_endpoint` | Host | Reusable pure-Blood `Endpoint` runtime library (zero FFI, no `entry`, `needs { crypto.Crypto }`): shared IPv4/IPv6 UDP mux, STUN `srflx` + trickle ICE + refresh, optional TURN, `ws://`/`wss://` signaling, negotiated relay limits + `relay_bp`, carrier & `raw_datachannel` modes |
+| `p2p_endpoint` | Host | Reusable pure-Blood `Endpoint` runtime library (no C FFI, empty `ffi` block for `std.os.Libc` socket tuning, no `entry`, `needs { crypto.Crypto }`): shared IPv4/IPv6 UDP mux, STUN `srflx` + trickle ICE + refresh, optional TURN, `ws://`/`wss://` signaling, negotiated relay limits + `relay_bp`, carrier & `raw_datachannel` modes |
 | `p2p_probe` | Host | Standalone `p2p-probe` CLI (`listen`, `dial`, `keygen`, `stun`) wrapping `p2p_endpoint` with `crypto.awslc.Live` |
 | `p2p_ffi_core` | Host | Shared, backend-agnostic handle registry and batched wire codec (zero FFI, `needs { crypto.Crypto }`) |
 | `p2p_ffi` | Host | Native batched C ABI (42 `bp_*` exports, ABI `2.1.0`, `--rt-prefix`, `cdylib`/`staticlib`) backed by `crypto.awslc.Live` |
