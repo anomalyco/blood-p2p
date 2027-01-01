@@ -197,7 +197,7 @@ priv fn mrs_conn_flush(
         .Some(f) => f
         .None => {
             if mrs_phase_is_timed(conn.phase) { mrs_dec_timed(mut ct) }
-            mrs_partial_clear(mut ct, idx); ct.free.push(idx); mrs_conn_drop(move conn); return
+            mrs_partial_clear(mut ct, idx); mrs_bp_clear_dest(mut ct, idx); ct.free.push(idx); mrs_conn_drop(move conn); return
         }
     }
     let ok = true
@@ -250,7 +250,7 @@ priv fn mrs_send_ws_idx(
         .Some(f) => f
         .None => {
             if mrs_phase_is_timed(conn.phase) { mrs_dec_timed(mut ct) }
-            mrs_partial_clear(mut ct, idx); ct.free.push(idx); mrs_conn_drop(move conn); return (false, 0u64)
+            mrs_partial_clear(mut ct, idx); mrs_bp_clear_dest(mut ct, idx); ct.free.push(idx); mrs_conn_drop(move conn); return (false, 0u64)
         }
     }
     let is_close = opcode == WS_OP_CLOSE
@@ -509,7 +509,7 @@ priv fn mrs_on_conn_readable(
         .Some(f) => f
         .None => {
             if mrs_phase_is_timed(conn.phase) { mrs_dec_timed(mut ct) }
-            mrs_partial_clear(mut ct, idx); ct.free.push(idx); mrs_conn_drop(move conn); return
+            mrs_partial_clear(mut ct, idx); mrs_bp_clear_dest(mut ct, idx); ct.free.push(idx); mrs_conn_drop(move conn); return
         }
     }
     // Use the single shared scratch buffer whenever the connection has no buffered partial frame.

@@ -19,7 +19,7 @@ priv struct BpEntry {
 }
 
 priv struct BpState {
-    entries: Vec<BpEntry>
+    entries: Map<u64, Vec<BpEntry>>
     total_entries: u64
     pauses: u64
     resumes: u64
@@ -28,7 +28,7 @@ priv struct BpState {
 }
 
 priv fn mrs_bp_new() -> BpState {
-    BpState { entries: [], total_entries: 0, pauses: 0, resumes: 0, drops: 0, last_drop_bp_ns: .None }
+    BpState { entries: Map.new(), total_entries: 0, pauses: 0, resumes: 0, drops: 0, last_drop_bp_ns: .None }
 }
 
 priv fn mrs_bp_high_water(ct: ConnTable) -> u64 { (ct.max_data_tx_bytes * 3) / 4 }
@@ -36,18 +36,18 @@ priv fn mrs_bp_high_water(ct: ConnTable) -> u64 { (ct.max_data_tx_bytes * 3) / 4
 priv fn mrs_bp_low_water(ct: ConnTable) -> u64 { ct.max_data_tx_bytes / 4 }
 
 priv fn mrs_bp_find(ct: ConnTable, dest_idx: u64, sender_key: [u8; 32]) -> Option<u64> {
-    for i in 0u64..ct.bp.entries.len() {
-        let e = ct.bp.entries[i]
-        if e.dest_idx == dest_idx && e.sender_key == sender_key { return .Some(i) }
+    let .Some(bucket) = ct.bp.entries.get_view(dest_idx) else { return .None }
+    for i in 0u64..bucket.len() {
+        if bucket[i].sender_key == sender_key { return .Some(i) }
     }
     .None
 }
 
 priv fn mrs_bp_can_add(ct: ConnTable, dest_idx: u64) -> bool {
     if ct.bp.total_entries >= MRS_BP_MAX_TOTAL_ENTRIES { return false }
-    let per_dest: u64 = 0
-    for e in ct.bp.entries {
-        if e.dest_idx == dest_idx { per_dest += 1 }
+    let per_dest = match ct.bp.entries.get_view(dest_idx) {
+        .Some(bucket) => bucket.len()
+        .None => 0u64
     }
     per_dest < MRS_BP_MAX_SENDERS_PER_DEST
 }
@@ -55,14 +55,8 @@ priv fn mrs_bp_can_add(ct: ConnTable, dest_idx: u64) -> bool {
 /// Removes every backpressure entry owned by destination connection `dest_idx`.
 priv fn mrs_bp_clear_dest(mut ct: ConnTable, dest_idx: u64) {
     if ct.bp.total_entries == 0 { return }
-    let keep: Vec<BpEntry> = []
-    let removed: u64 = 0
-    for e in ct.bp.entries {
-        if e.dest_idx == dest_idx { removed += 1 } else { keep.push(e) }
-    }
-    if removed > 0 {
-        ct.bp.entries = keep
-        ct.bp.total_entries = p2p_core.mc_sat_sub(ct.bp.total_entries, removed)
+    if ct.bp.entries.remove(dest_idx) is .Some(removed) {
+        ct.bp.total_entries = p2p_core.mc_sat_sub(ct.bp.total_entries, removed.len())
     }
 }
 
@@ -76,8 +70,10 @@ priv fn mrs_bp_notice(
     let prev_flags: u8 = 0
     let last_ns: u64 = 0
     if found is .Some(i) {
-        prev_flags = ct.bp.entries[i].last_flags
-        last_ns = ct.bp.entries[i].last_notice_ns
+        if ct.bp.entries.get_view(dest_idx) is .Some(bucket) {
+            prev_flags = bucket[i].last_flags
+            last_ns = bucket[i].last_notice_ns
+        }
     }
     if is_new && !mrs_bp_can_add(ct, dest_idx) { return false }
     let want_drop = (flags & p2p_relay.MR_SIG_BP_FLAG_DROPPED) != 0
@@ -85,10 +81,12 @@ priv fn mrs_bp_notice(
     let immediate = is_new || (want_drop && !prev_has_drop)
     if !immediate && now_ns < p2p_core.mc_sat_add(last_ns, MRS_BP_MIN_INTERVAL_NS) { return false }
     if found is .Some(i) {
-        ct.bp.entries[i].last_notice_ns = now_ns
-        ct.bp.entries[i].last_flags = flags
+        let _ = ct.bp.entries.modify(dest_idx, |mut bucket| {
+            bucket[i].last_notice_ns = now_ns
+            bucket[i].last_flags = flags
+        })
     } else {
-        ct.bp.entries.push(BpEntry {
+        ct.bp.entries.push_entry(dest_idx, BpEntry {
             dest_idx, sender_key, last_notice_ns: now_ns, last_flags: flags,
         })
         ct.bp.total_entries = ct.bp.total_entries.saturating_add(1)
@@ -121,7 +119,7 @@ priv fn mrs_send_bp_idx(
         .Some(f) => f
         .None => {
             if mrs_phase_is_timed(conn.phase) { mrs_dec_timed(mut ct) }
-            mrs_partial_clear(mut ct, idx); ct.free.push(idx); mrs_conn_drop(move conn); return
+            mrs_partial_clear(mut ct, idx); mrs_bp_clear_dest(mut ct, idx); ct.free.push(idx); mrs_conn_drop(move conn); return
         }
     }
     let ok = true
@@ -196,7 +194,7 @@ priv fn mrs_bp_maybe_resume(
     mut ct: ConnTable, dest_idx: u64,
     mut sig: p2p_relay.SigServer, mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll } {
-    if ct.bp.total_entries == 0 { return }
+    if ct.bp.total_entries == 0 || !ct.bp.entries.contains(dest_idx) { return }
     let pending_after: u64 = if dest_idx < ct.slots.len() {
         match ct.slots[dest_idx] {
             .Some(c) => c.tx.len() - c.tx_off
@@ -204,14 +202,7 @@ priv fn mrs_bp_maybe_resume(
         }
     } else { 0u64 }
     if pending_after > mrs_bp_low_water(ct) { return }
-    let has = for e in ct.bp.entries { if e.dest_idx == dest_idx { break true } } else { false }
-    if !has { return }
-    let to_resume: Vec<BpEntry> = []
-    let keep: Vec<BpEntry> = []
-    for e in ct.bp.entries {
-        if e.dest_idx == dest_idx { to_resume.push(e) } else { keep.push(e) }
-    }
-    ct.bp.entries = keep
+    let .Some(to_resume) = ct.bp.entries.remove(dest_idx) else { return }
     ct.bp.total_entries = p2p_core.mc_sat_sub(ct.bp.total_entries, to_resume.len())
     let avail = std.num.min(
         std.u32.MAX.to_u64(), p2p_core.mc_sat_sub(ct.max_data_tx_bytes, pending_after),
@@ -278,7 +269,7 @@ priv fn mrs_dispatch_relay_data(
             mrs_bp_emit(mut ct, sender_key, dest_key, flags, avail, mut sig, mut cluster, mut poller, now_ns)
         }
     } else if pending_after <= low && ct.bp.total_entries > 0 {
-        mrs_conn_flush_bp(mut ct, dest_idx, mut sig, mut cluster, mut poller, now_ns)
+        mrs_bp_maybe_resume(mut ct, dest_idx, mut sig, mut cluster, mut poller, now_ns)
     }
 }
 

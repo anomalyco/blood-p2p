@@ -982,7 +982,7 @@ test "relay backpressure PAUSE, 20ms rate limit, PAUSE|DROPPED immediate, RESUME
     let frame = p2p_relay.mr_sig_encode_relay_bin(pk_a, p200.view_of())
     mrs_dispatch_sig_outs(mut ct, [p2p_relay.SigOut.SendBinary { peer: pb, data: frame.clone() }], mut sig, mut cluster, mut poller, t0)
     assert ct.dropped_data_tx == 0 && ct.bp.pauses == 1 && ct.bp.total_entries == 1 && ct.bp.entries.len() == 1
-    assert ct.bp.entries[0].dest_idx == idx_b && ct.bp.entries[0].sender_key == pk_a
+    assert mrs_bp_find(ct, idx_b, pk_a) == .Some(0u64)
     let pending_b = match ct.slots[idx_b] { .Some(cb) => cb.tx.len() - cb.tx_off, .None => 0u64 }
     assert pending_b >= high && pending_b < ct.max_data_tx_bytes
     let bp1_opt = mrst_recv_bp_frame(cli_a)
@@ -1133,4 +1133,61 @@ test "global buffer-budget drop on idle destination leaves no BP entry and emits
     let bp2_opt = mrst_recv_bp_frame(cli_a)
     let .Some(bp2) = bp2_opt else { assert false; return }
     assert bp2.peer_key == pk_b && bp2.flags == p2p_relay.MR_SIG_BP_FLAG_DROPPED
+}}
+
+test "relay backpressure buckets isolate destinations, enforce per-dest cap, and drop empty keys" { provide { std.os.Libc, std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+    let poller = std.sys.Poll.open() catch { _ => { assert false; return } }
+    defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+    let sig = p2p_relay.mr_sig_new(mrst_sig_cfg(), [0x74; 32])
+    defer p2p_relay.mr_sig_wipe(mut sig)
+    let cluster = cluster_io_disabled()
+    defer cluster_io_close(move cluster, mut sig, mut poller)
+    let ct = mrs_ct_new_with_tx(16, 131_072)
+    defer mrst_ct_drop(move ct, mut sig, mut poller)
+    let t0: u64 = 40_000_000_000
+    let pause = p2p_relay.MR_SIG_BP_FLAG_PAUSE
+    let pause_drop = pause | p2p_relay.MR_SIG_BP_FLAG_DROPPED
+
+    // Fill dest 1 to MRS_BP_MAX_SENDERS_PER_DEST (64) and verify 65th distinct sender is rejected.
+    for i in 0u64..MRS_BP_MAX_SENDERS_PER_DEST {
+        let sk: [u8; 32] = [0u8; 32]
+        sk[0] = i.to_u8()
+        assert mrs_bp_can_add(ct, 1)
+        assert mrs_bp_notice(mut ct, 1, sk, pause, t0)
+        assert mrs_bp_find(ct, 1, sk) == .Some(i)
+    }
+    assert !mrs_bp_can_add(ct, 1)
+    assert ct.bp.total_entries == MRS_BP_MAX_SENDERS_PER_DEST && ct.bp.entries.len() == 1
+    let extra: [u8; 32] = [0xFFu8; 32]
+    assert !mrs_bp_notice(mut ct, 1, extra, pause, t0)
+    assert mrs_bp_find(ct, 1, extra) is .None
+    assert ct.bp.total_entries == MRS_BP_MAX_SENDERS_PER_DEST
+
+    // Updating an existing sender at cap succeeds on DROPPED without growing total_entries.
+    let first: [u8; 32] = [0u8; 32]
+    assert mrs_bp_notice(mut ct, 1, first, pause_drop, t0 + 1)
+    assert ct.bp.total_entries == MRS_BP_MAX_SENDERS_PER_DEST
+
+    // Another destination has its own independent bucket.
+    assert mrs_bp_can_add(ct, 2)
+    assert mrs_bp_notice(mut ct, 2, first, pause, t0)
+    assert mrs_bp_notice(mut ct, 2, extra, pause, t0)
+    assert ct.bp.total_entries == MRS_BP_MAX_SENDERS_PER_DEST + 2 && ct.bp.entries.len() == 2
+
+    // Clearing or resuming an unrelated destination is a no-op.
+    mrs_bp_clear_dest(mut ct, 99)
+    mrs_bp_maybe_resume(mut ct, 99, mut sig, mut cluster, mut poller, t0 + 10)
+    assert ct.bp.total_entries == MRS_BP_MAX_SENDERS_PER_DEST + 2 && ct.bp.entries.len() == 2
+    assert !ct.bp.entries.contains(99)
+
+    // Resuming dest 2 removes only dest 2's bucket and keeps total_entries exact.
+    mrs_bp_maybe_resume(mut ct, 2, mut sig, mut cluster, mut poller, t0 + 20)
+    assert !ct.bp.entries.contains(2) && ct.bp.entries.contains(1)
+    assert ct.bp.entries.len() == 1 && ct.bp.total_entries == MRS_BP_MAX_SENDERS_PER_DEST
+    assert ct.bp.resumes == 2
+
+    // Clearing dest 1 removes the last bucket and zeroes total_entries.
+    mrs_bp_clear_dest(mut ct, 1)
+    assert !ct.bp.entries.contains(1) && ct.bp.entries.is_empty() && ct.bp.total_entries == 0
+    assert mrs_bp_can_add(ct, 1)
 }}

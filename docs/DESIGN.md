@@ -46,8 +46,8 @@ verification / host adapters (8 packages):
 | `p2p_endpoint` | Host | Reusable pure-Blood `Endpoint` runtime library (zero FFI, no `entry`, `needs { crypto.Crypto }`): shared IPv4/IPv6 UDP mux, STUN `srflx` + trickle ICE + refresh, optional TURN, `ws://`/`wss://` signaling, negotiated relay limits + `relay_bp`, carrier & `raw_datachannel` modes |
 | `p2p_probe` | Host | Standalone `p2p-probe` CLI (`listen`, `dial`, `keygen`, `stun`) wrapping `p2p_endpoint` with `crypto.awslc.Live` |
 | `p2p_ffi_core` | Host | Shared, backend-agnostic handle registry and batched wire codec (zero FFI, `needs { crypto.Crypto }`) |
-| `p2p_ffi` | Host | Native batched C ABI (39 `bp_*` exports, ABI `2.0.0`, `--rt-prefix`, `cdylib`/`staticlib`) backed by `crypto.awslc.Live` |
-| `p2p_ffi_wasm` | Host | 0-import `wasm32-unknown-unknown` cdylib (39 `bp_*` exports, ABI `2.0.0`) backed by `crypto.Unaudited` |
+| `p2p_ffi` | Host | Native batched C ABI (42 `bp_*` exports, ABI `2.1.0`, `--rt-prefix`, `cdylib`/`staticlib`) backed by `crypto.awslc.Live` |
+| `p2p_ffi_wasm` | Host | 0-import `wasm32-unknown-unknown` cdylib (42 `bp_*` exports, ABI `2.1.0`) backed by `crypto.Unaudited` |
 | `p2p_relay_srv` | Host | Deployable `p2p-relay` binary: STUN/TURN UDP (with Linux `IP_PKTINFO`), HTTP `/health`, WebSocket `/ws`, and `wg0` cluster TCP |
 
 **Sans-IO contract:** Core packages accept explicit `now_ns`, packets, commands, and caller-seeded
