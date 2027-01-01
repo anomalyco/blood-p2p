@@ -815,3 +815,358 @@ test "shrinking relay payload limit aborts oversize queued frame instead of bloc
     }
     assert closed_t && d.a.phase == .Closed
 }}
+
+priv fn rp_cursor_sum_wire(c: P2pConn) -> u64 {
+    let epoch = c.carrier.relay_epoch
+    let total = 0u64
+    for st in c.carrier.streams {
+        for k in 0u64..st.unacked.len() {
+            if mn_st_is_sent_at(st, epoch, k) {
+                if st.unacked.get(k) is .Some(tx) {
+                    total = p2p_core.mc_sat_add(total, mn_relay_wire_len(tx.bytes.len()))
+                }
+            }
+        }
+    }
+    total
+}
+
+priv fn rp_check_cursor(c: P2pConn) -> u64 {
+    let epoch = c.carrier.relay_epoch
+    let total = 0u64
+    for st in c.carrier.streams {
+        let sum = 0u64
+        for k in 0u64..st.unacked.len() {
+            if mn_st_is_sent_at(st, epoch, k) {
+                if st.unacked.get(k) is .Some(tx) {
+                    sum = p2p_core.mc_sat_add(sum, mn_relay_wire_len(tx.bytes.len()))
+                }
+            }
+        }
+        let first: Option<u64> = .None
+        for k in 0u64..st.unacked.len() {
+            if first is .None && !mn_st_is_sent_at(st, epoch, k) { first = .Some(k) }
+        }
+        assert mn_st_next_unsent_idx(st, epoch) == first
+        let has_unsent = mn_st_has_unsent_tx(st, epoch)
+        let first_some = first is .Some(_)
+        assert has_unsent == first_some
+        if epoch != 0 && st.sent_epoch == epoch {
+            assert st.rtx_lo <= st.rtx_hi && st.rtx_hi <= st.sent_end && st.sent_end <= st.unacked.len()
+            if st.rtx_lo == st.rtx_hi { assert st.rtx_lo == 0 }
+            assert st.sent_wire == sum
+            total = p2p_core.mc_sat_add(total, sum)
+        } else {
+            assert sum == 0
+        }
+    }
+    assert total == c.pace.in_flight_bytes
+    total
+}
+
+priv fn rp_discard_actions(move actions: Vec<P2pAction>) {
+    for act in move actions {
+        match move act {
+            .SendRelay { bytes } => p2p_core.mc_wipe_vec(mut bytes),
+            .SendUdp { bytes, .. } => p2p_core.mc_wipe_vec(mut bytes),
+            .Event { .. } => (),
+            .SendSignal { .. } => ()
+        }
+    }
+}
+
+priv fn rp_pump_pace(mut c: P2pConn, now: u64) needs { crypto.Crypto } {
+    let out: Vec<P2pAction> = []
+    mn_relay_pump(mut c, now, mut out)
+    rp_discard_actions(move out)
+}
+
+priv fn rp_ack_frame(mut p: P2pConn, sid: u16, ack: u32, now: u64) needs { crypto.Crypto } {
+    let raw = mn_car_header(2, sid, 0, ack, 0).into_vec()
+    let _ = mn_car_on_frame(mut p.carrier, raw, now)
+    let out: Vec<P2pAction> = []
+    mn_pace_after_frame(mut p, false, now, mut out)
+    rp_discard_actions(move out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rp_hot_mark_seq(mut p: P2pConn, count: u64) -> bool {
+    let epoch = p.carrier.relay_epoch
+    let k = 0u64
+    while k < count {
+        if !mn_st_has_unsent_tx(p.carrier.streams[0], epoch) { return false }
+        let .Some(idx) = mn_st_next_unsent_idx(p.carrier.streams[0], epoch) else { return false }
+        if idx != k || mn_st_is_sent_at(p.carrier.streams[0], epoch, idx) { return false }
+        let .Some(tx) = p.carrier.streams[0].unacked.get(idx) else { return false }
+        let wire = mn_relay_wire_len(tx.bytes.len())
+        mn_pace_mark_sent_idx(mut p.carrier, 0, idx, epoch, wire)
+        if !mn_st_is_sent_at(p.carrier.streams[0], epoch, idx) { return false }
+        p.pace.in_flight_bytes = p2p_core.mc_sat_add(p.pace.in_flight_bytes, wire)
+        k += 1
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rp_hot_rewind_head(mut p: P2pConn) -> bool {
+    mn_pace_rewind_head(mut p, 0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rp_hot_fill_hole(mut p: P2pConn) -> bool {
+    let epoch = p.carrier.relay_epoch
+    if p.carrier.streams[0].rtx_lo != 0 { return false }
+    let hole = p.carrier.streams[0].rtx_hi
+    if hole == 0 { return false }
+    let k = 0u64
+    while k < hole {
+        if !mn_st_has_unsent_tx(p.carrier.streams[0], epoch) { return false }
+        let .Some(idx) = mn_st_next_unsent_idx(p.carrier.streams[0], epoch) else { return false }
+        if idx != k { return false }
+        let .Some(tx) = p.carrier.streams[0].unacked.get(idx) else { return false }
+        let w = mn_relay_wire_len(tx.bytes.len())
+        mn_pace_mark_sent_idx(mut p.carrier, 0, idx, epoch, w)
+        p.pace.in_flight_bytes = p2p_core.mc_sat_add(p.pace.in_flight_bytes, w)
+        k += 1
+    }
+    p.carrier.streams[0].rtx_lo == 0 && p.carrier.streams[0].rtx_hi == 0
+        && !mn_st_has_unsent_tx(p.carrier.streams[0], epoch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rp_hot_rewind_stream(mut p: P2pConn) -> bool {
+    let rew = mn_pace_rewind_stream(mut p, 0)
+    rew && p.pace.in_flight_bytes == 0 && p.carrier.streams[0].sent_wire == 0
+        && mn_st_has_unsent_tx(p.carrier.streams[0], p.carrier.relay_epoch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rp_hot_bump_epoch(mut p: P2pConn) -> bool {
+    p.carrier.relay_epoch = p.carrier.relay_epoch.saturating_add(1)
+    let epoch = p.carrier.relay_epoch
+    mn_st_next_unsent_idx(p.carrier.streams[0], epoch) == .Some(0)
+        && !mn_st_is_sent_at(p.carrier.streams[0], epoch, 0)
+}
+
+test "relay pace cursor: 4096-frame tracking and rewinds allocate zero heap bytes" { provide { crypto.Unaudited } {
+    let p = mn_test_peer(mn_test_config(true))
+    defer mn_wipe(mut p)
+    p.carrier.max_tx_msgs = 4096
+    p.carrier.max_stream_tx_msgs = 4096
+    let payload = [0x5au8; 1]
+    for _ in 0u64..4096 {
+        assert mn_car_enqueue(mut p.carrier, 0u16, payload, 1) is .Ok(_)
+    }
+    assert p.carrier.streams.len() == 1 && p.carrier.streams[0].unacked.len() == 4096
+    assert rp_hot_mark_seq(mut p, 4096)
+    assert !mn_st_has_unsent_tx(p.carrier.streams[0], p.carrier.relay_epoch)
+    assert p.carrier.streams[0].sent_end == 4096 && p.carrier.streams[0].rtx_lo == 0
+    assert p.carrier.streams[0].rtx_hi == 0
+    assert p.carrier.streams[0].sent_wire == rp_cursor_sum_wire(p)
+    assert p.pace.in_flight_bytes == p.carrier.streams[0].sent_wire
+    assert rp_hot_rewind_head(mut p)
+    let hi = p.carrier.streams[0].rtx_hi
+    assert p.carrier.streams[0].rtx_lo == 0 && hi > 0 && hi < 4096
+    assert p.carrier.streams[0].sent_end == 4096
+    assert mn_st_next_unsent_idx(p.carrier.streams[0], p.carrier.relay_epoch) == .Some(0)
+    assert p.carrier.streams[0].sent_wire == rp_cursor_sum_wire(p)
+    assert p.pace.in_flight_bytes == p.carrier.streams[0].sent_wire
+    let half = hi / 2
+    assert half > 0 && rp_hot_mark_seq(mut p, half)
+    assert p.carrier.streams[0].rtx_lo == half && p.carrier.streams[0].rtx_hi == hi
+    assert p.carrier.streams[0].rtx_lo > 0 && p.carrier.streams[0].rtx_lo < p.carrier.streams[0].rtx_hi
+    assert p.carrier.streams[0].rtx_hi < p.carrier.streams[0].sent_end
+    assert p.carrier.streams[0].sent_wire == rp_cursor_sum_wire(p)
+    assert p.pace.in_flight_bytes == p.carrier.streams[0].sent_wire
+    assert rp_hot_rewind_head(mut p)
+    assert p.carrier.streams[0].rtx_lo == 0 && p.carrier.streams[0].rtx_hi == hi
+    assert p.carrier.streams[0].sent_end == 4096
+    assert p.carrier.streams[0].sent_wire == rp_cursor_sum_wire(p)
+    assert p.pace.in_flight_bytes == p.carrier.streams[0].sent_wire
+    assert rp_hot_fill_hole(mut p)
+    assert p.carrier.streams[0].sent_end == 4096
+    assert p.carrier.streams[0].sent_wire == rp_cursor_sum_wire(p)
+    assert p.pace.in_flight_bytes == p.carrier.streams[0].sent_wire
+    assert rp_hot_rewind_stream(mut p)
+    assert p.pace.in_flight_bytes == 0 && p.carrier.streams[0].sent_wire == 0
+    assert mn_st_has_unsent_tx(p.carrier.streams[0], p.carrier.relay_epoch)
+    assert rp_hot_mark_seq(mut p, 2000)
+    assert p.carrier.streams[0].sent_end == 2000
+    assert p.carrier.streams[0].sent_wire == rp_cursor_sum_wire(p)
+    assert p.pace.in_flight_bytes == p.carrier.streams[0].sent_wire
+    assert rp_hot_bump_epoch(mut p)
+    assert p.carrier.streams[0].sent_epoch != p.carrier.relay_epoch
+}}
+
+test "relay pace cursor: differential invariants across ACK, rewind, rollback, reset and epoch bump" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    let wire = mn_relay_wire_len(MN_HEADER + 4)
+    p.a.carrier.max_tx_msgs = 128
+    p.a.carrier.max_stream_tx_msgs = 128
+    let payload = [0x41u8; 4]
+    for _ in 0u64..64 {
+        assert mn_car_enqueue(mut p.a.carrier, 0u16, payload, p.now) is .Ok(_)
+    }
+    assert rp_check_cursor(p.a) == 0
+    p.a.pace.cwnd_bytes = wire * 6
+    p.a.pace.ssthresh_bytes = p.a.pace.max_cwnd_bytes
+    p.a.pace.min_cwnd_bytes = wire * 4
+    rp_pump_pace(mut p.a, p.now)
+    assert rp_check_cursor(p.a) == wire * 6
+    assert p.a.carrier.streams[0].sent_end == 6
+    rp_ack_frame(mut p.a, 0u16, 2, p.now)
+    assert rp_check_cursor(p.a) > 0
+    assert p.a.carrier.streams[0].unacked.len() == 62
+    let rew1 = mn_pace_rewind_head(mut p.a, 0)
+    assert rew1 && p.a.carrier.streams[0].rtx_lo == 0
+    let hi = p.a.carrier.streams[0].rtx_hi
+    assert hi > 0 && hi < p.a.carrier.streams[0].sent_end
+    assert mn_st_next_unsent_idx(p.a.carrier.streams[0], p.a.carrier.relay_epoch) == .Some(0)
+    assert rp_check_cursor(p.a) > 0
+    let half = hi / 2
+    assert half > 0
+    for _ in 0u64..half {
+        let .Some(idx) = mn_st_next_unsent_idx(p.a.carrier.streams[0], p.a.carrier.relay_epoch) else { assert false; return }
+        let .Some(tx) = p.a.carrier.streams[0].unacked.get(idx) else { assert false; return }
+        let w = mn_relay_wire_len(tx.bytes.len())
+        mn_pace_mark_sent_idx(mut p.a.carrier, 0, idx, p.a.carrier.relay_epoch, w)
+        p.a.pace.in_flight_bytes = p2p_core.mc_sat_add(p.a.pace.in_flight_bytes, w)
+    }
+    assert p.a.carrier.streams[0].rtx_lo == half && p.a.carrier.streams[0].rtx_hi == hi
+    assert p.a.carrier.streams[0].rtx_lo > 0 && p.a.carrier.streams[0].rtx_lo < p.a.carrier.streams[0].rtx_hi
+    assert p.a.carrier.streams[0].rtx_hi < p.a.carrier.streams[0].sent_end
+    assert rp_check_cursor(p.a) > 0
+    p.a.pace.min_cwnd_bytes = wire
+    let rew2 = mn_pace_rewind_head(mut p.a, 0)
+    assert rew2 && p.a.carrier.streams[0].rtx_lo == 0 && p.a.carrier.streams[0].rtx_hi == hi
+    assert p.a.carrier.streams[0].sent_end > hi
+    assert mn_st_next_unsent_idx(p.a.carrier.streams[0], p.a.carrier.relay_epoch) == .Some(0)
+    assert rp_check_cursor(p.a) > 0
+    p.a.pace.cwnd_bytes = 1_000_000
+    p.a.pace.min_cwnd_bytes = wire * 4
+    p.a.pace.paused = false
+    rp_pump_pace(mut p.a, p.now)
+    assert mn_st_next_unsent_idx(p.a.carrier.streams[0], p.a.carrier.relay_epoch) == .None
+    assert rp_check_cursor(p.a) > 0
+    let (s1, acts1) = mn_send(mut p.a, 1u16, payload, p.now)
+    rp_discard_actions(move acts1)
+    assert s1 == .Sent
+    let after1 = rp_check_cursor(p.a)
+    assert after1 > 0
+    p.a.pace.paused = true
+    let (s2, acts2) = mn_send(mut p.a, 1u16, payload, p.now)
+    rp_discard_actions(move acts2)
+    assert s2 == .WouldBlock
+    assert p.a.carrier.streams[1].unacked.len() == 1
+    assert p.a.carrier.streams[1].sent_end == 1
+    assert rp_check_cursor(p.a) == after1
+    let s0_next = p.a.carrier.streams[0].next_tx_seq
+    rp_ack_frame(mut p.a, 0u16, s0_next, p.now)
+    assert p.a.carrier.streams[0].unacked.is_empty()
+    assert p.a.carrier.streams[0].sent_wire == 0 && p.a.carrier.streams[0].sent_end == 0
+    assert rp_check_cursor(p.a) == wire
+    assert p.a.carrier.streams[1].unacked.len() == 1
+    rp_ack_frame(mut p.a, 1u16, 1u32, p.now)
+    assert p.a.carrier.streams[1].unacked.is_empty()
+    assert rp_check_cursor(p.a) == 0
+    assert p.a.pace.in_flight_bytes == 0
+    for _ in 0u64..8 {
+        assert mn_car_enqueue(mut p.a.carrier, 2u16, payload, p.now) is .Ok(_)
+    }
+    p.a.pace.paused = false
+    p.a.pace.cwnd_bytes = wire * 3
+    rp_pump_pace(mut p.a, p.now)
+    assert rp_check_cursor(p.a) == wire * 3
+    let rst = mn_reset_stream(mut p.a, 2u16, 7u16, p.now)
+    rp_discard_actions(move rst)
+    assert p.a.carrier.streams[2].unacked.is_empty()
+    assert p.a.carrier.streams[2].sent_wire == 0
+    assert rp_check_cursor(p.a) == 0
+    assert p.a.pace.in_flight_bytes == 0
+    for _ in 0u64..8 {
+        assert mn_car_enqueue(mut p.a.carrier, 3u16, payload, p.now) is .Ok(_)
+    }
+    p.a.pace.cwnd_bytes = wire * 2
+    rp_pump_pace(mut p.a, p.now)
+    assert rp_check_cursor(p.a) == wire * 2
+    mn_pace_reset_link(mut p.a)
+    assert p.a.pace.in_flight_bytes == 0
+    assert p.a.carrier.streams[3].sent_end > 0
+    assert p.a.carrier.streams[3].sent_epoch != p.a.carrier.relay_epoch
+    assert mn_st_next_unsent_idx(p.a.carrier.streams[3], p.a.carrier.relay_epoch) == .Some(0)
+    assert !mn_st_is_sent_at(p.a.carrier.streams[3], p.a.carrier.relay_epoch, 0)
+    assert rp_check_cursor(p.a) == 0
+    let rst3 = mn_reset_stream(mut p.a, 3u16, 9u16, p.now)
+    rp_discard_actions(move rst3)
+    assert p.a.carrier.streams[3].unacked.is_empty()
+    assert rp_check_cursor(p.a) == 0
+}}
+
+priv fn rp_route_big(mut p: MnPair, left: bool, move actions: Vec<P2pAction>) needs { crypto.Crypto } {
+    let q: std.VecDeque<(bool, P2pAction)> = std.VecDeque.new()
+    for act in mut actions {
+        let action = std.mem.replace(mut act, P2pAction.SendRelay { bytes: [] })
+        q.push_back((left, move action))
+    }
+    let count = 0u64
+    while !q.is_empty() {
+        count += 1
+        assert count < 100_000
+        let .Some(pair) = q.pop_front() else { break }
+        let (a, action) = pair
+        let reply: Vec<P2pAction> = match move action {
+            .SendUdp { .. } => [],
+            .SendRelay { bytes } => {
+                if a {
+                    if bytes[0] == 3 && bytes.len() > MN_RELAY_OVERHEAD + MN_HEADER { p.left.relay_data += 1 }
+                    mn_on_relay_data(mut p.b, bytes, p.now)
+                } else {
+                    if bytes[0] == 3 && bytes.len() > MN_RELAY_OVERHEAD + MN_HEADER { p.right.relay_data += 1 }
+                    mn_on_relay_data(mut p.a, bytes, p.now)
+                }
+            },
+            .SendSignal { .. } => [],
+            .Event { ev } => {
+                if a { mn_log(mut p.left, move ev) } else { mn_log(mut p.right, move ev) }
+                []
+            }
+        }
+        for act in mut reply {
+            let action = std.mem.replace(mut act, P2pAction.SendRelay { bytes: [] })
+            q.push_back((!a, move action))
+        }
+    }
+}
+
+test "relay pace cursor: 4096 pre-auth buffered frames pump end-to-end in order" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    p.a.carrier.max_tx_msgs = 4096
+    p.a.carrier.max_stream_tx_msgs = 4096
+    let ha = mn_set_relay_ready(mut p.a, true, p.now)
+    let hb = mn_set_relay_ready(mut p.b, true, p.now)
+    for n in 0u64..4096 {
+        let payload = [n.to_u8(), (n >> 8).to_u8(), 0x5au8, 0x5au8, 0x5au8, 0x5au8, 0x5au8, 0x5au8]
+        let (st, acts) = mn_send(mut p.a, 0u16, payload, p.now)
+        assert st == .Sent && acts.is_empty()
+    }
+    assert p.a.carrier.streams.len() == 1 && p.a.carrier.streams[0].unacked.len() == 4096
+    assert mn_stats(p.a).bytes_tx_relay == 0
+    rp_route_big(mut p, true, move ha)
+    rp_route_big(mut p, false, move hb)
+    assert p.a.relay_verified && p.b.relay_verified
+    assert mn_phase(p.a) == .RelayOnly && mn_phase(p.b) == .RelayOnly
+    assert p.right.frames.len() == 4096
+    for i in 0u64..4096 {
+        assert p.right.frames[i].len() == 8
+        assert p.right.frames[i][0] == i.to_u8()
+        assert p.right.frames[i][1] == (i >> 8).to_u8()
+    }
+    assert mn_relay_in_flight(p.a) == 0
+    assert p.a.pace.in_flight_bytes == 0
+    assert !mn_car_has_unacked(p.a.carrier)
+    assert p.a.carrier.streams[0].unacked.is_empty()
+}}
+

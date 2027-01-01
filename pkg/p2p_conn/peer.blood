@@ -486,8 +486,12 @@ priv fn mn_try_send(mut c: P2pConn, stream_id: u16, bytes: [u8], now_ns: u64) ->
     // Every accepted envelope has to fit on the fallback path too.
     if bytes.len() > mn_message_limit(c) - MN_HEADER { return (.InvalidFormat, []) }
     let via = c.path.via_channel
+    if !via && c.relay_verified && c.pace.has_unsent {
+        mn_relay_pump(mut c, now_ns, mut out)
+        if c.phase == .Closed { return (.Closed, out) }
+    }
     match mn_car_enqueue_inner(mut c.carrier, stream_id, bytes, now_ns) {
-        .Err(status) => (status, [])
+        .Err(status) => (status, out)
         .Ok((frame, created)) => {
             if !via && !c.relay_verified {
                 p2p_core.mc_wipe_vec(mut frame)
@@ -606,23 +610,39 @@ pub fn mn_next_deadline_ns(c: P2pConn) -> Option<u64> {
     next
 }
 
-priv fn mn_pace_on_tx_acked(mut cs: CarrierState, i: u64, frame_len: u64, epoch: u64) {
+priv fn mn_pace_on_tx_acked(mut cs: CarrierState, i: u64, frame_len: u64) {
     if i < cs.streams.len() {
         cs.streams[i].dup_acks = 0
         cs.streams[i].dup_ack_seq = 0
+        if cs.relay_epoch != 0 && cs.streams[i].sent_epoch == cs.relay_epoch {
+            let was_sent = mn_st_is_sent_at(cs.streams[i], cs.relay_epoch, 0)
+            cs.streams[i].sent_end = p2p_core.mc_sat_sub(cs.streams[i].sent_end, 1)
+            cs.streams[i].rtx_lo = p2p_core.mc_sat_sub(cs.streams[i].rtx_lo, 1)
+            cs.streams[i].rtx_hi = p2p_core.mc_sat_sub(cs.streams[i].rtx_hi, 1)
+            if cs.streams[i].rtx_lo == cs.streams[i].rtx_hi {
+                cs.streams[i].rtx_lo = 0
+                cs.streams[i].rtx_hi = 0
+            }
+            if was_sent {
+                let w = mn_relay_wire_len(frame_len)
+                cs.streams[i].sent_wire = p2p_core.mc_sat_sub(cs.streams[i].sent_wire, w)
+                cs.last_acked_relay_wire = p2p_core.mc_sat_add(cs.last_acked_relay_wire, w)
+            }
+        }
         if cs.streams[i].unacked.is_empty() {
             cs.streams[i].rto_count = 0
             cs.streams[i].rtx_head = false
+            cs.streams[i].sent_end = 0
+            cs.streams[i].rtx_lo = 0
+            cs.streams[i].rtx_hi = 0
+            cs.streams[i].sent_wire = 0
         }
-    }
-    if cs.relay_epoch != 0 && epoch == cs.relay_epoch {
-        cs.last_acked_relay_wire = p2p_core.mc_sat_add(cs.last_acked_relay_wire, mn_relay_wire_len(frame_len))
     }
 }
 priv fn mn_pace_dup_ack(mut cs: CarrierState, sid: u16, ack: u32) {
     let .Some(i) = mn_st_find(cs, sid) else { return }
     let .Some(first) = cs.streams[i].unacked.front() else { return }
-    if first.seq != ack || cs.relay_epoch == 0 || first.relay_epoch != cs.relay_epoch { return }
+    if first.seq != ack || !mn_st_is_sent_at(cs.streams[i], cs.relay_epoch, 0) { return }
     if cs.streams[i].dup_ack_seq == ack {
         cs.streams[i].dup_acks = cs.streams[i].dup_acks.saturating_add(1)
     } else {
@@ -630,11 +650,6 @@ priv fn mn_pace_dup_ack(mut cs: CarrierState, sid: u16, ack: u32) {
         cs.streams[i].dup_acks = 1
     }
     if cs.streams[i].dup_acks == 3 { cs.fast_rtx_sid = .Some(sid) }
-}
-priv fn mn_pace_release_tx(mut cs: CarrierState, frame_len: u64, epoch: u64) {
-    if cs.relay_epoch != 0 && epoch == cs.relay_epoch {
-        cs.released_relay_wire = p2p_core.mc_sat_add(cs.released_relay_wire, mn_relay_wire_len(frame_len))
-    }
 }
 priv fn mn_pace_absorb_released(mut c: P2pConn) {
     let n = c.carrier.released_relay_wire

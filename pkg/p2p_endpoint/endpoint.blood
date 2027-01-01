@@ -44,6 +44,7 @@ pub struct Endpoint {
     next_pair_token: u64
     relay_swapping: bool
     restarts: std.VecDeque<p2p_core.ConnId>
+    udp_scratch: std.bytes.Bytes
 }
 
 priv fn me_bytes_from_str(s: str) -> Vec<u8> {
@@ -311,6 +312,7 @@ pub fn me_bind(cfg: EndpointConfig) -> Result<Endpoint, EndpointErr>
         incoming_conns: std.VecDeque.new(), pending_auth: [], next_auth_token: 1,
         pending_pair: [], pair_results: [], next_pair_token: 1, relay_swapping: false,
         restarts: std.VecDeque.new(),
+        udp_scratch: if cfg.udp { std.bytes.Bytes.with_capacity(65_536u64) } else { std.bytes.Bytes.new() },
     }
     me_startup(mut ep)
     .Ok(move ep)
@@ -380,6 +382,7 @@ pub fn me_close(move ep_in: Endpoint, reason: Option<p2p_conn.CloseReason>, ling
         }
         p2p_core.mc_wipe(mut ep.seed)
         p2p_core.mc_wipe_vec(mut ep.turn_password)
+        ep.udp_scratch.zeroize()
         ep.closed = true
     }
     let Endpoint { sig, udp4, udp6, poller, .. } = move ep
@@ -403,10 +406,6 @@ pub fn me_close(move ep_in: Endpoint, reason: Option<p2p_conn.CloseReason>, ling
 
 /// Pops the next queued endpoint event.
 pub fn me_poll_event(mut ep: Endpoint) -> Option<EndpointEvent> { ep.events.pop_front() }
-
-
-
-
 
 /// Runs one reactor step: signaling events, poll wait, UDP drain, timers, and deferred restarts.
 pub fn me_step(mut ep: Endpoint, max_wait_ms: u64) -> bool
@@ -452,7 +451,7 @@ pub fn me_step(mut ep: Endpoint, max_wait_ms: u64) -> bool
             did = true
         }
     }
-    let scratch = std.bytes.Bytes.with_capacity(65_536u64)
+    let scratch = std.mem.take(mut ep.udp_scratch)
     let now3 = std.sys.Clock.now()
     let count4: u64 = 0
     while count4 < 512 {
@@ -472,6 +471,7 @@ pub fn me_step(mut ep: Endpoint, max_wait_ms: u64) -> bool
         let _ = me_on_udp_packet(mut ep, true, remote, raw, now3)
         count6 += 1
     }
+    ep.udp_scratch = move scratch
     let now4 = std.sys.Clock.now()
     if me_run_timers(mut ep, now4) { did = true }
     if ep.restarts.len() > 0 {

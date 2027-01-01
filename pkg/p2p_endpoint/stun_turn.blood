@@ -388,6 +388,7 @@ pub fn me_turn_next_deadline_ns(tm: TurnMux) -> Option<u64> {
     if tm.client is .Some(c) { p2p_stun.turn_next_deadline_ns(c) } else { .None }
 }
 pub fn me_turn_relayed(tm: TurnMux) -> Option<p2p_core.SocketAddr> { tm.relayed }
+priv fn me_turn_queued_len(tm: TurnMux) -> u64 { tm.queued.len() }
 pub fn me_turn_send_to_peer(mut tm: TurnMux, peer: p2p_core.SocketAddr, data: [u8], now_ns: u64,) -> Vec<p2p_stun.TurnOut> {
     let taken = std.mem.replace(mut tm.client, .None)
     let c = match move taken { .Some(x) => x, .None => return [] }

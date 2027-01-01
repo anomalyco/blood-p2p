@@ -236,7 +236,7 @@ priv fn mn_car_ack_stream(mut cs: CarrierState, stream_id: u16, ack: u32, now: u
     if n > cs.streams[i].unacked.len() { return false }
     for _ in 0u64..n {
         let .Some(tx) = cs.streams[i].unacked.pop_front() else { break }
-        mn_pace_on_tx_acked(mut cs, i, tx.bytes.len(), tx.relay_epoch)
+        mn_pace_on_tx_acked(mut cs, i, tx.bytes.len())
         let sz = tx.bytes.len() - MN_HEADER
         cs.streams[i].tx_bytes -= sz
         cs.tx_bytes -= sz

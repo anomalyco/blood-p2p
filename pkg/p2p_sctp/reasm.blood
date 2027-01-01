@@ -19,7 +19,7 @@ pub struct ScRx {
 
 pub fn sc_rx(initial_tsn: u32) -> ScRx {
     ScRx {
-        cum_tsn_ack: initial_tsn.wrapping_sub(1), max_rx_bytes: 4194304, max_rx_chunks: 4096,
+        cum_tsn_ack: initial_tsn.wrapping_sub(1), max_rx_bytes: SC_DEFAULT_RWND.to_u64(), max_rx_chunks: 8192,
         max_message_size: 262144, buffered: 0, seen: [], dup_tsns: [], parts: [],
         expected: Map.new(), delayed_sack: .None, immediate: false, invalid: false,
     }
@@ -52,9 +52,19 @@ priv fn sc_room(mut rx: ScRx, tsn: u32, n: u64) -> bool {
 }
 
 priv fn sc_note_tsn(mut rx: ScRx, tsn: u32, n: u64) -> bool {
-    let pos: u64 = 0
-    while pos < rx.seen.len() && p2p_core.mc_seq32_lt(rx.seen[pos], tsn) { pos += 1 }
-    if p2p_core.mc_seq32_le(tsn, rx.cum_tsn_ack) || (pos < rx.seen.len() && tsn == rx.seen[pos]) {
+    let slen = rx.seen.len()
+    let pos: u64 = if slen > 0 && p2p_core.mc_seq32_lt(rx.seen[slen - 1], tsn) {
+        slen
+    } else {
+        let lo: u64 = 0
+        let hi = slen
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if p2p_core.mc_seq32_lt(rx.seen[mid], tsn) { lo = mid + 1 } else { hi = mid }
+        }
+        lo
+    }
+    if p2p_core.mc_seq32_le(tsn, rx.cum_tsn_ack) || (pos < slen && tsn == rx.seen[pos]) {
         if rx.dup_tsns.len() < 32 { rx.dup_tsns.push(tsn) }
         rx.immediate = true
         return false
@@ -78,13 +88,13 @@ priv fn sc_note_tsn(mut rx: ScRx, tsn: u32, n: u64) -> bool {
     } else {
         rx.cum_tsn_ack = tsn
         let drop_n: u64 = 0
-        let n = rx.seen.len()
-        while drop_n < n && rx.seen[drop_n] == rx.cum_tsn_ack.wrapping_add(1) {
+        let slen2 = rx.seen.len()
+        while drop_n < slen2 && rx.seen[drop_n] == rx.cum_tsn_ack.wrapping_add(1) {
             rx.cum_tsn_ack = rx.seen[drop_n]
             drop_n += 1
         }
         if drop_n > 0 {
-            let keep = n - drop_n
+            let keep = slen2 - drop_n
             for i in 0u64..keep { rx.seen[i] = rx.seen[i + drop_n] }
             while rx.seen.len() > keep { try { let _ = rx.seen.pop()? } catch { std.NotFound {} => break } }
         }
@@ -199,18 +209,28 @@ priv fn sc_receive_owned(mut rx: ScRx, move d: ScData, mut ready: Vec<ScData>) {
     let ssn = d.ssn
     let fast_skip = false
     if len == 0 || p2p_core.mc_seq32_lt(rx.parts[len - 1].tsn, tsn) {
-        if rx.seen.is_empty() && (flags & 1) == 0 && rx.buffered + n < rx.max_message_size {
-            if len == 0 {
-                fast_skip = (flags & 2) != 0
-            } else if (flags & 2) == 0 && (rx.parts[len - 1].flags & 1) == 0 && tsn == rx.parts[len - 1].tsn.wrapping_add(1) {
-                let first = rx.parts[0]
-                let unord = (first.flags & 4) != 0
-                fast_skip = (first.flags & 2) != 0
-                    && first.tsn.wrapping_add(len.to_u32()) == tsn
-                    && sid == first.stream_id
-                    && (flags & 4) == (first.flags & 4)
-                    && (unord || ssn == first.ssn)
+        if rx.seen.is_empty() {
+            if (flags & 1) == 0 && rx.buffered + n < rx.max_message_size {
+                if len == 0 {
+                    fast_skip = (flags & 2) != 0
+                } else if (flags & 2) == 0 && (rx.parts[len - 1].flags & 1) == 0 && tsn == rx.parts[len - 1].tsn.wrapping_add(1) {
+                    let first = rx.parts[0]
+                    let unord = (first.flags & 4) != 0
+                    fast_skip = (first.flags & 2) != 0
+                        && first.tsn.wrapping_add(len.to_u32()) == tsn
+                        && sid == first.stream_id
+                        && (flags & 4) == (first.flags & 4)
+                        && (unord || ssn == first.ssn)
+                }
             }
+        } else if len > 0 && (flags & 3) == 0 && rx.buffered + n < rx.max_message_size
+            && p2p_core.mc_seq32_lt(rx.cum_tsn_ack, tsn)
+            && tsn == rx.parts[len - 1].tsn.wrapping_add(1)
+            && (rx.parts[len - 1].flags & 1) == 0
+            && sid == rx.parts[len - 1].stream_id
+            && (flags & 4) == (rx.parts[len - 1].flags & 4)
+            && ((flags & 4) != 0 || ssn == rx.parts[len - 1].ssn) {
+            fast_skip = true
         }
         rx.parts.push(move d)
     } else {

@@ -239,6 +239,9 @@ test "manual_rx_credit: WINDOW_UPDATE dropped on full SCTP TX permanently stalls
     }
     let buffered0 = if p.b.sctp is .Some(s) { s.tx.buffered } else { 99999999u64 }
     assert buffered0 == 0
+    let .Some(s) = std.mem.take(mut p.b.sctp) else { assert false; return }
+    s.tx.max_tx_bytes = 4194304
+    p.b.sctp = .Some(move s)
 
     // Fill B's 4 MiB SCTP TX queue with carrier frames to A, holding every UDP datagram so no SACK can free it yet.
     let qa: std.VecDeque<P2pAction> = std.VecDeque.new()
