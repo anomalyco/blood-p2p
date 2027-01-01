@@ -413,7 +413,7 @@ pub fn me_step(mut ep: Endpoint, max_wait_ms: u64) -> bool
     let did = false
     let now = std.sys.Clock.now()
     if me_evict_pending_auth(mut ep, now) { did = true }
-    let evs = me_sig_start(mut ep.sig, mut ep.poller, now)
+    let evs = me_sig_drain_pending(mut ep.sig)
     if !evs.is_empty() {
         did = true
         me_handle_sig_events(mut ep, move evs, now)

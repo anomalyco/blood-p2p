@@ -226,7 +226,9 @@ pub fn me_on_udp_packet(mut ep: Endpoint, is_v6: bool, remote: p2p_core.SocketAd
     let lookup = me_demux_lookup(ep.demux, remote, raw)
     if lookup is .Some((cid, l)) {
         let local = if l is .Some(la) { la } else { me_local_for(ep, is_v6, remote) }
-        me_demux_note_route(mut ep.demux, cid, .Some(local), remote)
+        // Routes are learned from outbound packets (including verified STUN responses)
+        // in me_demux_note_outbound so unauthenticated inbound packets cannot poison
+        // the table or pay a map write per DTLS datagram.
         let _ = me_deliver_udp(mut ep, cid, local, remote, raw, now_ns)
         return true
     }

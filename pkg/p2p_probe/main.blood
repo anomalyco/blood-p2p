@@ -205,7 +205,7 @@ priv fn pp_lconn_pending_empty(lc: LConn) -> bool {
     for s in lc.streams { if !s.pending.is_empty() { return false } }
     true
 }
-priv fn pp_listen_finish(mut ep: p2p_endpoint.Endpoint, lc: LConn, sink: bool, expect_bytes: u64) -> (bool, PpReport) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+priv fn pp_listen_finish(mut ep: p2p_endpoint.Endpoint, lc: LConn, sink: bool, expect_bytes: u64) -> (bool, PpReport) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
     let cid = lc.conn.id; let remote_key = lc.conn.remote_key; let bytes_rx = lc.bytes_rx; let bytes_tx = lc.bytes_tx; let delivered = if sink {
         pp_lconn_all_done(lc) && lc.streams.len() > 0 && (expect_bytes == 0 || bytes_rx >= expect_bytes)
     } else { if expect_bytes > 0 { bytes_tx >= expect_bytes } else { bytes_tx == bytes_rx } }
@@ -213,7 +213,7 @@ priv fn pp_listen_finish(mut ep: p2p_endpoint.Endpoint, lc: LConn, sink: bool, e
     let s_a = rx_hex.clone(); let s_b = if sink { rx_hex.clone() } else { tx_hex.clone() }; let smatch = if sink { true } else { rx_hex == tx_hex }; let elapsed_ns = p2p_core.mc_sat_sub(std.sys.Clock.now(), lc.started_ns)
     let rep = pp_make_report(mut ep, cid, "listen", delivered, bytes_tx, bytes_rx, s_a, s_b, smatch, elapsed_ns, bytes_rx, remote_key)
     if !lc.closed {
-        p2p_endpoint.me_close_conn(mut ep, cid); let _ = p2p_endpoint.me_wait_drained(mut ep, cid, 5000)
+        p2p_endpoint.me_close_conn(mut ep, cid)
     }
     (delivered, rep)
 }
@@ -339,6 +339,12 @@ priv fn pp_listen_loop(mut ep: p2p_endpoint.Endpoint, a: ListenArgs) -> u8 needs
     for k in 0u64..conns.len() {
         let cid = conns[k].conn.id
         if !conns[k].closed { p2p_endpoint.me_close_conn(mut ep, cid) }
+    }
+    // Drain any still-closing connections concurrently without stalling active peers.
+    let drain_dl = p2p_core.mc_sat_add(std.sys.Clock.now(), 1_500_000_000u64)
+    while p2p_endpoint.me_conn_count(ep) > 0 && std.sys.Clock.now() < drain_dl {
+        let _ = p2p_endpoint.me_step(mut ep, 20u64)
+        while p2p_endpoint.me_poll_event(mut ep) is .Some(_) {}
     }
     if max_conns > 0 && completed < max_conns {
         pp_emit_error("listen stopped before completing expected connections (${completed}/${max_conns})"); return 1

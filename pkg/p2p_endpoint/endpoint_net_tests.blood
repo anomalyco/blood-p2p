@@ -1675,7 +1675,8 @@ test "ep_net_multi_relay_failover_and_update" {
         let cfg_b = ment_cfg([0x22; 32], [url1.clone()], true)
         let b = me_bind(cfg_b)?
         defer me_close(move b, .None, 0u64)
-        assert ment_wait_authed_pair(mut rl1, mut a, mut b, 1_500_000_000u64)
+        // Windows loopback connect() to a closed port can take ~2 s to report WSAECONNREFUSED.
+        assert ment_wait_authed_pair(mut rl1, mut a, mut b, 8_000_000_000u64)
         assert me_relay_authed(a) && me_relay_url(a) == url1
         assert me_relay_authed(b)
 

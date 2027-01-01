@@ -907,14 +907,19 @@ priv fn mrst_seed_tx(mut ct: ConnTable, idx: u64, len: u64) needs { std.sys.Net 
     }
 }
 
-priv fn mrst_recv_n(fd: std.os.Fd, n: u64) -> Option<Vec<u8>> needs { std.sys.Net } {
+priv fn mrst_recv_n(fd: std.os.Fd, n: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock } {
     let b = std.bytes.Bytes.with_capacity(n)
+    let waits: u64 = 0
     for _ in 0u64..100 {
         if b.len() >= n { break }
         let got = try { std.sys.Net.recv_upto(fd, mut b, n - b.len())? } catch {
             std.sys.IoError { kind, .. } => {
-                if kind == .WouldBlock { break } else { break }
-                0u64
+                if kind == .WouldBlock && waits < 20 {
+                    waits += 1
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    continue
+                }
+                break
             }
         }
         if got == 0 { break }
@@ -923,7 +928,7 @@ priv fn mrst_recv_n(fd: std.os.Fd, n: u64) -> Option<Vec<u8>> needs { std.sys.Ne
     .Some(b.into_vec())
 }
 
-priv fn mrst_recv_bp_frame(fd: std.os.Fd) -> Option<p2p_relay.RelayBp> needs { std.sys.Net } {
+priv fn mrst_recv_bp_frame(fd: std.os.Fd) -> Option<p2p_relay.RelayBp> needs { std.sys.Net, std.sys.Clock } {
     let hdr_opt = mrst_recv_n(fd, 2)
     let .Some(hdr) = hdr_opt else { return .None }
     if (hdr[0] & 0x0F) != WS_OP_BINARY { return .None }
