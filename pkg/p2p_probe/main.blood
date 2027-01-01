@@ -1,0 +1,545 @@
+/// `p2p-probe`: standalone CLI probe for `p2p_endpoint` (keygen, stun, listen, dial).
+namespace p2p_probe
+priv fn pp_emit(line: str) needs { std.sys.Stdio } {
+    let out = "${line}\n"
+    let _ = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { kind, .. } => { let _ = kind; false } }
+}
+priv fn pp_emit_error(msg: str) needs { std.sys.Stdio } {
+    pp_emit("{\"event\":\"error\",\"message\":${pp_json_str(msg)}}")
+}
+priv fn pp_help_text() -> str {
+    let s = "p2p-probe — p2p_endpoint diagnostic CLI\nusage:\n"
+    s.push("  p2p-probe keygen [--seed-hex HEX]\n"); s.push("  p2p-probe stun --stun HOST:PORT [--stun2 HOST:PORT] [--bind IP:PORT] [--timeout-ms MS]\n")
+    s.push("  p2p-probe listen [flags]\n  p2p-probe dial <PEER_KEY_HEX> [flags]\n\n"); s.push("keygen:\n  --seed-hex HEX          32-byte Ed25519 seed (default: random)\n\n")
+    s.push("common flags (listen/dial):\n"); s.push("  --relay URL             signaling URL, repeatable; 'none' disables (default ${PP_DEFAULT_RELAY})\n")
+    s.push("  --offline               offline mode: relay_urls=[] (same as --relay none)\n"); s.push("  --stun HOST:PORT        STUN server; 'none' = disabled; omitted = auto from relay\n")
+    s.push("  --turn HOST:PORT        TURN server (requires --turn-user and --turn-pass)\n"); s.push("  --turn-user USER        TURN username\n  --turn-pass PASS        TURN password\n")
+    s.push("  --tls-ca PATH           PEM trust roots for wss relay TLS\n"); s.push("  --bind IP:PORT          local bind address (default ${PP_DEFAULT_BIND})\n")
+    s.push("  --no-udp                disable direct UDP candidates\n  --no-ipv6               disable IPv6 UDP\n"); s.push("  --raw-dc                raw datachannel mode (single stream 0)\n")
+    s.push("  --protocol P            signaling protocol tag\n  --seed-hex HEX          identity seed\n"); s.push("  --ready-timeout-ms MS   me_wait_ready timeout (default ${PP_DEFAULT_READY_TIMEOUT_MS})\n")
+    s.push("  --timeout-ms MS         overall timeout (listen default 0=unlimited; dial default ${PP_DEFAULT_DIAL_TIMEOUT_MS})\n\n"); s.push("listen:\n  --echo                  echo received frames (default when --sink absent)\n")
+    s.push("  --sink                  SHA-256 received bytes and reply DONE:<bytes>:<sha256>\n"); s.push("  --expect-bytes N        bytes expected per connection (default 0)\n")
+    s.push("  --max-conns N           stop after N connections (default 1 if --expect-bytes>0 else unlimited)\n"); s.push("  --rx-pause-ms MS        sink: sleep once after first frame (backpressure test)\n\n")
+    s.push("dial:\n  --bench-bytes N         send N bytes across --streams and verify DONE receipts\n"); s.push("  --chunk-bytes K         send chunk size (default auto frame size / ${PP_DEFAULT_RAW_CHUNK_BYTES} raw-dc)\n")
+    s.push("  --streams S             parallel streams (default 1; raw-dc uses one stream)\n"); s.push("  --echo-bytes N          send N bytes on stream 0 and verify echoed SHA-256\n")
+    s.push("  --wait-direct-ms MS     me_wait_direct after dial\n"); s.push("  --restart-ice           call me_restart_ice and wait for direct/connected path\n\n"); s.push("exit codes: 0 ok/help, 1 runtime error, 2 bad arguments\n")
+    s
+}
+priv fn pp_json_opt_u64(o: Option<u64>) -> str {
+    if o is .Some(n) { return pp_json_u64(n) }
+    "null"
+}
+// ---------- keygen ----------
+priv fn pp_keygen_cmd(seed_opt: Option<[u8; 32]>) -> u8 needs { std.sys.Stdio, std.sys.Random, crypto.Crypto } {
+    let seed = match seed_opt {
+        .Some(s) => s
+        .None => p2p_endpoint.me_rand_bytes_32() catch { e => { pp_emit_error("random source failed: $e"); return 1 } }
+    }
+    defer p2p_core.mc_wipe(mut seed)
+    let pub_key = crypto.Crypto.ed25519_public_key(seed) catch { e => { pp_emit_error("ed25519 key derivation failed: $e"); return 1 } }
+    pp_emit("{\"event\":\"keygen\",\"seed_hex\":${pp_json_str(p2p_core.mc_hex_encode(seed))},\"peer_key\":${pp_json_str(p2p_core.mc_hex_encode(pub_key))}}"); 0
+}
+// ---------- stun ----------
+@derive(Copy)
+struct PpStunRes { mapped: Option<p2p_core.SocketAddr>, rtt_ms: Option<u64> }
+priv fn pp_stun_resolve(addr: str) -> Option<p2p_core.SocketAddr> needs { std.sys.Dns } {
+    let .Ok((host, port)) = p2p_endpoint.me_parse_host_port(addr) else { return .None }
+    let addrs = match p2p_endpoint.me_resolve_addrs(host, port, true) { .Ok(v) => v, .Err(_) => return .None }
+    for a in addrs { if a.ip.is_v4() { return .Some(a) } }
+    .None
+}
+priv fn pp_probe_one(mut sock: p2p_endpoint.UdpSock, mut poller: std.sys.Poller, target: Option<p2p_core.SocketAddr>, timeout_ms: u64) -> PpStunRes needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    let empty = PpStunRes { mapped: .None, rtt_ms: .None }; let .Some(addr) = target else { return empty }
+    let ra = std.sys.Random.bytes(12) catch { std.os.Errno { .. } => return empty }
+    if ra.len() < 12 { return empty }
+    let tx = [0u8; 12]
+    for i in 0u64..12 { tx[i] = ra[i] }
+    let pkt = p2p_stun.ms_encode(p2p_stun.ms_make_binding_req(tx)); let start = std.sys.Clock.now(); let deadline = p2p_core.mc_sat_add(start, timeout_ms.saturating_mul(1_000_000u64))
+    let sends: u64 = 0; let last_send_ns: u64 = 0; let next_send_ns = start; let scratch = std.bytes.Bytes.with_capacity(4096); let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        if sends < 5 && now >= next_send_ns {
+            let _ = p2p_endpoint.me_udp_send_or_queue(mut sock, addr, pkt, mut poller); last_send_ns = now; sends += 1; next_send_ns = p2p_core.mc_sat_add(now, 200_000_000u64)
+        }
+        let wait_until = if sends < 5 && next_send_ns < deadline { next_send_ns } else { deadline }; let wnow = std.sys.Clock.now()
+        if wnow >= wait_until { continue }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(p2p_core.mc_sat_sub(wait_until, wnow))) catch { std.sys.IoError { .. } => 0u64 }
+        while p2p_endpoint.me_udp_recv(sock, mut scratch) is .Some(src) {
+            if src != addr { continue }
+            let raw = scratch.view_range(0, scratch.len())
+            if !p2p_stun.ms_is_stun_packet(raw) { continue }
+            let msg = p2p_stun.ms_decode(raw) catch { e => { let _ = e; continue } }
+            if msg.class != p2p_stun.StunClass.Success || msg.method != p2p_stun.StunMethod.Binding || msg.tx_id != tx { continue }
+            let mapped: Option<p2p_core.SocketAddr> = .None
+            if p2p_stun.ms_find_xor_mapped(msg) is .Some(a) { mapped = .Some(a) }
+            else { for at in msg.attrs { if at is p2p_stun.StunAttr.MappedAddr { addr } { mapped = .Some(addr); break } } }
+            if mapped is .Some(a) {
+                let rtt = p2p_core.mc_sat_sub(std.sys.Clock.now(), last_send_ns) / 1_000_000u64; return PpStunRes { mapped: .Some(a), rtt_ms: .Some(rtt) }
+            }
+        }
+    }
+    empty
+}
+priv fn pp_is_direct_mapped(mapped: p2p_core.SocketAddr, local: p2p_core.SocketAddr, bind: p2p_core.SocketAddr) -> bool needs { std.sys.Net } {
+    if mapped.port != local.port { return false }
+    if !bind.ip.is_unspecified() { return mapped.ip == bind.ip }
+    if mapped.ip.is_loopback() { return true }
+    let locals = std.sys.Net.local_addrs() catch { std.sys.IoError { .. } => return false }
+    for a in locals { let ip = p2p_core.IpAddr.V4 { octets: a.octets() }; if ip == mapped.ip { return true } }
+    false
+}
+priv fn pp_nat_classify(r1: PpStunRes, r2: PpStunRes, has2: bool, local: p2p_core.SocketAddr, bind: p2p_core.SocketAddr) -> str needs { std.sys.Net } {
+    if !has2 {
+        if r1.mapped is .Some(_) { return "SINGLE_STUN" }
+        return "UDP_BLOCKED"
+    }
+    if r1.mapped is .None && r2.mapped is .None { return "UDP_BLOCKED" }
+    if r1.mapped is .None || r2.mapped is .None { return "SINGLE_STUN" }
+    let .Some(a1) = r1.mapped else { return "SINGLE_STUN" }; let .Some(a2) = r2.mapped else { return "SINGLE_STUN" }
+    if a1 != a2 { return "EDM_SYMMETRIC" }
+    if pp_is_direct_mapped(a1, local, bind) { return "DIRECT" }
+    "EIM"
+}
+priv fn pp_stun_cmd(a: StunArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let poller = std.sys.Poll.open() catch { e => { pp_emit_error("poll open failed: $e"); return 1 } }
+    let sock = match p2p_endpoint.me_udp_bind(a.bind, 1, mut poller) {
+        .Ok(s) => s
+        .Err(e) => { let _ = std.sys.Poll.close(mut poller) catch { e => { let _ = e; () } }; pp_emit_error("udp bind failed: $e"); return 1 }
+    }
+    let local = sock.local; let r1 = pp_probe_one(mut sock, mut poller, pp_stun_resolve(a.stun), a.timeout_ms); let has2 = a.stun2 is .Some(_); let r2 = if a.stun2 is .Some(s2) { pp_probe_one(mut sock, mut poller, pp_stun_resolve(s2), a.timeout_ms) }
+        else { PpStunRes { mapped: .None, rtt_ms: .None } }
+    p2p_endpoint.me_udp_close(mut sock, mut poller); p2p_endpoint.me_udp_drop(move sock)
+    let _ = std.sys.Poll.close(mut poller) catch { e => { let _ = e; () } }
+    let nat = pp_nat_classify(r1, r2, has2, local, a.bind)
+    pp_emit("{\"event\":\"stun\",\"local\":${pp_json_opt_addr(.Some(local))},\"stun1\":${pp_json_opt_addr(r1.mapped)},\"stun1_rtt_ms\":${pp_json_opt_u64(r1.rtt_ms)},\"stun2\":${pp_json_opt_addr(r2.mapped)},\"stun2_rtt_ms\":${pp_json_opt_u64(r2.rtt_ms)},\"nat\":${pp_json_str(nat)}}")
+    0
+}
+// ---------- shared endpoint setup / telemetry ----------
+priv fn pp_clone_strs(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+priv fn pp_build_config(c: CommonArgs) -> Result<p2p_endpoint.EndpointConfig, str> needs { std.sys.Fs, std.sys.Random } {
+    let seed = match c.seed_hex {
+        .Some(s) => s
+        .None => p2p_endpoint.me_rand_bytes_32() catch { e => return .Err("random source failed: $e") }
+    }
+    let cfg = p2p_endpoint.me_config(seed); p2p_core.mc_wipe(mut seed); cfg.relay_urls = pp_clone_strs(c.relay_urls); cfg.stun = c.stun.clone()
+    if c.turn is .Some(t) {
+        cfg.turn = .Some(p2p_endpoint.TurnConfig { server: t.server.clone(), username: t.username.clone(), password: t.password.clone() })
+    } else { cfg.turn = .None }
+    cfg.udp = c.udp; cfg.bind_v4 = c.bind; cfg.ipv6 = c.ipv6; cfg.raw_datachannel = c.raw_dc
+    if c.tls_ca is .Some(path) {
+        let pem = std.sys.Fs.read(path) catch { _ => return .Err("failed to read --tls-ca: ${path}") }
+        cfg.tls_roots_pem = .Some(pem)
+    }
+    .Ok(cfg)
+}
+priv fn pp_ready_line(ep: p2p_endpoint.Endpoint) -> str {
+    let pk = p2p_core.mc_hex_encode(p2p_endpoint.me_public_key(ep))
+    "{\"event\":\"ready\",\"peer_key\":${pp_json_str(pk)},\"udp_port\":${p2p_endpoint.me_udp_port(ep)},\"udp_port_v6\":${p2p_endpoint.me_udp_port_v6(ep)},\"srflx\":${pp_json_opt_addr(p2p_endpoint.me_srflx(ep))},\"turn_addr\":${pp_json_opt_addr(p2p_endpoint.me_turn_addr(ep))},\"relay_url\":${pp_json_str(p2p_endpoint.me_relay_url(ep))},\"relay_limits\":${pp_json_relay_limits(p2p_endpoint.me_relay_limits(ep))}}"
+}
+priv fn pp_make_report(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId, role: str, ok: bool, bytes_sent: u64, bytes_recv: u64, sha256: str, remote_sha256: str, sha256_match: bool, elapsed_ns: u64, mb_bytes: u64, remote_key: [u8; 32]) -> PpReport {
+    let mode: p2p_core.PathMode = .None; let phase_s = "init"; let rtt: u64 = 0; let tx_direct: u64 = 0; let tx_relay: u64 = 0; let rx_direct: u64 = 0; let rx_relay: u64 = 0
+    let tx_full: u64 = 0; let unacked: u64 = 0; let s_local: Option<p2p_core.SocketAddr> = .None; let s_remote: Option<p2p_core.SocketAddr> = .None
+    let s_srflx: Option<p2p_core.SocketAddr> = .None; let s_turn: Option<p2p_core.SocketAddr> = .None; let d_up: u32 = 0; let f_over: u32 = 0; let restarts: u32 = 0
+    let cwnd: u64 = 0; let max_cwnd: u64 = 0; let bp_pauses: u64 = 0; let bp_resumes: u64 = 0; let bp_drops: u64 = 0; let rate_limited: u64 = 0; let fast_rtx: u64 = 0
+    if p2p_endpoint.me_stats(mut ep, cid) is .Some(st) {
+        mode = st.mode; phase_s = p2p_endpoint.me_phase_str(st.phase); rtt = st.rtt_ms; tx_direct = st.bytes_tx_direct; tx_relay = st.bytes_tx_relay; rx_direct = st.bytes_rx_direct; rx_relay = st.bytes_rx_relay; tx_full = st.tx_full_count; unacked = st.unacked_bytes
+        if st.local_addr is .Some(a) { s_local = .Some(a) }
+        if st.remote_addr is .Some(a) { s_remote = .Some(a) }
+        if st.srflx_addr is .Some(a) { s_srflx = .Some(a) }
+        d_up = st.direct_upgrades; f_over = st.relay_failovers; restarts = st.ice_restarts; cwnd = st.relay_cwnd_bytes; max_cwnd = st.relay_max_cwnd_bytes
+        bp_pauses = st.relay_bp_pauses; bp_resumes = st.relay_bp_resumes; bp_drops = st.relay_bp_drops; rate_limited = st.relay_rate_limited; fast_rtx = st.relay_fast_rtx
+    }
+    if p2p_endpoint.me_path_info(mut ep, cid) is .Some(pi) {
+        mode = pi.mode; phase_s = p2p_endpoint.me_phase_str(pi.phase); rtt = pi.rtt_ms
+        if pi.local_addr is .Some(a) { s_local = .Some(a) }
+        if pi.remote_addr is .Some(a) { s_remote = .Some(a) }
+        if pi.srflx_addr is .Some(a) { s_srflx = .Some(a) }
+        if pi.turn_addr is .Some(a) { s_turn = .Some(a) }
+    }
+    if s_srflx is .None { s_srflx = p2p_endpoint.me_srflx(ep) }
+    if s_turn is .None { s_turn = p2p_endpoint.me_turn_addr(ep) }
+    let em = elapsed_ns / 1_000_000u64; let elapsed_ms = if em == 0 { 1u64 } else { em }
+    PpReport {
+        event: "done", role: role.clone(), ok,
+        peer_key: p2p_core.mc_hex_encode(p2p_endpoint.me_public_key(ep)),
+        remote_key: p2p_core.mc_hex_encode(remote_key),
+        srflx: s_srflx, turn_addr: s_turn,
+        path_mode: p2p_endpoint.me_path_mode_str(mode), path_mode_class: pp_path_mode_class(mode),
+        phase: phase_s.clone(), rtt_ms: rtt, bytes_sent, bytes_recv, sha256: sha256.clone(), remote_sha256: remote_sha256.clone(), sha256_match,
+        elapsed_ms, mb_per_sec: pp_fmt_mb_per_sec(mb_bytes, elapsed_ns),
+        direct_upgrades: d_up, relay_failovers: f_over, ice_restarts: restarts,
+        bytes_tx_direct: tx_direct, bytes_tx_relay: tx_relay, bytes_rx_direct: rx_direct, bytes_rx_relay: rx_relay,
+        tx_full_count: tx_full, unacked_bytes: unacked, remote_addr: s_remote, local_addr: s_local,
+        relay_limits: p2p_endpoint.me_relay_limits(ep),
+        relay_cwnd_bytes: cwnd, relay_max_cwnd_bytes: max_cwnd,
+        relay_bp_pauses: bp_pauses, relay_bp_resumes: bp_resumes, relay_bp_drops: bp_drops,
+        relay_rate_limited: rate_limited, relay_fast_rtx: fast_rtx,
+    }
+}
+// ---------- listen ----------
+struct LStream { id: u16, bytes: u64, sha: std.crypto.Sha256, eof: bool, stopped: bool, done_sent: bool, tx_closed: bool, pending: std.VecDeque<Vec<u8>>, pending_bytes: u64, final_hex: str }
+struct LConn { conn: p2p_endpoint.Conn, streams: Vec<LStream>, conn_sha: std.crypto.Sha256, tx_sha: std.crypto.Sha256, bytes_rx: u64, bytes_tx: u64, paused_once: bool, closed: bool, half_closed: bool, complete: bool, started_ns: u64, last_activity_ns: u64 }
+priv fn pp_new_lstream(id: u16) -> LStream {
+    LStream { id, bytes: 0, sha: std.crypto.Sha256.new(), eof: false, stopped: false, done_sent: false, tx_closed: false, pending: std.VecDeque.new(), pending_bytes: 0, final_hex: "" }
+}
+priv fn pp_new_lconn(c: p2p_endpoint.Conn, raw_dc: bool, now: u64) -> LConn {
+    let lc = LConn { conn: c, streams: [], conn_sha: std.crypto.Sha256.new(), tx_sha: std.crypto.Sha256.new(), bytes_rx: 0, bytes_tx: 0, paused_once: false, closed: false, half_closed: false, complete: false, started_ns: now, last_activity_ns: now }
+    if raw_dc { lc.streams.push(pp_new_lstream(0u16)) }
+    lc
+}
+priv fn pp_has_stream(lc: LConn, sid: u16) -> bool {
+    for s in lc.streams { if s.id == sid { return true } }
+    false
+}
+priv fn pp_lconn_all_done(lc: LConn) -> bool {
+    if lc.streams.len() == 0 { return false }
+    for s in lc.streams { if !s.done_sent { return false } }
+    true
+}
+priv fn pp_lconn_pending_empty(lc: LConn) -> bool {
+    for s in lc.streams { if !s.pending.is_empty() { return false } }
+    true
+}
+priv fn pp_listen_finish(mut ep: p2p_endpoint.Endpoint, lc: LConn, sink: bool, expect_bytes: u64) -> (bool, PpReport) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let cid = lc.conn.id; let remote_key = lc.conn.remote_key; let bytes_rx = lc.bytes_rx; let bytes_tx = lc.bytes_tx; let delivered = if sink {
+        pp_lconn_all_done(lc) && lc.streams.len() > 0 && (expect_bytes == 0 || bytes_rx >= expect_bytes)
+    } else { if expect_bytes > 0 { bytes_tx >= expect_bytes } else { bytes_tx == bytes_rx } }
+    let rx_sha = lc.conn_sha; let tx_sha = lc.tx_sha; let rx_hex = std.enc.hex_str(rx_sha.finish()); let tx_hex = std.enc.hex_str(tx_sha.finish())
+    let s_a = rx_hex.clone(); let s_b = if sink { rx_hex.clone() } else { tx_hex.clone() }; let smatch = if sink { true } else { rx_hex == tx_hex }; let elapsed_ns = p2p_core.mc_sat_sub(std.sys.Clock.now(), lc.started_ns)
+    let rep = pp_make_report(mut ep, cid, "listen", delivered, bytes_tx, bytes_rx, s_a, s_b, smatch, elapsed_ns, bytes_rx, remote_key)
+    if !lc.closed {
+        p2p_endpoint.me_close_conn(mut ep, cid); let _ = p2p_endpoint.me_wait_drained(mut ep, cid, 5000)
+    }
+    (delivered, rep)
+}
+priv fn pp_listen_loop(mut ep: p2p_endpoint.Endpoint, a: ListenArgs) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let raw_dc = a.common.raw_dc; let echo = a.echo; let sink = a.sink; let expect_bytes = a.expect_bytes
+    let max_conns: u64 = if a.max_conns is .Some(n) { n } else if expect_bytes > 0 { 1u64 } else { 0u64 }; let rx_pause_ms = a.rx_pause_ms; let start_ns = std.sys.Clock.now()
+    let deadline: Option<u64> = if a.common.timeout_ms == 0 { .None } else { .Some(p2p_core.mc_sat_add(start_ns, a.common.timeout_ms.saturating_mul(1_000_000u64))) }
+    let conns: Vec<LConn> = []; let accepted: u64 = 0; let completed: u64 = 0; let ok_all = true; let running = true
+    while running {
+        while max_conns == 0 || accepted < max_conns {
+            let next_c = p2p_endpoint.me_try_accept(mut ep)
+            if next_c is .Some(c) { conns.push(pp_new_lconn(c, raw_dc, std.sys.Clock.now())); accepted += 1 } else { break }
+        }
+        let ci: u64 = 0
+        while ci < conns.len() {
+            let cid = conns[ci].conn.id
+            if !raw_dc {
+                let more = true
+                while more {
+                    let st_opt = p2p_endpoint.me_try_accept_stream(mut ep, cid)
+                    if st_opt is .Some(st) {
+                        if !pp_has_stream(conns[ci], st.id) { conns[ci].streams.push(pp_new_lstream(st.id)); conns[ci].last_activity_ns = std.sys.Clock.now() }
+                    } else { more = false }
+                }
+            }
+            let si: u64 = 0
+            while si < conns[ci].streams.len() {
+                let sid = conns[ci].streams[si].id
+                if !conns[ci].streams[si].stopped && !conns[ci].closed {
+                    let turns: u64 = 0; let keep = true
+                    while keep && turns < 64 {
+                        if echo && conns[ci].streams[si].pending_bytes >= 4_194_304 { break }
+                        let r = p2p_endpoint.me_try_recv(mut ep, cid, sid)
+                        match move r {
+                            .Data { bytes } => {
+                                let n = bytes.len()
+                                if n > 0 {
+                                    conns[ci].streams[si].bytes = p2p_core.mc_sat_add(conns[ci].streams[si].bytes, n); conns[ci].bytes_rx = p2p_core.mc_sat_add(conns[ci].bytes_rx, n); conns[ci].streams[si].sha.update(bytes); conns[ci].conn_sha.update(bytes)
+                                    conns[ci].last_activity_ns = std.sys.Clock.now()
+                                    if sink && rx_pause_ms > 0 && !conns[ci].paused_once {
+                                        conns[ci].paused_once = true; std.sys.Clock.sleep(std.time.millis(rx_pause_ms.to_i64()))
+                                    }
+                                }
+                                if echo {
+                                    conns[ci].streams[si].pending_bytes = p2p_core.mc_sat_add(conns[ci].streams[si].pending_bytes, n)
+                                    conns[ci].streams[si].pending.push_back(move bytes)
+                                }
+                                turns += 1
+                            }
+                            .Empty => { keep = false }
+                            .Eof => { conns[ci].streams[si].eof = true; keep = false }
+                            .Reset { code: _c } => { conns[ci].streams[si].eof = true; conns[ci].streams[si].stopped = true; keep = false }
+                            .Closed { reason: _rs, retryable: _rt } => { conns[ci].closed = true; keep = false }
+                        }
+                    }
+                }
+                if sink && !conns[ci].streams[si].done_sent && !conns[ci].streams[si].stopped {
+                    let trigger = conns[ci].streams[si].eof || (expect_bytes > 0 && conns[ci].bytes_rx >= expect_bytes && conns[ci].streams.len() == 1)
+                    if trigger {
+                        let digest: [u8; 32] = conns[ci].streams[si].sha.finish(); conns[ci].streams[si].final_hex = std.enc.hex_str(digest)
+                        let line = pp_format_done_receipt(conns[ci].streams[si].bytes, conns[ci].streams[si].final_hex); let b = std.bytes.Bytes.with_capacity(line.len()); b.push_str(line)
+                        let fb = b.into_vec(); conns[ci].streams[si].pending_bytes = p2p_core.mc_sat_add(conns[ci].streams[si].pending_bytes, fb.len())
+                        conns[ci].streams[si].pending.push_back(move fb); conns[ci].streams[si].stopped = true
+                    }
+                }
+                let flushed: u64 = 0
+                while flushed < 64 {
+                    let next_f = conns[ci].streams[si].pending.pop_front()
+                    let .Some(frame) = next_f else { break }
+                    let flen = frame.len()
+                    let res = p2p_endpoint.me_try_send(mut ep, cid, sid, frame.view_range(0, flen))
+                    if res is .Sent {
+                        conns[ci].streams[si].pending_bytes = p2p_core.mc_sat_sub(conns[ci].streams[si].pending_bytes, flen)
+                        conns[ci].bytes_tx = p2p_core.mc_sat_add(conns[ci].bytes_tx, flen); conns[ci].last_activity_ns = std.sys.Clock.now()
+                        if echo { conns[ci].tx_sha.update(frame.view_range(0, flen)) }
+                        flushed += 1
+                    } else if res is .WouldBlock { conns[ci].streams[si].pending.push_front(move frame); break }
+                    else if res is .Full { conns[ci].streams[si].pending.push_front(move frame); break }
+                    else if res is .Closed { conns[ci].closed = true; break }
+                    else if res is .InvalidFormat { conns[ci].closed = true; ok_all = false; break }
+                }
+                if sink && conns[ci].streams[si].stopped && !conns[ci].streams[si].done_sent && conns[ci].streams[si].pending.is_empty() {
+                    conns[ci].streams[si].done_sent = true
+                    if !raw_dc && !conns[ci].streams[si].tx_closed { p2p_endpoint.me_close_stream(mut ep, cid, sid); conns[ci].streams[si].tx_closed = true }
+                }
+                if echo && conns[ci].streams[si].eof && !conns[ci].streams[si].tx_closed && conns[ci].streams[si].pending.is_empty() && !raw_dc {
+                    p2p_endpoint.me_close_stream(mut ep, cid, sid); conns[ci].streams[si].tx_closed = true
+                }
+                si += 1
+            }
+            if !conns[ci].complete && !conns[ci].closed {
+                if sink {
+                    if pp_lconn_all_done(conns[ci]) && (if expect_bytes > 0 { conns[ci].bytes_rx >= expect_bytes } else { conns[ci].half_closed || conns[ci].closed }) {
+                        conns[ci].complete = true
+                    }
+                } else if expect_bytes > 0 && conns[ci].bytes_tx >= expect_bytes && pp_lconn_pending_empty(conns[ci]) {
+                    conns[ci].complete = true
+                }
+            }
+            if conns[ci].complete || conns[ci].closed {
+                let lc = conns.swap_remove(ci) catch { std.NotFound => break }
+                let (delivered, rep) = pp_listen_finish(mut ep, lc, sink, expect_bytes)
+                if !delivered { ok_all = false }
+                pp_emit(pp_report_json(rep)); completed += 1; continue
+            }
+            ci += 1
+        }
+        let drain_ev = true
+        while drain_ev {
+            let ev = p2p_endpoint.me_poll_event(mut ep)
+            if ev is .Some(x) {
+                if x is .Closed { conn: ecid, reason: _r, retryable: _t } {
+                    for k in 0u64..conns.len() { if conns[k].conn.id == ecid { conns[k].closed = true } }
+                } else if x is .HalfClosed { conn: ecid } {
+                    for k in 0u64..conns.len() { if conns[k].conn.id == ecid { conns[k].half_closed = true } }
+                }
+            } else { drain_ev = false }
+        }
+        if max_conns > 0 && completed >= max_conns && conns.len() == 0 { running = false; break }
+        if deadline is .Some(dl) && std.sys.Clock.now() >= dl { running = false; break }
+        let wait_ms = if conns.len() == 0 { 20u64 } else { 10u64 }; let _ = p2p_endpoint.me_step(mut ep, wait_ms)
+    }
+    for k in 0u64..conns.len() {
+        let cid = conns[k].conn.id
+        if !conns[k].closed { p2p_endpoint.me_close_conn(mut ep, cid) }
+    }
+    if max_conns > 0 && completed < max_conns {
+        pp_emit_error("listen stopped before completing expected connections (${completed}/${max_conns})"); return 1
+    }
+    if ok_all { 0 } else { 1 }
+}
+priv fn pp_listen_cmd(a: ListenArgs) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto } {
+    let cfg = match pp_build_config(a.common) { .Ok(c) => c, .Err(msg) => { pp_emit_error(msg); return 1 } }
+    let ep = match p2p_endpoint.me_bind(cfg) { .Ok(e) => e, .Err(e) => { pp_emit_error("bind failed: $e"); return 1 } }
+    p2p_endpoint.me_tune_udp(ep); p2p_endpoint.me_refresh_default_routes(mut ep)
+    match p2p_endpoint.me_wait_ready(mut ep, a.common.ready_timeout_ms) {
+        .Ok(_) => ()
+        .Err(e) => { pp_emit_error("wait_ready failed: $e"); p2p_endpoint.me_close(move ep, .None, 200); return 1 }
+    }
+    pp_emit(pp_ready_line(ep)); let code = pp_listen_loop(mut ep, a); p2p_endpoint.me_close(move ep, .None, 200); code
+}
+// ---------- dial ----------
+struct DStream { id: u16, total: u64, sent: u64, sha: std.crypto.Sha256, local_hex: str, sent_final: bool, local_closed: bool, rx_buf: Vec<u8>, receipt_done: bool, receipt_ok: bool, receipt_bytes: u64, receipt_hex: str, eof: bool }
+struct PumpResult { ok: bool, bytes_sent: u64, bytes_recv: u64, sha_local: str, sha_remote: str, sha256_match: bool, err: str }
+priv fn pp_new_dstream(id: u16, total: u64) -> DStream {
+    DStream { id, total, sent: 0, sha: std.crypto.Sha256.new(), local_hex: "", sent_final: false, local_closed: false, rx_buf: [], receipt_done: false, receipt_ok: false, receipt_bytes: 0, receipt_hex: "", eof: false }
+}
+priv fn pp_pump_fail(msg: str) -> PumpResult {
+    PumpResult { ok: false, bytes_sent: 0, bytes_recv: 0, sha_local: "", sha_remote: "", sha256_match: false, err: msg.clone() }
+}
+priv fn pp_drain_events(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId) -> bool {
+    // Returns true when a Closed event for cid was observed.
+    let closed = false; let drain = true
+    while drain {
+        let ev = p2p_endpoint.me_poll_event(mut ep)
+        if ev is .Some(x) {
+            if x is .Closed { conn: ecid, reason: _r, retryable: _t } { if ecid == cid { closed = true } }
+        } else { drain = false }
+    }
+    closed
+}
+priv fn pp_run_bench(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId, raw_dc: bool, bench_bytes: u64, streams_s: u64, chunk_bytes: u64, deadline: Option<u64>) -> PumpResult needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let nstreams = if streams_s == 0 { 1u64 } else { streams_s }; let streams: Vec<DStream> = []
+    if raw_dc { streams.push(pp_new_dstream(0u16, bench_bytes)) }
+    else {
+        let i: u64 = 0
+        while i < nstreams {
+            match p2p_endpoint.me_open_stream(mut ep, cid) {
+                .Ok(st) => streams.push(pp_new_dstream(st.id, pp_stream_len(bench_bytes, nstreams, i)))
+                .Err(_) => return pp_pump_fail("me_open_stream failed")
+            }
+            i += 1
+        }
+    }
+    let chunk = std.Vec.zeroed_u8(chunk_bytes); let bytes_recv: u64 = 0; let done_count: u64 = 0; let timed_out = false; let conn_lost = false; let invalid = false
+    while done_count < streams.len() {
+        if deadline is .Some(d) && std.sys.Clock.now() >= d { timed_out = true; break }
+        let progressed = false; let si: u64 = 0
+        while si < streams.len() {
+            if !streams[si].sent_final && streams[si].sent >= streams[si].total {
+                let digest: [u8; 32] = streams[si].sha.finish(); streams[si].local_hex = std.enc.hex_str(digest); streams[si].sent_final = true
+                if !raw_dc && !streams[si].local_closed { p2p_endpoint.me_close_stream(mut ep, cid, streams[si].id); streams[si].local_closed = true }
+            }
+            if streams[si].sent < streams[si].total {
+                let n = std.num.min(chunk_bytes, streams[si].total - streams[si].sent); pp_fill_chunk(mut chunk, streams[si].id, streams[si].sent); let view = chunk.view_range(0, n); let res = p2p_endpoint.me_try_send(mut ep, cid, streams[si].id, view)
+                if res is .Sent { streams[si].sha.update(view); streams[si].sent = p2p_core.mc_sat_add(streams[si].sent, n); progressed = true }
+                else if res is .Closed { conn_lost = true }
+                else if res is .InvalidFormat { invalid = true; break }
+            }
+            si += 1
+        }
+        if invalid { break }
+        let si2: u64 = 0
+        while si2 < streams.len() {
+            if !streams[si2].receipt_done {
+                let r = p2p_endpoint.me_try_recv(mut ep, cid, streams[si2].id)
+                if r is .Data { bytes } {
+                    let n = bytes.len()
+                    if n > 0 {
+                        streams[si2].rx_buf.push_bytes(bytes); bytes_recv = p2p_core.mc_sat_add(bytes_recv, n)
+                        progressed = true; let parsed = pp_parse_done_receipt(streams[si2].rx_buf.view_range(0, streams[si2].rx_buf.len()))
+                        if parsed is .Some(rc) {
+                            streams[si2].receipt_done = true; streams[si2].receipt_bytes = rc.bytes; streams[si2].receipt_hex = rc.sha256_hex.clone()
+                            if streams[si2].sent_final && rc.bytes == streams[si2].total && rc.sha256_hex == streams[si2].local_hex { streams[si2].receipt_ok = true }
+                            done_count += 1
+                        }
+                    }
+                } else if r is .Eof { streams[si2].eof = true }
+                else if r is .Closed { reason: _r, retryable: _t } { conn_lost = true }
+                else if r is .Reset { code: _c } { invalid = true; break }
+            }
+            si2 += 1
+        }
+        if invalid || done_count >= streams.len() { break }
+        if pp_drain_events(mut ep, cid) { conn_lost = true }
+        let wait_ms = if progressed { 0u64 } else { 20u64 }; let _ = p2p_endpoint.me_step(mut ep, wait_ms)
+    }
+    let local_hexes: Vec<str> = []; let remote_hexes: Vec<str> = []; let bytes_sent: u64 = 0; let all_ok = true; let all_done = true
+    for i in 0u64..streams.len() {
+        if !streams[i].sent_final {
+            let digest: [u8; 32] = streams[i].sha.finish(); streams[i].local_hex = std.enc.hex_str(digest); streams[i].sent_final = true
+        }
+        local_hexes.push(streams[i].local_hex.clone())
+        if streams[i].receipt_done { remote_hexes.push(streams[i].receipt_hex.clone()) }
+        else { remote_hexes.push(""); all_done = false }
+        bytes_sent = p2p_core.mc_sat_add(bytes_sent, streams[i].sent)
+        if !streams[i].receipt_ok || streams[i].sent != streams[i].total { all_ok = false }
+    }
+    let local_comb = pp_combine_digests_hex(local_hexes); let remote_comb = if all_done { pp_combine_digests_hex(remote_hexes) } else { "" }
+    let ok = !timed_out && !invalid && all_done && all_ok && local_comb == remote_comb && local_comb.len() == 64; let err = if ok { "" }
+        else if timed_out { "bench timed out" }
+        else if invalid { "bench invalid frame/stream reset" }
+        else if !all_done { if conn_lost { "bench connection closed before DONE receipts" } else { "bench incomplete: missing DONE receipts" } }
+        else { "bench DONE receipt mismatch" }
+    PumpResult { ok, bytes_sent, bytes_recv, sha_local: local_comb.clone(), sha_remote: remote_comb.clone(), sha256_match: local_comb == remote_comb && local_comb.len() == 64, err }
+}
+priv fn pp_run_echo(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId, raw_dc: bool, total: u64, chunk_bytes: u64, deadline: Option<u64>) -> PumpResult needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let sid: u16 = 0u16
+    if !raw_dc {
+        match p2p_endpoint.me_open_stream(mut ep, cid) { .Ok(st) => sid = st.id, .Err(_) => return pp_pump_fail("me_open_stream failed") }
+    }
+    let chunk = std.Vec.zeroed_u8(chunk_bytes); let tx_sha = std.crypto.Sha256.new(); let rx_sha = std.crypto.Sha256.new(); let sent: u64 = 0; let recv: u64 = 0; let closed = false; let timed_out = false; let failed = ""; let local_closed = false
+    while sent < total || recv < total {
+        if deadline is .Some(d) && std.sys.Clock.now() >= d { timed_out = true; break }
+        let progressed = false
+        if sent < total {
+            let n = std.num.min(chunk_bytes, total - sent); pp_fill_chunk(mut chunk, sid, sent); let view = chunk.view_range(0, n); let res = p2p_endpoint.me_try_send(mut ep, cid, sid, view)
+            if res is .Sent { tx_sha.update(view); sent = p2p_core.mc_sat_add(sent, n); progressed = true }
+            else if res is .Closed { closed = true }
+            else if res is .InvalidFormat { failed = "echo send invalid format" }
+        }
+        if failed.len() > 0 { break }
+        if sent >= total && !local_closed && !raw_dc { p2p_endpoint.me_close_stream(mut ep, cid, sid); local_closed = true }
+        let turns: u64 = 0; let keep = true
+        while keep && turns < 64 {
+            let r = p2p_endpoint.me_try_recv(mut ep, cid, sid)
+            if r is .Data { bytes } {
+                let n = bytes.len()
+                if n > 0 {
+                    rx_sha.update(bytes); recv = p2p_core.mc_sat_add(recv, n); progressed = true; turns += 1
+                    if recv >= total { keep = false }
+                } else { keep = false }
+            } else if r is .Empty { keep = false }
+            else if r is .Eof { keep = false }
+            else if r is .Closed { reason: _r, retryable: _t } { closed = true; keep = false }
+            else if r is .Reset { code: _c } { failed = "echo stream reset"; keep = false }
+        }
+        if failed.len() > 0 { break }
+        if pp_drain_events(mut ep, cid) { closed = true }
+        if sent >= total && recv >= total { break }
+        if closed && (sent < total || recv < total) { break }
+        let wait_ms = if progressed { 0u64 } else { 10u64 }; let _ = p2p_endpoint.me_step(mut ep, wait_ms)
+    }
+    let tx_hex = std.enc.hex_str(tx_sha.finish()); let rx_hex = std.enc.hex_str(rx_sha.finish()); let ok = !timed_out && failed.len() == 0 && sent == total && recv == total && tx_hex == rx_hex
+    let err = if ok { "" } else if failed.len() > 0 { failed.clone() } else if timed_out { "echo timed out" }
+        else if closed { "echo connection closed early" } else { "echo short read/write" }
+    PumpResult { ok, bytes_sent: sent, bytes_recv: recv, sha_local: tx_hex.clone(), sha_remote: rx_hex.clone(), sha256_match: tx_hex == rx_hex && sent == total && recv == total, err }
+}
+priv fn pp_dial_cmd(a: DialArgs) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto } {
+    let raw_dc = a.common.raw_dc
+    let cfg = match pp_build_config(a.common) { .Ok(c) => c, .Err(msg) => { pp_emit_error(msg); return 1 } }
+    let ep = match p2p_endpoint.me_bind(cfg) { .Ok(e) => e, .Err(e) => { pp_emit_error("bind failed: $e"); return 1 } }
+    p2p_endpoint.me_tune_udp(ep); p2p_endpoint.me_refresh_default_routes(mut ep)
+    match p2p_endpoint.me_wait_ready(mut ep, a.common.ready_timeout_ms) {
+        .Ok(_) => ()
+        .Err(e) => { pp_emit_error("wait_ready failed: $e"); p2p_endpoint.me_close(move ep, .None, 200); return 1 }
+    }
+    let dopt = p2p_endpoint.me_dial_options(); dopt.protocol = a.common.protocol.clone(); dopt.raw_datachannel = .Some(raw_dc)
+    dopt.expected_peer_key = .RemoteKey; dopt.conn = .None; dopt.rx_high_water_bytes = .None; dopt.timeout_ms = if a.common.timeout_ms == 0 { PP_DEFAULT_DIAL_TIMEOUT_MS } else { a.common.timeout_ms }
+    let conn = match p2p_endpoint.me_dial(mut ep, a.peer_key, dopt) {
+        .Ok(c) => c
+        .Err(e) => { pp_emit_error("dial failed: $e"); p2p_endpoint.me_close(move ep, .None, 200); return 1 }
+    }
+    if a.wait_direct_ms > 0 { let _ = p2p_endpoint.me_wait_direct(mut ep, conn.id, a.wait_direct_ms) }
+    if a.restart_ice {
+        let _ = p2p_endpoint.me_restart_ice(mut ep, conn.id); let wd = if a.wait_direct_ms > 5000 { a.wait_direct_ms } else { 5000 }; let _ = p2p_endpoint.me_wait_direct(mut ep, conn.id, wd)
+    }
+    let t0 = std.sys.Clock.now(); let chunk_raw = if a.chunk_bytes > 0 { a.chunk_bytes } else if raw_dc { PP_DEFAULT_RAW_CHUNK_BYTES } else { p2p_endpoint.me_max_frame_bytes(ep, false) }; let chunk_bytes = if chunk_raw == 0 { 1u64 } else { chunk_raw }
+    let deadline: Option<u64> = if a.common.timeout_ms == 0 { .None } else { .Some(p2p_core.mc_sat_add(t0, a.common.timeout_ms.saturating_mul(1_000_000u64))) }
+    let bytes_sent: u64 = 0; let bytes_recv: u64 = 0; let sha_local = pp_sha256_hex([]); let sha_remote = sha_local.clone(); let smatch = true; let ok = true; let err_msg = ""
+    if a.bench_bytes > 0 {
+        let pr = pp_run_bench(mut ep, conn.id, raw_dc, a.bench_bytes, a.streams, chunk_bytes, deadline); ok = pr.ok; bytes_sent = pr.bytes_sent; bytes_recv = pr.bytes_recv
+        sha_local = pr.sha_local; sha_remote = pr.sha_remote; smatch = pr.sha256_match; err_msg = pr.err
+    } else if a.echo_bytes > 0 {
+        let pr = pp_run_echo(mut ep, conn.id, raw_dc, a.echo_bytes, chunk_bytes, deadline); ok = pr.ok; bytes_sent = pr.bytes_sent; bytes_recv = pr.bytes_recv; sha_local = pr.sha_local; sha_remote = pr.sha_remote; smatch = pr.sha256_match; err_msg = pr.err
+    }
+    let t1 = std.sys.Clock.now(); let elapsed_ns = p2p_core.mc_sat_sub(t1, t0); let mb_bytes = if a.bench_bytes > 0 { bytes_sent } else if a.echo_bytes > 0 { bytes_recv } else { 0u64 }
+    let rep = pp_make_report(mut ep, conn.id, "dial", ok, bytes_sent, bytes_recv, sha_local, sha_remote, smatch, elapsed_ns, mb_bytes, conn.remote_key); p2p_endpoint.me_close_conn(mut ep, conn.id)
+    let _ = p2p_endpoint.me_wait_drained(mut ep, conn.id, 2000); p2p_endpoint.me_close(move ep, .None, 200)
+    if !ok && err_msg.len() > 0 { pp_emit_error(err_msg) }
+    pp_emit(pp_report_json(rep))
+    if ok { 0 } else { 1 }
+}
+// ---------- entry ----------
+priv fn pp_run() -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto } {
+    let raw = std.os.args()
+    match pp_parse_args(raw) {
+        .Ok(.Help) => { pp_emit(pp_help_text()); 0 }
+        .Ok(.Keygen { args }) => pp_keygen_cmd(args.seed_hex)
+        .Ok(.Stun { args }) => pp_stun_cmd(args)
+        .Ok(.Listen { args }) => pp_listen_cmd(args)
+        .Ok(.Dial { args }) => pp_dial_cmd(args)
+        .Err(msg) => { std.sys.Stdio.eprintln("p2p-probe: ${msg}"); std.sys.Stdio.eprintln("try: p2p-probe --help"); 2 }
+    }
+}
+/// Entry point for the `p2p-probe` CLI binary.
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } { pp_run() }
+}

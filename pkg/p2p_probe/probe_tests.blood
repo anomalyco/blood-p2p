@@ -1,0 +1,335 @@
+/// Unit tests for `p2p_probe` argument parsing, JSON/throughput formatting, receipts, and payloads.
+namespace p2p_probe
+priv fn ppt_str_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    if !s.is_empty() { b.push_str(s) }
+    b.into_vec()
+}
+priv fn ppt_parse(args: [str]) -> ParsedCmd {
+    match pp_parse_args(args) {
+        .Ok(c) => c
+        .Err(_) => {
+            assert false
+            .Help
+        }
+    }
+}
+priv fn ppt_is_err(args: [str]) -> bool {
+    match pp_parse_args(args) {
+        .Err(_) => true
+        .Ok(_) => false
+    }
+}
+priv fn ppt_hash_stream(stream_id: u16, total: u64, chunk_bytes: u64) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    let csz = if chunk_bytes == 0 { 1u64 } else { chunk_bytes }
+    let cap = if total < csz { total } else { csz }
+    let buf = std.Vec.zeroed_u8(cap)
+    let off: u64 = 0
+    while off < total {
+        let n = std.num.min(csz, total - off)
+        pp_fill_chunk(mut buf, stream_id, off)
+        h.update(buf.view_range(0, n))
+        off += n
+    }
+    h.finish()
+}
+priv fn ppt_same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+test "pp_parse_args handles help, missing subcommand, and unknown commands" {
+    assert ppt_parse(["--help"]) is .Help
+    assert ppt_parse(["-h"]) is .Help
+    assert ppt_parse(["help"]) is .Help
+    assert ppt_parse(["listen", "--help"]) is .Help
+    assert ppt_parse(["dial", "--stun", "1.2.3.4:3478", "-h"]) is .Help
+    assert ppt_is_err([])
+    assert ppt_is_err(["bogus"])
+    assert ppt_is_err(["keygen", "--help=x"])
+    assert ppt_is_err(["stun", "--stun"])
+}
+test "keygen argument parsing validates seed hex" {
+    let seed_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    match ppt_parse(["keygen", "--seed-hex", seed_hex]) {
+        .Keygen { args } => {
+            let .Some(seed) = args.seed_hex else { assert false; return }
+            assert seed[0] == 0x00 && seed[1] == 0x11 && seed[31] == 0xff
+        }
+        _ => assert false
+    }
+    match ppt_parse(["keygen"]) {
+        .Keygen { args } => assert args.seed_hex is .None
+        _ => assert false
+    }
+    assert ppt_is_err(["keygen", "--seed-hex", "abcd"])
+    assert ppt_is_err(["keygen", "--seed-hex", "zz112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"])
+    assert ppt_is_err(["keygen", "--seed-hex"])
+    assert ppt_is_err(["keygen", "extra"])
+}
+test "stun argument parsing accepts two servers, bind, and timeout" {
+    match ppt_parse(["stun", "--stun", "127.0.0.1:3478", "--stun2", "10.0.0.1:3479", "--bind", "127.0.0.1:0", "--timeout-ms", "500"]) {
+        .Stun { args } => {
+            assert args.stun == "127.0.0.1:3478"
+            let .Some(s2) = args.stun2 else { assert false; return }
+            assert s2 == "10.0.0.1:3479"
+            assert args.bind.port == 0
+            assert p2p_endpoint.me_format_sockaddr(args.bind) == "127.0.0.1:0"
+            assert args.timeout_ms == 500
+        }
+        _ => assert false
+    }
+    match ppt_parse(["stun", "--stun", "stun.example.test:3478"]) {
+        .Stun { args } => {
+            assert args.stun2 is .None
+            assert args.timeout_ms == PP_DEFAULT_STUN_TIMEOUT_MS
+            assert p2p_endpoint.me_format_sockaddr(args.bind) == "0.0.0.0:0"
+        }
+        _ => assert false
+    }
+    assert ppt_is_err(["stun"])
+    assert ppt_is_err(["stun", "--stun", "bad host"])
+    assert ppt_is_err(["stun", "--stun", "127.0.0.1:3478", "--bind", "[::1]:0"])
+    assert ppt_is_err(["stun", "--stun", "127.0.0.1:3478", "--timeout-ms", "x"])
+    assert ppt_is_err(["stun", "--stun", "127.0.0.1:3478", "--sink"])
+}
+test "listen argument parsing covers defaults and full flag set" {
+    match ppt_parse(["listen"]) {
+        .Listen { args } => {
+            assert args.common.relay_urls.len() == 1
+            assert args.common.relay_urls[0] == PP_DEFAULT_RELAY
+            assert args.common.stun is .Auto
+            assert args.common.turn is .None
+            assert args.common.udp
+            assert args.common.ipv6 is .None
+            assert !args.common.raw_dc
+            assert args.common.timeout_ms == 0
+            assert args.common.ready_timeout_ms == PP_DEFAULT_READY_TIMEOUT_MS
+            assert args.echo && !args.sink
+            assert args.expect_bytes == 0
+            assert args.max_conns is .None
+            assert args.rx_pause_ms == 0
+        }
+        _ => assert false
+    }
+    let seed_hex = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+    let argv = ["listen", "--relay", "ws://127.0.0.1:9001/ws", "--relay", "wss://relay.example.test/ws", "--stun", "none", "--turn", "10.0.0.2:3478", "--turn-user", "u", "--turn-pass", "p", "--tls-ca", "ca.pem", "--bind", "127.0.0.1:41000", "--no-udp", "--no-ipv6", "--raw-dc", "--protocol", "bench", "--seed-hex", seed_hex, "--ready-timeout-ms", "2500", "--timeout-ms", "9000", "--sink", "--expect-bytes", "4096", "--max-conns", "2", "--rx-pause-ms", "75"]
+    match ppt_parse(argv) {
+        .Listen { args } => {
+            assert args.common.relay_urls.len() == 2
+            assert args.common.relay_urls[1] == "wss://relay.example.test/ws"
+            assert args.common.stun is .Disabled
+            let .Some(turn) = args.common.turn else { assert false; return }
+            assert turn.server == "10.0.0.2:3478" && turn.username == "u" && turn.password == "p"
+            let .Some(ca) = args.common.tls_ca else { assert false; return }
+            assert ca == "ca.pem"
+            assert p2p_endpoint.me_format_sockaddr(args.common.bind) == "127.0.0.1:41000"
+            assert !args.common.udp
+            assert args.common.ipv6 == .Some(false)
+            assert args.common.raw_dc
+            assert args.common.protocol == "bench"
+            assert args.common.ready_timeout_ms == 2500
+            assert args.common.timeout_ms == 9000
+            assert args.sink && !args.echo
+            assert args.expect_bytes == 4096
+            assert args.max_conns == .Some(2)
+            assert args.rx_pause_ms == 75
+        }
+        _ => assert false
+    }
+    match ppt_parse(["listen", "--offline", "--echo"]) {
+        .Listen { args } => {
+            assert args.common.relay_urls.len() == 0
+            assert args.common.stun is .Auto
+            assert args.echo && !args.sink
+        }
+        _ => assert false
+    }
+    match ppt_parse(["listen", "--relay", "none"]) {
+        .Listen { args } => assert args.common.relay_urls.len() == 0
+        _ => assert false
+    }
+    match ppt_parse(["listen", "--stun", "192.0.2.1:3478"]) {
+        .Listen { args } => {
+            let s = args.common.stun
+            if s is .Addr { addr } { assert addr == "192.0.2.1:3478" } else { assert false }
+        }
+        _ => assert false
+    }
+    assert ppt_is_err(["listen", "--echo", "--sink"])
+    assert ppt_is_err(["listen", "--turn", "10.0.0.2:3478"])
+    assert ppt_is_err(["listen", "--turn", "10.0.0.2:3478", "--turn-user", "u"])
+    assert ppt_is_err(["listen", "--turn-user", "u"])
+    assert ppt_is_err(["listen", "--relay", "http://bad"])
+    assert ppt_is_err(["listen", "--relay", "none", "--relay", "ws://127.0.0.1:1/ws"])
+    assert ppt_is_err(["listen", "--relay"])
+    assert ppt_is_err(["listen", "--bind", "not-an-addr"])
+    assert ppt_is_err(["listen", "--protocol"])
+    assert ppt_is_err(["listen", "--bench-bytes", "10"])
+    assert ppt_is_err(["listen", "--restart-ice"])
+    assert ppt_is_err(["listen", "--timeout-ms", "-1"])
+    assert ppt_is_err(["listen", "--streams", "2"])
+    assert ppt_is_err(["listen", "positional"])
+    assert ppt_is_err(["listen", "--bogus"])
+}
+test "dial argument parsing covers positional key and flags" {
+    let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let argv = ["dial", key_hex.clone(), "--offline", "--stun", "192.0.2.1:3478", "--bind", "0.0.0.0:0", "--raw-dc", "--protocol", "bench", "--timeout-ms", "30000", "--ready-timeout-ms", "4000", "--bench-bytes", "1048576", "--chunk-bytes", "8192", "--streams", "4", "--wait-direct-ms", "500", "--restart-ice", "--echo"]
+    // --echo is listen-only, so this must fail.
+    assert ppt_is_err(argv)
+    let ok_argv = ["dial", key_hex.clone(), "--offline", "--stun", "192.0.2.1:3478", "--bind", "0.0.0.0:0", "--raw-dc", "--protocol", "bench", "--timeout-ms", "30000", "--ready-timeout-ms", "4000", "--bench-bytes", "1048576", "--chunk-bytes", "8192", "--streams", "4", "--wait-direct-ms", "500", "--restart-ice"]
+    match ppt_parse(ok_argv) {
+        .Dial { args } => {
+            assert p2p_core.mc_hex_encode(args.peer_key) == key_hex.clone()
+            assert args.common.relay_urls.len() == 0
+            assert args.common.raw_dc
+            assert args.common.protocol == "bench"
+            assert args.common.timeout_ms == 30000
+            assert args.common.ready_timeout_ms == 4000
+            assert args.bench_bytes == 1048576
+            assert args.chunk_bytes == 8192
+            assert args.streams == 4
+            assert args.echo_bytes == 0
+            assert args.wait_direct_ms == 500
+            assert args.restart_ice
+        }
+        _ => assert false
+    }
+    match ppt_parse(["dial", key_hex.clone(), "--echo-bytes", "4096"]) {
+        .Dial { args } => {
+            assert args.echo_bytes == 4096
+            assert args.common.timeout_ms == PP_DEFAULT_DIAL_TIMEOUT_MS
+            assert args.common.relay_urls.len() == 1
+            assert args.common.relay_urls[0] == PP_DEFAULT_RELAY
+            assert args.streams == 1
+        }
+        _ => assert false
+    }
+    assert ppt_is_err(["dial"])
+    assert ppt_is_err(["dial", "--bench-bytes", "10"])
+    assert ppt_is_err(["dial", "abcd"])
+    assert ppt_is_err(["dial", key_hex.clone(), key_hex.clone()])
+    assert ppt_is_err(["dial", key_hex.clone(), "--streams", "0"])
+    assert ppt_is_err(["dial", key_hex.clone(), "--bench-bytes", "10", "--echo-bytes", "10"])
+    assert ppt_is_err(["dial", key_hex.clone(), "--echo-bytes", "10", "--streams", "2"])
+    assert ppt_is_err(["dial", key_hex.clone(), "--chunk-bytes", "999999999"])
+    assert ppt_is_err(["dial", key_hex.clone(), "--sink"])
+    assert ppt_is_err(["dial", key_hex.clone(), "--expect-bytes", "10"])
+    assert ppt_is_err(["dial", key_hex.clone(), "--rx-pause-ms", "10"])
+}
+test "JSON escaping, optionals, path classes, and relay limits" {
+    assert pp_json_escape("") == ""
+    assert pp_json_escape("plain") == "plain"
+    assert pp_json_escape("a\"b\\c") == "a\\\"b\\\\c"
+    let cb = std.bytes.Bytes.with_capacity(1); cb.push_byte(0x01u8)
+    let one = cb.to_str()?
+    assert pp_json_escape(one) == "\\u0001"
+    assert pp_json_escape("a\nb\tc") == "a\\nb\\tc"
+    assert pp_json_str("hi") == "\"hi\""
+    assert pp_json_str("x\"y") == "\"x\\\"y\""
+    assert pp_json_u64(42) == "42"
+    assert pp_json_bool(true) == "true" && pp_json_bool(false) == "false"
+    assert pp_json_opt_addr(.None) == "null"
+    let sa = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: 9000 }
+    assert pp_json_opt_addr(.Some(sa)) == "\"127.0.0.1:9000\""
+    assert pp_json_relay_limits(.None) == "null"
+    let lim = p2p_relay.RelayLimits { max_relay_data_bytes: 65536, max_tx_buf_bytes: 458752, rate_per_sec: 60, rate_burst: 120 }
+    assert pp_json_relay_limits(.Some(lim)) == "{\"max_relay_data_bytes\":65536,\"max_tx_buf_bytes\":458752,\"rate_per_sec\":60,\"rate_burst\":120}"
+    assert pp_path_mode_class(.DirectLan) == "DirectLan"
+    assert pp_path_mode_class(.DirectV4) == "DirectWan"
+    assert pp_path_mode_class(.DirectV6) == "DirectWan"
+    assert pp_path_mode_class(.Relay) == "Relay"
+    assert pp_path_mode_class(.None) == "None"
+}
+test "mb_per_sec formatting uses integer math with three decimals" {
+    assert pp_fmt_mb_per_sec(0, 1_000_000_000) == "0.000"
+    assert pp_fmt_mb_per_sec(0, 0) == "0.000"
+    assert pp_fmt_mb_per_sec(1_000_000, 1_000_000_000) == "1.000"
+    assert pp_fmt_mb_per_sec(1_000_000, 1_500_000_000) == "0.666"
+    assert pp_fmt_mb_per_sec(10_000_000, 2_000_000_000) == "5.000"
+    assert pp_fmt_mb_per_sec(123_456_789, 1_000_000_000) == "123.456"
+    assert pp_fmt_mb_per_sec(1_234_567, 1_000_000_000) == "1.234"
+    assert pp_fmt_mb_per_sec(5_000, 1_000_000_000) == "0.005"
+    assert pp_fmt_mb_per_sec(999_999, 1_000_000_000) == "0.999"
+    assert pp_fmt_mb_per_sec(50_000, 1_000_000_000) == "0.050"
+    assert pp_fmt_mb_per_sec(10_000_000_000, 1_000_000_000) == "10000.000"
+}
+test "DONE receipt format and parse round-trip with strict validation" {
+    let hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let line = pp_format_done_receipt(1024, hex)
+    assert line == "DONE:1024:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let .Some(r1) = pp_parse_done_receipt(ppt_str_bytes(line)) else { assert false; return }
+    assert r1.bytes == 1024 && r1.sha256_hex == hex
+    let spaced = " \t\r\nDONE:0:${hex}\r\n "
+    let .Some(r2) = pp_parse_done_receipt(ppt_str_bytes(spaced)) else { assert false; return }
+    assert r2.bytes == 0 && r2.sha256_hex == hex
+    let upper = "DONE:7:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+    let .Some(r3) = pp_parse_done_receipt(ppt_str_bytes(upper)) else { assert false; return }
+    assert r3.bytes == 7 && r3.sha256_hex == hex
+    assert pp_parse_done_receipt(ppt_str_bytes("")) is .None
+    assert pp_parse_done_receipt(ppt_str_bytes("DONE:")) is .None
+    assert pp_parse_done_receipt(ppt_str_bytes("DONE:12:")) is .None
+    assert pp_parse_done_receipt(ppt_str_bytes("DONE:abc:${hex}")) is .None
+    assert pp_parse_done_receipt(ppt_str_bytes("DONE::${hex}")) is .None
+    assert pp_parse_done_receipt(ppt_str_bytes("done:1:${hex}")) is .None
+    assert pp_parse_done_receipt(ppt_str_bytes("DONE:1:${hex}00")) is .None
+    assert pp_parse_done_receipt(ppt_str_bytes("DONE:1:${hex[0..63]}")) is .None
+    assert pp_parse_done_receipt(ppt_str_bytes("DONE:1:zz7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")) is .None
+    assert pp_parse_done_receipt(ppt_str_bytes("DONE:1:${hex} extra")) is .None
+    assert pp_parse_done_receipt(ppt_str_bytes("DONE:1:2:${hex}")) is .None
+    let maxr = pp_parse_done_receipt(ppt_str_bytes("DONE:9999999999999999999999999999999999999999:${hex}"))
+    if maxr is .Some(rc) { assert rc.bytes == 18446744073709551615 && rc.sha256_hex == hex } else { assert false }
+}
+test "payload chunk generator is deterministic and stamps stream id and offset" {
+    let a = std.Vec.zeroed_u8(64)
+    let b = std.Vec.zeroed_u8(64)
+    pp_fill_chunk(mut a, 3u16, 1024u64)
+    pp_fill_chunk(mut b, 3u16, 1024u64)
+    assert ppt_same(a.view_range(0, 64), b.view_range(0, 64))
+    assert a[0] == 0x00 && a[2] == 0x00 && a[6] == 0x00 && a[7] == 0x03
+    assert a[8] == 0x00 && a[14] == 0x04 && a[15] == 0x00
+    // Byte 16 keeps the pattern: (16*31 + 17) & 0xff = 1.
+    assert a[16] == 1
+    assert a[17] == ((17u64 * 31 + 17) & 0xff).to_u8()
+    let c = std.Vec.zeroed_u8(64)
+    pp_fill_chunk(mut c, 4u16, 1024u64)
+    assert !ppt_same(a.view_range(0, 64), c.view_range(0, 64))
+    let d = std.Vec.zeroed_u8(64)
+    pp_fill_chunk(mut d, 3u16, 1025u64)
+    assert !ppt_same(a.view_range(0, 64), d.view_range(0, 64))
+    let small = std.Vec.zeroed_u8(10)
+    pp_fill_chunk(mut small, 0x1234u16, 1u64)
+    assert small[0] == 0x00 && small[5] == 0x00 && small[6] == 0x12 && small[7] == 0x34
+    assert pp_stream_len(10, 3, 0) == 4 && pp_stream_len(10, 3, 1) == 3 && pp_stream_len(10, 3, 2) == 3
+    assert pp_stream_len(9, 3, 2) == 3 && pp_stream_len(0, 4, 0) == 0
+    assert pp_stream_len(10, 3, 3) == 0 && pp_stream_len(10, 0, 0) == 0
+}
+test "SHA-256 helpers and chunked payload hash are deterministic" {
+    assert pp_sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert pp_sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let d1 = ppt_hash_stream(1u16, 1000u64, 64u64)
+    let d2 = ppt_hash_stream(1u16, 1000u64, 64u64)
+    let d3 = ppt_hash_stream(2u16, 1000u64, 64u64)
+    assert std.enc.hex_str(d1) == std.enc.hex_str(d2)
+    assert std.enc.hex_str(d1) != std.enc.hex_str(d3)
+    let h = std.crypto.Sha256.new()
+    let buf = std.Vec.zeroed_u8(16)
+    pp_fill_chunk(mut buf, 1u16, 0u64)
+    h.update(buf.view_range(0, 16))
+    pp_fill_chunk(mut buf, 1u16, 16u64)
+    h.update(buf.view_range(0, 7))
+    let manual: [u8; 32] = h.finish()
+    let got = ppt_hash_stream(1u16, 23u64, 16u64)
+    assert std.enc.hex_str(manual) == std.enc.hex_str(got)
+    let h1 = std.enc.hex_str(d1)
+    assert pp_combine_digests_hex([h1.clone()]) == h1
+    let h3 = std.enc.hex_str(d3)
+    let cat = std.bytes.Bytes.new()
+    cat.push_bytes(d1)
+    cat.push_bytes(d3)
+    let combined = pp_sha256_hex(cat.view_range(0, cat.len()))
+    assert pp_combine_digests_hex([h1, h3.clone()]) == combined
+    assert pp_combine_digests_hex([]) == pp_sha256_hex("")
+}
+

@@ -16,8 +16,8 @@ What it is **not**:
 
 ## 2. Architecture & package layers
 
-The workspace has 14 packages split between a pure sans-IO protocol core (8 packages) and
-verification / host adapters (6 packages):
+The workspace has 16 packages split between a pure sans-IO protocol core (8 packages) and
+verification / host adapters (8 packages):
 
 ```text
   Host / Verify:   p2p_io (CLI/UDP)   p2p_ffi (C ABI / WASM32)   p2p_verify   p2p_relay_srv
@@ -43,6 +43,8 @@ verification / host adapters (6 packages):
 | `p2p_pair` | Core | Four-word BIP-39 pairing, Argon2id lookup key, RFC 9382 SPAKE2 over `edwards25519`, single-guess FSM, MAC'd enrollment (`opencode-pair/1`) |
 | `p2p_verify` | Verify | BFS model checking, Tarjan liveness, real-code conformance, deterministic NAT/WAN simulator, fuzzing, and 33-mutant `break_gate` |
 | `p2p_io` | Host | Single-poll OS IPv4/IPv6 UDP, clock, and random adapter; builds the `p2p-peer` CLI (`control`, `doctor`, SDP interop) |
+| `p2p_endpoint` | Host | Reusable pure-Blood `Endpoint` runtime library (zero FFI, no `entry`, `needs { crypto.Crypto }`): shared IPv4/IPv6 UDP mux, STUN `srflx` + trickle ICE + refresh, optional TURN, `ws://`/`wss://` signaling, negotiated relay limits + `relay_bp`, carrier & `raw_datachannel` modes |
+| `p2p_probe` | Host | Standalone `p2p-probe` CLI (`listen`, `dial`, `keygen`, `stun`) wrapping `p2p_endpoint` with `crypto.awslc.Live` |
 | `p2p_ffi_core` | Host | Shared, backend-agnostic handle registry and batched wire codec (zero FFI, `needs { crypto.Crypto }`) |
 | `p2p_ffi` | Host | Native batched C ABI (24 `bp_*` exports, `--rt-prefix`, `cdylib`/`staticlib`) backed by `crypto.awslc.Live` |
 | `p2p_ffi_wasm` | Host | 0-import `wasm32-unknown-unknown` cdylib (24 `bp_*` exports) backed by `crypto.Unaudited` |

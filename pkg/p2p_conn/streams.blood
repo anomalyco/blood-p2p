@@ -18,6 +18,7 @@ priv const MN_MAX_FENCE_ENTRIES: u64 = 4096
 pub struct CarrierTx {
     seq: u32
     bytes: Vec<u8>
+    priv relay_epoch: u64 = 0
 }
 
 pub struct CarrierPending {
@@ -56,6 +57,10 @@ pub struct CarrierStream {
     priv rx_max_data: u64
     priv rx_win_sent: bool
     priv rx_win_pending: bool
+    priv dup_acks: u32 = 0
+    priv dup_ack_seq: u32 = 0
+    priv fin_epoch: u64 = 0
+    priv reset_epoch: u64 = 0
 }
 
 priv fn mn_st_new(id: u16, local: bool) -> CarrierStream {
@@ -105,7 +110,10 @@ priv fn mn_st_find(cs: CarrierState, sid: u16) -> Option<u64> { cs.stream_index.
 
 priv fn mn_st_wipe_queues(mut cs: CarrierState, i: u64) {
     let qn = cs.streams[i].unacked.len()
-    while cs.streams[i].unacked.pop_front() is .Some(tx) { p2p_core.mc_wipe_vec(mut tx.bytes) }
+    while cs.streams[i].unacked.pop_front() is .Some(tx) {
+        mn_pace_release_tx(mut cs, tx.bytes.len(), tx.relay_epoch)
+        p2p_core.mc_wipe_vec(mut tx.bytes)
+    }
     cs.tx_bytes -= cs.streams[i].tx_bytes
     cs.tx_msgs -= qn
     cs.streams[i].tx_bytes = 0
@@ -313,10 +321,9 @@ priv fn mn_car_apply_fence(mut cs: CarrierState, raw: [u8]) {
         let keep: Vec<(u16, u32)> = []
         let old = std.mem.take(mut cs.remote_fence)
         for (fid, fend) in old {
-            let still = false
-            for (psid, pend) in parsed {
-                if psid == fid && pend == fend { still = true; break }
-            }
+            let still = for (psid, pend) in parsed {
+                if psid == fid && pend == fend { break true }
+            } else { false }
             if still { keep.push((fid, fend)) }
         }
         cs.remote_fence = move keep
@@ -403,7 +410,8 @@ pub fn mn_close_stream(mut c: P2pConn, stream_id: u16, now_ns: u64) -> Vec<P2pAc
     let frame = mn_car_header(7, stream_id, c.carrier.streams[i].next_tx_seq, c.carrier.streams[i].expected_rx_seq, 0).into_vec()
     if c.path.active != .None {
         if c.carrier.streams[i].next_rtx_ns is .None { mn_st_arm(mut c.carrier, i, now_ns, MN_RTO_MS) }
-        let _ = mn_write(mut c, c.path.via_channel, move frame, now_ns, mut out)
+        let sent = mn_write(mut c, c.path.via_channel, move frame, now_ns, mut out)
+        if sent == .Sent && !c.path.via_channel { c.carrier.streams[i].fin_epoch = c.carrier.relay_epoch }
     } else {
         p2p_core.mc_wipe_vec(mut frame)
     }
@@ -418,6 +426,7 @@ pub fn mn_reset_stream(mut c: P2pConn, stream_id: u16, code: u16, now_ns: u64) -
     let .Some(i) = mn_st_find(c.carrier, stream_id) else { return out }
     if c.carrier.streams[i].local_reset || c.carrier.streams[i].done { return out }
     mn_st_wipe_queues(mut c.carrier, i)
+    mn_pace_absorb_released(mut c)
     let already_remote = c.carrier.streams[i].remote_reset
     let rx_seq = c.carrier.streams[i].expected_rx_seq
     c.carrier.streams[i].local_reset = true
@@ -431,7 +440,8 @@ pub fn mn_reset_stream(mut c: P2pConn, stream_id: u16, code: u16, now_ns: u64) -
         let frame = mn_car_header(8, stream_id, code.to_u32(), rx_seq, 0).into_vec()
         if c.path.active != .None {
             mn_st_arm(mut c.carrier, i, now_ns, MN_RTO_MS)
-            let _ = mn_write(mut c, c.path.via_channel, move frame, now_ns, mut out)
+            let sent = mn_write(mut c, c.path.via_channel, move frame, now_ns, mut out)
+            if sent == .Sent && !c.path.via_channel { c.carrier.streams[i].reset_epoch = c.carrier.relay_epoch }
         } else {
             c.carrier.streams[i].next_rtx_ns = .None
             mn_car_sync_rtx(mut c.carrier)
@@ -453,3 +463,45 @@ pub fn mn_reset_stream(mut c: P2pConn, stream_id: u16, code: u16, now_ns: u64) -
 }
 
 pub fn mn_stream_count(c: P2pConn) -> u64 { c.carrier.active_streams }
+priv fn mn_pace_mark_tail(mut cs: CarrierState, sid: u16, epoch: u64) {
+    let .Some(i) = mn_st_find(cs, sid) else { return }
+    let .Some(tx) = cs.streams[i].unacked.pop_back() else { return }
+    tx.relay_epoch = epoch
+    cs.streams[i].unacked.push_back(move tx)
+}
+priv fn mn_pace_mark_tx(mut cs: CarrierState, sid: u16, seq: u32, epoch: u64) {
+    let .Some(i) = mn_st_find(cs, sid) else { return }
+    let next: std.VecDeque<CarrierTx> = std.VecDeque.new()
+    while cs.streams[i].unacked.pop_front() is .Some(tx) {
+        if tx.seq == seq { tx.relay_epoch = epoch }
+        next.push_back(move tx)
+    }
+    cs.streams[i].unacked = move next
+}
+priv fn mn_st_has_unsent_tx(st: CarrierStream, epoch: u64) -> bool {
+    for k in 0u64..st.unacked.len() {
+        if st.unacked.get(k) is .Some(tx) && tx.relay_epoch != epoch { return true }
+    }
+    false
+}
+priv fn mn_stream_has_unsent(cs: CarrierState, sid: u16, epoch: u64) -> bool {
+    let .Some(i) = mn_st_find(cs, sid) else { return false }
+    mn_st_has_unsent_tx(cs.streams[i], epoch)
+}
+priv fn mn_car_has_unsent_relay(cs: CarrierState) -> bool {
+    let epoch = cs.relay_epoch
+    for st in cs.streams {
+        if mn_st_has_unsent_tx(st, epoch) { return true }
+        if st.local_reset && !st.reset_acked && st.reset_epoch != epoch { return true }
+        if !st.remote_reset && st.local_fin && !st.local_reset && !st.fin_acked && st.fin_epoch != epoch { return true }
+    }
+    if cs.local_half_closed && !cs.half_close_acked && cs.conn_fin_epoch != epoch { return true }
+    false
+}
+priv fn mn_pace_eff_rate(lim: p2p_relay.RelayLimits) -> (u64, u64) {
+    let r = lim.rate_per_sec.to_u64()
+    let b = lim.rate_burst.to_u64()
+    let rate = if r == 0 { 0u64 } else if r >= 20 { (r * 9) / 10 } else if r >= 5 { r - 1 } else { r }
+    let burst = if b >= 8 { (b * 3) / 4 } else { std.num.max(1u64, b) }
+    (rate, burst)
+}

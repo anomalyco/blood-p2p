@@ -1,0 +1,411 @@
+/// Relay-path congestion window, token-bucket pacing, explicit backpressure,
+/// and 3-duplicate-ACK fast retransmit over the signaling relay.
+namespace p2p_conn
+/// Worst-case wire overhead of a carrier frame through relay AEAD, binary
+/// `relay_data` header, and a 10-byte WebSocket frame header (14 + 25 + 33 + 10).
+pub const MN_RELAY_WIRE_OVERHEAD: u64 = 82
+priv const RP_NS_PER_MS: u64 = 1_000_000
+priv const RP_NS_PER_SEC: u64 = 1_000_000_000
+priv const RP_PAUSE_MS: u64 = 2_000
+priv const RP_RATE_PAUSE_MS: u64 = 100
+priv const RP_DROP_REPAIR_MS: u64 = 50
+priv const RP_MAX_RTO_MS: u64 = 8_000
+/// Observable relay pacing counters for telemetry and tests.
+@derive(Eq, Show, Default)
+pub struct RelayPaceStats {
+    cwnd_bytes: u64, max_cwnd_bytes: u64, in_flight_bytes: u64, paused: bool,
+    bp_pauses: u64, bp_resumes: u64, bp_drops: u64, rate_limited: u64, fast_rtx: u64,
+}
+/// Per-connection relay TX pacing state.
+pub struct RelayPace {
+    limits: p2p_relay.RelayLimits, cwnd_bytes: u64, max_cwnd_bytes: u64,
+    min_cwnd_bytes: u64, max_frame_wire: u64, ssthresh_bytes: u64, in_flight_bytes: u64,
+    paused: bool, pause_deadline_ns: Option<u64>, bp_pauses: u64, bp_resumes: u64,
+    bp_drops: u64, rate_limited: u64, fast_rtx: u64, eff_rate: u64, eff_burst: u64,
+    tokens: u64, rem_num: u64, last_refill_ns: u64, rate_pause_until_ns: Option<u64>,
+    want_rate_wake: bool, has_unsent: bool, need_drop_repair: bool,
+}
+pub fn mn_relay_limits_default() -> p2p_relay.RelayLimits {
+    p2p_relay.RelayLimits {
+        max_relay_data_bytes: p2p_relay.MR_SIG_MAX_RELAY_DATA, max_tx_buf_bytes: p2p_relay.MR_SIG_DEFAULT_MAX_TX_BUF,
+        rate_per_sec: 0, rate_burst: 0,
+    }
+}
+priv fn mn_pace_clamp_limits(lim: p2p_relay.RelayLimits) -> p2p_relay.RelayLimits {
+    let max_data = std.num.min(
+        std.num.max(lim.max_relay_data_bytes, p2p_relay.MR_SIG_MIN_RELAY_DATA),
+        p2p_relay.MR_SIG_MAX_RELAY_DATA,
+    )
+    let max_tx = std.num.max(max_data, lim.max_tx_buf_bytes)
+    p2p_relay.RelayLimits {
+        max_relay_data_bytes: max_data, max_tx_buf_bytes: max_tx,
+        rate_per_sec: lim.rate_per_sec, rate_burst: lim.rate_burst,
+    }
+}
+priv fn mn_pace_new(limits: p2p_relay.RelayLimits, now_ns: u64) -> RelayPace {
+    let lim = mn_pace_clamp_limits(limits)
+    let max_frame = mn_relay_wire_len(lim.max_relay_data_bytes - 25)
+    let min_cwnd = max_frame
+    let max_cwnd = std.num.max(min_cwnd, lim.max_tx_buf_bytes.saturating_mul(72) / 100)
+    let init_cwnd = std.num.min(max_cwnd, max_frame.saturating_mul(4))
+    let (eff_rate, eff_burst) = mn_pace_eff_rate(lim)
+    RelayPace {
+        limits: lim, cwnd_bytes: init_cwnd, max_cwnd_bytes: max_cwnd,
+        min_cwnd_bytes: min_cwnd, max_frame_wire: max_frame, ssthresh_bytes: max_cwnd,
+        in_flight_bytes: 0, paused: false, pause_deadline_ns: .None,
+        bp_pauses: 0, bp_resumes: 0, bp_drops: 0, rate_limited: 0, fast_rtx: 0,
+        eff_rate, eff_burst, tokens: eff_burst, rem_num: 0, last_refill_ns: now_ns,
+        rate_pause_until_ns: .None, want_rate_wake: false, has_unsent: false,
+        need_drop_repair: false,
+    }
+}
+pub fn mn_relay_limits(c: P2pConn) -> p2p_relay.RelayLimits { c.pace.limits }
+pub fn mn_relay_cwnd(c: P2pConn) -> u64 { c.pace.cwnd_bytes }
+pub fn mn_relay_in_flight(c: P2pConn) -> u64 { c.pace.in_flight_bytes }
+pub fn mn_relay_paused(c: P2pConn) -> bool { c.pace.paused }
+pub fn mn_relay_max_payload(c: P2pConn) -> u64 {
+    p2p_core.mc_sat_sub(mn_message_limit(c), MN_HEADER)
+}
+pub fn mn_relay_pace_stats(c: P2pConn) -> RelayPaceStats {
+    RelayPaceStats {
+        cwnd_bytes: c.pace.cwnd_bytes,
+        max_cwnd_bytes: c.pace.max_cwnd_bytes,
+        in_flight_bytes: c.pace.in_flight_bytes,
+        paused: c.pace.paused,
+        bp_pauses: c.pace.bp_pauses,
+        bp_resumes: c.pace.bp_resumes,
+        bp_drops: c.pace.bp_drops,
+        rate_limited: c.pace.rate_limited,
+        fast_rtx: c.pace.fast_rtx,
+    }
+}
+priv fn mn_pace_send_frame(mut c: P2pConn, sid: u16, seq: u32, move bytes: Vec<u8>, wire: u64, now_ns: u64, mut out: Vec<P2pAction>) -> bool needs { crypto.Crypto } {
+    let status = mn_write(mut c, false, move bytes, now_ns, mut out)
+    if status != .Sent { return false }
+    let epoch = c.carrier.relay_epoch
+    mn_pace_mark_tx(mut c.carrier, sid, seq, epoch)
+    c.pace.in_flight_bytes = p2p_core.mc_sat_add(c.pace.in_flight_bytes, wire)
+    true
+}
+priv fn mn_relay_pump(mut c: P2pConn, now_ns: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+    if c.raw || c.path.via_channel || !c.relay_verified || c.phase == .Closed { return }
+    let epoch = c.carrier.relay_epoch
+    let n = c.carrier.streams.len()
+    for i in 0u64..n {
+        let st = c.carrier.streams[i]
+        if st.local_reset && !st.reset_acked && st.reset_epoch != epoch {
+            let frame = mn_car_header(8, st.id, st.reset_code.to_u32(), st.expected_rx_seq, 0).into_vec()
+            if mn_write(mut c, false, move frame, now_ns, mut out) == .Sent {
+                c.carrier.streams[i].reset_epoch = epoch
+            }
+        }
+    }
+    let blocked = false
+    let round = 0u64
+    while true {
+        let any = false
+        for i in 0u64..n {
+            let st = c.carrier.streams[i]
+            if round < st.unacked.len() {
+                any = true
+                if !blocked && st.unacked.get(round) is .Some(tx) {
+                    if tx.relay_epoch != epoch {
+                        let wire = mn_relay_wire_len(tx.bytes.len())
+                        if !mn_pace_can_send_data(mut c.pace, wire, now_ns) {
+                            blocked = true
+                        } else {
+                            let sid = st.id
+                            let seq = tx.seq
+                            let bytes = tx.bytes.clone()
+                            if !mn_pace_send_frame(mut c, sid, seq, move bytes, wire, now_ns, mut out) {
+                                blocked = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !any || blocked { break }
+        round += 1
+    }
+    let all_sent = true
+    for i in 0u64..n {
+        let st = c.carrier.streams[i]
+        if mn_st_has_unsent_tx(st, epoch) {
+            all_sent = false
+            continue
+        }
+        if !st.remote_reset && st.local_fin && !st.local_reset && !st.fin_acked && st.fin_epoch != epoch {
+            let frame = mn_car_header(7, st.id, st.next_tx_seq, st.expected_rx_seq, 0).into_vec()
+            if mn_write(mut c, false, move frame, now_ns, mut out) == .Sent {
+                c.carrier.streams[i].fin_epoch = epoch
+            } else {
+                all_sent = false
+            }
+        }
+    }
+    if all_sent && c.carrier.local_half_closed && !c.carrier.half_close_acked && c.carrier.conn_fin_epoch != epoch {
+        let frame = mn_car_encode_conn_fin(c.carrier)
+        if mn_write(mut c, false, move frame, now_ns, mut out) == .Sent {
+            c.carrier.conn_fin_epoch = epoch
+        }
+    }
+    c.pace.has_unsent = mn_car_has_unsent_relay(c.carrier)
+}
+priv fn mn_pace_try_send_relay(mut c: P2pConn, stream_id: u16, created: bool, move frame: Vec<u8>, now_ns: u64, mut out: Vec<P2pAction>) -> p2p_core.SendResult needs { crypto.Crypto } {
+    let wire = mn_relay_wire_len(frame.len())
+    let epoch = c.carrier.relay_epoch
+    mn_pace_mark_tail(mut c.carrier, stream_id, epoch)
+    if c.pace.has_unsent { mn_relay_pump(mut c, now_ns, mut out) }
+    if mn_stream_has_unsent(c.carrier, stream_id, epoch) || !mn_pace_can_send_data(mut c.pace, wire, now_ns) {
+        p2p_core.mc_wipe_vec(mut frame)
+        mn_car_rollback(mut c.carrier, stream_id, created)
+        return .WouldBlock
+    }
+    let status = mn_write(mut c, false, move frame, now_ns, mut out)
+    if status != .Sent {
+        mn_car_rollback(mut c.carrier, stream_id, created)
+        return status
+    }
+    c.pace.in_flight_bytes = p2p_core.mc_sat_add(c.pace.in_flight_bytes, wire)
+    c.pace.has_unsent = mn_car_has_unsent_relay(c.carrier)
+    .Sent
+}
+priv fn mn_pace_shorten_repair(mut c: P2pConn, now_ns: u64) {
+    let target = mn_after_ms(now_ns, RP_DROP_REPAIR_MS)
+    for i in 0u64..c.carrier.streams.len() {
+        if c.carrier.streams[i].unacked.is_empty() { continue }
+        if c.carrier.streams[i].next_rtx_ns is .Some(t) && t <= target { continue }
+        c.carrier.streams[i].next_rtx_ns = .Some(target)
+    }
+    mn_car_sync_rtx(mut c.carrier)
+}
+priv fn mn_pace_fast_rtx(mut c: P2pConn, sid: u16, now_ns: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+    let .Some(i) = mn_st_find(c.carrier, sid) else { return }
+    let .Some(tx) = c.carrier.streams[i].unacked.front() else { return }
+    let bytes = tx.bytes.clone()
+    c.pace.fast_rtx = c.pace.fast_rtx.saturating_add(1)
+    c.pace.ssthresh_bytes = std.num.max(c.pace.min_cwnd_bytes, c.pace.cwnd_bytes / 2)
+    c.pace.cwnd_bytes = c.pace.ssthresh_bytes
+    let _ = mn_write(mut c, false, move bytes, now_ns, mut out)
+    c.carrier.streams[i].rto_ms = MN_RTO_MS
+    c.carrier.streams[i].next_rtx_ns = .Some(mn_after_ms(now_ns, MN_RTO_MS))
+    mn_car_sync_rtx(mut c.carrier)
+}
+priv fn mn_pace_after_frame(mut c: P2pConn, channel: bool, now_ns: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+    let acked = c.carrier.last_acked_relay_wire
+    let released = c.carrier.released_relay_wire
+    let fast_sid = c.carrier.fast_rtx_sid
+    c.carrier.last_acked_relay_wire = 0
+    c.carrier.released_relay_wire = 0
+    c.carrier.fast_rtx_sid = .None
+    if acked > 0 || released > 0 {
+        let total = p2p_core.mc_sat_add(acked, released)
+        c.pace.in_flight_bytes = p2p_core.mc_sat_sub(c.pace.in_flight_bytes, total)
+        if !channel && acked > 0 {
+            if c.pace.cwnd_bytes < c.pace.ssthresh_bytes {
+                c.pace.cwnd_bytes = std.num.min(c.pace.max_cwnd_bytes, p2p_core.mc_sat_add(c.pace.cwnd_bytes, acked))
+            } else {
+                let denom = std.num.max(1u64, c.pace.cwnd_bytes)
+                let inc = std.num.max(1u64, c.pace.max_frame_wire.saturating_mul(acked) / denom)
+                c.pace.cwnd_bytes = std.num.min(c.pace.max_cwnd_bytes, p2p_core.mc_sat_add(c.pace.cwnd_bytes, inc))
+            }
+        }
+    }
+    if !c.path.via_channel && c.relay_verified && c.pace.has_unsent && !c.raw && c.phase != .Closed {
+        mn_relay_pump(mut c, now_ns, mut out)
+    }
+    if fast_sid is .Some(sid) && !c.path.via_channel && c.relay_verified && !c.pace.paused && !c.raw && c.phase != .Closed {
+        mn_pace_fast_rtx(mut c, sid, now_ns, mut out)
+    }
+}
+priv fn mn_pace_reset_link(mut c: P2pConn) {
+    c.carrier.last_acked_relay_wire = 0
+    c.carrier.released_relay_wire = 0
+    c.carrier.fast_rtx_sid = .None
+    c.pace.in_flight_bytes = 0
+    c.pace.paused = false
+    c.pace.pause_deadline_ns = .None
+    c.pace.rate_pause_until_ns = .None
+    c.pace.want_rate_wake = false
+    c.pace.has_unsent = false
+    c.pace.need_drop_repair = false
+}
+priv fn mn_pace_rewind_stream(mut c: P2pConn, idx: u64) -> bool {
+    let epoch = c.carrier.relay_epoch
+    let next: std.VecDeque<CarrierTx> = std.VecDeque.new()
+    let had_data = false
+    while c.carrier.streams[idx].unacked.pop_front() is .Some(tx) {
+        had_data = true
+        if epoch != 0 && tx.relay_epoch == epoch {
+            c.pace.in_flight_bytes = p2p_core.mc_sat_sub(c.pace.in_flight_bytes, mn_relay_wire_len(tx.bytes.len()))
+            tx.relay_epoch = 0
+        }
+        next.push_back(move tx)
+    }
+    c.carrier.streams[idx].unacked = move next
+    if c.carrier.streams[idx].local_reset && !c.carrier.streams[idx].reset_acked {
+        c.carrier.streams[idx].reset_epoch = 0
+    }
+    if !c.carrier.streams[idx].remote_reset && c.carrier.streams[idx].local_fin
+        && !c.carrier.streams[idx].local_reset && !c.carrier.streams[idx].fin_acked {
+        c.carrier.streams[idx].fin_epoch = 0
+    }
+    had_data
+}
+priv fn mn_pace_relay_timer(mut c: P2pConn, now_ns: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+    let unpaused = false
+    if c.pace.paused && c.pace.pause_deadline_ns is .Some(dl) && now_ns >= dl {
+        c.pace.paused = false
+        c.pace.pause_deadline_ns = .None
+        unpaused = true
+    }
+    if c.pace.rate_pause_until_ns is .Some(dl) && now_ns >= dl {
+        c.pace.rate_pause_until_ns = .None
+    }
+    mn_pace_refill(mut c.pace, now_ns)
+    if c.pace.eff_rate == 0 || c.pace.tokens > 0 { c.pace.want_rate_wake = false }
+    if (unpaused || !c.pace.paused) && c.pace.need_drop_repair {
+        c.pace.need_drop_repair = false
+        mn_pace_shorten_repair(mut c, now_ns)
+    }
+    if c.raw || c.path.via_channel || !c.relay_verified || c.phase == .Closed { return }
+    if c.carrier.next_rtx_ns is .Some(at) && now_ns >= at {
+        if c.pace.paused {
+            if c.pace.pause_deadline_ns is .Some(dl) {
+                for i in 0u64..c.carrier.streams.len() {
+                    if c.carrier.streams[i].next_rtx_ns is .Some(t) && t <= now_ns {
+                        c.carrier.streams[i].next_rtx_ns = .Some(dl)
+                    }
+                }
+                if c.carrier.conn_rtx_ns is .Some(t) && t <= now_ns {
+                    c.carrier.conn_rtx_ns = .Some(dl)
+                }
+                mn_car_sync_rtx(mut c.carrier)
+            }
+            return
+        }
+        let in_before = c.pace.in_flight_bytes
+        let had_loss = false
+        let total = c.carrier.streams.len()
+        if total > 0 {
+            let start = c.carrier.rr_cursor % total
+            let any = false
+            for k in 0u64..total {
+                let idx = (start + k) % total
+                if c.carrier.streams[idx].next_rtx_ns is .Some(t) && now_ns >= t
+                    && mn_st_has_pending_tx(c.carrier.streams[idx]) {
+                    let cur_rto = c.carrier.streams[idx].rto_ms
+                    let d = std.num.min(RP_MAX_RTO_MS, p2p_core.mc_sat_add(cur_rto, cur_rto))
+                    c.carrier.streams[idx].rto_ms = d
+                    c.carrier.streams[idx].next_rtx_ns = .Some(mn_after_ms(now_ns, d))
+                    c.carrier.rto_ms = d
+                    any = true
+                    if mn_pace_rewind_stream(mut c, idx) { had_loss = true }
+                }
+            }
+            if any { c.carrier.rr_cursor = (start + 1) % total }
+        }
+        if c.carrier.conn_rtx_ns is .Some(ct) && now_ns >= ct
+            && c.carrier.local_half_closed && !c.carrier.half_close_acked {
+            let cd = std.num.min(RP_MAX_RTO_MS, p2p_core.mc_sat_add(c.carrier.conn_rto_ms, c.carrier.conn_rto_ms))
+            c.carrier.conn_rto_ms = cd
+            c.carrier.conn_rtx_ns = .Some(mn_after_ms(now_ns, cd))
+            c.carrier.rto_ms = cd
+            c.carrier.conn_fin_epoch = 0
+        }
+        if had_loss && in_before > 0 {
+            c.pace.ssthresh_bytes = std.num.max(c.pace.min_cwnd_bytes, c.pace.cwnd_bytes / 2)
+            c.pace.cwnd_bytes = c.pace.min_cwnd_bytes
+        }
+        mn_car_sync_rtx(mut c.carrier)
+        mn_relay_pump(mut c, now_ns, mut out)
+    } else if c.pace.has_unsent {
+        mn_relay_pump(mut c, now_ns, mut out)
+    }
+}
+pub fn mn_set_relay_limits(mut c: P2pConn, limits: p2p_relay.RelayLimits, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
+    let out: Vec<P2pAction> = []
+    let lim = mn_pace_clamp_limits(limits)
+    let old_max = c.pace.max_cwnd_bytes
+    let was_congested = c.pace.ssthresh_bytes < old_max
+    let max_frame = mn_relay_wire_len(lim.max_relay_data_bytes - 25)
+    let min_cwnd = max_frame
+    let max_cwnd = std.num.max(min_cwnd, lim.max_tx_buf_bytes.saturating_mul(72) / 100)
+    c.pace.limits = lim
+    c.pace.max_frame_wire = max_frame
+    c.pace.min_cwnd_bytes = min_cwnd
+    c.pace.max_cwnd_bytes = max_cwnd
+    if max_cwnd > old_max && !was_congested {
+        c.pace.ssthresh_bytes = max_cwnd
+        c.pace.cwnd_bytes = std.num.min(max_cwnd, std.num.max(c.pace.cwnd_bytes, max_frame.saturating_mul(4)))
+    } else {
+        c.pace.ssthresh_bytes = std.num.min(c.pace.ssthresh_bytes, max_cwnd)
+    }
+    if c.pace.ssthresh_bytes < min_cwnd { c.pace.ssthresh_bytes = min_cwnd }
+    c.pace.cwnd_bytes = std.num.clamp(c.pace.cwnd_bytes, min_cwnd, max_cwnd)
+    let (eff_rate, eff_burst) = mn_pace_eff_rate(lim)
+    c.pace.eff_rate = eff_rate
+    c.pace.eff_burst = eff_burst
+    c.pace.tokens = eff_burst
+    c.pace.rem_num = 0
+    c.pace.last_refill_ns = now_ns
+    c.pace.rate_pause_until_ns = .None
+    c.pace.want_rate_wake = false
+    if !c.raw && !c.path.via_channel && c.relay_verified && c.path.active == .Relay {
+        mn_relay_pump(mut c, now_ns, mut out)
+    }
+    out
+}
+pub fn mn_on_relay_backpressure(mut c: P2pConn, flags: u8, avail_bytes: u32, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
+    let out: Vec<P2pAction> = []
+    if c.raw || c.phase == .Closed || !p2p_relay.mr_sig_bp_flags_valid(flags) { return out }
+    let dropped = (flags & p2p_relay.MR_SIG_BP_FLAG_DROPPED) != 0
+    let pause = (flags & p2p_relay.MR_SIG_BP_FLAG_PAUSE) != 0
+    let resume = (flags & p2p_relay.MR_SIG_BP_FLAG_RESUME) != 0
+    if dropped {
+        c.pace.bp_drops = c.pace.bp_drops.saturating_add(1)
+        c.pace.ssthresh_bytes = std.num.max(c.pace.min_cwnd_bytes, c.pace.cwnd_bytes / 2)
+        c.pace.cwnd_bytes = c.pace.ssthresh_bytes
+        c.pace.need_drop_repair = true
+    }
+    if pause {
+        c.pace.bp_pauses = c.pace.bp_pauses.saturating_add(1)
+        c.pace.paused = true
+        c.pace.pause_deadline_ns = .Some(mn_after_ms(now_ns, RP_PAUSE_MS))
+        if !dropped {
+            c.pace.cwnd_bytes = std.num.max(c.pace.min_cwnd_bytes, (c.pace.cwnd_bytes * 3) / 4)
+            c.pace.ssthresh_bytes = c.pace.cwnd_bytes
+        }
+    }
+    if resume {
+        c.pace.bp_resumes = c.pace.bp_resumes.saturating_add(1)
+        c.pace.paused = false
+        c.pace.pause_deadline_ns = .None
+        if avail_bytes > 0 {
+            let avail = avail_bytes.to_u64()
+            let cap = std.num.min(c.pace.max_cwnd_bytes, std.num.max(c.pace.min_cwnd_bytes, avail))
+            c.pace.cwnd_bytes = std.num.clamp(c.pace.cwnd_bytes, c.pace.min_cwnd_bytes, cap)
+        }
+        if c.pace.need_drop_repair {
+            c.pace.need_drop_repair = false
+            mn_pace_shorten_repair(mut c, now_ns)
+        }
+        if !c.path.via_channel && c.relay_verified {
+            mn_relay_pump(mut c, now_ns, mut out)
+        }
+    }
+    if c.pace.need_drop_repair && !c.pace.paused {
+        c.pace.need_drop_repair = false
+        mn_pace_shorten_repair(mut c, now_ns)
+    }
+    out
+}
+pub fn mn_on_relay_rate_limited(mut c: P2pConn, now_ns: u64) {
+    c.pace.rate_limited = c.pace.rate_limited.saturating_add(1)
+    c.pace.tokens = 0
+    c.pace.rem_num = 0
+    c.pace.last_refill_ns = now_ns
+    c.pace.rate_pause_until_ns = .Some(mn_after_ms(now_ns, RP_RATE_PAUSE_MS))
+    c.pace.want_rate_wake = true
+}

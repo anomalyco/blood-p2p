@@ -57,6 +57,7 @@ import {
   DEFAULT_STUN_ADDR,
   MAX_FRAME_BYTES,
   MAX_RAW_FRAME_BYTES,
+  RELAY_BP_FLAG_RESUME,
   StreamResetError,
   closeReasonFromCode,
   isDirectMode,
@@ -70,6 +71,8 @@ import {
   type CloseReasonCode,
   type ConnPhase,
   type PathMode,
+  type RelayBackpressure,
+  type RelayLimits,
   type StreamLike,
 } from "./types.ts"
 
@@ -1227,6 +1230,7 @@ export class PeerEndpoint {
   private readonly defaultRxHighWater: number
   private readonly onConnection?: (conn: PeerConn) => void
   private readonly onAuthorize?: BindOptions["onAuthorize"]
+  private readonly onSignalError?: (err: SignalError) => void
   private acceptPool: bigint
   private readonly acceptTokBuf = new Uint8Array(8)
   private readonly acceptTokView = new DataView(this.acceptTokBuf.buffer)
@@ -1367,6 +1371,7 @@ export class PeerEndpoint {
       options.rxHighWaterBytes ?? options.connConfig?.maxStreamRxBytes ?? DEFAULT_RX_HIGH_WATER_BYTES
     this.onConnection = options.onConnection
     this.onAuthorize = options.onAuthorize
+    this.onSignalError = options.onSignalError
     this.acceptPool = acceptPool
     if (udp && bindHost !== "0.0.0.0") {
       this.udpV4ByAddr.set(primaryIpBe * 65536 + udp.port, udp)
@@ -1382,9 +1387,15 @@ export class PeerEndpoint {
       createWebSocket: options.createWebSocket,
       onSignal: (msg) => this.handleSignal(msg),
       onRelay: (fromKey, payload) => this.handleRelay(fromKey, payload),
-      onError: options.onSignalError,
+      onBackpressure: (bp) => this.handleRelayBackpressure(bp),
+      onError: (err) => this.handleSignalError(err),
       onStateChange: (authed) => this.handleRelayState(authed),
     })
+  }
+
+  /** Negotiated relay limits from the current `authed` reply, or `null` while offline. */
+  get relayLimits(): RelayLimits | null {
+    return this.signal.limits
   }
 
   /** @internal */
@@ -1563,6 +1574,7 @@ export class PeerEndpoint {
       throw err
     }
     if (!rawDc && this.signal.authed) {
+      this.applyRelayLimits(conn, now)
       this._lib.bp_conn_set_relay_ready(this._engine, conn._handle, 1, now)
     }
     this._pollAndSchedule(conn)
@@ -1601,6 +1613,7 @@ export class PeerEndpoint {
       const readyNow = nowNs()
       for (const conn of [...this.conns.values()]) {
         if (conn.closed || conn.rawDataChannel || conn._handle === 0n) continue
+        this.applyRelayLimits(conn, readyNow)
         this._lib.bp_conn_update_relay(this._engine, conn._handle, 1, readyNow)
         this._pollAndSchedule(conn, true)
       }
@@ -1952,6 +1965,7 @@ export class PeerEndpoint {
       return
     }
     if (!conn.rawDataChannel && this.signal.authed) {
+      this.applyRelayLimits(conn, now)
       this._lib.bp_conn_set_relay_ready(this._engine, conn._handle, 1, now)
     }
     this._pollAndSchedule(conn)
@@ -2058,6 +2072,7 @@ export class PeerEndpoint {
       return
     }
     if (!next.rawDataChannel && this.signal.authed) {
+      this.applyRelayLimits(next, now)
       this._lib.bp_conn_set_relay_ready(this._engine, next._handle, 1, now)
     }
     this._pollAndSchedule(next)
@@ -2142,11 +2157,47 @@ export class PeerEndpoint {
     this._pollAndSchedule(conn, true)
   }
 
+  private applyRelayLimits(conn: PeerConn, now: bigint): void {
+    const lim = this.signal.limits
+    if (!lim || conn.rawDataChannel || conn._handle === 0n) return
+    this._lib.bp_conn_set_relay_limits(
+      this._engine,
+      conn._handle,
+      BigInt(lim.maxRelayDataBytes),
+      BigInt(lim.maxTxBufBytes),
+      lim.ratePerSec,
+      lim.rateBurst,
+      now,
+    )
+  }
+
+  private handleRelayBackpressure(bp: RelayBackpressure): void {
+    if (this.closed) return
+    const conn = this.conns.get(toHex(bp.peerKey))
+    if (!conn || conn.closed || conn.rawDataChannel || conn._handle === 0n) return
+    this._lib.bp_conn_on_relay_bp(this._engine, conn._handle, bp.flags, bp.availBytes, nowNs())
+    this._pollAndSchedule(conn, true)
+    if ((bp.flags & RELAY_BP_FLAG_RESUME) !== 0 && !conn.closed) conn._flushTx()
+  }
+
+  private handleSignalError(err: SignalError): void {
+    this.onSignalError?.(err)
+    if (this.closed || err.code !== "rate_limited") return
+    const now = nowNs()
+    for (const conn of [...this.conns.values()]) {
+      if (conn.closed || conn.rawDataChannel || conn._handle === 0n) continue
+      this._lib.bp_conn_on_relay_rate_limited(this._engine, conn._handle, now)
+      this._pollAndSchedule(conn)
+    }
+    this.scheduleTimer()
+  }
+
   private handleRelayState(authed: boolean): void {
     if (this.closed || this.closing || this.relaySwapping) return
     const now = nowNs()
     for (const conn of [...this.conns.values()]) {
       if (conn.closed || conn.rawDataChannel || conn._handle === 0n) continue
+      if (authed) this.applyRelayLimits(conn, now)
       this._lib.bp_conn_set_relay_ready(this._engine, conn._handle, authed ? 1 : 0, now)
       this._pollAndSchedule(conn, authed)
     }

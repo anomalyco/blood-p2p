@@ -1,0 +1,549 @@
+/// Non-blocking WebSocket/TLS signaling client state machine (`ws://` and `wss://`).
+namespace p2p_endpoint
+
+priv const ME_TOK_SIGNAL: u64 = 3
+priv const ME_CONNECT_TIMEOUT_MS: u64 = 5_000
+priv const ME_TLS_TIMEOUT_MS: u64 = 10_000
+priv const ME_WS_TIMEOUT_MS: u64 = 10_000
+priv const ME_AUTH_TIMEOUT_MS: u64 = 15_000
+priv const ME_RX_CAP_BYTES: u64 = 2_097_152
+priv const ME_FLUSH_COMPACT_BYTES: u64 = 32_768
+priv const ME_MIN_TX_CAP_BYTES: u64 = 4_194_304
+priv const ME_MIN_SEND_CAP_BYTES: u64 = 524_288
+priv const ME_RECV_CHUNK_BYTES: u64 = 65_536
+priv const ME_RECV_MAX_CHUNKS: u64 = 16
+priv const ME_MAX_JSON_BYTES: u64 = 196_608
+priv const ME_CLOSE_NO_STATUS: u16 = 1005
+
+@derive(Copy, Eq)
+priv enum SigPhase {
+    Idle
+    Offline
+    Backoff { next_ns: u64 }
+    Connecting { deadline_ns: u64 }
+    TlsHandshaking { deadline_ns: u64 }
+    WsUpgrading { deadline_ns: u64 }
+    Authenticating { deadline_ns: u64 }
+    Open
+    Closed
+}
+
+/// Non-blocking signaling client. Owns one optional linear TCP fd and TLS state.
+pub struct SignalClient {
+    seed: [u8; 32]
+    pub_key: [u8; 32]
+    urls: Vec<str>
+    url_idx: u64
+    keepalive_ms: u64
+    min_backoff_ms: u64
+    max_backoff_ms: u64
+    reconnect: bool
+    closed: bool
+    fatal: bool
+    fatal_err: Option<SignalError>
+    fatal_error_emitted: bool
+    authed: bool
+    limits: Option<p2p_relay.RelayLimits>
+    phase: SigPhase
+    fd: Option<std.os.Fd>
+    want_writable: bool
+    addrs: Vec<p2p_core.SocketAddr>
+    addr_idx: u64
+    is_tls: bool
+    tls: SigTls
+    ws_reasm: WsReasm
+    ws_expected_accept: str
+    plain_rx: std.bytes.Bytes
+    wire_rx: std.bytes.Bytes
+    wire_tx: std.bytes.Bytes
+    frame_tx: std.bytes.Bytes
+    bin_tx: std.bytes.Bytes
+    tx_off: u64
+    rb: EndpointRateBucket
+    prng: p2p_core.McPrng
+    attempt: u32
+    next_ping_ns: u64
+    pending_events: Vec<SigEvent>
+}
+
+priv fn me_sig_url_clone(sc: SignalClient) -> str {
+    if sc.urls.len() == 0 { return "" }
+    let idx = sc.url_idx % sc.urls.len()
+    sc.urls[idx].clone()
+}
+
+priv fn me_sig_drain_pending(mut sc: SignalClient) -> Vec<SigEvent> {
+    let out: Vec<SigEvent> = []
+    let old = std.mem.take(mut sc.pending_events)
+    for ev in move old { out.push(ev) }
+    out
+}
+
+priv fn me_sig_defer(mut sc: SignalClient, move evs: Vec<SigEvent>) {
+    for ev in move evs { sc.pending_events.push(ev) }
+}
+
+priv fn me_sig_is_io_phase(sc: SignalClient) -> bool {
+    sc.phase is .TlsHandshaking { .. } || sc.phase is .WsUpgrading { .. }
+        || sc.phase is .Authenticating { .. } || sc.phase is .Open
+}
+
+priv fn me_sig_schedule_failover(mut sc: SignalClient, now_ns: u64) {
+    if sc.urls.len() == 0 || sc.closed || sc.fatal || !sc.reconnect {
+        sc.phase = if sc.urls.len() == 0 { .Offline } else { .Idle }
+        return
+    }
+    let m = sc.urls.len()
+    let delay_ms = 0u64
+    if m > 1 { sc.url_idx = (sc.url_idx + 1) % m }
+    if m == 1 || sc.url_idx == 0 {
+        let r = sc.prng.next_u64()
+        delay_ms = me_jittered_backoff_ms(sc.attempt, sc.min_backoff_ms, sc.max_backoff_ms, r)
+        if sc.attempt < std.u32.MAX { sc.attempt += 1 }
+    }
+    sc.phase = .Backoff { next_ns: me_after_ms(now_ns, delay_ms) }
+}
+
+priv fn me_sig_backoff_due(sc: SignalClient, now_ns: u64) -> bool {
+    if sc.phase is .Backoff { next_ns } { return next_ns <= now_ns }
+    false
+}
+
+priv fn me_sig_poll_register(
+    mut poller: std.sys.Poller, fd: std.os.Fd, interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: ME_TOK_SIGNAL }
+    try { std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), tok, interest)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+priv fn me_sig_recv_loop(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> u8 needs { std.sys.Net } {
+    for _ in 0u64..ME_RECV_MAX_CHUNKS {
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, ME_RECV_CHUNK_BYTES)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .WouldBlock { return 1u8 }
+                return 2u8
+            }
+        }
+        if n == 0 { return 0u8 }
+        if buf.len() > ME_RX_CAP_BYTES { return 2u8 }
+    }
+    1u8
+}
+
+priv fn me_sig_append_frame(mut sc: SignalClient) -> bool {
+    if sc.is_tls {
+        me_stls_seal(mut sc.tls, sc.frame_tx.view_of(), mut sc.wire_tx)
+    } else {
+        sc.wire_tx.push_bytes(sc.frame_tx.view_of())
+        true
+    }
+}
+
+priv fn me_sig_queue_ws_frame(mut sc: SignalClient, opcode: u8, payload: [u8]) -> bool {
+    sc.frame_tx.clear()
+    let mask: [u8; 4] = [0u8; 4]
+    sc.prng.fill(mut mask)
+    me_ws_encode_frame(opcode, payload, mask, mut sc.frame_tx)
+    me_sig_append_frame(mut sc)
+}
+
+priv fn me_sig_phase_deadline(sc: SignalClient) -> Option<u64> {
+    match sc.phase {
+        .Backoff { next_ns } => .Some(next_ns)
+        .Connecting { deadline_ns } => .Some(deadline_ns)
+        .TlsHandshaking { deadline_ns } => .Some(deadline_ns)
+        .WsUpgrading { deadline_ns } => .Some(deadline_ns)
+        .Authenticating { deadline_ns } => .Some(deadline_ns)
+        _ => .None
+    }
+}
+
+priv fn me_sig_drop(
+    mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64, mut out: Vec<SigEvent>,
+) needs { std.sys.Net, std.sys.Poll } {
+    me_sig_disconnect(mut sc, mut poller, now_ns, false, 0, "", false, "", mut out)
+}
+
+priv fn me_sig_drop_deferred(mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    let evs: Vec<SigEvent> = []
+    me_sig_disconnect(mut sc, mut poller, now_ns, false, 0, "", false, "", mut evs)
+    me_sig_defer(mut sc, move evs)
+}
+
+priv fn me_sig_disconnect(
+    mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64,
+    send_ws_close: bool, ws_code: u16, ws_reason: str,
+    clean_tls: bool, fatal_reason: str, mut out: Vec<SigEvent>,
+) needs { std.sys.Net, std.sys.Poll } {
+    if sc.phase is .Offline || sc.phase is .Idle || sc.phase is .Closed || sc.phase is .Backoff { .. } { return }
+    let url = me_sig_url_clone(sc)
+    let was_authed = sc.authed
+    let already_fatal = sc.fatal
+    if !fatal_reason.is_empty() && !already_fatal {
+        sc.fatal = true
+        let msg = "signal closed (${ws_code})"
+        sc.fatal_err = .Some(SignalError { code: fatal_reason.clone(), message: msg.clone() })
+        if !sc.fatal_error_emitted {
+            sc.fatal_error_emitted = true
+            out.push(SigEvent.Error { code: fatal_reason.clone(), message: msg.clone(), fatal: true })
+        }
+    }
+    me_sig_teardown(mut sc, mut poller, send_ws_close, ws_code, ws_reason, clean_tls)
+    if was_authed || !fatal_reason.is_empty() || sc.fatal { out.push(SigEvent.Disconnected { url, fatal: sc.fatal }) }
+    if sc.closed || sc.fatal { sc.phase = .Idle } else { me_sig_schedule_failover(mut sc, now_ns) }
+}
+
+priv fn me_sig_process_plain(
+    mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64, mut out: Vec<SigEvent>,
+) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    if sc.phase is .WsUpgrading { .. } {
+        if sc.plain_rx.len() > 0 {
+            let view = sc.plain_rx.view_of()
+            match me_ws_parse_upgrade(view, sc.ws_expected_accept) {
+                .NeedMore => ()
+                .Ok { consumed } => {
+                    sc.plain_rx.consume(consumed)
+                    sc.ws_expected_accept = ""
+                    sc.phase = .Authenticating { deadline_ns: me_after_ms(now_ns, ME_AUTH_TIMEOUT_MS) }
+                }
+                .Rejected { status, reason } => { let _ = status; let _ = reason; me_sig_drop(mut sc, mut poller, now_ns, mut out); return }
+                .ProtocolError => { me_sig_drop(mut sc, mut poller, now_ns, mut out); return }
+            }
+        }
+    }
+    if !(sc.phase is .Authenticating { .. } || sc.phase is .Open) { return }
+    if sc.plain_rx.len() > ME_RX_CAP_BYTES { me_sig_drop(mut sc, mut poller, now_ns, mut out); return }
+    let msgs: Vec<WsMsg> = []
+    if !me_ws_reasm_feed(mut sc.ws_reasm, mut sc.plain_rx, mut msgs) { me_sig_drop(mut sc, mut poller, now_ns, mut out); return }
+    for m in move msgs {
+        match m {
+            .Ping { data } => { if !me_sig_queue_ws_frame(mut sc, ME_WS_OP_PONG, data.view_of()) { me_sig_drop(mut sc, mut poller, now_ns, mut out); return } }
+            .Pong { .. } => ()
+            .Close { code, reason } => {
+                let fatal_reason = if reason == "duplicate_login" || reason == "auth_failed" { reason.clone() } else { "" }
+                let reply_code = if code == ME_CLOSE_NO_STATUS { 1000u16 } else { code }
+                me_sig_disconnect(mut sc, mut poller, now_ns, true, reply_code, "", true, fatal_reason, mut out)
+                return
+            }
+            .Binary { data } => { match me_sig_parse_binary(data) { .Some(ev) => out.push(ev), .None => () } }
+            .Text { text } => {
+                let cur = me_sig_url_clone(sc)
+                let action = me_sig_parse_text(text, sc.seed, sc.pub_key, cur, sc.authed)
+                match action {
+                    .None => ()
+                    .SendAuth { json } => {
+                        let jb = std.bytes.of_str(json)
+                        if !me_sig_queue_ws_frame(mut sc, ME_WS_OP_TEXT, jb.view_of()) { me_sig_drop(mut sc, mut poller, now_ns, mut out); return }
+                    }
+                    .Authed { limits } => {
+                        sc.authed = true; sc.attempt = 0; sc.limits = .Some(limits); sc.rb = me_rb_new()
+                        me_rb_configure(mut sc.rb, limits.rate_per_sec, limits.rate_burst, now_ns)
+                        sc.phase = .Open
+                        sc.next_ping_ns = if sc.keepalive_ms > 0 { me_after_ms(now_ns, sc.keepalive_ms) } else { 0 }
+                        let url = me_sig_url_clone(sc)
+                        out.push(SigEvent.Authed { url, limits })
+                    }
+                    .InvalidAuthed { code, message } => {
+                        out.push(SigEvent.Error { code, message, fatal: false })
+                        me_sig_disconnect(mut sc, mut poller, now_ns, true, 1008u16, "invalid_authed", true, "", mut out); return
+                    }
+                    .Event { ev } => {
+                        match ev {
+                            SigEvent.Error { code, message, fatal } => {
+                                if fatal { sc.fatal = true; sc.fatal_err = .Some(SignalError { code: code.clone(), message: message.clone() }); sc.fatal_error_emitted = true }
+                                out.push(SigEvent.Error { code, message, fatal })
+                            }
+                            other => out.push(other)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn me_sig_handle_readable(
+    mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64, mut out: Vec<SigEvent>,
+) -> bool needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    let old = std.mem.take(mut sc.fd)
+    let fd = match move old { .Some(f) => f, .None => return false }
+    let st = if sc.is_tls { me_sig_recv_loop(fd, mut sc.wire_rx) } else { me_sig_recv_loop(fd, mut sc.plain_rx) }
+    if std.mem.replace(mut sc.fd, .Some(move fd)) is .Some(old_fd) { std.sys.Net.close_quiet(move old_fd) }
+    if st == 2u8 { me_sig_drop(mut sc, mut poller, now_ns, mut out); return false }
+    if sc.phase is .TlsHandshaking { .. } {
+        me_sig_drive_tls(mut sc, mut poller, now_ns, mut out)
+        if sc.fd is .None { return false }
+        if sc.phase is .TlsHandshaking { .. } {
+            if st == 0u8 { me_sig_drop(mut sc, mut poller, now_ns, mut out); return false }
+            return true
+        }
+    }
+    if sc.fd is .None { return false }
+    if sc.phase is .WsUpgrading { .. } || sc.phase is .Authenticating { .. } || sc.phase is .Open {
+        if sc.is_tls && me_stls_is_open(sc.tls) {
+            let res = me_stls_open(mut sc.tls, mut sc.wire_rx, mut sc.plain_rx, mut sc.wire_tx)
+            if res is .Err { me_sig_drop(mut sc, mut poller, now_ns, mut out); return false }
+            if res is .PeerClosed {
+                me_sig_disconnect(mut sc, mut poller, now_ns, false, 0, "", true, "", mut out)
+                return false
+            }
+        }
+        me_sig_process_plain(mut sc, mut poller, now_ns, mut out)
+        if sc.fd is .None { return false }
+        if !me_sig_flush_raw(mut sc, mut poller) { me_sig_drop(mut sc, mut poller, now_ns, mut out); return false }
+        if st == 0u8 { me_sig_drop(mut sc, mut poller, now_ns, mut out); return false }
+        return true
+    }
+    if st == 0u8 { me_sig_drop(mut sc, mut poller, now_ns, mut out); return false }
+    true
+}
+
+/// Creates a signaling client for the given identity seed, public key, and relay URLs.
+pub fn me_sig_new(
+    seed: [u8; 32], pub_key: [u8; 32], urls: Vec<str>,
+    keepalive_ms: u64, min_backoff_ms: u64, max_backoff_ms: u64,
+    reconnect: bool, tls_roots_pem: Option<Vec<u8>>,
+) -> Result<SignalClient, EndpointErr> needs { std.sys.Random, std.sys.TlsRoots } {
+    let need_system = false
+    for i in 0u64..urls.len() {
+        match me_parse_relay_url(urls[i]) {
+            .Ok(u) => { if u.tls { need_system = true } }
+            .Err(e) => return .Err(e)
+        }
+    }
+    let rng_seed = me_rand_bytes_32() catch { e => return .Err(e) }
+    defer p2p_core.mc_wipe(mut rng_seed)
+    let prng = p2p_core.mc_prng(rng_seed)
+    let tls_state = me_stls_new(tls_roots_pem, tls_roots_pem is .None && need_system)?
+    let offline = urls.len() == 0
+    .Ok(SignalClient {
+        seed, pub_key, urls: urls.clone(), url_idx: 0,
+        keepalive_ms, min_backoff_ms, max_backoff_ms, reconnect,
+        closed: false, fatal: false, fatal_err: .None, fatal_error_emitted: false,
+        authed: false, limits: .None, phase: if offline { .Offline } else { .Idle },
+        fd: .None, want_writable: false, addrs: [], addr_idx: 0, is_tls: false,
+        tls: tls_state, ws_reasm: me_ws_reasm_new(ME_MAX_JSON_BYTES), ws_expected_accept: "",
+        plain_rx: std.bytes.Bytes.with_capacity(4096), wire_rx: std.bytes.Bytes.with_capacity(16_640),
+        wire_tx: std.bytes.Bytes.with_capacity(16_640), frame_tx: std.bytes.Bytes.with_capacity(66_000),
+        bin_tx: std.bytes.Bytes.with_capacity(65_600), tx_off: 0, rb: me_rb_new(), prng,
+        attempt: 0, next_ping_ns: 0, pending_events: [],
+    })
+}
+
+/// Starts connecting if the client is idle/offline with configured relay URLs.
+pub fn me_sig_start(
+    mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64,
+) -> Vec<SigEvent> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let out = me_sig_drain_pending(mut sc)
+    if sc.closed || sc.fatal || sc.urls.len() == 0 { return out }
+    if sc.phase is .Idle || sc.phase is .Offline {
+        me_sig_start_attempt(mut sc, mut poller, now_ns, mut out)
+    }
+    out
+}
+
+/// Handles one poll event for the signaling socket; duplicate token events are safe.
+pub fn me_sig_on_poll(
+    mut sc: SignalClient, ev: std.sys.PollEvent, mut poller: std.sys.Poller, now_ns: u64,
+) -> Vec<SigEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, crypto.Crypto } {
+    let out = me_sig_drain_pending(mut sc)
+    if sc.closed || ev.token.raw != ME_TOK_SIGNAL { return out }
+    if sc.phase is .Connecting { .. } {
+        if ev.writable || ev.error || ev.hangup {
+            me_sig_on_connect_event(mut sc, mut poller, now_ns, mut out)
+        }
+        return out
+    }
+    if me_sig_is_io_phase(sc) {
+        if ev.readable {
+            if !me_sig_handle_readable(mut sc, mut poller, now_ns, mut out) { return out }
+        }
+        if sc.fd is .None { return out }
+        if ev.writable {
+            if !me_sig_flush_raw(mut sc, mut poller) {
+                me_sig_drop(mut sc, mut poller, now_ns, mut out)
+                return out
+            }
+        }
+        if sc.fd is .None { return out }
+        if ev.hangup || ev.error {
+            me_sig_drop(mut sc, mut poller, now_ns, mut out)
+        }
+    }
+    out
+}
+
+/// Handles timers: connect/handshake/upgrade/auth deadlines, keepalive pings, and reconnect backoff.
+pub fn me_sig_on_timer(
+    mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64,
+) -> Vec<SigEvent> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let out = me_sig_drain_pending(mut sc)
+    if sc.closed { return out }
+    let dl = me_sig_phase_deadline(sc)
+    if dl is .Some(d) && now_ns >= d {
+        if sc.phase is .Backoff { .. } {
+            me_sig_start_attempt(mut sc, mut poller, now_ns, mut out)
+        } else if sc.phase is .Connecting { .. } {
+            me_sig_close_fd_only(mut sc, mut poller)
+            let _ = me_sig_try_addrs(mut sc, mut poller, now_ns, mut out)
+        } else {
+            me_sig_drop(mut sc, mut poller, now_ns, mut out)
+        }
+        return out
+    }
+    if sc.phase is .Open && sc.authed && sc.keepalive_ms > 0 && now_ns >= sc.next_ping_ns {
+        sc.next_ping_ns = me_after_ms(now_ns, sc.keepalive_ms)
+        let pb = std.bytes.of_str("{\"type\":\"ping\"}")
+        if !me_sig_queue_ws_frame(mut sc, ME_WS_OP_TEXT, pb.view_of()) { me_sig_drop(mut sc, mut poller, now_ns, mut out); return out }
+        if !me_sig_flush_raw(mut sc, mut poller) { me_sig_drop(mut sc, mut poller, now_ns, mut out) }
+    }
+    out
+}
+
+/// Flushes pending outgoing bytes; queues disconnect events for the next event call.
+pub fn me_sig_flush(mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    if sc.closed || sc.fd is .None || !me_sig_is_io_phase(sc) { return }
+    if !me_sig_flush_raw(mut sc, mut poller) { me_sig_drop_deferred(mut sc, mut poller, now_ns) }
+}
+
+/// Queues and flushes one authenticated JSON signaling text frame.
+pub fn me_sig_send_json(
+    mut sc: SignalClient, json: str, mut poller: std.sys.Poller, now_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !sc.authed || !(sc.phase is .Open) { return false }
+    if json.len() > p2p_relay.MR_SIG_MAX_JSON_BYTES { return false }
+    let payload = std.bytes.of_str(json)
+    if !me_sig_queue_ws_frame(mut sc, ME_WS_OP_TEXT, payload.view_of()) { me_sig_drop_deferred(mut sc, mut poller, now_ns); return false }
+    if !me_sig_flush_raw(mut sc, mut poller) { me_sig_drop_deferred(mut sc, mut poller, now_ns); return false }
+    true
+}
+
+/// Queues a binary relay_data frame and flushes immediately, capping pending TX bytes.
+pub fn me_sig_send_relay(
+    mut sc: SignalClient, dst_key: [u8; 32], payload: [u8], mut poller: std.sys.Poller, now_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !sc.authed { return false }
+    if payload.len() > p2p_relay.MR_SIG_MAX_RELAY_DATA { return false }
+    let body_len = p2p_core.mc_sat_add(p2p_relay.MR_SIG_BIN_HDR_BYTES, payload.len())
+    let frame_len = p2p_core.mc_sat_add(body_len, if body_len < 126 { 6u64 } else if body_len <= 65535 { 8u64 } else { 14u64 })
+    let pending = sc.wire_tx.len() - sc.tx_off
+    let cap = if sc.limits is .Some(lim) {
+        std.num.max(ME_MIN_TX_CAP_BYTES, lim.max_tx_buf_bytes.saturating_mul(4))
+    } else {
+        ME_MIN_TX_CAP_BYTES
+    }
+    if p2p_core.mc_sat_add(pending, frame_len) > cap { return false }
+    let mask: [u8; 4] = [0u8; 4]
+    sc.prng.fill(mut mask)
+    sc.bin_tx.clear()
+    sc.bin_tx.push_byte(p2p_relay.MR_SIG_BIN_TAG_RELAY_DATA)
+    sc.bin_tx.push_bytes(dst_key)
+    sc.bin_tx.push_bytes(payload)
+    sc.frame_tx.clear()
+    me_ws_encode_frame(ME_WS_OP_BIN, sc.bin_tx.view_of(), mask, mut sc.frame_tx)
+    sc.bin_tx.clear()
+    if !me_sig_append_frame(mut sc) { me_sig_drop_deferred(mut sc, mut poller, now_ns); return false }
+    me_rb_note_sent(mut sc.rb, now_ns)
+    if !me_sig_flush_raw(mut sc, mut poller) { me_sig_drop_deferred(mut sc, mut poller, now_ns); return false }
+    true
+}
+
+/// Returns true when relay data may be sent now without exceeding TX or rate budgets.
+pub fn me_sig_can_send_relay_data(mut sc: SignalClient, now_ns: u64) -> bool {
+    if !sc.authed { return false }
+    let pending = sc.wire_tx.len() - sc.tx_off
+    let cap = if sc.limits is .Some(lim) {
+        std.num.max(ME_MIN_SEND_CAP_BYTES, lim.max_tx_buf_bytes.saturating_mul(2))
+    } else {
+        ME_MIN_SEND_CAP_BYTES
+    }
+    if pending > cap { return false }
+    me_rb_can_take(mut sc.rb, now_ns)
+}
+
+/// Applies the client-side rate limit pause after the relay sends `rate_limited`.
+pub fn me_sig_on_rate_limited(mut sc: SignalClient, now_ns: u64) { me_rb_on_rate_limited(mut sc.rb, now_ns) }
+
+/// Earliest next deadline among transport timeouts, keepalive, backoff, and rate wakeups.
+pub fn me_sig_next_deadline_ns(sc: SignalClient) -> Option<u64> {
+    if sc.closed { return .None }
+    let dl = me_sig_phase_deadline(sc)
+    let keep: Option<u64> = if sc.phase is .Open && sc.authed && sc.keepalive_ms > 0 { .Some(sc.next_ping_ns) } else { .None }
+    me_earlier(me_earlier(dl, keep), me_rb_next_ready_ns(sc.rb))
+}
+
+/// Replaces the relay URL list after validating all URLs and immediately reconnects.
+pub fn me_sig_update_urls(
+    mut sc: SignalClient, urls: Vec<str>, mut poller: std.sys.Poller, now_ns: u64,
+) -> Result<Vec<SigEvent>, EndpointErr> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+    let need_system = false
+    for i in 0u64..urls.len() {
+        match me_parse_relay_url(urls[i]) {
+            .Ok(u) => { if u.tls { need_system = true } }
+            .Err(e) => return .Err(e)
+        }
+    }
+    let out = me_sig_drain_pending(mut sc)
+    if sc.closed { return .Ok(out) }
+    if need_system { me_stls_ensure_system_roots(mut sc.tls)? }
+    let old_url = me_sig_url_clone(sc)
+    let was_authed = sc.authed
+    me_sig_teardown(mut sc, mut poller, true, 1000u16, "relay_update", true)
+    sc.urls = urls.clone(); sc.url_idx = 0; sc.attempt = 0; sc.fatal = false
+    sc.fatal_err = .None; sc.fatal_error_emitted = false
+    sc.phase = if sc.urls.len() == 0 { .Offline } else { .Idle }
+    if was_authed { out.push(SigEvent.Disconnected { url: old_url, fatal: false }) }
+    if sc.urls.len() == 0 { return .Ok(out) }
+    me_sig_start_attempt(mut sc, mut poller, now_ns, mut out)
+    .Ok(out)
+}
+
+/// Closes the signaling connection, releases TLS roots, and zeroizes secret state.
+pub fn me_sig_close(move sc_in: SignalClient, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let sc = move sc_in
+    if !sc.closed {
+        me_sig_teardown(mut sc, mut poller, true, 1000u16, "closed", true)
+        me_stls_release(mut sc.tls)
+        p2p_core.mc_wipe(mut sc.seed)
+        sc.prng.wipe()
+        sc.plain_rx.zeroize(); sc.wire_rx.zeroize(); sc.wire_tx.zeroize()
+        sc.frame_tx.zeroize(); sc.bin_tx.zeroize()
+        sc.closed = true; sc.authed = false; sc.limits = .None; sc.pending_events = []; sc.phase = .Closed
+    }
+    let SignalClient { fd, tls, .. } = move sc
+    match move fd {
+        .Some(f) => std.sys.Net.close_quiet(move f)
+        .None => ()
+    }
+    me_stls_free(move tls)
+}
+
+/// Returns whether the client has completed signaling authentication.
+pub fn me_sig_is_authed(sc: SignalClient) -> bool { sc.authed }
+
+/// Returns whether the client is offline (no relay URLs configured or closed).
+pub fn me_sig_is_offline(sc: SignalClient) -> bool { sc.urls.len() == 0 || sc.closed }
+
+/// Returns whether a fatal auth/duplicate-login condition stopped reconnects.
+pub fn me_sig_is_fatal(sc: SignalClient) -> bool { sc.fatal }
+
+/// Returns the fatal signaling error, if any.
+pub fn me_sig_fatal_err(sc: SignalClient) -> Option<SignalError> {
+    if sc.fatal_err is .Some(e) { return .Some(SignalError { code: e.code.clone(), message: e.message.clone() }) }
+    .None
+}
+
+/// Returns the currently selected relay URL, or `""` when offline.
+pub fn me_sig_current_url(sc: SignalClient) -> str {
+    if sc.urls.len() == 0 { return "" }
+    sc.urls[sc.url_idx % sc.urls.len()].clone()
+}
+
+/// Returns the negotiated relay limits after authentication.
+pub fn me_sig_limits(sc: SignalClient) -> Option<p2p_relay.RelayLimits> { sc.limits }
+
+/// Returns whether any outgoing wire bytes remain queued.
+pub fn me_sig_has_pending_tx(sc: SignalClient) -> bool { sc.wire_tx.len() > sc.tx_off }

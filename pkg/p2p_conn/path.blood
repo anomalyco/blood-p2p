@@ -227,12 +227,39 @@ priv fn mn_switched(mut c: P2pConn, mode: p2p_core.PathMode, now: u64, mut out: 
     }
     if mode == .None {
         mn_car_clear_rtx(mut c.carrier)
+        c.pace.in_flight_bytes = 0
+        c.pace.has_unsent = false
         return
     }
     if c.raw { return }
     mn_fc_emit_on_switch(mut c, now, mut out)
-    let frames = mn_car_flush_unacked(mut c.carrier, now)
-    mn_replay(mut c, move frames, now, mut out)
+    if c.path.via_channel {
+        c.carrier.relay_epoch = c.carrier.relay_epoch.saturating_add(1)
+        c.pace.in_flight_bytes = 0
+        c.pace.has_unsent = false
+        let frames = mn_car_flush_unacked(mut c.carrier, now)
+        mn_replay(mut c, move frames, now, mut out)
+    } else if mode == .Relay {
+        c.carrier.relay_epoch = c.carrier.relay_epoch.saturating_add(1)
+        c.pace.in_flight_bytes = 0
+        c.pace.paused = false
+        c.pace.pause_deadline_ns = .None
+        for i in 0u64..c.carrier.streams.len() {
+            if mn_st_has_pending_tx(c.carrier.streams[i]) {
+                c.carrier.streams[i].rto_ms = MN_RTO_MS
+                c.carrier.streams[i].next_rtx_ns = .Some(mn_after_ms(now, MN_RTO_MS))
+            } else {
+                c.carrier.streams[i].next_rtx_ns = .None
+            }
+        }
+        let need_conn = c.carrier.local_half_closed && !c.carrier.half_close_acked
+        c.carrier.rto_ms = MN_RTO_MS
+        c.carrier.conn_rto_ms = MN_RTO_MS
+        c.carrier.conn_rtx_ns = if need_conn { .Some(mn_after_ms(now, MN_RTO_MS)) } else { .None }
+        mn_car_sync_rtx(mut c.carrier)
+        c.pace.has_unsent = mn_car_has_pending_tx(c.carrier)
+        mn_relay_pump(mut c, now, mut out)
+    }
 }
 
 priv fn mn_choose(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {

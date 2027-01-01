@@ -850,3 +850,244 @@ test "turn_io skips socket sync when alloc_epoch is unchanged and returns 508 on
         assert io.sync_runs == 1
     }
 }
+
+test "config parses RELAY_MAX_DATA_TX_BYTES, rates, and stats interval with defaults" {
+    assert mrs_parse_data_tx_bytes("") == .Some(MRS_DEFAULT_MAX_DATA_TX_BYTES)
+    assert MRS_DEFAULT_MAX_DATA_TX_BYTES == 458_752
+    assert mrs_parse_data_tx_bytes("65600") == .Some(65_600)
+    assert mrs_parse_data_tx_bytes("131072") == .Some(131_072)
+    assert mrs_parse_data_tx_bytes("2097152") == .Some(2_097_152)
+    assert mrs_parse_data_tx_bytes("16777216") == .Some(16_777_216)
+    assert mrs_parse_data_tx_bytes("65536") is .None
+    assert mrs_parse_data_tx_bytes("65599") is .None
+    assert mrs_parse_data_tx_bytes("16777217") is .None
+    assert mrs_parse_data_tx_bytes("0") is .None
+    assert mrs_parse_data_tx_bytes("+131072") is .None
+    assert mrs_parse_data_tx_bytes("abc") is .None
+    assert mrs_parse_rate("", MRS_DEFAULT_RATE_PER_SEC) == .Some(60)
+    assert mrs_parse_rate("1", MRS_DEFAULT_RATE_PER_SEC) == .Some(1)
+    assert mrs_parse_rate("100000", MRS_DEFAULT_RATE_PER_SEC) == .Some(100_000)
+    assert mrs_parse_rate("0", MRS_DEFAULT_RATE_PER_SEC) is .None
+    assert mrs_parse_rate("100001", MRS_DEFAULT_RATE_PER_SEC) is .None
+    assert mrs_parse_rate("+5", MRS_DEFAULT_RATE_PER_SEC) is .None
+    assert mrs_parse_rate("abc", MRS_DEFAULT_RATE_PER_SEC) is .None
+    assert mrs_parse_rate("", MRS_DEFAULT_RATE_BURST) == .Some(120)
+    assert mrs_parse_rate("100000", MRS_DEFAULT_RATE_BURST) == .Some(100_000)
+    assert mrs_parse_rate("100001", MRS_DEFAULT_RATE_BURST) is .None
+    assert mrs_parse_stats_interval("") == .Some(0)
+    assert mrs_parse_stats_interval("0") == .Some(0)
+    assert mrs_parse_stats_interval("10") == .Some(10)
+    assert mrs_parse_stats_interval("86400") == .Some(86_400)
+    assert mrs_parse_stats_interval("86401") is .None
+    assert mrs_parse_stats_interval("-1") is .None
+    let rc = RelayConfig {
+        public_ip: p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] },
+        turn_bind_ip: p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] },
+        hostname: "x", realm: "r", turn_port: 3478, port_min: 49152, port_max: 49155,
+        auth_secret: [0x11; 32], nonce_secret: [0x22; 32], listen_fds: false,
+        socket_path: "", http_listen_addr: .None, cluster: .None,
+    }
+    assert rc.max_data_tx_bytes == 458_752 && rc.rate_per_sec == 60 && rc.rate_burst == 120 && rc.stats_interval_secs == 0
+}
+
+priv fn mrst_bind_auth_conn(mut ct: ConnTable, idx: u64, peer: p2p_core.PeerId, mut sig: p2p_relay.SigServer) needs { std.sys.Net } {
+    if mrs_conn_take(mut ct, idx) is .Some(c) {
+        c.phase = .WebSocket { peer }
+        mrs_dec_timed(mut ct)
+        mrs_bind_peer(mut ct, peer, idx)
+        mrs_conn_put(mut ct, idx, move c)
+    }
+}
+
+priv fn mrst_seed_tx(mut ct: ConnTable, idx: u64, len: u64) needs { std.sys.Net } {
+    if mrs_conn_take(mut ct, idx) is .Some(c) {
+        c.tx = std.bytes.Bytes.zeroed(len)
+        c.tx_off = 0
+        mrs_conn_put(mut ct, idx, move c)
+    }
+}
+
+priv fn mrst_recv_n(fd: std.os.Fd, n: u64) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let b = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..100 {
+        if b.len() >= n { break }
+        let got = try { std.sys.Net.recv_upto(fd, mut b, n - b.len())? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .WouldBlock { break } else { break }
+                0u64
+            }
+        }
+        if got == 0 { break }
+    }
+    if b.len() < n { return .None }
+    .Some(b.into_vec())
+}
+
+priv fn mrst_recv_bp_frame(fd: std.os.Fd) -> Option<p2p_relay.RelayBp> needs { std.sys.Net } {
+    let hdr_opt = mrst_recv_n(fd, 2)
+    let .Some(hdr) = hdr_opt else { return .None }
+    if (hdr[0] & 0x0F) != WS_OP_BINARY { return .None }
+    let plen = (hdr[1] & 0x7F).to_u64()
+    if plen == 126 {
+        let eo2 = mrst_recv_n(fd, 2)
+        let .Some(ext2) = eo2 else { return .None }
+        plen = (ext2[0].to_u64() << 8) | ext2[1].to_u64()
+    } else if plen == 127 {
+        let eo8 = mrst_recv_n(fd, 8)
+        let .Some(ext8) = eo8 else { return .None }
+        plen = 0
+        for i in 0u64..8 { plen = (plen << 8) | ext8[i].to_u64() }
+    }
+    let payload_opt = mrst_recv_n(fd, plen)
+    let .Some(payload) = payload_opt else { return .None }
+    match p2p_relay.mr_sig_decode_relay_bp(payload) {
+        .Ok(bp) => .Some(bp)
+        .Err(_) => .None
+    }
+}
+
+test "relay backpressure PAUSE, 20ms rate limit, PAUSE|DROPPED immediate, RESUME, and close cleanup" { provide { std.os.Libc, std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+    let poller = std.sys.Poll.open() catch { _ => { assert false; return } }
+    defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+    let sig = p2p_relay.mr_sig_new(mrst_sig_cfg(), [0x71; 32])
+    defer p2p_relay.mr_sig_wipe(mut sig)
+    let cluster = cluster_io_disabled()
+    defer cluster_io_close(move cluster, mut sig, mut poller)
+    let ct = mrs_ct_new_with_tx(16, 131_072)
+    defer mrst_ct_drop(move ct, mut sig, mut poller)
+    assert ct.max_data_tx_bytes == 131_072 && ct.max_tx_bytes == 131_072 + MRS_TX_CTRL_RESERVE
+    assert mrs_bp_high_water(ct) == 98_304 && mrs_bp_low_water(ct) == 32_768
+
+    let t0: u64 = 10_000_000_000
+    let .Some((cli_a, idx_a)) = mrst_tcp_pair(mut poller, mut ct, t0) else { assert false; return }
+    defer std.sys.Net.close_quiet(move cli_a)
+    let _ = try { std.sys.Net.set_nonblocking(cli_a, true)?; true } catch { std.sys.IoError { .. } => false }
+    let .Some((cli_b, idx_b)) = mrst_tcp_pair(mut poller, mut ct, t0) else { assert false; return }
+    defer std.sys.Net.close_quiet(move cli_b)
+    let (pa, pk_a, _) = mrst_auth(mut sig, [0xA1; 32], t0)
+    let (pb, pk_b, _) = mrst_auth(mut sig, [0xB2; 32], t0)
+    mrst_bind_auth_conn(mut ct, idx_a, pa, mut sig)
+    mrst_bind_auth_conn(mut ct, idx_b, pb, mut sig)
+    assert ct.timed_count == 0
+
+    // 1. High-water PAUSE on first transition (immediate).
+    let high = mrs_bp_high_water(ct)
+    mrst_seed_tx(mut ct, idx_b, high - 100)
+    let p200 = std.bytes.Bytes.zeroed(200)
+    let frame = p2p_relay.mr_sig_encode_relay_bin(pk_a, p200.view_of())
+    mrs_dispatch_sig_outs(mut ct, [p2p_relay.SigOut.SendBinary { peer: pb, data: frame.clone() }], mut sig, mut cluster, mut poller, t0)
+    assert ct.dropped_data_tx == 0 && ct.bp.pauses == 1 && ct.bp.total_entries == 1 && ct.bp.entries.len() == 1
+    assert ct.bp.entries[0].dest_idx == idx_b && ct.bp.entries[0].sender_key == pk_a
+    let pending_b = match ct.slots[idx_b] { .Some(cb) => cb.tx.len() - cb.tx_off, .None => 0u64 }
+    assert pending_b >= high && pending_b < ct.max_data_tx_bytes
+    let bp1_opt = mrst_recv_bp_frame(cli_a)
+    let .Some(bp1) = bp1_opt else { assert false; return }
+    assert bp1.peer_key == pk_b && bp1.flags == p2p_relay.MR_SIG_BP_FLAG_PAUSE
+    assert bp1.avail_bytes == (ct.max_data_tx_bytes - pending_b).to_u32()
+    // Wire bytes start with WS binary opcode and 0x02 tag.
+    assert p2p_relay.mr_sig_encode_relay_bp(pk_b, 1, 2).len() == p2p_relay.MR_SIG_BP_FRAME_BYTES
+
+    // 2. Repeated PAUSE within 20 ms is suppressed.
+    mrs_dispatch_sig_outs(mut ct, [p2p_relay.SigOut.SendBinary { peer: pb, data: frame.clone() }], mut sig, mut cluster, mut poller, t0 + 5_000_000)
+    assert ct.bp.pauses == 1 && ct.bp.total_entries == 1
+    assert mrst_recv_bp_frame(cli_a) is .None
+
+    // 3. After 20 ms another PAUSE is emitted.
+    mrs_dispatch_sig_outs(mut ct, [p2p_relay.SigOut.SendBinary { peer: pb, data: frame.clone() }], mut sig, mut cluster, mut poller, t0 + 20_000_000)
+    assert ct.bp.pauses == 2
+    let bp2_opt = mrst_recv_bp_frame(cli_a)
+    let .Some(bp2) = bp2_opt else { assert false; return }
+    assert bp2.peer_key == pk_b && bp2.flags == p2p_relay.MR_SIG_BP_FLAG_PAUSE
+
+    // 4. Overflow drop immediately upgrades previous plain PAUSE to PAUSE|DROPPED (same 20 ms window).
+    let p40k = std.bytes.Bytes.zeroed(40_000)
+    let big = p2p_relay.mr_sig_encode_relay_bin(pk_a, p40k.view_of())
+    let pending_before_drop = match ct.slots[idx_b] { .Some(cb) => cb.tx.len() - cb.tx_off, .None => 0u64 }
+    mrs_dispatch_sig_outs(mut ct, [p2p_relay.SigOut.SendBinary { peer: pb, data: big.clone() }], mut sig, mut cluster, mut poller, t0 + 21_000_000)
+    assert ct.dropped_data_tx == 1 && ct.bp.drops == 1 && ct.bp.pauses == 3
+    let pending_after_drop = match ct.slots[idx_b] { .Some(cb) => cb.tx.len() - cb.tx_off, .None => 0u64 }
+    assert pending_after_drop == pending_before_drop
+    let bp3_opt = mrst_recv_bp_frame(cli_a)
+    let .Some(bp3) = bp3_opt else { assert false; return }
+    assert bp3.peer_key == pk_b && bp3.flags == (p2p_relay.MR_SIG_BP_FLAG_PAUSE | p2p_relay.MR_SIG_BP_FLAG_DROPPED)
+    assert bp3.avail_bytes == (ct.max_data_tx_bytes - pending_after_drop).to_u32()
+
+    // 5. Another DROPPED within 20 ms of PAUSE|DROPPED is suppressed; after 20 ms it is emitted.
+    mrs_dispatch_sig_outs(mut ct, [p2p_relay.SigOut.SendBinary { peer: pb, data: big.clone() }], mut sig, mut cluster, mut poller, t0 + 22_000_000)
+    assert ct.dropped_data_tx == 2 && ct.bp.drops == 1 && ct.bp.pauses == 3
+    assert mrst_recv_bp_frame(cli_a) is .None
+    mrs_dispatch_sig_outs(mut ct, [p2p_relay.SigOut.SendBinary { peer: pb, data: big.clone() }], mut sig, mut cluster, mut poller, t0 + 41_000_000)
+    assert ct.dropped_data_tx == 3 && ct.bp.drops == 2 && ct.bp.pauses == 4
+    let bp4_opt = mrst_recv_bp_frame(cli_a)
+    let .Some(bp4) = bp4_opt else { assert false; return }
+    assert bp4.flags == (p2p_relay.MR_SIG_BP_FLAG_PAUSE | p2p_relay.MR_SIG_BP_FLAG_DROPPED)
+
+    // 6. Drain below low watermark on flush emits immediate RESUME and removes the entry.
+    if mrs_conn_take(mut ct, idx_b) is .Some(cb) {
+        cb.tx = std.bytes.Bytes.new()
+        cb.tx_off = 0
+        mrs_conn_put(mut ct, idx_b, move cb)
+    }
+    mrs_conn_flush_bp(mut ct, idx_b, mut sig, mut cluster, mut poller, t0 + 50_000_000)
+    assert ct.bp.total_entries == 0 && ct.bp.entries.is_empty() && ct.bp.resumes == 1
+    let bp5_opt = mrst_recv_bp_frame(cli_a)
+    let .Some(bp5) = bp5_opt else { assert false; return }
+    assert bp5.peer_key == pk_b && bp5.flags == p2p_relay.MR_SIG_BP_FLAG_RESUME
+    assert bp5.avail_bytes == ct.max_data_tx_bytes.to_u32()
+
+    // 7. Closing the destination clears its paused entries (no leaks).
+    mrst_seed_tx(mut ct, idx_b, high - 100)
+    mrs_dispatch_sig_outs(mut ct, [p2p_relay.SigOut.SendBinary { peer: pb, data: frame.clone() }], mut sig, mut cluster, mut poller, t0 + 60_000_000)
+    assert ct.bp.total_entries == 1 && ct.bp.entries.len() == 1
+    let _ = mrst_recv_bp_frame(cli_a)
+    mrs_conn_close(mut ct, idx_b, mut sig, mut poller)
+    assert ct.slots[idx_b] is .None && ct.bp.total_entries == 0 && ct.bp.entries.is_empty()
+}}
+
+test "relay backpressure delivers a 64 KiB frame in 128 KiB buffer, never disconnects on bp overflow, and honors 2 MiB cap" { provide { std.os.Libc, std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+    let poller = std.sys.Poll.open() catch { _ => { assert false; return } }
+    defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+    let sig = p2p_relay.mr_sig_new(mrst_sig_cfg(), [0x72; 32])
+    defer p2p_relay.mr_sig_wipe(mut sig)
+    let cluster = cluster_io_disabled()
+    defer cluster_io_close(move cluster, mut sig, mut poller)
+    let ct = mrs_ct_new_with_tx(16, 131_072)
+    defer mrst_ct_drop(move ct, mut sig, mut poller)
+    let t0: u64 = 20_000_000_000
+    let .Some((cli_a, idx_a)) = mrst_tcp_pair(mut poller, mut ct, t0) else { assert false; return }
+    defer std.sys.Net.close_quiet(move cli_a)
+    let .Some((cli_b, idx_b)) = mrst_tcp_pair(mut poller, mut ct, t0) else { assert false; return }
+    defer std.sys.Net.close_quiet(move cli_b)
+    let (pa, pk_a, _) = mrst_auth(mut sig, [0xA1; 32], t0)
+    let (pb, _, _) = mrst_auth(mut sig, [0xB2; 32], t0)
+    mrst_bind_auth_conn(mut ct, idx_a, pa, mut sig)
+    mrst_bind_auth_conn(mut ct, idx_b, pb, mut sig)
+    let big = std.bytes.Bytes.zeroed(65_536)
+    let frame = p2p_relay.mr_sig_encode_relay_bin(pk_a, big.view_of())
+    assert frame.len() == 65_569
+    mrs_dispatch_sig_outs(mut ct, [p2p_relay.SigOut.SendBinary { peer: pb, data: frame.clone() }], mut sig, mut cluster, mut poller, t0)
+    assert ct.dropped_data_tx == 0 && ct.bp.total_entries == 0 && ct.slots[idx_b] is .Some(_)
+
+    // BP frame to a sender whose TX queue is above the BP cap is dropped silently, never disconnecting.
+    let cap = ct.max_data_tx_bytes + 16_384
+    mrst_seed_tx(mut ct, idx_a, cap - 10)
+    let bp_payload = p2p_relay.mr_sig_encode_relay_bp(pk_a, p2p_relay.MR_SIG_BP_FLAG_PAUSE, 1)
+    mrs_dispatch_sig_outs(mut ct, [p2p_relay.SigOut.SendBinary { peer: pa, data: bp_payload.clone() }], mut sig, mut cluster, mut poller, t0 + 1)
+    assert ct.slots[idx_a] is .Some(c) && c.tx.len() == cap - 10 && ct.dropped_data_tx == 0 && ct.bp.total_entries == 0
+    // Global budget exhaustion also drops bp silently without closing the sender.
+    if mrs_conn_take(mut ct, idx_a) is .Some(c2) {
+        c2.tx = std.bytes.Bytes.new()
+        c2.tx_off = 0
+        mrs_conn_put(mut ct, idx_a, move c2)
+    }
+    ct.max_buf_bytes = 1
+    mrs_dispatch_sig_outs(mut ct, [p2p_relay.SigOut.SendBinary { peer: pa, data: bp_payload.clone() }], mut sig, mut cluster, mut poller, t0 + 2)
+    assert ct.slots[idx_a] is .Some(_) && ct.bp.total_entries == 0
+
+    // 2 MiB configurable buffer watermarks.
+    assert mrs_bp_high_water(ct) == 98_304 && mrs_bp_low_water(ct) == 32_768
+    let ct2 = mrs_ct_new_with_tx(4, 2_097_152)
+    defer mrst_ct_drop(move ct2, mut sig, mut poller)
+    assert ct2.max_data_tx_bytes == 2_097_152 && ct2.max_tx_bytes == 2_097_152 + MRS_TX_CTRL_RESERVE
+    assert mrs_bp_high_water(ct2) == 1_572_864 && mrs_bp_low_water(ct2) == 524_288
+}}

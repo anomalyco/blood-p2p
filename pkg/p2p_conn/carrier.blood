@@ -40,6 +40,11 @@ pub struct CarrierState {
     priv init_win_pending: bool
     priv next_fc_rtx_ns: Option<u64>
     priv fc_rtx_ms: u64
+    priv relay_epoch: u64 = 1
+    priv last_acked_relay_wire: u64 = 0
+    priv released_relay_wire: u64 = 0
+    priv fast_rtx_sid: Option<u16> = .None
+    priv conn_fin_epoch: u64 = 0
 }
 
 pub struct CarrierRx {
@@ -223,14 +228,15 @@ priv fn mn_car_rollback(mut cs: CarrierState, stream_id: u16, remove_if_new: boo
     mn_car_sync_rtx(mut cs)
 }
 
-priv fn mn_car_ack_stream(mut cs: CarrierState, stream_id: u16, ack: u32, now: u64) {
-    let .Some(i) = mn_st_find(cs, stream_id) else { return }
-    let .Some(first) = cs.streams[i].unacked.front() else { return }
-    if !p2p_core.mc_seq32_le(ack, cs.streams[i].next_tx_seq) || !p2p_core.mc_seq32_lt(first.seq, ack) { return }
+priv fn mn_car_ack_stream(mut cs: CarrierState, stream_id: u16, ack: u32, now: u64) -> bool {
+    let .Some(i) = mn_st_find(cs, stream_id) else { return false }
+    let .Some(first) = cs.streams[i].unacked.front() else { return false }
+    if !p2p_core.mc_seq32_le(ack, cs.streams[i].next_tx_seq) || !p2p_core.mc_seq32_lt(first.seq, ack) { return false }
     let n = ack.wrapping_sub(first.seq).to_u64()
-    if n > cs.streams[i].unacked.len() { return }
+    if n > cs.streams[i].unacked.len() { return false }
     for _ in 0u64..n {
         let .Some(tx) = cs.streams[i].unacked.pop_front() else { break }
+        mn_pace_on_tx_acked(mut cs, i, tx.bytes.len(), tx.relay_epoch)
         let sz = tx.bytes.len() - MN_HEADER
         cs.streams[i].tx_bytes -= sz
         cs.tx_bytes -= sz
@@ -240,6 +246,7 @@ priv fn mn_car_ack_stream(mut cs: CarrierState, stream_id: u16, ack: u32, now: u
     mn_st_maybe_done(mut cs, i)
     // Only rearm this stream so traffic on stream B never delays stream A's RTO.
     mn_st_arm(mut cs, i, now, MN_RTO_MS)
+    true
 }
 
 priv fn mn_car_payload(raw: [u8]) -> Vec<u8> {
@@ -366,7 +373,8 @@ pub fn mn_car_on_frame(mut cs: CarrierState, raw: [u8], now_ns: u64) -> CarrierR
     }
     let ack = std.bytes.load_u32_be(raw, 10)
     if kind == 1 || kind == 7 || (kind == 2 && (flags & MN_NO_STREAM_ACK) == 0) {
-        mn_car_ack_stream(mut cs, sid, ack, now_ns)
+        let progressed = mn_car_ack_stream(mut cs, sid, ack, now_ns)
+        if kind == 2 && !progressed { mn_pace_dup_ack(mut cs, sid, ack) }
     }
     if kind == 2 {
         if mn_st_find(cs, sid) is .Some(i) {
@@ -573,6 +581,7 @@ priv fn mn_write(mut c: P2pConn, channel: bool, move bytes: Vec<u8>, now: u64, m
     defer p2p_core.mc_wipe_vec(mut bytes)
     let status = if channel { mn_write_channel(mut c, bytes, now, mut out) }
         else { mn_relay_write(mut c, bytes, mut out) }
+    if !channel && status == .Sent { mn_pace_note_sent(mut c.pace, now) }
     if status == .Sent && c.phase != .Closed {
         if bytes[2] == 3 { c.carrier.half_close_sent = true }
         if bytes[2] == 1 {
@@ -612,6 +621,7 @@ priv fn mn_receive(mut c: P2pConn, channel: bool, raw: [u8], now: u64, mut out: 
         return
     }
     let buffered = c.carrier.rx_bytes
+    mn_pace_begin_frame(mut c)
     let rx = mn_car_on_frame(mut c.carrier, raw, now)
     if rx.id_proof is .Some((key, sig)) {
         if !mn_verify(c, key, sig) {
@@ -651,6 +661,7 @@ priv fn mn_receive(mut c: P2pConn, channel: bool, raw: [u8], now: u64, mut out: 
         let pong = mn_car_control(5)
         let _ = mn_write(mut c, channel, move pong, now, mut out)
     }
+    mn_pace_after_frame(mut c, channel, now, mut out)
     mn_check_drain(mut c, mut out)
 }
 

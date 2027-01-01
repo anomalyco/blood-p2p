@@ -56,6 +56,14 @@ pub struct SigMsg {
     protocol: Option<str>
     @std.Json(omit_empty: true)
     reason: Option<u64>
+    @std.Json(omit_empty: true)
+    max_relay_data_bytes: Option<u64>
+    @std.Json(omit_empty: true)
+    max_tx_buf_bytes: Option<u64>
+    @std.Json(omit_empty: true)
+    rate_per_sec: Option<u32>
+    @std.Json(omit_empty: true)
+    rate_burst: Option<u32>
 }
 
 /// Configuration for `SigServer`.
@@ -68,6 +76,8 @@ pub struct SigConfig {
     auth_timeout_ms: u64
     idle_timeout_ms: u64
     max_unauthed: u64 = MR_SIG_DEFAULT_MAX_UNAUTHED
+    max_tx_buf_bytes: u64 = MR_SIG_DEFAULT_MAX_TX_BUF
+    max_relay_data_bytes: u64 = MR_SIG_MAX_RELAY_DATA
 }
 
 /// Outbound actions emitted by `SigServer` transitions.
@@ -117,51 +127,6 @@ pub struct SigServer {
     priv pending_presence: Vec<SigPresence>
     priv pairs: PairTable
     priv pending_pairs: Vec<PairPubDelta>
-}
-
-/// Builds an empty `SigMsg` with only `kind` (`"type"`) populated.
-pub fn mr_sig_msg(kind: str) -> SigMsg {
-    SigMsg {
-        kind: kind.clone(),
-        nonce_hex: .None,
-        peer_key_hex: .None,
-        sig_hex: .None,
-        from_peer: .None,
-        to: .None,
-        sdp: .None,
-        candidate: .None,
-        sdp_mid: .None,
-        code: .None,
-        message: .None,
-        lookup_pub_hex: .None,
-        seq: .None,
-        status: .None,
-        ttl_secs: .None,
-        protocol: .None,
-        reason: .None,
-    }
-}
-
-/// Encodes a binary `relay_data` WebSocket frame: `0x01 || peer_key[32] || payload`.
-pub fn mr_sig_encode_relay_bin(peer_key: [u8; 32], payload: [u8]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(MR_SIG_BIN_HDR_BYTES + payload.len())
-    out.push_byte(MR_SIG_BIN_TAG_RELAY_DATA)
-    out.push_bytes(peer_key)
-    out.push_bytes(payload)
-    out.into_vec()
-}
-
-/// Decodes a binary `relay_data` WebSocket frame (`0x01 || peer_key[32] || payload[..<=65536]`).
-pub fn mr_sig_decode_relay_bin(data: [u8]) -> Result<([u8; 32], Vec<u8>), p2p_core.P2pErr> {
-    if data.len() < MR_SIG_BIN_HDR_BYTES { return .Err(p2p_core.P2pErr.Truncated) }
-    if data[0] != MR_SIG_BIN_TAG_RELAY_DATA { return .Err(p2p_core.P2pErr.Unsupported) }
-    let plen = data.len() - MR_SIG_BIN_HDR_BYTES
-    if plen > MR_SIG_MAX_RELAY_DATA { return .Err(p2p_core.P2pErr.TooLarge) }
-    let pk: [u8; 32] = [0u8; 32]
-    let _ = std.slice.copy_bytes(mut pk, data[1..MR_SIG_BIN_HDR_BYTES])
-    let payload = std.bytes.Bytes.with_capacity(plen)
-    payload.push_bytes(data[MR_SIG_BIN_HDR_BYTES..data.len()])
-    .Ok((pk, payload.into_vec()))
 }
 
 priv fn mr_ms_to_ns(ms: u64) -> u64 {
@@ -458,6 +423,7 @@ priv fn mr_sig_handle_auth(mut s: SigServer, idx: u64, peer: p2p_core.PeerId, ms
     }
     let ok = mr_sig_msg("authed")
     ok.peer_key_hex = .Some(p2p_core.mc_hex_encode(pk))
+    mr_sig_apply_authed_limits(mut ok, s.cfg)
     mr_sig_send(mut out, peer, ok)
 }
 
@@ -586,6 +552,10 @@ pub fn mr_sig_on_binary(mut s: SigServer, peer: p2p_core.PeerId, data: [u8], now
         return out
     }
     mr_sig_touch_idle(mut s, idx, now_ns)
+    if data.len() > 0 && data[0] == MR_SIG_BIN_TAG_RELAY_BP {
+        mr_sig_send_err(mut out, peer, "unknown_type", "unsupported binary frame tag")
+        return out
+    }
     if data.len() < MR_SIG_BIN_HDR_BYTES {
         mr_sig_send_err(mut out, peer, "invalid_message", "binary frame too short")
         return out
@@ -594,8 +564,9 @@ pub fn mr_sig_on_binary(mut s: SigServer, peer: p2p_core.PeerId, data: [u8], now
         mr_sig_send_err(mut out, peer, "unknown_type", "unsupported binary frame tag")
         return out
     }
-    if data.len() > MR_SIG_MAX_BIN_BYTES {
-        mr_sig_send_err(mut out, peer, "too_large", "relay_data exceeds 65536 bytes")
+    let lim = mr_sig_limits_from_cfg(s.cfg)
+    if data.len() > p2p_core.mc_sat_add(MR_SIG_BIN_HDR_BYTES, lim.max_relay_data_bytes) {
+        mr_sig_send_err(mut out, peer, "too_large", "relay_data exceeds configured limit")
         return out
     }
     let dst_key: [u8; 32] = [0u8; 32]

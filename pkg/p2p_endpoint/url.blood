@@ -1,0 +1,250 @@
+/// Relay URL parsing, socket address formatting, and host resolution.
+namespace p2p_endpoint
+
+/// Parsed WebSocket relay URL.
+@derive(Eq, Show)
+pub struct RelayUrl {
+    tls: bool
+    host: str
+    port: u16
+    target: str
+    host_header: str
+    raw: str
+}
+
+priv fn me_parse_port_num(s: str, allow_zero: bool) -> Option<u16> {
+    if s.is_empty() || s.len() > 5 { return .None }
+    let v: u64 = 0
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_u64()
+    }
+    if v > 65535 { return .None }
+    if !allow_zero && v == 0 { return .None }
+    .Some(v.to_u16())
+}
+
+priv fn me_valid_host(host: str) -> bool {
+    if host.is_empty() { return false }
+    for i in 0u64..host.len() {
+        let b = host.byte(i)
+        if b <= 0x20 || b >= 0x7f { return false }
+        if b == '@' || b == '#' || b == '/' || b == '?' || b == '[' || b == ']' || b == ':' {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses `ws://` or `wss://` relay URL with optional IPv6 bracket host and port.
+pub fn me_parse_relay_url(raw: str) -> Result<RelayUrl, EndpointErr> {
+    if raw.is_empty() { return .Err(.InvalidConfig { msg: "empty relay url" }) }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b <= 0x20 || b == 0x7f {
+            return .Err(.InvalidConfig { msg: "control or whitespace in relay url" })
+        }
+    }
+    if raw.contains("#") { return .Err(.InvalidConfig { msg: "relay url fragment not allowed" }) }
+    let sep = raw.find("://") catch {
+        std.NotFound => return .Err(.InvalidConfig { msg: "relay url missing scheme" })
+    }
+    let scheme = raw[0..sep]
+    let tls = if std.text.eq_ignore_ascii_case(scheme, "wss") { true }
+        else if std.text.eq_ignore_ascii_case(scheme, "ws") { false }
+        else { return .Err(.InvalidConfig { msg: "unsupported relay scheme" }) }
+    let rest = raw[sep + 3..raw.len()]
+    if rest.is_empty() { return .Err(.InvalidConfig { msg: "relay url missing host" }) }
+
+    let auth_end: u64 = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' { auth_end = i; break }
+    }
+    let authority = rest[0..auth_end]
+    if authority.is_empty() { return .Err(.InvalidConfig { msg: "relay url missing host" }) }
+    if authority.contains("@") { return .Err(.InvalidConfig { msg: "relay url userinfo not allowed" }) }
+    let tail = rest[auth_end..rest.len()]
+    let target = if tail.is_empty() { "/" }
+        else if tail.starts_with("?") { "/${tail}" }
+        else { tail.clone() }
+
+    let default_port: u16 = if tls { 443u16 } else { 80u16 }
+    let host = ""
+    let port = default_port
+    let v6 = false
+    if authority.starts_with("[") {
+        let close = authority.find("]") catch {
+            std.NotFound => return .Err(.InvalidConfig { msg: "unclosed IPv6 relay host" })
+        }
+        if close < 2 { return .Err(.InvalidConfig { msg: "empty IPv6 relay host" }) }
+        let inner = authority[1..close]
+        let parsed = p2p_ice.mi_parse_ip(inner)
+        let .Some(ip) = parsed else { return .Err(.InvalidConfig { msg: "invalid IPv6 relay host" }) }
+        if !ip.is_v6() { return .Err(.InvalidConfig { msg: "invalid IPv6 relay host" }) }
+        host = inner.clone()
+        v6 = true
+        if close + 1 < authority.len() {
+            if authority.byte(close + 1) != ':' {
+                return .Err(.InvalidConfig { msg: "invalid IPv6 relay port" })
+            }
+            let ps = authority[close + 2..authority.len()]
+            let .Some(p) = me_parse_port_num(ps, false) else {
+                return .Err(.InvalidConfig { msg: "invalid relay port" })
+            }
+            port = p
+        }
+    } else {
+        let colon = authority.find(":") catch { std.NotFound => authority.len() }
+        if colon == authority.len() {
+            host = authority.clone()
+        } else {
+            let ps = authority[colon + 1..authority.len()]
+            if ps.contains(":") { return .Err(.InvalidConfig { msg: "unbracketed IPv6 relay host" }) }
+            let h = authority[0..colon]
+            host = h.clone()
+            let .Some(p) = me_parse_port_num(ps, false) else {
+                return .Err(.InvalidConfig { msg: "invalid relay port" })
+            }
+            port = p
+        }
+        if !me_valid_host(host) { return .Err(.InvalidConfig { msg: "invalid relay host" }) }
+    }
+
+    let host_header = if v6 {
+        if port == default_port { "[${host}]" } else { "[${host}]:${port}" }
+    } else {
+        if port == default_port { host.clone() } else { "${host}:${port}" }
+    }
+    .Ok(RelayUrl { tls, host, port, target, host_header, raw: raw.clone() })
+}
+
+/// Parses `host:port`, `[ipv6]:port`, optionally prefixed by `stun:` or `turn:`.
+pub fn me_parse_host_port(addr: str) -> Result<(str, u16), EndpointErr> {
+    if addr.is_empty() { return .Err(.InvalidConfig { msg: "empty host:port" }) }
+    for i in 0u64..addr.len() {
+        let b = addr.byte(i)
+        if b <= 0x20 || b >= 0x7f {
+            return .Err(.InvalidConfig { msg: "control or whitespace in host:port" })
+        }
+    }
+    let has_prefix = addr.len() >= 5
+        && (std.text.eq_ignore_ascii_case(addr[0..5], "stun:")
+            || std.text.eq_ignore_ascii_case(addr[0..5], "turn:"))
+    let s = if has_prefix { addr[5..addr.len()].clone() } else { addr.clone() }
+    if s.is_empty() { return .Err(.InvalidConfig { msg: "empty host:port" }) }
+    if s.starts_with("[") {
+        let close = s.find("]") catch {
+            std.NotFound => return .Err(.InvalidConfig { msg: "unclosed IPv6 address" })
+        }
+        if close < 2 || close + 2 >= s.len() || s.byte(close + 1) != ':' {
+            return .Err(.InvalidConfig { msg: "invalid IPv6 host:port" })
+        }
+        let inner = s[1..close]
+        let parsed = p2p_ice.mi_parse_ip(inner)
+        let .Some(ip) = parsed else { return .Err(.InvalidConfig { msg: "invalid IPv6 host" }) }
+        if !ip.is_v6() { return .Err(.InvalidConfig { msg: "invalid IPv6 host" }) }
+        let .Some(port) = me_parse_port_num(s[close + 2..s.len()], false) else {
+            return .Err(.InvalidConfig { msg: "invalid port" })
+        }
+        return .Ok((inner.clone(), port))
+    }
+    let colon = s.find(":") catch {
+        std.NotFound => return .Err(.InvalidConfig { msg: "missing port separator" })
+    }
+    let port_part = s[colon + 1..s.len()]
+    if port_part.contains(":") { return .Err(.InvalidConfig { msg: "unbracketed IPv6 host" }) }
+    let host = s[0..colon]
+    if !me_valid_host(host) { return .Err(.InvalidConfig { msg: "invalid host" }) }
+    let .Some(port) = me_parse_port_num(port_part, false) else {
+        return .Err(.InvalidConfig { msg: "invalid port" })
+    }
+    .Ok((host.clone(), port))
+}
+
+/// Derives the default STUN `host:3478` target from the first parseable relay URL.
+pub fn me_derive_stun_addr(relay_urls: [str]) -> Option<str> {
+    for i in 0u64..relay_urls.len() {
+        match me_parse_relay_url(relay_urls[i]) {
+            .Ok(u) => {
+                let h = u.host
+                if h.contains(":") {
+                    return .Some("[${h}]:${ME_DEFAULT_STUN_PORT}")
+                }
+                return .Some("${h}:${ME_DEFAULT_STUN_PORT}")
+            }
+            .Err(_) => ()
+        }
+    }
+    .None
+}
+
+/// Parses `a.b.c.d:port` or `[ipv6]:port`; port `0` is allowed for ephemeral binds.
+pub fn me_parse_sockaddr(s: str) -> Option<p2p_core.SocketAddr> {
+    if s.is_empty() { return .None }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20 || b >= 0x7f { return .None }
+    }
+    if s.starts_with("[") {
+        let close = s.find("]") catch { std.NotFound => return .None }
+        if close < 2 || close + 2 >= s.len() || s.byte(close + 1) != ':' { return .None }
+        let .Some(ip) = p2p_ice.mi_parse_ip(s[1..close]) else { return .None }
+        if !ip.is_v6() { return .None }
+        let .Some(port) = me_parse_port_num(s[close + 2..s.len()], true) else { return .None }
+        return .Some(p2p_core.SocketAddr { ip, port })
+    }
+    let colon = s.find(":") catch { std.NotFound => return .None }
+    if colon == 0 || colon + 1 >= s.len() { return .None }
+    let port_part = s[colon + 1..s.len()]
+    if port_part.contains(":") { return .None }
+    let .Some(ip) = p2p_ice.mi_parse_ip(s[0..colon]) else { return .None }
+    if !ip.is_v4() { return .None }
+    let .Some(port) = me_parse_port_num(port_part, true) else { return .None }
+    .Some(p2p_core.SocketAddr { ip, port })
+}
+
+/// Formats a socket address as `a.b.c.d:port` or `[ipv6]:port`.
+pub fn me_format_sockaddr(a: p2p_core.SocketAddr) -> str {
+    let host = p2p_ice.mi_format_ip(a.ip)
+    if a.ip.is_v6() { "[${host}]:${a.port}" } else { "${host}:${a.port}" }
+}
+
+/// Converts a core socket address to a standard-library socket address.
+pub fn me_to_sys_addr(a: p2p_core.SocketAddr) -> std.sys.SocketAddr {
+    match a.ip {
+        .V4 { octets } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(octets), a.port)
+        .V6 { octets } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(octets), a.port)
+    }
+}
+
+/// Converts a standard-library socket address to a core socket address.
+pub fn me_from_sys_addr(a: std.sys.SocketAddr) -> p2p_core.SocketAddr {
+    match a {
+        .V4 { ip, port } => p2p_core.SocketAddr { ip: p2p_core.IpAddr.from_v4_u32(ip.bits()), port }
+        .V6 { ip, port, .. } => p2p_core.SocketAddr { ip: p2p_core.IpAddr.V6 { octets: ip.octets() }, port }
+    }
+}
+
+/// Resolves `host` to socket addresses, optionally filtering to IPv4 only.
+pub fn me_resolve_addrs(host: str, port: u16, v4_only: bool) -> Result<Vec<p2p_core.SocketAddr>, EndpointErr> needs { std.sys.Dns } {
+    if host.is_empty() { return .Err(.InvalidConfig { msg: "empty host" }) }
+    if p2p_ice.mi_parse_ip(host) is .Some(ip) {
+        if v4_only && ip.is_v6() { return .Err(.Dns { msg: "no IPv4 address" }) }
+        return .Ok([p2p_core.SocketAddr { ip, port }])
+    }
+    let raw = std.sys.Dns.resolve(host) catch {
+        _ => return .Err(.Dns { msg: "dns resolution failed" })
+    }
+    let out: Vec<p2p_core.SocketAddr> = []
+    for i in 0u64..raw.len() {
+        if p2p_ice.mi_parse_ip(raw[i]) is .Some(ip) {
+            if v4_only && ip.is_v6() { continue }
+            let sa = p2p_core.SocketAddr { ip, port }
+            if !out.contains(sa) { out.push(sa) }
+        }
+    }
+    if out.is_empty() { return .Err(.Dns { msg: "no matching addresses" }) }
+    .Ok(out)
+}

@@ -6,7 +6,7 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture and design over
 
 ## Architecture
 
-14 packages total: 8 pure sans-IO core packages and 6 verification/host adapters.
+16 packages total: 8 pure sans-IO core packages and 8 verification/host adapters.
 
 - **Pure sans-IO core (`test_caps: []`, zero `unsafe`, zero `@intrinsic`, zero `std.rt.*`, zero C FFI; `p2p_pair` has `caps: []` and depends only on pure `crypto`, while the other 7 carry `caps: [.Fs]` solely because Blood `v0.0.28`'s `pkg/tls` maps `std.sys.TlsRoots` under `.Fs`, with zero `std.sys.Fs` / `TlsRoots` calls in core):**
   - `pkg/p2p_core` — dual-stack IPv4/IPv6 + SSRF checks, generation-stamped IDs (`ConnId`, `PeerId`, `StreamId`, `AllocId`), saturating deadlines, RFC 1982 wrap-safe sequence helpers, RFC 7983 demux, Ed25519 identity binding, and RFC crypto/hash helpers (MD5, HMAC-SHA1, CRC-32C + bit oracle, TLS 1.2 PRF-SHA256).
@@ -20,6 +20,8 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture and design over
 - **Verification & host adapters:**
   - `pkg/p2p_verify` — exhaustive BFS model checking, Tarjan temporal liveness, real-code conformance, deterministic 16-cell NAT + 6 extended NAT + 9-rung degradation simulator, differential codec/tamper + structure-aware fuzzing, and 33-mutant `break_gate` suite (using Blood's `pkg/verify`).
   - `pkg/p2p_io` — thin single-poll OS IPv4/IPv6 UDP/Clock/Random adapter (`p2p_io.main` builds the `p2p-peer` live WebRTC interop CLI).
+  - `pkg/p2p_endpoint` — reusable pure-Blood `Endpoint` runtime library (no `entry`, no C FFI, `needs { crypto.Crypto }`): single shared IPv4/IPv6 UDP socket multiplexing, RFC 5389 STUN `srflx` discovery + periodic refresh + bidirectional trickle ICE, optional RFC 8656 TURN, non-blocking `ws://`/`wss://` (TLS 1.3 via `pkg/tls`) signaling & binary `relay_data` client with negotiated `authed` limits and `0x02` `relay_bp` backpressure, ICE restart while relayed, carrier multi-stream + `raw_datachannel` modes, `AcceptPool` + authorization, pairing rendezvous, and path/pacing telemetry.
+  - `pkg/p2p_probe` — standalone `p2p-probe` CLI (`listen`, `dial`, `keygen`, `stun`) built on `p2p_endpoint` and `crypto.awslc.Live` with JSON telemetry and SHA-256 verification.
   - `pkg/p2p_ffi_core` — shared, backend-agnostic handle registry and batched wire codec around `p2p_conn` (zero FFI).
   - `pkg/p2p_ffi` — native batched zero-hop C ABI (`--emit cdylib` / `--staticlib --emit-header`) wiring `p2p_ffi_core` to `crypto.awslc.Live`.
   - `pkg/p2p_ffi_wasm` — freestanding `wasm32-unknown-unknown` (`--emit cdylib`, 0 imports) wrapper wiring `p2p_ffi_core` to `crypto.Unaudited` (`crypto.awslc` has no `wasm32` archive).
@@ -45,7 +47,7 @@ export PATH="$(bash scripts/install-toolchain.sh):$PATH"
 # Or, with Blood v0.0.28 already installed, fetch locked deps directly
 blood pkg fetch
 
-# Run workspace check, lint (all 14 packages), scrubbed native tests, and hygiene checks
+# Run workspace check, lint (all 16 packages), scrubbed native tests, and hygiene checks
 bash scripts/check-all.sh
 
 # Sweep randomized chaos seeds in p2p_verify
@@ -53,6 +55,7 @@ BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --engine native --seeds 0:100 'p2
 
 # Build artifacts
 blood build p2p_io.main --release -o .build/p2p-peer
+blood build p2p_probe.main --release -o .build/p2p-probe
 blood build p2p_relay_srv.main --release -o .build/p2p-relay
 blood build p2p_ffi.main --emit cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.dylib
 blood build p2p_ffi.main --target x86_64-apple-darwin --emit cdylib --release --emit-header .build/blood_p2p-x64.h -o .build/libblood_p2p-x64.dylib

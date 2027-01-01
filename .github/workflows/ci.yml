@@ -50,7 +50,7 @@ jobs:
       - name: Sanitizer and guard tests (ASan, UBSan, --guard)
         run: |
           set -euo pipefail
-          PKGS="pkg/p2p_core pkg/p2p_stun pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_relay pkg/p2p_conn pkg/p2p_pair pkg/p2p_verify pkg/p2p_io pkg/p2p_ffi pkg/p2p_relay_srv"
+          PKGS="pkg/p2p_core pkg/p2p_stun pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_relay pkg/p2p_conn pkg/p2p_pair pkg/p2p_verify pkg/p2p_io pkg/p2p_endpoint pkg/p2p_probe pkg/p2p_ffi pkg/p2p_relay_srv"
           blood --no-color --frozen test --engine native --asan --timeout 180 $PKGS
           blood --no-color --frozen test --engine native --ubsan --timeout 180 $PKGS
           blood --no-color --frozen test --engine native --guard pkg/p2p_core pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_conn pkg/p2p_pair pkg/p2p_ffi
@@ -60,6 +60,7 @@ jobs:
           set -euo pipefail
           mkdir -p .build
           blood --no-color --frozen build p2p_io.main --release -o .build/p2p-peer
+          blood --no-color --frozen build p2p_probe.main --release -o .build/p2p-probe
           # LLVM 21/22 crash in wasm32 ThinLTO ISel on std.text.eq_ignore_ascii_case
           # (llvm.wasm.anytrue), while LLVM 18 rejects getelementptr nuw emitted by
           # Blood's wasm32 SHA-256 IR. Install matching clang-23 + lld-23 like blood2.
@@ -336,6 +337,7 @@ jobs:
           set -euo pipefail
           mkdir -p .build/xcf
           blood --no-color build p2p_io.main --release -o .build/p2p-peer
+          blood --no-color build p2p_probe.main --release -o .build/p2p-probe
           blood --no-color build p2p_ffi.main --cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.dylib
           # Omit --frozen so Blood can fetch the pinned macos-x64 crypto.awslc archive on demand.
           blood --no-color build p2p_ffi.main --target x86_64-apple-darwin --emit cdylib --release --emit-header .build/blood_p2p-x64.h -o .build/libblood_p2p-x64.dylib
@@ -497,7 +499,7 @@ jobs:
       - name: Verify blood_p2p.dll exports and production file size cap
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($f in @('p2p-peer.exe', 'p2p-relay.exe', 'blood_p2p.dll', 'blood_p2p.lib', 'blood_p2p.h')) {
+          foreach ($f in @('p2p-peer.exe', 'p2p-probe.exe', 'p2p-relay.exe', 'blood_p2p.dll', 'blood_p2p.lib', 'blood_p2p.h')) {
             $p = Join-Path $env:P2P_OUT_DIR $f
             if (-not (Test-Path -LiteralPath $p)) { throw "missing artifact: $p" }
           }
