@@ -1,0 +1,650 @@
+/// Endpoint state, reactor, lifecycle, shared UDP/STUN/TURN helpers, and ICE restart.
+namespace p2p_endpoint
+
+/// Public endpoint handle owning signaling, UDP sockets, transport state, and the poller.
+pub struct Endpoint {
+    seed: [u8; 32]
+    pub_key: [u8; 32]
+    peer_hex: str
+    closed: bool
+    poller: std.sys.Poller
+    sig: SignalClient
+    udp4: Option<UdpSock>
+    udp6: Option<UdpSock>
+    udp4_port: u16
+    udp6_port: u16
+    bind_v4_ip: p2p_core.IpAddr
+    bind_v6_ip: p2p_core.IpAddr
+    preferred_v4: Option<p2p_core.IpAddr>
+    preferred_v6: Option<p2p_core.IpAddr>
+    ifaces_v4: Vec<p2p_core.IpAddr>
+    primary_v4: p2p_core.IpAddr
+    ifaces_v6: Vec<p2p_core.IpAddr>
+    demux: UdpDemux
+    stun: StunProber
+    turn: TurnMux
+    turn_enabled: bool
+    turn_server: str
+    turn_username: str
+    turn_password: Vec<u8>
+    max_conns: u64
+    raw_datachannel: bool
+    conn_opts: ConnOptions
+    rx_high_water_bytes: u64
+    accept_pool: Option<p2p_conn.AcceptPool>
+    authorize: Option<fn([u8; 32], str) -> Option<p2p_conn.CloseReason>>
+    manual_authorize: bool
+    store: ConnStore
+    events: std.VecDeque<EndpointEvent>
+    incoming_conns: std.VecDeque<Conn>
+    pending_auth: Vec<PendingAuth>
+    next_auth_token: u64
+    pending_pair: Vec<PendingPair>
+    pair_results: Vec<PairResult>
+    next_pair_token: u64
+    relay_swapping: bool
+    restarts: std.VecDeque<p2p_core.ConnId>
+}
+
+priv fn me_bytes_from_str(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    if !s.is_empty() { b.push_str(s) }
+    b.into_vec()
+}
+
+/// Copies connection tuning options.
+pub fn me_clone_conn_opts(o: ConnOptions) -> ConnOptions {
+    ConnOptions {
+        max_tx_bytes: o.max_tx_bytes,
+        max_rx_bytes: o.max_rx_bytes,
+        max_stream_tx_bytes: o.max_stream_tx_bytes,
+        max_stream_rx_bytes: o.max_stream_rx_bytes,
+        max_streams: o.max_streams,
+        drain_timeout_ms: o.drain_timeout_ms,
+        idle_timeout_ms: o.idle_timeout_ms,
+        require_dtls_cookie: o.require_dtls_cookie,
+        dtls_mtu: o.dtls_mtu,
+        data_channel_label: o.data_channel_label.clone(),
+        manual_rx_credit: o.manual_rx_credit,
+        path: o.path,
+    }
+}
+
+/// Pushes an event onto the bounded endpoint event queue, preferring to drop old FrameReady events.
+pub fn me_push_event(mut ep: Endpoint, move ev: EndpointEvent) {
+    if ep.events.len() >= ME_EVENT_QUEUE_MAX {
+        let found = false
+        let nq: std.VecDeque<EndpointEvent> = std.VecDeque.new()
+        while ep.events.pop_front() is .Some(x) {
+            let keep = true
+            if x is .FrameReady { .. } && !found {
+                found = true
+                keep = false
+            }
+            if keep { nq.push_back(move x) }
+        }
+        ep.events = nq
+        if !found {
+            while ep.events.len() >= ME_EVENT_QUEUE_MAX {
+                let .Some(old) = ep.events.pop_front() else { break }
+                let _ = old
+            }
+        }
+    }
+    while ep.events.len() >= ME_EVENT_QUEUE_MAX {
+        let .Some(old) = ep.events.pop_front() else { break }
+        let _ = old
+    }
+    ep.events.push_back(move ev)
+}
+
+/// Releases a pre-handshake accept-pool token, if any.
+pub fn me_release_accept_token_raw(mut ep: Endpoint, token: u64) {
+    if token == 0 { return }
+    let pool = std.mem.take(mut ep.accept_pool)
+    match move pool {
+        .Some(p) => {
+            let _ = p2p_conn.mn_accept_release(mut p, token)
+            ep.accept_pool = .Some(move p)
+        }
+        .None => ()
+    }
+}
+
+/// Releases the accept token held by a live connection entry.
+pub fn me_entry_release_token(mut ep: Endpoint, mut entry: ConnEntry) {
+    if entry.accept_token == 0 { return }
+    let tok = entry.accept_token
+    entry.accept_token = 0
+    me_release_accept_token_raw(mut ep, tok)
+}
+
+/// Admits an inbound offer through the configured accept pool (always accepted when none).
+pub fn me_accept_admit_ep(mut ep: Endpoint, protocol: str, source_tag: u64, now_ns: u64) -> p2p_conn.AcceptDecision {
+    let pool = std.mem.take(mut ep.accept_pool)
+    match move pool {
+        .Some(p) => {
+            let dec = p2p_conn.mn_accept_admit(mut p, protocol, source_tag, now_ns)
+            ep.accept_pool = .Some(move p)
+            dec
+        }
+        .None => .Accepted { token: 0 }
+    }
+}
+
+/// Creates a connection entry and its P2pConn with random ICE credentials.
+priv fn me_make_entry(
+    ep: Endpoint,
+    id: p2p_core.ConnId,
+    remote_key: [u8; 32],
+    is_initiator: bool,
+    raw_dc: bool,
+    protocol: str,
+    pin: PeerPin,
+    dial_opts: Option<ConnOptions>,
+    rx_high_water: u64,
+    manual_credit: bool,
+    accept_token: u64,
+    now_ns: u64,
+) -> Result<ConnEntry, EndpointErr> needs { std.sys.Clock, std.sys.Random } {
+    let conn_seed = me_rand_bytes_32() catch { e => return .Err(e) }
+    defer p2p_core.mc_wipe(mut conn_seed)
+    let ice_mat = me_rand_bytes_32() catch { e => return .Err(e) }
+    defer p2p_core.mc_wipe(mut ice_mat)
+    let ufrag = p2p_core.mc_hex_encode(ice_mat[0..8])
+    let pwd = p2p_core.mc_hex_encode(ice_mat[8..24])
+    let tie = std.bytes.load_u64_le(ice_mat, 24u64)
+    let cfg = p2p_conn.mn_config(id, ep.seed, is_initiator, ufrag, pwd, tie)
+    defer p2p_core.mc_wipe(mut cfg.ed25519_seed)
+    let co = if dial_opts is .Some(o) { me_clone_conn_opts(o) } else { me_clone_conn_opts(ep.conn_opts) }
+    let expected: Option<[u8; 32]> = if raw_dc { .None } else {
+        match pin {
+            .RemoteKey => .Some(remote_key),
+            .Key { key } => .Some(key),
+            .None => .None,
+        }
+    }
+    cfg.max_tx_bytes = co.max_tx_bytes
+    cfg.max_rx_bytes = co.max_rx_bytes
+    cfg.max_stream_tx_bytes = co.max_stream_tx_bytes
+    cfg.max_stream_rx_bytes = if raw_dc { co.max_stream_rx_bytes } else { rx_high_water }
+    cfg.max_streams = co.max_streams
+    cfg.drain_timeout_ms = co.drain_timeout_ms
+    cfg.idle_timeout_ms = co.idle_timeout_ms
+    cfg.require_dtls_cookie = co.require_dtls_cookie
+    cfg.dtls_mtu = co.dtls_mtu
+    cfg.data_channel_label = co.data_channel_label.clone()
+    cfg.path = co.path
+    cfg.expected_peer_key = expected
+    cfg.raw_datachannel_mode = raw_dc
+    cfg.protocol = protocol.clone()
+    cfg.manual_rx_credit = if raw_dc { false } else { co.manual_rx_credit }
+    let now_secs = me_now_wall_secs()
+    let conn = p2p_conn.mn_new(cfg, conn_seed, now_secs, now_ns)
+    if p2p_conn.mn_phase(conn) == .Closed {
+        p2p_conn.mn_wipe(mut conn)
+        return .Err(.P2p { err: p2p_core.P2pErr.Crypto })
+    }
+    let stored_dial: Option<ConnOptions> = if dial_opts is .Some(o) { .Some(me_clone_conn_opts(o)) } else { .None }
+    .Ok(ConnEntry {
+        id, conn, remote_key, protocol: protocol.clone(), is_initiator, raw_datachannel: raw_dc,
+        connected: false, closed: false, close_reason: .None, close_retryable: false,
+        rx_high_water, manual_rx_credit: manual_credit, max_rx_bytes: co.max_rx_bytes,
+        rx_bytes_total: 0, rx_msgs_total: 0,
+        accept_token, expected_peer_key: expected, dial_pin: pin, dial_opts: stored_dial,
+        offer_failed: false, ignore_relay_until_answer: false, pending_remote_cands: std.VecDeque.new(), streams: [],
+        udp_packets_tx: 0, udp_packets_rx: 0, relay_frames_tx: 0, relay_frames_rx: 0,
+        path_mode: .None, path_phase: .Init, path_rtt_ms: 0, path_ice_gen: 0,
+        path_peer_key: .None, path_local_addr: .None, path_remote_addr: .None, path_unacked_bytes: 0,
+        native: std.Default.default(), pace: std.Default.default(),
+    })
+}
+
+priv fn me_poller_close(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn me_refresh_ifaces(mut ep: Endpoint) needs { std.sys.Net } {
+    let (v4s, primary) = me_collect_local_v4(ep.bind_v4_ip, ep.preferred_v4)
+    ep.ifaces_v4 = v4s
+    ep.primary_v4 = primary
+    ep.ifaces_v6 = me_collect_local_v6(ep.bind_v6_ip, ep.preferred_v6)
+}
+
+priv fn me_kick_stun(mut ep: Endpoint, now_ns: u64, re_resolve: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    if ep.udp4 is .None { return false }
+    let started = me_stun_start(mut ep.stun, now_ns, re_resolve)
+    if started is .Some((target, pkt)) {
+        let buf = pkt
+        let _ = me_udp_send_ep(mut ep, false, target, buf.view_of())
+        return true
+    }
+    false
+}
+
+/// Binds UDP sockets, connects signaling, and starts STUN/TURN discovery.
+pub fn me_bind(cfg: EndpointConfig) -> Result<Endpoint, EndpointErr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
+    let pub_key = p2p_core.mc_ed25519_public(cfg.secret_key)
+    let peer_hex = p2p_core.mc_hex_encode(pub_key)
+    let demux_full = me_rand_bytes_32() catch { e => return .Err(e) }
+    defer p2p_core.mc_wipe(mut demux_full)
+    let demux_seed: [u8; 16] = [0u8; 16]
+    for i in 0u64..16 { demux_seed[i] = demux_full[i] }
+    let turn_seed = me_rand_bytes_32() catch { e => return .Err(e) }
+    defer p2p_core.mc_wipe(mut turn_seed)
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return .Err(.Io { msg: "poll open failed" }) }
+    let sig_res = me_sig_new(
+        cfg.secret_key, pub_key, cfg.relay_urls, cfg.keepalive_ms,
+        cfg.min_backoff_ms, cfg.max_backoff_ms, cfg.reconnect, cfg.tls_roots_pem,
+    )
+    let sig = match sig_res {
+        .Ok(s) => s
+        .Err(e) => {
+            me_poller_close(mut poller)
+            return .Err(e)
+        }
+    }
+    let udp4: Option<UdpSock> = if cfg.udp {
+        match me_udp_bind(cfg.bind_v4, ME_TOK_UDP4, mut poller) {
+            .Ok(sock) => .Some(move sock)
+            .Err(e) => {
+                me_sig_close(move sig, mut poller)
+                me_poller_close(mut poller)
+                return .Err(e)
+            }
+        }
+    } else { .None }
+    let udp4_port: u16 = if udp4 is .Some(sock) { sock.local.port } else { 0u16 }
+    let want_v6 = match cfg.ipv6 {
+        .Some(v) => v
+        .None => cfg.udp && cfg.bind_v4.ip.is_unspecified()
+    }
+    let udp6: Option<UdpSock> = if want_v6 && cfg.udp {
+        let fatal_v6 = cfg.ipv6 is .Some(true)
+        match me_udp_bind(cfg.bind_v6, ME_TOK_UDP6, mut poller) {
+            .Ok(sock) => .Some(move sock)
+            .Err(e) => {
+                if fatal_v6 {
+                    match move udp4 {
+                        .Some(s) => {
+                            me_udp_close(mut s, mut poller)
+                            me_udp_drop(move s)
+                        }
+                        .None => ()
+                    }
+                    me_sig_close(move sig, mut poller)
+                    me_poller_close(mut poller)
+                    return .Err(e)
+                }
+                .None
+            }
+        }
+    } else { .None }
+    let udp6_port: u16 = if udp6 is .Some(sock) { sock.local.port } else { 0u16 }
+    let (iv4, primary) = me_collect_local_v4(cfg.bind_v4.ip, .None)
+    let ifaces_v6 = if want_v6 { me_collect_local_v6(cfg.bind_v6.ip, .None) } else { [] }
+    let turn_enabled = cfg.turn is .Some(_)
+    let turn_server = ""
+    let turn_username = ""
+    let turn_password: Vec<u8> = []
+    if cfg.turn is .Some(tc) {
+        turn_server = tc.server.clone()
+        turn_username = tc.username.clone()
+        turn_password = me_bytes_from_str(tc.password)
+    }
+    let accept_pool: Option<p2p_conn.AcceptPool> = .None
+    if cfg.accept_pool is .Some(ac) {
+        accept_pool = .Some(p2p_conn.mn_accept_new(ac))
+    }
+    let stun = me_stun_new(cfg.stun, cfg.relay_urls.view_of(), cfg.stun_timeout_ms, cfg.stun_refresh_ms)
+    let turn = me_turn_new(cfg.turn, turn_seed)
+    let ep = Endpoint {
+        seed: cfg.secret_key, pub_key, peer_hex, closed: false, poller, sig, udp4, udp6,
+        udp4_port, udp6_port, bind_v4_ip: cfg.bind_v4.ip, bind_v6_ip: cfg.bind_v6.ip,
+        preferred_v4: .None, preferred_v6: .None, ifaces_v4: iv4, primary_v4: primary, ifaces_v6,
+        demux: me_demux_new(demux_seed), stun, turn, turn_enabled, turn_server, turn_username,
+        turn_password, max_conns: cfg.max_conns, raw_datachannel: cfg.raw_datachannel,
+        conn_opts: me_clone_conn_opts(cfg.conn), rx_high_water_bytes: cfg.rx_high_water_bytes,
+        accept_pool, authorize: cfg.authorize, manual_authorize: cfg.manual_authorize,
+        store: me_store_new(cfg.max_conns, demux_seed), events: std.VecDeque.new(),
+        incoming_conns: std.VecDeque.new(), pending_auth: [], next_auth_token: 1,
+        pending_pair: [], pair_results: [], next_pair_token: 1, relay_swapping: false,
+        restarts: std.VecDeque.new(),
+    }
+    me_startup(mut ep)
+    .Ok(move ep)
+}
+
+priv fn me_startup(mut ep: Endpoint) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let now = std.sys.Clock.now()
+    let evs = me_sig_start(mut ep.sig, mut ep.poller, now)
+    if !evs.is_empty() { me_handle_sig_events(mut ep, move evs, now) }
+    if ep.udp4 is .Some(_) {
+        let _ = me_kick_stun(mut ep, now, true)
+        if ep.turn_enabled {
+            let outs = me_turn_start(mut ep.turn, now)
+            me_handle_turn_outs(mut ep, move outs, now)
+        }
+    }
+}
+
+/// Closes the endpoint, optionally sending abort frames and lingering for delivery.
+pub fn me_close(move ep_in: Endpoint, reason: Option<p2p_conn.CloseReason>, linger_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let ep = move ep_in
+    if !ep.closed {
+        let now = std.sys.Clock.now()
+        let old_auth = std.mem.take(mut ep.pending_auth)
+        for pa in move old_auth {
+            if reason is .Some(r) { me_send_reject(mut ep, pa.peer_key, r, pa.protocol, now) }
+            me_release_accept_token_raw(mut ep, pa.accept_token)
+        }
+        let close_reason: p2p_conn.CloseReason = if reason is .Some(r) { r } else { .LocalClose }
+        let send_wire_abort = reason is .Some(_) || linger_ms > 0
+        if send_wire_abort {
+            let ids = me_store_collect_ids(ep.store)
+            for cid in ids {
+                let taken = me_store_take(mut ep.store, cid)
+                let .Some(entry_mut) = taken else { continue }
+                if entry_mut.closed { continue }
+                me_entry_sample(mut entry_mut)
+                let actions = p2p_conn.mn_abort(mut entry_mut.conn, close_reason)
+                me_dispatch(mut ep, mut entry_mut, move actions, now)
+                if !entry_mut.closed {
+                    p2p_conn.mn_wipe(mut entry_mut.conn)
+                    me_entry_wipe_streams(mut entry_mut)
+                }
+            }
+        }
+        let turn_outs = me_turn_close(mut ep.turn, now)
+        me_handle_turn_outs(mut ep, move turn_outs, now)
+        me_turn_wipe(mut ep.turn)
+        me_udp_flush_ep(mut ep, false)
+        me_udp_flush_ep(mut ep, true)
+        if linger_ms > 0 {
+            let deadline = me_after_ms(now, linger_ms)
+            while std.sys.Clock.now() < deadline {
+                let cur = std.sys.Clock.now()
+                let rem_ns = p2p_core.mc_sat_sub(deadline, cur)
+                let rem_ms = (rem_ns + 999_999) / 1_000_000
+                let _ = me_step(mut ep, std.num.min(std.num.max(rem_ms, 1u64), 10u64))
+            }
+        }
+        let ids2 = me_store_collect_ids(ep.store)
+        for cid in ids2 {
+            let taken = me_store_take(mut ep.store, cid)
+            let .Some(entry_mut) = taken else { continue }
+            p2p_conn.mn_wipe(mut entry_mut.conn)
+            me_entry_wipe_streams(mut entry_mut)
+        }
+        p2p_core.mc_wipe(mut ep.seed)
+        p2p_core.mc_wipe_vec(mut ep.turn_password)
+        ep.closed = true
+    }
+    let Endpoint { sig, udp4, udp6, poller, .. } = move ep
+    me_sig_close(move sig, mut poller)
+    match move udp4 {
+        .Some(s) => {
+            me_udp_close(mut s, mut poller)
+            me_udp_drop(move s)
+        }
+        .None => ()
+    }
+    match move udp6 {
+        .Some(s) => {
+            me_udp_close(mut s, mut poller)
+            me_udp_drop(move s)
+        }
+        .None => ()
+    }
+    me_poller_close(mut poller)
+}
+
+/// Pops the next queued endpoint event.
+pub fn me_poll_event(mut ep: Endpoint) -> Option<EndpointEvent> { ep.events.pop_front() }
+
+
+
+
+
+/// Runs one reactor step: signaling events, poll wait, UDP drain, timers, and deferred restarts.
+pub fn me_step(mut ep: Endpoint, max_wait_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let did = false
+    let now = std.sys.Clock.now()
+    if me_evict_pending_auth(mut ep, now) { did = true }
+    let evs = me_sig_drain_pending(mut ep.sig)
+    if !evs.is_empty() {
+        did = true
+        me_handle_sig_events(mut ep, move evs, now)
+    }
+    let dl = me_next_deadline_ns(ep)
+    let cap_ns = if max_wait_ms == 0 { 0u64 } else { max_wait_ms.saturating_mul(1_000_000u64) }
+    let wait_ns = if dl is .Some(d) {
+        if d <= now { 0u64 } else { std.num.min(cap_ns, p2p_core.mc_sat_sub(d, now)) }
+    } else { cap_ns }
+    let p_events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    let n = std.sys.Poll.wait(mut ep.poller, mut p_events, .Some(wait_ns)) catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    if n > 0 { did = true }
+    let now2 = std.sys.Clock.now()
+    for ev in p_events {
+        let tok = ev.token.raw
+        if tok == ME_TOK_SIGNAL {
+            let sevs = me_sig_on_poll(mut ep.sig, ev, mut ep.poller, now2)
+            if !sevs.is_empty() {
+                did = true
+                me_handle_sig_events(mut ep, move sevs, now2)
+            }
+        } else if tok == ME_TOK_UDP4 {
+            if ev.writable {
+                me_udp_flush_ep(mut ep, false)
+                did = true
+            }
+        } else if tok == ME_TOK_UDP6 {
+            if ev.writable {
+                me_udp_flush_ep(mut ep, true)
+                did = true
+            }
+        } else if tok == ME_TOK_WAKE {
+            did = true
+        }
+    }
+    let scratch = std.bytes.Bytes.with_capacity(65_536u64)
+    let now3 = std.sys.Clock.now()
+    let count4: u64 = 0
+    while count4 < 512 {
+        let got = me_udp_recv_ep(mut ep, false, mut scratch)
+        let .Some(remote) = got else { break }
+        did = true
+        let raw = scratch.view_of()
+        let _ = me_on_udp_packet(mut ep, false, remote, raw, now3)
+        count4 += 1
+    }
+    let count6: u64 = 0
+    while count6 < 512 {
+        let got = me_udp_recv_ep(mut ep, true, mut scratch)
+        let .Some(remote) = got else { break }
+        did = true
+        let raw = scratch.view_of()
+        let _ = me_on_udp_packet(mut ep, true, remote, raw, now3)
+        count6 += 1
+    }
+    let now4 = std.sys.Clock.now()
+    if me_run_timers(mut ep, now4) { did = true }
+    if ep.restarts.len() > 0 {
+        me_process_restarts(mut ep, now4)
+        did = true
+    }
+    did
+}
+
+/// Receives one datagram from the selected family socket.
+pub fn me_udp_recv_ep(mut ep: Endpoint, v6: bool, mut scratch: std.bytes.Bytes) -> Option<p2p_core.SocketAddr> needs { std.sys.Net } {
+    if v6 {
+        let taken = std.mem.take(mut ep.udp6)
+        let .Some(sock) = taken else { return .None }
+        let res = me_udp_recv(sock, mut scratch)
+        let old = std.mem.replace(mut ep.udp6, .Some(move sock))
+        match move old {
+            .Some(o) => me_udp_drop(move o)
+            .None => ()
+        }
+        res
+    } else {
+        let taken = std.mem.take(mut ep.udp4)
+        let .Some(sock) = taken else { return .None }
+        let res = me_udp_recv(sock, mut scratch)
+        let old = std.mem.replace(mut ep.udp4, .Some(move sock))
+        match move old {
+            .Some(o) => me_udp_drop(move o)
+            .None => ()
+        }
+        res
+    }
+}
+
+priv fn me_evict_pending_auth(mut ep: Endpoint, now_ns: u64) -> bool {
+    if ep.pending_auth.len() == 0 { return false }
+    let kept: Vec<PendingAuth> = []
+    let evicted = false
+    let old = std.mem.take(mut ep.pending_auth)
+    for pa in move old {
+        let deadline = p2p_core.mc_sat_add(pa.created_ns, ME_PENDING_AUTH_TTL_MS.saturating_mul(1_000_000u64))
+        if now_ns >= deadline {
+            evicted = true
+            me_release_accept_token_raw(mut ep, pa.accept_token)
+        } else {
+            kept.push(pa)
+        }
+    }
+    ep.pending_auth = kept
+    evicted
+}
+
+/// Runs an initial STUN probe, returning whether a probe packet was sent.
+pub fn me_probe_stun(mut ep: Endpoint, re_resolve: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    me_kick_stun(mut ep, now, re_resolve)
+}
+
+/// Restarts ICE on one connection with fresh credentials and current local candidates.
+pub fn me_restart_ice(mut ep: Endpoint, conn: p2p_core.ConnId) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let now = std.sys.Clock.now()
+    me_refresh_ifaces(mut ep)
+    if !me_stun_in_flight(ep.stun) {
+        let _ = me_kick_stun(mut ep, now, false)
+    }
+    let taken = me_store_take(mut ep.store, conn)
+    let .Some(entry_mut) = taken else { return false }
+    if entry_mut.closed { return false }
+    me_entry_sample(mut entry_mut)
+    let old_ufrag = p2p_conn.mn_local_ufrag(entry_mut.conn)
+    let old_gen = p2p_conn.mn_describe(entry_mut.conn).ice_gen
+    let rr = me_rand_bytes_32() catch {
+        e => {
+            let _ = e
+            me_store_restore(mut ep.store, move entry_mut)
+            return false
+        }
+    }
+    defer p2p_core.mc_wipe(mut rr)
+    let ufrag = p2p_core.mc_hex_encode(rr[0..8])
+    let pwd = p2p_core.mc_hex_encode(rr[8..24])
+    let tie = std.bytes.load_u64_le(rr, 24u64)
+    let next_gen = p2p_core.mc_sat_add(old_gen, 1u64).to_u32()
+    let cands = me_current_candidates(ep, next_gen)
+    entry_mut.pending_remote_cands = std.VecDeque.new()
+    let (sdp, actions) = p2p_conn.mn_restart_ice_with_candidates(mut entry_mut.conn, ufrag, pwd, tie, cands, now)
+    me_entry_sample(mut entry_mut)
+    if sdp.is_empty() {
+        me_dispatch(mut ep, mut entry_mut, move actions, now)
+        if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+        return false
+    }
+    me_demux_set_ufrag(mut ep.demux, old_ufrag, ufrag, conn)
+    me_dispatch(mut ep, mut entry_mut, move actions, now)
+    if !entry_mut.closed {
+        me_store_restore(mut ep.store, move entry_mut)
+        return true
+    }
+    false
+}
+
+/// Refreshes interfaces/STUN/TURN and restarts ICE on every live connection.
+pub fn me_on_network_change(mut ep: Endpoint)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let now = std.sys.Clock.now()
+    me_refresh_ifaces(mut ep)
+    if ep.udp4 is .Some(_) {
+        let _ = me_kick_stun(mut ep, now, true)
+    }
+    if ep.turn_enabled && ep.udp4 is .Some(_) {
+        let old_outs = me_turn_close(mut ep.turn, now)
+        me_handle_turn_outs(mut ep, move old_outs, now)
+        me_turn_wipe(mut ep.turn)
+        let seed_buf = std.bytes.Bytes.with_capacity(40)
+        defer seed_buf.zeroize()
+        seed_buf.push_bytes(ep.seed)
+        seed_buf.push_u64_le(now)
+        let rseed = p2p_core.mc_sha256(seed_buf.view_of())
+        defer p2p_core.mc_wipe(mut rseed)
+        let pw = std.text.from_utf8_lossy(ep.turn_password.clone())
+        let tc = TurnConfig { server: ep.turn_server.clone(), username: ep.turn_username.clone(), password: pw }
+        let old_turn = std.mem.replace(mut ep.turn, me_turn_new(.Some(tc), rseed))
+        me_turn_wipe(mut old_turn)
+        let new_outs = me_turn_start(mut ep.turn, now)
+        me_handle_turn_outs(mut ep, move new_outs, now)
+    }
+    let ids = me_store_collect_ids(ep.store)
+    for cid in ids { let _ = me_restart_ice(mut ep, cid) }
+}
+
+/// Replaces relay URLs, resets relay sessions on live carrier connections, and restarts signaling.
+pub fn me_update_relays(mut ep: Endpoint, urls: Vec<str>) -> Result<(), EndpointErr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
+    let now = std.sys.Clock.now()
+    let evs_res = me_sig_update_urls(mut ep.sig, urls, mut ep.poller, now)
+    let evs = match evs_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    ep.relay_swapping = urls.len() > 0
+    me_stun_update_relays(mut ep.stun, urls.view_of())
+    let ids = me_store_collect_ids(ep.store)
+    for cid in ids {
+        let taken = me_store_take(mut ep.store, cid)
+        let .Some(entry_mut) = taken else { continue }
+        if entry_mut.raw_datachannel {
+            me_store_restore(mut ep.store, move entry_mut)
+            continue
+        }
+        me_entry_sample(mut entry_mut)
+        let actions = p2p_conn.mn_update_relay(mut entry_mut.conn, false, now)
+        me_entry_sample(mut entry_mut)
+        me_dispatch(mut ep, mut entry_mut, move actions, now)
+        if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+    }
+    me_handle_sig_events(mut ep, move evs, now)
+    .Ok(())
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

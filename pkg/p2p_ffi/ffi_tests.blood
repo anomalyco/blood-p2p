@@ -63,7 +63,7 @@ priv fn t_bytes_eq(a: [u8], b: [u8]) -> bool {
 
 test "ffi: version, engine bounds, and handle lifecycle" {
     assert main() == 0i32
-    assert bp_version() == 0x00020000u32
+    assert bp_version() == 0x00020100u32
     assert bp_engine_new(0u32) == 0u64
     assert bp_engine_new(65536u32) == 0u64
     assert bp_engine_free(0u64) == p2p_ffi_core.BP_ERR_INVALID
@@ -890,3 +890,45 @@ test "ffi: 32-byte seed derives distinct ICE creds per connection in one engine"
     assert !t_bytes_eq(o1.view_range(0u64, n1.to_u64()), o3.view_range(0u64, n3.to_u64()))
     assert !t_bytes_eq(o2.view_range(0u64, n2.to_u64()), o3.view_range(0u64, n3.to_u64()))
 }
+
+test "ffi: relay limits and backpressure exports validate arguments" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
+    let eng = bp_engine_new(2u32)
+    defer { let _ = bp_engine_free(eng) }
+    let c = bp_conn_new(eng, 1u32, 0u32, t_seed(111u8), T_SECS, 100u64)
+    let peer = bp_conn_new(eng, 0u32, 0u32, t_seed(112u8), T_SECS, 100u64)
+    assert c != 0u64 && peer != 0u64
+
+    // set_relay_limits validates max_relay_data_bytes range and max_tx_buf_bytes >= max_relay_data_bytes.
+    assert bp_conn_set_relay_limits(eng, c, 134u64, 458_752u64, 60u32, 120u32, 1u64) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_conn_set_relay_limits(eng, c, 65_537u64, 458_752u64, 60u32, 120u32, 1u64) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_conn_set_relay_limits(eng, c, 4096u64, 4095u64, 60u32, 120u32, 1u64) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_conn_set_relay_limits(0u64, c, 4096u64, 4096u64, 0u32, 0u32, 1u64) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_conn_set_relay_limits(eng, 0u64, 4096u64, 4096u64, 0u32, 0u32, 1u64) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_conn_set_relay_limits(eng, c, 135u64, 135u64, 0u32, 0u32, 1u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_set_relay_limits(eng, c, 65_536u64, 458_752u64, 60u32, 120u32, 2u64) == p2p_ffi_core.BP_OK
+
+    // on_relay_bp rejects zero, undefined bits, and PAUSE|RESUME together.
+    assert bp_conn_on_relay_bp(eng, c, 0u8, 0u32, 3u64) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_conn_on_relay_bp(eng, c, 0x08u8, 0u32, 3u64) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_conn_on_relay_bp(eng, c, 0x03u8, 0u32, 3u64) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_conn_on_relay_bp(eng, c, 0x01u8, 0u32, 3u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_on_relay_bp(eng, c, 0x02u8, 4096u32, 4u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_on_relay_bp(eng, c, 0x05u8, 0u32, 5u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_on_relay_bp(eng, 0u64, 0x01u8, 0u32, 5u64) == p2p_ffi_core.BP_ERR_INVALID
+
+    // Rate-limit notification.
+    assert bp_conn_on_relay_rate_limited(eng, c, 6u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_on_relay_rate_limited(0u64, c, 6u64) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_conn_on_relay_rate_limited(eng, 0u64, 6u64) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_conn_set_relay_limits(eng, c, 4096u64, 8192u64, 10u32, 20u32, 7u64) == p2p_ffi_core.BP_OK
+
+    // Limits and backpressure on an active relay-only pair.
+    assert bp_conn_set_relay_limits(eng, peer, 4096u64, 8192u64, 10u32, 20u32, 7u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_set_relay_ready(eng, c, 1u32, 8u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_set_relay_ready(eng, peer, 1u32, 8u64) == p2p_ffi_core.BP_OK
+    t_pump_relay(eng, c, peer, 8u64, 12u64)
+    assert bp_conn_phase(eng, c) == 2i32
+    assert bp_conn_on_relay_bp(eng, c, 0x01u8, 0u32, 13u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_on_relay_bp(eng, c, 0x02u8, 8192u32, 14u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_on_relay_rate_limited(eng, c, 15u64) == p2p_ffi_core.BP_OK
+}}

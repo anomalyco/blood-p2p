@@ -1,19 +1,27 @@
 import {
   DEFAULT_RELAY_URL,
   MAX_RELAY_DATA_BYTES,
+  MIN_RELAY_DATA_BYTES,
+  RELAY_BP_FLAG_MASK,
+  RELAY_BP_FLAG_PAUSE,
+  RELAY_BP_FLAG_RESUME,
   closeReasonFromCode,
   fromHex,
   isValidProtocol,
   normalizePeerKey,
   toHex,
   type CloseReasonCode,
+  type RelayBackpressure,
+  type RelayLimits,
 } from "./types.ts"
 
 export const SIG_AUTH_DOMAIN = "blood-p2p.v1.sig-auth"
 export const PAIR_PUB_DOMAIN = "blood-p2p.v1.pair-pub"
 export const PAIR_MAX_TTL_SECS = 300
 export const RELAY_BIN_TAG = 0x01
+export const RELAY_BP_BIN_TAG = 0x02
 export const RELAY_BIN_HDR_BYTES = 33
+export const RELAY_BP_FRAME_BYTES = 38
 export const MAX_RELAY_BIN_BYTES = RELAY_BIN_HDR_BYTES + MAX_RELAY_DATA_BYTES
 
 export type PairStatus = "open" | "used" | "closed"
@@ -248,6 +256,62 @@ export function decodeRelayFrame(
   }
 }
 
+/** Encodes a `relay_bp` frame: `0x02 || peer_key[32] || flags[1] || avail_bytes[4 be]`. */
+export function encodeRelayBpFrame(peerKey: Uint8Array, flags: number, availBytes: number): Uint8Array {
+  if (peerKey.byteLength !== 32) throw new RangeError("peerKey must be 32 bytes")
+  if (!Number.isInteger(flags) || flags < 0 || flags > 0xff) {
+    throw new RangeError("flags must be an integer in 0..=255")
+  }
+  if (!Number.isInteger(availBytes) || availBytes < 0 || availBytes > 0xffff_ffff) {
+    throw new RangeError("availBytes must be an integer in 0..=4294967295")
+  }
+  const frame = new Uint8Array(RELAY_BP_FRAME_BYTES)
+  frame[0] = RELAY_BP_BIN_TAG
+  frame.set(peerKey, 1)
+  frame[33] = flags
+  new DataView(frame.buffer).setUint32(34, availBytes, false)
+  return frame
+}
+
+/**
+ * Decodes a `relay_bp` frame with the same strict validation as `mr_sig_decode_relay_bp`:
+ * exactly 38 bytes, tag `0x02`, non-zero defined flags, and never PAUSE and RESUME together.
+ */
+export function decodeRelayBpFrame(frame: Uint8Array): RelayBackpressure | null {
+  if (frame.byteLength !== RELAY_BP_FRAME_BYTES) return null
+  if (frame[0] !== RELAY_BP_BIN_TAG) return null
+  const flags = frame[33]!
+  if (flags === 0 || (flags & ~RELAY_BP_FLAG_MASK) !== 0) return null
+  if ((flags & RELAY_BP_FLAG_PAUSE) !== 0 && (flags & RELAY_BP_FLAG_RESUME) !== 0) return null
+  const availBytes = new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getUint32(34, false)
+  return { peerKey: frame.subarray(1, 33), flags, availBytes }
+}
+
+/** Strictly parses the four v1 relay limits fields from an `authed` message, or `null`. */
+export function parseAuthedLimits(msg: Record<string, unknown>): RelayLimits | null {
+  const maxRelayDataBytes = msg.max_relay_data_bytes
+  const maxTxBufBytes = msg.max_tx_buf_bytes
+  const ratePerSec = msg.rate_per_sec
+  const rateBurst = msg.rate_burst
+  if (
+    typeof maxRelayDataBytes !== "number" || !Number.isSafeInteger(maxRelayDataBytes) ||
+    typeof maxTxBufBytes !== "number" || !Number.isSafeInteger(maxTxBufBytes) ||
+    typeof ratePerSec !== "number" || !Number.isSafeInteger(ratePerSec) ||
+    typeof rateBurst !== "number" || !Number.isSafeInteger(rateBurst)
+  ) {
+    return null
+  }
+  if (
+    maxRelayDataBytes < MIN_RELAY_DATA_BYTES || maxRelayDataBytes > MAX_RELAY_DATA_BYTES ||
+    maxTxBufBytes < maxRelayDataBytes ||
+    ratePerSec < 0 || ratePerSec > 0xffff_ffff ||
+    rateBurst < 0 || rateBurst > 0xffff_ffff
+  ) {
+    return null
+  }
+  return { maxRelayDataBytes, maxTxBufBytes, ratePerSec, rateBurst }
+}
+
 export type InboundSignal =
   | { readonly type: "offer"; readonly from: string; readonly sdp: string; readonly protocol?: string }
   | { readonly type: "answer" | "ice_restart"; readonly from: string; readonly sdp: string }
@@ -281,6 +345,7 @@ export interface SignalClientOptions {
   readonly createWebSocket?: (url: string) => WebSocket
   readonly onSignal?: (msg: InboundSignal) => void
   readonly onRelay?: (fromKey: Uint8Array, payload: Uint8Array) => void
+  readonly onBackpressure?: (bp: RelayBackpressure) => void
   readonly onError?: (err: SignalError) => void
   readonly onStateChange?: (authed: boolean) => void
 }
@@ -302,12 +367,17 @@ interface RawSigMsg {
   reason?: unknown
   code?: unknown
   message?: unknown
+  max_relay_data_bytes?: unknown
+  max_tx_buf_bytes?: unknown
+  rate_per_sec?: unknown
+  rate_burst?: unknown
 }
 
 type PendingPairReq =
   | {
       readonly kind: "publish"
       readonly lookupPubHex: string
+      readonly seq: number
       readonly resolve: (val: PairPublished) => void
       readonly reject: (err: Error) => void
     }
@@ -345,12 +415,14 @@ export class SignalClient {
   private readonly createWs: (url: string) => WebSocket
   private readonly onSignal?: (msg: InboundSignal) => void
   private readonly onRelay?: (fromKey: Uint8Array, payload: Uint8Array) => void
+  private readonly onBackpressure?: (bp: RelayBackpressure) => void
   private readonly onError?: (err: SignalError) => void
   private readonly onStateChange?: (authed: boolean) => void
 
   private readonly txScratch = new Uint8Array(MAX_RELAY_BIN_BYTES)
   private ws: WebSocket | null = null
   private _authed = false
+  private _limits: RelayLimits | null = null
   private closed = false
   private fatal = false
   private attempt = 0
@@ -372,6 +444,7 @@ export class SignalClient {
     this.createWs = options.createWebSocket ?? ((u) => new WebSocket(u))
     this.onSignal = options.onSignal
     this.onRelay = options.onRelay
+    this.onBackpressure = options.onBackpressure
     this.onError = options.onError
     this.onStateChange = options.onStateChange
     this.open()
@@ -389,6 +462,11 @@ export class SignalClient {
 
   get authed(): boolean {
     return this._authed
+  }
+
+  /** Negotiated relay limits from the `authed` reply, or `null` while disconnected. */
+  get limits(): RelayLimits | null {
+    return this._limits
   }
 
   get id(): string {
@@ -467,6 +545,10 @@ export class SignalClient {
   sendRelay(dstKey: Uint8Array, payload: Uint8Array): boolean {
     const ws = this.ws
     if (!this._authed || !ws || ws.readyState !== WebSocket.OPEN) return false
+    const maxBytes = this._limits?.maxRelayDataBytes ?? MAX_RELAY_DATA_BYTES
+    if (payload.byteLength > maxBytes) {
+      throw new RangeError(`relay_data payload of ${payload.byteLength} bytes exceeds max ${maxBytes}`)
+    }
     const frame = encodeRelayFrame(dstKey, payload, this.txScratch)
     ws.send(frame as BufferSource)
     return true
@@ -500,6 +582,7 @@ export class SignalClient {
       const entry: PendingPairReq = {
         kind: "publish",
         lookupPubHex,
+        seq: options.seq,
         resolve: (val) => {
           if (timer !== null) clearTimeout(timer)
           resolve(val)
@@ -587,6 +670,7 @@ export class SignalClient {
     this.clearTimers()
     const wasAuthed = this._authed
     this._authed = false
+    this._limits = null
     const ws = this.ws
     this.ws = null
     if (ws) {
@@ -613,6 +697,7 @@ export class SignalClient {
     this.clearTimers()
     const wasAuthed = this._authed
     this._authed = false
+    this._limits = null
     const ws = this.ws
     this.ws = null
     if (ws) {
@@ -650,11 +735,9 @@ export class SignalClient {
       if (typeof data === "string") {
         this.handleText(ws, data)
       } else if (data instanceof ArrayBuffer) {
-        const decoded = decodeRelayFrame(new Uint8Array(data))
-        if (decoded) this.onRelay?.(decoded.peerKey, decoded.payload)
+        this.handleBinary(new Uint8Array(data))
       } else if (ArrayBuffer.isView(data)) {
-        const decoded = decodeRelayFrame(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
-        if (decoded) this.onRelay?.(decoded.peerKey, decoded.payload)
+        this.handleBinary(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
       }
     }
 
@@ -668,6 +751,7 @@ export class SignalClient {
       this.stopPing()
       const wasAuthed = this._authed
       this._authed = false
+      this._limits = null
       this.rejectPendingPair(new Error(`signal closed (${ev.code})`))
       if (ev.reason === "duplicate_login" || ev.reason === "auth_failed") {
         const wasFatal = this.fatal
@@ -716,6 +800,32 @@ export class SignalClient {
         return
       }
       case "authed": {
+        const limits = parseAuthedLimits(parsed as unknown as Record<string, unknown>)
+        if (limits === null) {
+          const wasAuthed = this._authed
+          this._authed = false
+          this._limits = null
+          this.stopPing()
+          if (this.ws === ws) {
+            this.ws = null
+            ws.onmessage = null
+            ws.onclose = null
+            ws.onerror = null
+            try {
+              ws.close(4000, "invalid_authed")
+            } catch {
+              // Ignore close errors on half-open sockets.
+            }
+          }
+          const err = new SignalRequestError("invalid_authed", "authed missing or invalid relay limits")
+          this.rejectPendingPair(err)
+          this.onError?.({ code: "invalid_authed", message: "authed missing or invalid relay limits" })
+          if (wasAuthed) this.onStateChange?.(false)
+          if (!this.closed && !this.fatal && this.shouldReconnect) this.scheduleReconnect()
+          else this.rejectWaiters(err)
+          return
+        }
+        this._limits = limits
         this._authed = true
         this.attempt = 0
         this.startPing(ws)
@@ -786,7 +896,9 @@ export class SignalClient {
           return
         }
         const lookupPubHex = parsed.lookup_pub_hex.toLowerCase()
-        const idx = this.pendingPair.findIndex((p) => p.kind === "publish" && p.lookupPubHex === lookupPubHex)
+        const idx = this.pendingPair.findIndex(
+          (p) => p.kind === "publish" && p.lookupPubHex === lookupPubHex && p.seq === parsed.seq,
+        )
         if (idx >= 0) {
           const entry = this.pendingPair.splice(idx, 1)[0]!
           if (entry.kind === "publish") {
@@ -840,13 +952,25 @@ export class SignalClient {
           this.rejectWaiters(err)
           this.rejectPendingPair(err)
         } else if (this.settlePairError(code, message)) {
-          return
+          if (code !== "rate_limited") return
         }
         this.onError?.({ code, message })
         return
       }
       case "pong":
         return
+    }
+  }
+
+  private handleBinary(data: Uint8Array): void {
+    if (!this._authed) return
+    if (data.byteLength === 0) return
+    if (data[0] === RELAY_BIN_TAG) {
+      const decoded = decodeRelayFrame(data)
+      if (decoded) this.onRelay?.(decoded.peerKey, decoded.payload)
+    } else if (data[0] === RELAY_BP_BIN_TAG) {
+      const bp = decodeRelayBpFrame(data)
+      if (bp) this.onBackpressure?.(bp)
     }
   }
 

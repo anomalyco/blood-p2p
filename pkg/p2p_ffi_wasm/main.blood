@@ -9,7 +9,7 @@ namespace p2p_ffi_wasm
 /// Placeholder root for `blood build p2p_ffi_wasm.main --cdylib`.
 pub fn main() -> i32 { 0i32 }
 
-/// Returns the ABI version (`0x00020000`, 2.0.0).
+/// Returns the ABI version (`0x00020100`, 2.1.0).
 @export("bp_version")
 pub fn bp_version() -> u32 { p2p_ffi_core.BP_VERSION }
 
@@ -173,6 +173,30 @@ pub fn bp_conn_reset_stream(engine: u64, conn: u64, stream_id: u16, code: u16, n
 @export("bp_conn_stream_rx_consumed")
 pub fn bp_conn_stream_rx_consumed(engine: u64, conn: u64, stream_id: u16, bytes: u64, now_ns: u64) -> i32 {
     provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_stream_rx_consumed_impl(engine, conn, stream_id, bytes, now_ns) }
+}
+
+
+/// Applies negotiated relay limits (`max_relay_data_bytes` in `135..=65536`,
+/// `max_tx_buf_bytes >= max_relay_data_bytes`) and queues any resulting actions.
+@export("bp_conn_set_relay_limits")
+pub fn bp_conn_set_relay_limits(
+    engine: u64, conn: u64, max_relay_data_bytes: u64, max_tx_buf_bytes: u64,
+    rate_per_sec: u32, rate_burst: u32, now_ns: u64,
+) -> i32 {
+    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_set_relay_limits_impl(engine, conn, max_relay_data_bytes, max_tx_buf_bytes, rate_per_sec, rate_burst, now_ns) }
+}
+
+/// Delivers a decoded `relay_bp` backpressure notification (`flags` non-zero subset of `0x07`,
+/// never both PAUSE and RESUME) and queues any resulting actions.
+@export("bp_conn_on_relay_bp")
+pub fn bp_conn_on_relay_bp(engine: u64, conn: u64, flags: u8, avail_bytes: u32, now_ns: u64) -> i32 {
+    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_on_relay_bp_impl(engine, conn, flags, avail_bytes, now_ns) }
+}
+
+/// Notifies `conn` that the relay rate-limited its signaling/relay traffic.
+@export("bp_conn_on_relay_rate_limited")
+pub fn bp_conn_on_relay_rate_limited(engine: u64, conn: u64, now_ns: u64) -> i32 {
+    p2p_ffi_core.bp_conn_on_relay_rate_limited_impl(engine, conn, now_ns)
 }
 
 /// Sends a single frame on `stream_id`. Returns `0` (`Sent`), `-4` (`Full`),

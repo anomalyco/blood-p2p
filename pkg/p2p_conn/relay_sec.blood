@@ -65,6 +65,7 @@ priv fn mn_relay_reset(mut c: P2pConn) {
     c.relay = mn_empty_relay()
     c.relay_verified = false
     c.relay_probe = .None
+    mn_pace_reset_link(mut c)
     mn_path_set_relay(mut c.path, false, 0)
 }
 

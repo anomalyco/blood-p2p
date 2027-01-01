@@ -57,6 +57,8 @@ import {
   DEFAULT_STUN_ADDR,
   MAX_FRAME_BYTES,
   MAX_RAW_FRAME_BYTES,
+  MAX_RELAY_DATA_BYTES,
+  RELAY_BP_FLAG_RESUME,
   StreamResetError,
   closeReasonFromCode,
   isDirectMode,
@@ -70,6 +72,8 @@ import {
   type CloseReasonCode,
   type ConnPhase,
   type PathMode,
+  type RelayBackpressure,
+  type RelayLimits,
   type StreamLike,
 } from "./types.ts"
 
@@ -546,6 +550,13 @@ export class PeerConn {
     return this._mode
   }
 
+  /** Maximum single-frame payload for the active transport and negotiated relay limits. */
+  get maxFrameBytes(): number {
+    if (this.rawDataChannel) return MAX_RAW_FRAME_BYTES
+    const relayMax = this.ep.relayLimits?.maxRelayDataBytes ?? MAX_RELAY_DATA_BYTES
+    return Math.min(MAX_FRAME_BYTES, relayMax - 39)
+  }
+
   get rttMs(): number {
     return this._rttMs
   }
@@ -858,6 +869,9 @@ export class PeerConn {
         this.ep._pollAndSchedule(this)
         return Promise.reject(new ConnClosedError(this._closeReason, this._closeRetryable))
       }
+      if (rc === BP_ERR_INVALID_FORMAT) {
+        return Promise.reject(new RangeError(`frame of ${bytes.byteLength} bytes rejected as invalid format`))
+      }
       if (rc !== BP_ERR_FULL && rc !== BP_ERR_WOULD_BLOCK) {
         return Promise.reject(new Error(`bp_conn_send failed (${rc})`))
       }
@@ -874,6 +888,7 @@ export class PeerConn {
     if (this._closed || this._handle === 0n) {
       return Promise.reject(new ConnClosedError(this._closeReason, this._closeRetryable))
     }
+    for (const c of chunks) this.checkFrameSize(c.byteLength)
     let idx = 0
     const existing = this.txQueues.get(streamId)
     if (!existing || existing.head === existing.items.length) {
@@ -904,6 +919,9 @@ export class PeerConn {
           if (rc === BP_ERR_CLOSED) {
             return Promise.reject(new ConnClosedError(this._closeReason, this._closeRetryable))
           }
+          if (rc === BP_ERR_INVALID_FORMAT) {
+            return Promise.reject(new RangeError("frame in batch rejected as invalid format"))
+          }
           return Promise.reject(new Error(`bp_conn_send_batch failed (${rc})`))
         }
         for (let i = 0; i < rc; i++) this._bytesTx += chunks[start + i]!.byteLength
@@ -926,7 +944,7 @@ export class PeerConn {
         q.items.push({
           data: c,
           resolve: isLast ? resolve : noop,
-          reject: isLast ? reject : noop,
+          reject,
         })
       }
     })
@@ -966,8 +984,16 @@ export class PeerConn {
           if (rc === BP_ERR_CLOSED) {
             this.failStreamTxQueue(streamId, new ConnClosedError(this._closeReason, this._closeRetryable))
             streamFailed = true
+            break
           }
-          break
+          if (rc === BP_ERR_FULL || rc === BP_ERR_WOULD_BLOCK) break
+          const err =
+            rc === BP_ERR_INVALID_FORMAT
+              ? new RangeError(`frame of ${head.data.byteLength} bytes rejected as invalid format`)
+              : new Error(`bp_conn_send failed (${rc})`)
+          q.items[q.head++] = undefined as unknown as PendingTx
+          head.reject(err)
+          continue
         }
         const writer = this.ep._sendBatch
         writer.reset()
@@ -989,8 +1015,17 @@ export class PeerConn {
           if (rc === BP_ERR_CLOSED) {
             this.failStreamTxQueue(streamId, new ConnClosedError(this._closeReason, this._closeRetryable))
             streamFailed = true
+            break
           }
-          break
+          if (rc === BP_ERR_FULL || rc === BP_ERR_WOULD_BLOCK || rc === 0) break
+          const head = q.items[q.head]!
+          const err =
+            rc === BP_ERR_INVALID_FORMAT
+              ? new RangeError(`frame of ${head.data.byteLength} bytes rejected as invalid format`)
+              : new Error(`bp_conn_send_batch failed (${rc})`)
+          q.items[q.head++] = undefined as unknown as PendingTx
+          head.reject(err)
+          continue
         }
         for (let i = 0; i < rc; i++) {
           const item = q.items[start + i]!
@@ -1177,7 +1212,7 @@ export class PeerConn {
   }
 
   private checkFrameSize(len: number): void {
-    const max = this.rawDataChannel ? MAX_RAW_FRAME_BYTES : MAX_FRAME_BYTES
+    const max = this.maxFrameBytes
     if (len > max) throw new RangeError(`frame of ${len} bytes exceeds max ${max}`)
   }
 }
@@ -1227,6 +1262,7 @@ export class PeerEndpoint {
   private readonly defaultRxHighWater: number
   private readonly onConnection?: (conn: PeerConn) => void
   private readonly onAuthorize?: BindOptions["onAuthorize"]
+  private readonly onSignalError?: (err: SignalError) => void
   private acceptPool: bigint
   private readonly acceptTokBuf = new Uint8Array(8)
   private readonly acceptTokView = new DataView(this.acceptTokBuf.buffer)
@@ -1367,6 +1403,7 @@ export class PeerEndpoint {
       options.rxHighWaterBytes ?? options.connConfig?.maxStreamRxBytes ?? DEFAULT_RX_HIGH_WATER_BYTES
     this.onConnection = options.onConnection
     this.onAuthorize = options.onAuthorize
+    this.onSignalError = options.onSignalError
     this.acceptPool = acceptPool
     if (udp && bindHost !== "0.0.0.0") {
       this.udpV4ByAddr.set(primaryIpBe * 65536 + udp.port, udp)
@@ -1382,9 +1419,15 @@ export class PeerEndpoint {
       createWebSocket: options.createWebSocket,
       onSignal: (msg) => this.handleSignal(msg),
       onRelay: (fromKey, payload) => this.handleRelay(fromKey, payload),
-      onError: options.onSignalError,
+      onBackpressure: (bp) => this.handleRelayBackpressure(bp),
+      onError: (err) => this.handleSignalError(err),
       onStateChange: (authed) => this.handleRelayState(authed),
     })
+  }
+
+  /** Negotiated relay limits from the current `authed` reply, or `null` while offline. */
+  get relayLimits(): RelayLimits | null {
+    return this.signal.limits
   }
 
   /** @internal */
@@ -1563,6 +1606,7 @@ export class PeerEndpoint {
       throw err
     }
     if (!rawDc && this.signal.authed) {
+      this.applyRelayLimits(conn, now)
       this._lib.bp_conn_set_relay_ready(this._engine, conn._handle, 1, now)
     }
     this._pollAndSchedule(conn)
@@ -1601,6 +1645,7 @@ export class PeerEndpoint {
       const readyNow = nowNs()
       for (const conn of [...this.conns.values()]) {
         if (conn.closed || conn.rawDataChannel || conn._handle === 0n) continue
+        this.applyRelayLimits(conn, readyNow)
         this._lib.bp_conn_update_relay(this._engine, conn._handle, 1, readyNow)
         this._pollAndSchedule(conn, true)
       }
@@ -1952,6 +1997,7 @@ export class PeerEndpoint {
       return
     }
     if (!conn.rawDataChannel && this.signal.authed) {
+      this.applyRelayLimits(conn, now)
       this._lib.bp_conn_set_relay_ready(this._engine, conn._handle, 1, now)
     }
     this._pollAndSchedule(conn)
@@ -2058,6 +2104,7 @@ export class PeerEndpoint {
       return
     }
     if (!next.rawDataChannel && this.signal.authed) {
+      this.applyRelayLimits(next, now)
       this._lib.bp_conn_set_relay_ready(this._engine, next._handle, 1, now)
     }
     this._pollAndSchedule(next)
@@ -2142,11 +2189,47 @@ export class PeerEndpoint {
     this._pollAndSchedule(conn, true)
   }
 
+  private applyRelayLimits(conn: PeerConn, now: bigint): void {
+    const lim = this.signal.limits
+    if (!lim || conn.rawDataChannel || conn._handle === 0n) return
+    this._lib.bp_conn_set_relay_limits(
+      this._engine,
+      conn._handle,
+      BigInt(lim.maxRelayDataBytes),
+      BigInt(lim.maxTxBufBytes),
+      lim.ratePerSec,
+      lim.rateBurst,
+      now,
+    )
+  }
+
+  private handleRelayBackpressure(bp: RelayBackpressure): void {
+    if (this.closed) return
+    const conn = this.conns.get(toHex(bp.peerKey))
+    if (!conn || conn.closed || conn.rawDataChannel || conn._handle === 0n) return
+    this._lib.bp_conn_on_relay_bp(this._engine, conn._handle, bp.flags, bp.availBytes, nowNs())
+    this._pollAndSchedule(conn, true)
+    if ((bp.flags & RELAY_BP_FLAG_RESUME) !== 0 && !conn.closed) conn._flushTx()
+  }
+
+  private handleSignalError(err: SignalError): void {
+    this.onSignalError?.(err)
+    if (this.closed || err.code !== "rate_limited") return
+    const now = nowNs()
+    for (const conn of [...this.conns.values()]) {
+      if (conn.closed || conn.rawDataChannel || conn._handle === 0n) continue
+      this._lib.bp_conn_on_relay_rate_limited(this._engine, conn._handle, now)
+      this._pollAndSchedule(conn)
+    }
+    this.scheduleTimer()
+  }
+
   private handleRelayState(authed: boolean): void {
     if (this.closed || this.closing || this.relaySwapping) return
     const now = nowNs()
     for (const conn of [...this.conns.values()]) {
       if (conn.closed || conn.rawDataChannel || conn._handle === 0n) continue
+      if (authed) this.applyRelayLimits(conn, now)
       this._lib.bp_conn_set_relay_ready(this._engine, conn._handle, authed ? 1 : 0, now)
       this._pollAndSchedule(conn, authed)
     }

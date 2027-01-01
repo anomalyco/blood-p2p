@@ -3,11 +3,19 @@ import {
   buildAuthMessage,
   buildPairPublishMessage,
   decodeRelayFrame,
+  encodeRelayBpFrame,
   encodeRelayFrame,
   verifyEd25519,
   type PairStatus,
 } from "./signal.ts"
-import { fromHex, isValidProtocol, toHex } from "./types.ts"
+import {
+  DEFAULT_MAX_TX_BUF_BYTES,
+  MAX_RELAY_DATA_BYTES,
+  fromHex,
+  isValidProtocol,
+  toHex,
+  type RelayLimits,
+} from "./types.ts"
 
 interface PeerData {
   nonce: Uint8Array
@@ -27,6 +35,13 @@ export interface MockRelayOptions {
    * rewrite in transit (e.g. simulating a malicious relay), or `null` to drop it.
    */
   readonly onForward?: (msg: Record<string, unknown>) => Record<string, unknown> | null
+  /**
+   * Relay limits advertised in the `authed` reply. Defaults to
+   * `{ maxRelayDataBytes: 65536, maxTxBufBytes: 458752, ratePerSec: 10000, rateBurst: 10000 }`
+   * because the mock relay does not throttle; pass `{ ratePerSec: 60, rateBurst: 120 }`
+   * when testing production pacing.
+   */
+  readonly limits?: Partial<RelayLimits>
 }
 
 export interface MockRelay {
@@ -35,6 +50,8 @@ export interface MockRelay {
   pings: number
   relayFrames: number
   kick(peerId: string, code?: number, reason?: string): void
+  /** Sends a binary `relay_bp` frame to `toId` naming `peerKey` as the congested peer. */
+  sendBackpressure(toId: string, peerKey: Uint8Array, flags: number, availBytes: number): boolean
   stop(): void
 }
 
@@ -43,6 +60,12 @@ export function startMockRelay(options?: MockRelayOptions): MockRelay {
   const peers = new Map<string, ServerWebSocket<PeerData>>()
   const pairs = new Map<string, { peerKeyHex: string; seq: number; status: PairStatus; sigHex: string; expiresAt: number }>()
   const onForward = options?.onForward
+  const limits = {
+    maxRelayDataBytes: options?.limits?.maxRelayDataBytes ?? MAX_RELAY_DATA_BYTES,
+    maxTxBufBytes: options?.limits?.maxTxBufBytes ?? DEFAULT_MAX_TX_BUF_BYTES,
+    ratePerSec: options?.limits?.ratePerSec ?? 10_000,
+    rateBurst: options?.limits?.rateBurst ?? 10_000,
+  }
   const relay: MockRelay = {
     url: "",
     port: 0,
@@ -51,6 +74,12 @@ export function startMockRelay(options?: MockRelayOptions): MockRelay {
     kick(peerId, code = 1012, reason = "restart") {
       const ws = peers.get(peerId)
       if (ws) ws.close(code, reason)
+    },
+    sendBackpressure(toId, peerKey, flags, availBytes) {
+      const dst = peers.get(toId)
+      if (!dst) return false
+      dst.sendBinary(encodeRelayBpFrame(peerKey, flags, availBytes))
+      return true
     },
     stop() {
       for (const ws of peers.values()) ws.close(1000, "shutdown")
@@ -136,7 +165,14 @@ export function startMockRelay(options?: MockRelayOptions): MockRelay {
           ws.data.id = id
           ws.data.key = pk
           peers.set(id, ws)
-          ws.send(JSON.stringify({ type: "authed", peer_key_hex: id }))
+          ws.send(JSON.stringify({
+            type: "authed",
+            peer_key_hex: id,
+            max_relay_data_bytes: limits.maxRelayDataBytes,
+            max_tx_buf_bytes: limits.maxTxBufBytes,
+            rate_per_sec: limits.ratePerSec,
+            rate_burst: limits.rateBurst,
+          }))
           return
         }
 

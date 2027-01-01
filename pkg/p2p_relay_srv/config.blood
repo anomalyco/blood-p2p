@@ -21,6 +21,22 @@ pub const MRS_DEFAULT_APP_NAME: str = "p2p-relay"
 pub const MRS_DEFAULT_MAX_CONNS: u64 = 131_072
 /// Hard upper bound accepted for `MAX_CONNS` (matches Inferno `APP_LIMIT_NOFILE`).
 pub const MRS_MAX_CONNS_LIMIT: u64 = 1_048_576
+/// Default per-connection data TX buffer (448 KiB); matches the legacy 512 KiB total minus control reserve.
+pub const MRS_DEFAULT_MAX_DATA_TX_BYTES: u64 = 458_752
+/// Minimum accepted `RELAY_MAX_DATA_TX_BYTES` (64 KiB frame + 33 B header + 10 B WS header + slack).
+pub const MRS_MIN_DATA_TX_BYTES: u64 = 65_600
+/// Maximum accepted `RELAY_MAX_DATA_TX_BYTES` (16 MiB).
+pub const MRS_MAX_DATA_TX_BYTES_LIMIT: u64 = 16_777_216
+/// Default signaling token-bucket refill rate per peer (tokens per second).
+pub const MRS_DEFAULT_RATE_PER_SEC: u32 = 60
+/// Default signaling token-bucket burst capacity per peer.
+pub const MRS_DEFAULT_RATE_BURST: u32 = 120
+/// Upper bound accepted for `RELAY_RATE_PER_SEC` and `RELAY_RATE_BURST`.
+pub const MRS_MAX_RATE: u32 = 100_000
+/// Default stats logging interval in seconds (`0` disables periodic stderr stats).
+pub const MRS_DEFAULT_STATS_INTERVAL_SECS: u64 = 0
+/// Upper bound accepted for `RELAY_STATS_INTERVAL_SECS` (24 h).
+pub const MRS_MAX_STATS_INTERVAL_SECS: u64 = 86_400
 
 /// Inter-node cluster configuration (present only when `CLUSTER_BIND_ADDR` or `INFERNO_MESH_IP` is set).
 pub struct ClusterConfig {
@@ -47,6 +63,10 @@ pub struct RelayConfig {
     http_listen_addr: Option<std.sys.SocketAddr>
     cluster: Option<ClusterConfig>
     max_conns: u64 = MRS_DEFAULT_MAX_CONNS
+    max_data_tx_bytes: u64 = MRS_DEFAULT_MAX_DATA_TX_BYTES
+    rate_per_sec: u32 = MRS_DEFAULT_RATE_PER_SEC
+    rate_burst: u32 = MRS_DEFAULT_RATE_BURST
+    stats_interval_secs: u64 = MRS_DEFAULT_STATS_INTERVAL_SECS
 }
 
 /// Decodes a 64-character hex string (ignoring outer whitespace) into a 32-byte secret.
@@ -84,6 +104,45 @@ pub fn mrs_parse_max_conns(raw: str) -> Option<u64> {
         std.Overflow => return .None
     }
     if val < 1 || val > MRS_MAX_CONNS_LIMIT { return .None }
+    .Some(val)
+}
+
+/// Parses `RELAY_MAX_DATA_TX_BYTES` in `MRS_MIN_DATA_TX_BYTES..=MRS_MAX_DATA_TX_BYTES_LIMIT`.
+pub fn mrs_parse_data_tx_bytes(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Some(MRS_DEFAULT_MAX_DATA_TX_BYTES) }
+    if trimmed.starts_with("+") { return .None }
+    let val = std.text.parse_u64(trimmed) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow => return .None
+    }
+    if val < MRS_MIN_DATA_TX_BYTES || val > MRS_MAX_DATA_TX_BYTES_LIMIT { return .None }
+    .Some(val)
+}
+
+/// Parses a per-peer token-bucket rate in `1..=MRS_MAX_RATE`, returning `fallback` when empty.
+pub fn mrs_parse_rate(raw: str, fallback: u32) -> Option<u32> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Some(fallback) }
+    if trimmed.starts_with("+") { return .None }
+    let val = std.text.parse_u64(trimmed) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow => return .None
+    }
+    if val < 1 || val > MRS_MAX_RATE.to_u64() { return .None }
+    .Some(val.to_u32())
+}
+
+/// Parses `RELAY_STATS_INTERVAL_SECS` in `0..=MRS_MAX_STATS_INTERVAL_SECS`, returning `0` when empty.
+pub fn mrs_parse_stats_interval(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Some(MRS_DEFAULT_STATS_INTERVAL_SECS) }
+    if trimmed.starts_with("+") { return .None }
+    let val = std.text.parse_u64(trimmed) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow => return .None
+    }
+    if val > MRS_MAX_STATS_INTERVAL_SECS { return .None }
     .Some(val)
 }
 
@@ -306,6 +365,30 @@ pub fn mrs_load_config() -> Result<RelayConfig, str> needs { std.sys.Env } {
         if std.mem.replace(mut cluster, .None) is .Some(cl) { p2p_core.mc_wipe(mut cl.secret) }
         return .Err("invalid MAX_CONNS (expected 1..1048576)")
     }
+    let .Some(max_data_tx_bytes) = mrs_parse_data_tx_bytes(mrs_env_str("RELAY_MAX_DATA_TX_BYTES")) else {
+        p2p_core.mc_wipe(mut auth_secret)
+        p2p_core.mc_wipe(mut nonce_secret)
+        if std.mem.replace(mut cluster, .None) is .Some(cl) { p2p_core.mc_wipe(mut cl.secret) }
+        return .Err("invalid RELAY_MAX_DATA_TX_BYTES (expected 65600..16777216)")
+    }
+    let .Some(rate_per_sec) = mrs_parse_rate(mrs_env_str("RELAY_RATE_PER_SEC"), MRS_DEFAULT_RATE_PER_SEC) else {
+        p2p_core.mc_wipe(mut auth_secret)
+        p2p_core.mc_wipe(mut nonce_secret)
+        if std.mem.replace(mut cluster, .None) is .Some(cl) { p2p_core.mc_wipe(mut cl.secret) }
+        return .Err("invalid RELAY_RATE_PER_SEC (expected 1..100000)")
+    }
+    let .Some(rate_burst) = mrs_parse_rate(mrs_env_str("RELAY_RATE_BURST"), MRS_DEFAULT_RATE_BURST) else {
+        p2p_core.mc_wipe(mut auth_secret)
+        p2p_core.mc_wipe(mut nonce_secret)
+        if std.mem.replace(mut cluster, .None) is .Some(cl) { p2p_core.mc_wipe(mut cl.secret) }
+        return .Err("invalid RELAY_RATE_BURST (expected 1..100000)")
+    }
+    let .Some(stats_interval_secs) = mrs_parse_stats_interval(mrs_env_str("RELAY_STATS_INTERVAL_SECS")) else {
+        p2p_core.mc_wipe(mut auth_secret)
+        p2p_core.mc_wipe(mut nonce_secret)
+        if std.mem.replace(mut cluster, .None) is .Some(cl) { p2p_core.mc_wipe(mut cl.secret) }
+        return .Err("invalid RELAY_STATS_INTERVAL_SECS (expected 0..86400)")
+    }
     let hostname = mrs_env_or("INFERNO_HOSTNAME", "unknown")
     let realm = mrs_env_or("TURN_REALM", MRS_DEFAULT_REALM)
     let listen_fds = mrs_env_str("LISTEN_FDS").trim() == "1"
@@ -326,5 +409,9 @@ pub fn mrs_load_config() -> Result<RelayConfig, str> needs { std.sys.Env } {
         http_listen_addr,
         cluster,
         max_conns,
+        max_data_tx_bytes,
+        rate_per_sec,
+        rate_burst,
+        stats_interval_secs,
     })
 }

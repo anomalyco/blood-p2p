@@ -1,0 +1,508 @@
+/// Endpoint configuration, connection handles, events, errors, stats, and small helpers.
+namespace p2p_endpoint
+
+/// Default signaling relay URL used when no relay list is configured.
+pub const ME_DEFAULT_RELAY_URL: str = "wss://p2p.anoma.ly/ws"
+/// Default STUN port derived from the relay host.
+pub const ME_DEFAULT_STUN_PORT: u16 = 3478
+/// Maximum payload of a binary `relay_data` WebSocket frame (64 KiB).
+pub const ME_MAX_RELAY_DATA_BYTES: u64 = 65_536
+/// Maximum single carrier-mode frame: 65536 - 25 (relay AEAD) - 14 (carrier header).
+pub const ME_MAX_FRAME_BYTES: u64 = 65_497
+/// Maximum single frame in `raw_datachannel_mode` (negotiated SCTP cap).
+pub const ME_MAX_RAW_FRAME_BYTES: u64 = 262_144
+/// Default STUN probe timeout.
+pub const ME_DEFAULT_STUN_TIMEOUT_MS: u64 = 1_500
+/// Default periodic STUN refresh interval.
+pub const ME_DEFAULT_STUN_REFRESH_MS: u64 = 25_000
+/// Default signaling WebSocket keepalive interval.
+pub const ME_DEFAULT_KEEPALIVE_MS: u64 = 30_000
+/// Default minimum reconnect backoff.
+pub const ME_DEFAULT_MIN_BACKOFF_MS: u64 = 250
+/// Default maximum reconnect backoff.
+pub const ME_DEFAULT_MAX_BACKOFF_MS: u64 = 30_000
+/// Default per-stream receive high-water mark.
+pub const ME_DEFAULT_RX_HIGH_WATER: u64 = 2_097_152
+/// Default maximum concurrent connections.
+pub const ME_DEFAULT_MAX_CONNS: u64 = 256
+/// Default outbound connect timeout.
+pub const ME_DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000
+/// Nanoseconds per millisecond.
+priv const ME_NS_PER_MS: u64 = 1_000_000
+/// Nanoseconds per second.
+priv const ME_NS_PER_SEC: u64 = 1_000_000_000
+/// Returns no deadline for zero timeout, otherwise now plus timeout in milliseconds.
+pub fn me_deadline_opt(timeout_ms: u64) -> Option<u64> needs { std.sys.Clock } {
+    if timeout_ms == 0 { .None } else { .Some(me_after_ms(std.sys.Clock.now(), timeout_ms)) }
+}
+/// Converts a deadline into a poll wait budget in milliseconds, capped at one second.
+pub fn me_wait_ms_for(deadline: Option<u64>, now_ns: u64) -> u64 {
+    if deadline is .Some(d) {
+        if now_ns >= d { return 0u64 }
+        let rem = p2p_core.mc_sat_sub(d, now_ns)
+        return (rem + 999_999) / 1_000_000
+    }
+    1000u64
+}
+/// Poll token for the IPv4 UDP socket.
+priv const ME_TOK_UDP4: u64 = 1
+/// Poll token for the IPv6 UDP socket.
+priv const ME_TOK_UDP6: u64 = 2
+/// Poll token for the endpoint waker.
+priv const ME_TOK_WAKE: u64 = 4
+
+/// STUN discovery mode for an endpoint.
+@derive(Eq, Show)
+pub enum StunMode {
+    Auto
+    Addr { addr: str }
+    Disabled
+}
+
+/// Optional TURN server credentials.
+@derive(Eq)
+pub struct TurnConfig {
+    server: str
+    username: str
+    password: str
+}
+
+/// Expected remote identity key policy for outbound dials.
+@derive(Copy, Eq)
+pub enum PeerPin {
+    RemoteKey
+    Key { key: [u8; 32] }
+    None
+}
+
+/// Connection tuning options matching `p2p_conn` defaults.
+@derive(Eq, Show)
+pub struct ConnOptions {
+    max_tx_bytes: u64
+    max_rx_bytes: u64
+    max_stream_tx_bytes: u64
+    max_stream_rx_bytes: u64
+    max_streams: u64
+    drain_timeout_ms: u64
+    idle_timeout_ms: u64
+    require_dtls_cookie: bool
+    dtls_mtu: u64
+    data_channel_label: str
+    manual_rx_credit: bool
+    path: p2p_conn.PathConfig
+}
+
+/// Builds connection options with manual RX credit and the 2 MiB stream RX high-water mark.
+pub fn me_conn_options() -> ConnOptions {
+    ConnOptions {
+        max_tx_bytes: 8_388_608,
+        max_rx_bytes: 8_388_608,
+        max_stream_tx_bytes: 4_194_304,
+        max_stream_rx_bytes: ME_DEFAULT_RX_HIGH_WATER,
+        max_streams: 1024,
+        drain_timeout_ms: 10_000,
+        idle_timeout_ms: 30_000,
+        require_dtls_cookie: true,
+        dtls_mtu: 1200,
+        data_channel_label: "p2p",
+        manual_rx_credit: true,
+        path: p2p_conn.mn_path_config(),
+    }
+}
+
+/// Endpoint configuration. `relay_urls: []` selects offline operation.
+pub struct EndpointConfig {
+    secret_key: [u8; 32]
+    relay_urls: Vec<str>
+    stun: StunMode
+    stun_timeout_ms: u64
+    stun_refresh_ms: u64
+    turn: Option<TurnConfig>
+    udp: bool
+    bind_v4: p2p_core.SocketAddr
+    ipv6: Option<bool>
+    bind_v6: p2p_core.SocketAddr
+    max_conns: u64
+    raw_datachannel: bool
+    conn: ConnOptions
+    rx_high_water_bytes: u64
+    accept_pool: Option<p2p_conn.AcceptConfig>
+    authorize: Option<fn([u8; 32], str) -> Option<p2p_conn.CloseReason>>
+    manual_authorize: bool
+    keepalive_ms: u64
+    min_backoff_ms: u64
+    max_backoff_ms: u64
+    reconnect: bool
+    tls_roots_pem: Option<Vec<u8>>
+}
+
+/// Builds the default endpoint configuration for an Ed25519 identity key.
+pub fn me_config(secret_key: [u8; 32]) -> EndpointConfig {
+    EndpointConfig {
+        secret_key,
+        relay_urls: [ME_DEFAULT_RELAY_URL.clone()],
+        stun: .Auto,
+        stun_timeout_ms: ME_DEFAULT_STUN_TIMEOUT_MS,
+        stun_refresh_ms: ME_DEFAULT_STUN_REFRESH_MS,
+        turn: .None,
+        udp: true,
+        bind_v4: p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [0u8, 0u8, 0u8, 0u8] }, port: 0u16 },
+        ipv6: .None,
+        bind_v6: p2p_core.SocketAddr { ip: p2p_core.IpAddr.V6 { octets: [0u8; 16] }, port: 0u16 },
+        max_conns: ME_DEFAULT_MAX_CONNS,
+        raw_datachannel: false,
+        conn: me_conn_options(),
+        rx_high_water_bytes: ME_DEFAULT_RX_HIGH_WATER,
+        accept_pool: .None,
+        authorize: .None,
+        manual_authorize: false,
+        keepalive_ms: ME_DEFAULT_KEEPALIVE_MS,
+        min_backoff_ms: ME_DEFAULT_MIN_BACKOFF_MS,
+        max_backoff_ms: ME_DEFAULT_MAX_BACKOFF_MS,
+        reconnect: true,
+        tls_roots_pem: .None,
+    }
+}
+
+/// Per-dial options for `endpoint.connect`.
+@derive(Eq)
+pub struct DialOptions {
+    protocol: str
+    raw_datachannel: Option<bool>
+    expected_peer_key: PeerPin
+    conn: Option<ConnOptions>
+    rx_high_water_bytes: Option<u64>
+    timeout_ms: u64
+}
+
+/// Builds default outbound dial options.
+pub fn me_dial_options() -> DialOptions {
+    DialOptions {
+        protocol: "",
+        raw_datachannel: .None,
+        expected_peer_key: .RemoteKey,
+        conn: .None,
+        rx_high_water_bytes: .None,
+        timeout_ms: ME_DEFAULT_CONNECT_TIMEOUT_MS,
+    }
+}
+
+/// Public connection handle.
+@derive(Copy, Eq, Show)
+pub struct Conn {
+    id: p2p_core.ConnId
+    remote_key: [u8; 32]
+    is_initiator: bool
+    raw_datachannel: bool
+}
+
+/// Public stream handle on a connection.
+@derive(Copy, Eq, Show)
+pub struct Stream {
+    conn: p2p_core.ConnId
+    id: u16
+}
+
+/// Pairing record lifecycle status.
+@derive(Copy, Eq, Show)
+pub enum PairStatus {
+    Open
+    Used
+    Closed
+}
+
+/// Published pairing record summary.
+@derive(Copy, Eq, Show)
+pub struct PairPublished {
+    lookup_pub: [u8; 32]
+    seq: u64
+    status: PairStatus
+    ttl_secs: u64
+}
+
+/// Found pairing record with signature.
+@derive(Eq)
+pub struct PairFound {
+    lookup_pub: [u8; 32]
+    peer_key: [u8; 32]
+    seq: u64
+    status: PairStatus
+    sig: [u8; 64]
+}
+
+/// Copies a found pairing record.
+pub fn me_pair_found_clone(rec: PairFound) -> PairFound {
+    PairFound {
+        lookup_pub: rec.lookup_pub,
+        peer_key: rec.peer_key,
+        seq: rec.seq,
+        status: rec.status,
+        sig: rec.sig,
+    }
+}
+
+/// Signaling error code/message pair.
+@derive(Eq, Show)
+pub struct SignalError {
+    code: str
+    message: str
+}
+
+/// Endpoint operation error domain.
+@derive(Eq, Show)
+pub enum EndpointErr {
+    Closed
+    Offline
+    NotAuthed
+    NotFound
+    Full
+    InvalidConfig { msg: str }
+    InvalidProtocol
+    ProtocolConflict
+    TooLarge
+    TimedOut
+    ConnClosed { reason: p2p_conn.CloseReason, retryable: bool }
+    StreamReset { stream_id: u16, code: u16 }
+    Signal { code: str, message: str }
+    Io { msg: str }
+    Tls { msg: str }
+    Dns { msg: str }
+    P2p { err: p2p_core.P2pErr }
+}
+
+/// Result of a non-blocking stream receive.
+pub enum RecvResult {
+    Data { bytes: Vec<u8> }
+    Empty
+    Eof
+    Reset { code: u16 }
+    Closed { reason: p2p_conn.CloseReason, retryable: bool }
+}
+
+/// Endpoint lifecycle and transport event.
+pub enum EndpointEvent {
+    RelayState { authed: bool, url: str, limits: Option<p2p_relay.RelayLimits> }
+    SrflxChanged { addr: p2p_core.SocketAddr }
+    TurnAllocated { addr: p2p_core.SocketAddr }
+    IncomingOffer { token: u64, peer_key: [u8; 32], protocol: str }
+    IncomingConn { conn: Conn, protocol: str }
+    Connected { conn: Conn, mode: p2p_core.PathMode }
+    PathChanged { conn: p2p_core.ConnId, mode: p2p_core.PathMode, rtt_ms: u64 }
+    StreamOpened { stream: Stream }
+    FrameReady { stream: Stream }
+    StreamHalfClosed { stream: Stream }
+    StreamReset { stream: Stream, code: u16 }
+    HalfClosed { conn: p2p_core.ConnId }
+    Closed { conn: p2p_core.ConnId, reason: p2p_conn.CloseReason, retryable: bool }
+    PairPublished { record: PairPublished }
+    PairFound { lookup_pub: [u8; 32], record: Option<PairFound> }
+    SignalError { err: SignalError }
+}
+
+/// Detailed path information for one connection.
+@derive(Eq)
+pub struct EndpointPathInfo {
+    mode: p2p_core.PathMode
+    phase: p2p_conn.ConnPhase
+    rtt_ms: u64
+    ice_gen: u64
+    peer_key: Option<[u8; 32]>
+    local_addr: Option<p2p_core.SocketAddr>
+    remote_addr: Option<p2p_core.SocketAddr>
+    srflx_addr: Option<p2p_core.SocketAddr>
+    turn_addr: Option<p2p_core.SocketAddr>
+    unacked_bytes: u64
+    protocol: str
+    raw_datachannel: bool
+}
+
+/// Aggregate endpoint transport statistics.
+@derive(Eq)
+pub struct EndpointStats {
+    mode: p2p_core.PathMode
+    phase: p2p_conn.ConnPhase
+    rtt_ms: u64
+    bytes_tx_direct: u64
+    bytes_tx_relay: u64
+    bytes_rx_direct: u64
+    bytes_rx_relay: u64
+    udp_packets_tx: u64
+    udp_packets_rx: u64
+    relay_frames_tx: u64
+    relay_frames_rx: u64
+    direct_upgrades: u32
+    relay_failovers: u32
+    ice_restarts: u32
+    clock_jumps: u32
+    dup_frames_dropped: u64
+    tx_full_count: u64
+    unacked_bytes: u64
+    local_addr: Option<p2p_core.SocketAddr>
+    remote_addr: Option<p2p_core.SocketAddr>
+    srflx_addr: Option<p2p_core.SocketAddr>
+    relay_cwnd_bytes: u64
+    relay_max_cwnd_bytes: u64
+    relay_in_flight_bytes: u64
+    relay_paused: bool
+    relay_bp_pauses: u64
+    relay_bp_resumes: u64
+    relay_bp_drops: u64
+    relay_rate_limited: u64
+    relay_fast_rtx: u64
+}
+
+/// Returns true for any direct path mode (LAN or WAN).
+pub fn me_is_direct(mode: p2p_core.PathMode) -> bool {
+    mode == .DirectV4 || mode == .DirectV6 || mode == .DirectLan
+}
+
+/// Returns true for a direct WAN path mode (excludes LAN).
+pub fn me_is_direct_wan(mode: p2p_core.PathMode) -> bool {
+    mode == .DirectV4 || mode == .DirectV6
+}
+
+/// Lowercase wire/API name for a path mode.
+pub fn me_path_mode_str(mode: p2p_core.PathMode) -> str {
+    match mode {
+        .None => "none"
+        .Relay => "relay"
+        .DirectV4 => "direct-v4"
+        .DirectV6 => "direct-v6"
+        .DirectLan => "direct-lan"
+    }
+}
+
+/// Lowercase wire/API name for a connection phase.
+pub fn me_phase_str(phase: p2p_conn.ConnPhase) -> str {
+    match phase {
+        .Init => "init"
+        .Connecting => "connecting"
+        .RelayOnly => "relay-only"
+        .Connected => "connected"
+        .Draining => "draining"
+        .Closed => "closed"
+    }
+}
+
+/// Lowercase wire/API name for a close reason.
+pub fn me_close_reason_str(reason: p2p_conn.CloseReason) -> str {
+    match reason {
+        .LocalClose => "local_close"
+        .RemoteClose => "remote_close"
+        .DrainTimeout => "drain_timeout"
+        .IdleTimeout => "idle_timeout"
+        .IceFailed => "ice_failed"
+        .DtlsFailed => "dtls_failed"
+        .SctpFailed => "sctp_failed"
+        .IdentityMismatch => "identity_mismatch"
+        .Aborted => "aborted"
+        .Revoked => "revoked"
+        .PolicyDenied => "policy_denied"
+        .Transient => "transient"
+        .WrongRole => "wrong_role"
+        .Busy => "busy"
+        .Shutdown => "shutdown"
+    }
+}
+
+/// Equal-jittered exponential backoff in `[cap/2, cap]`.
+pub fn me_jittered_backoff_ms(attempt: u32, min_ms: u64, max_ms: u64, rand_u64: u64) -> u64 {
+    let exp = std.num.min(attempt.to_u64(), 30u64)
+    let grown = min_ms.saturating_mul(1u64 << exp)
+    let cap = std.num.min(max_ms, grown)
+    if cap == 0 { return 0 }
+    if rand_u64 == std.u64.MAX { return cap }
+    let half = cap / 2
+    let span = cap - half
+    let hi = rand_u64 >> 32
+    let extra = ((span >> 32) * hi) + (((span & 0xFFFF_FFFFu64) * hi) >> 32)
+    half + extra
+}
+
+/// XOR of the four little-endian u64 words of a peer key.
+pub fn me_source_tag_from_key(key: [u8; 32]) -> u64 {
+    let tag: u64 = 0
+    for w in 0u64..4 {
+        let off = w * 8
+        let word = key[off].to_u64()
+            | (key[off + 1].to_u64() << 8)
+            | (key[off + 2].to_u64() << 16)
+            | (key[off + 3].to_u64() << 24)
+            | (key[off + 4].to_u64() << 32)
+            | (key[off + 5].to_u64() << 40)
+            | (key[off + 6].to_u64() << 48)
+            | (key[off + 7].to_u64() << 56)
+        tag = tag ^ word
+    }
+    tag
+}
+
+/// Lexicographic byte comparison of two 32-byte keys.
+pub fn me_key_lt(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0u64..32 {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    false
+}
+
+/// Saturating deadline `now_ns + ms`.
+pub fn me_after_ms(now_ns: u64, ms: u64) -> u64 {
+    p2p_core.mc_sat_add(now_ns, ms.saturating_mul(ME_NS_PER_MS))
+}
+
+/// Earliest of two optional deadlines.
+pub fn me_earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .Some(x) && b is .Some(y) { return .Some(std.num.min(x, y)) }
+    if a is .Some(_) { a } else { b }
+}
+
+/// Lowercase name for a pairing status.
+pub fn me_pair_status_str(status: PairStatus) -> str {
+    match status {
+        .Open => "open"
+        .Used => "used"
+        .Closed => "closed"
+    }
+}
+
+/// Parses a lowercase pairing status name.
+pub fn me_pair_status_parse(s: str) -> Option<PairStatus> {
+    if s == "open" { .Some(.Open) }
+    else if s == "used" { .Some(.Used) }
+    else if s == "closed" { .Some(.Closed) }
+    else { .None }
+}
+
+/// Wire status byte for a pairing status.
+pub fn me_pair_status_byte(status: PairStatus) -> u8 {
+    match status {
+        .Open => 0x01u8
+        .Used => 0x02u8
+        .Closed => 0x03u8
+    }
+}
+
+/// Current wall-clock seconds since the Unix epoch.
+pub fn me_now_wall_secs() -> u64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    if wall.ns <= 0 { return 0 }
+    (wall.ns / ME_NS_PER_SEC.to_i64()).to_u64()
+}
+
+/// Fills `dst` with operating-system random bytes.
+pub fn me_rand_fill(mut dst: [u8]) needs { std.sys.Random } fails { EndpointErr } {
+    if dst.len() == 0 { return }
+    let src = std.sys.Random.bytes(dst.len()) catch {
+        _ => fail .Io { msg: "random source unavailable" }
+    }
+    defer p2p_core.mc_wipe_vec(mut src)
+    if src.len() < dst.len() { fail .Io { msg: "short random read" } }
+    for i in 0u64..dst.len() { dst[i] = src[i] }
+}
+
+/// Returns 32 operating-system random bytes.
+pub fn me_rand_bytes_32() -> [u8; 32] needs { std.sys.Random } fails { EndpointErr } {
+    let out = [0u8; 32]
+    me_rand_fill(mut out)?
+    out
+}

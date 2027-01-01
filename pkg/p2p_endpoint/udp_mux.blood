@@ -1,0 +1,490 @@
+/// Single-family non-blocking UDP sockets, local interface ordering, and routing/STUN demux.
+namespace p2p_endpoint
+pub const ME_UDP_MAX_OUT_QUEUE: u64 = 1024
+pub const ME_MAX_UDP_ROUTES: u64 = 8192
+pub const ME_MAX_UDP_UFRAGS: u64 = 2048
+pub const ME_MAX_STUN_TXIDS: u64 = 2048
+priv const ME_UDP_MAX_RECV: u64 = 65535
+priv const ME_UDP_READ_TRIES: u64 = 64
+pub struct QueuedDgram {
+    to: p2p_core.SocketAddr
+    bytes: Vec<u8>
+}
+pub struct UdpSock {
+    fd: Option<std.os.Fd>
+    local: p2p_core.SocketAddr
+    out_q: std.VecDeque<QueuedDgram>
+    want_writable: bool
+    dropped: u64
+    token: u64
+}
+priv fn me_udp_io_err(err: std.sys.IoError) -> EndpointErr {
+    match err.kind {
+        .Invalid => .InvalidConfig { msg: "invalid socket address" }
+        .Denied | .NotPermitted => .Io { msg: "socket permission denied" }
+        .NotFound => .NotFound
+        .TimedOut => .TimedOut
+        .WouldBlock => .Io { msg: "socket would block" }
+        .Other { code } => {
+            if code == std.os.EAFNOSUPPORT || code == std.os.EPROTONOSUPPORT {
+                .InvalidConfig { msg: "address family unsupported" }
+            } else {
+                .Io { msg: "socket error" }
+            }
+        }
+        .BrokenPipe | .UnexpectedEof | .Exists | .NotDir | .IsDir | .NotEmpty => .Io { msg: "socket error" }
+    }
+}
+priv fn me_udp_is_connreset(err: std.sys.IoError) -> bool {
+    if std.os.target() is .Windows {
+        if err.kind is .Other { code } && code == std.os.ECONNRESET { return true }
+    }
+    false
+}
+pub fn me_udp_bind(addr: p2p_core.SocketAddr, token: u64, mut poller: std.sys.Poller,) -> Result<UdpSock, EndpointErr> needs { std.sys.Net, std.sys.Poll } {
+    let sys_addr = me_to_sys_addr(addr)
+    let fd = std.sys.Net.socket(sys_addr.family(), std.sys.SockKind.Datagram) catch { e => return .Err(me_udp_io_err(e)) }
+    let err: Option<EndpointErr> = .None
+    if addr.ip.is_v6() {
+        std.sys.Net.set_v6_only(fd, true) catch { e => err = .Some(me_udp_io_err(e)) }
+    }
+    if err is .None {
+        std.sys.Net.bind(fd, sys_addr) catch { e => err = .Some(me_udp_io_err(e)) }
+    }
+    if err is .None {
+        std.sys.Net.set_nonblocking(fd, true) catch { e => err = .Some(me_udp_io_err(e)) }
+    }
+    let port: u16 = 0u16
+    if err is .None {
+        port = std.sys.Net.local_port(fd) catch {
+            e => {
+                err = .Some(me_udp_io_err(e))
+                0u16
+            }
+        }
+    }
+    if err is .None {
+        let tok = std.sys.Token { raw: token }
+        std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), tok, std.sys.Interest.of(.Readable)) catch { e => err = .Some(me_udp_io_err(e)) }
+    }
+    if err is .Some(e) { std.sys.Net.close_quiet(move fd); return .Err(e) }
+    .Ok(UdpSock {
+        fd: .Some(move fd), local: p2p_core.SocketAddr { ip: addr.ip, port }, out_q: std.VecDeque.new(), want_writable: false, dropped: 0, token, })
+}
+priv fn me_udp_set_writable(mut s: UdpSock, fd: std.os.Fd, need_w: bool, mut poller: std.sys.Poller,) needs { std.sys.Poll } {
+    if need_w == s.want_writable { return }
+    let interest = if need_w { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let tok = std.sys.Token { raw: s.token }
+    let ok = try { std.sys.Poll.modify(mut poller, fd.borrow().raw_fd(), tok, interest)?; true } catch { std.sys.IoError { .. } => false }
+    if ok { s.want_writable = need_w }
+}
+priv fn me_udp_queue(mut s: UdpSock, to: p2p_core.SocketAddr, bytes: [u8]) -> bool {
+    let buf = std.bytes.Bytes.with_capacity(bytes.len())
+    if !bytes.is_empty() { buf.push_bytes(bytes) }
+    let owned = buf.into_vec()
+    if s.out_q.len() >= ME_UDP_MAX_OUT_QUEUE { p2p_core.mc_wipe_vec(mut owned); s.dropped = p2p_core.mc_sat_add(s.dropped, 1); return false }
+    s.out_q.push_back(QueuedDgram { to, bytes: move owned })
+    true
+}
+priv fn me_udp_send_fd(mut s: UdpSock, fd: std.os.Fd, to: p2p_core.SocketAddr, bytes: [u8], mut poller: std.sys.Poller,) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !s.out_q.is_empty() {
+        let ok = me_udp_queue(mut s, to, bytes)
+        if ok { me_udp_set_writable(mut s, fd, true, mut poller) }
+        return ok
+    }
+    if s.local.ip.is_v6() != to.ip.is_v6() { return false }
+    let res = try {
+        let _ = std.sys.Net.send_to(fd, me_to_sys_addr(to), bytes)?
+        0u8
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == .WouldBlock { 1u8 } else { 2u8 }
+    }
+    if res == 0 { return true }
+    if res == 2 { return false }
+    let ok = me_udp_queue(mut s, to, bytes)
+    if ok { me_udp_set_writable(mut s, fd, true, mut poller) }
+    ok
+}
+pub fn me_udp_send_or_queue(mut s: UdpSock, to: p2p_core.SocketAddr, bytes: [u8], mut poller: std.sys.Poller,) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let taken = std.mem.take(mut s.fd)
+    let fd = match move taken { .Some(f) => f, .None => return false }
+    let ok = me_udp_send_fd(mut s, fd, to, bytes, mut poller)
+    if std.mem.replace(mut s.fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+    ok
+}
+pub fn me_udp_flush(mut s: UdpSock, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let taken = std.mem.take(mut s.fd)
+    let fd = match move taken { .Some(f) => f, .None => return }
+    while s.out_q.pop_front() is .Some(pkt) {
+        let res = try {
+            let _ = std.sys.Net.send_to(fd, me_to_sys_addr(pkt.to), pkt.bytes)?
+            0u8
+        } catch {
+            std.sys.IoError { kind, .. } => if kind == .WouldBlock { 1u8 } else { 2u8 }
+        }
+        if res == 0 { p2p_core.mc_wipe_vec(mut pkt.bytes); continue }
+        if res == 1 { s.out_q.push_front(move pkt); break }
+        p2p_core.mc_wipe_vec(mut pkt.bytes)
+    }
+    let need_w = !s.out_q.is_empty()
+    me_udp_set_writable(mut s, fd, need_w, mut poller)
+    if std.mem.replace(mut s.fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+}
+pub fn me_udp_recv(s: UdpSock, mut scratch: std.bytes.Bytes) -> Option<p2p_core.SocketAddr> needs { std.sys.Net } {
+    if s.fd is .Some(fd) {
+        for _ in 0u64..ME_UDP_READ_TRIES {
+            scratch.clear()
+            let info = std.sys.Net.recv_from(fd, mut scratch, ME_UDP_MAX_RECV) catch {
+                e => {
+                    if me_udp_is_connreset(e) || e.is_interrupted() { continue }
+                    return .None
+                }
+            }
+            return .Some(me_from_sys_addr(info.addr))
+        }
+    }
+    .None
+}
+pub fn me_udp_close(mut s: UdpSock, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    while s.out_q.pop_front() is .Some(pkt) { p2p_core.mc_wipe_vec(mut pkt.bytes) }
+    if std.mem.take(mut s.fd) is .Some(fd) {
+        let _ = try { std.sys.Poll.deregister(mut poller, fd.borrow().raw_fd())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(move fd)
+    }
+    s.want_writable = false
+}
+pub fn me_udp_drop(move s: UdpSock) needs { std.sys.Net } {
+    let UdpSock { fd, out_q, .. } = move s
+    while out_q.pop_front() is .Some(pkt) { p2p_core.mc_wipe_vec(mut pkt.bytes) }
+    match move fd { .Some(f) => std.sys.Net.close_quiet(move f), .None => () }
+}
+priv fn me_addr_in(ifaces: [p2p_core.IpAddr], ip: p2p_core.IpAddr) -> bool {
+    for x in ifaces { if x == ip { return true } }
+    false
+}
+priv fn me_v4_octets(ip: p2p_core.IpAddr) -> Option<[u8; 4]> {
+    match ip {
+        .V4 { octets } => .Some(octets)
+        .V6 { .. } => .None
+    }
+}
+priv fn me_v6_octets(ip: p2p_core.IpAddr) -> Option<[u8; 16]> {
+    match ip {
+        .V4 { .. } => .None
+        .V6 { octets } => .Some(octets)
+    }
+}
+priv fn me_v4_usable(ip: p2p_core.IpAddr) -> bool {
+    let .Some(o) = me_v4_octets(ip) else { return false }
+    if o[0] == 0 || o[0] == 127 { return false }
+    if o[0] >= 224 { return false }
+    if o[0] == 169 && o[1] == 254 { return false }
+    true
+}
+priv fn me_v4_tier(ip: p2p_core.IpAddr) -> u8 {
+    let .Some(o) = me_v4_octets(ip) else { return 0 }
+    if o[0] == 127 { return 7 }
+    if o[0] == 100 && (o[1] & 0xc0) == 64 { return 4 }
+    if (o[0] == 192 && o[1] == 168) || o[0] == 10 { return 3 }
+    if o[0] == 172 && (o[1] & 0xf0) == 16 {
+        if o[2] == 0 && o[3] == 1 { return 6 }
+        return 5
+    }
+    2
+}
+pub fn me_collect_local_v4(bind_ip: p2p_core.IpAddr, preferred: Option<p2p_core.IpAddr>,) -> (Vec<p2p_core.IpAddr>, p2p_core.IpAddr) needs { std.sys.Net } {
+    let out: Vec<p2p_core.IpAddr> = []
+    if !bind_ip.is_unspecified() { out.push(bind_ip); return (out, bind_ip) }
+    let discovered: Vec<[u8; 4]> = []
+    let raw: Vec<std.sys.Ipv4Addr> = std.sys.Net.local_addrs() catch { std.sys.IoError { .. } => [] }
+    for a in raw {
+        let oct = a.octets()
+        let ip = p2p_core.IpAddr.V4 { octets: oct }
+        if me_v4_usable(ip) && !discovered.contains(oct) { discovered.push(oct) }
+    }
+    if preferred is .Some(pref) && me_v4_usable(pref) { out.push(pref) }
+    for tier in 2u8..=6 {
+        for oct in discovered {
+            let ip = p2p_core.IpAddr.V4 { octets: oct }
+            if me_v4_tier(ip) == tier && !out.contains(ip) { out.push(ip) }
+        }
+    }
+    let lo = p2p_core.IpAddr.V4 { octets: [127u8, 0u8, 0u8, 1u8] }
+    if !out.contains(lo) { out.push(lo) }
+    let primary = out[0]
+    (out, primary)
+}
+priv fn me_v6_loopback() -> p2p_core.IpAddr {
+    let o = [0u8; 16]
+    o[15] = 1u8
+    p2p_core.IpAddr.V6 { octets: o }
+}
+pub fn me_collect_local_v6(bind_ip: p2p_core.IpAddr, preferred: Option<p2p_core.IpAddr>,) -> Vec<p2p_core.IpAddr> {
+    let out: Vec<p2p_core.IpAddr> = []
+    if !bind_ip.is_unspecified() { out.push(bind_ip); return out }
+    if preferred is .Some(ip) && ip.is_v6() && !ip.is_unspecified() && !ip.is_link_local() && !ip.is_multicast() && !ip.is_loopback() { out.push(ip) }
+    out.push(me_v6_loopback())
+    out
+}
+pub fn me_match_local_v4(ifaces: [p2p_core.IpAddr], primary: p2p_core.IpAddr, remote: p2p_core.IpAddr,) -> p2p_core.IpAddr {
+    let lo = p2p_core.IpAddr.V4 { octets: [127u8, 0u8, 0u8, 1u8] }
+    if remote.is_loopback() && me_addr_in(ifaces, lo) { return lo }
+    let .Some(ro) = me_v4_octets(remote) else { return primary }
+    for ip in ifaces {
+        let .Some(o) = me_v4_octets(ip) else { continue }
+        if o[0] == ro[0] && o[1] == ro[1] && o[2] == ro[2] { return ip }
+    }
+    for ip in ifaces {
+        let .Some(o) = me_v4_octets(ip) else { continue }
+        if o[0] == ro[0] && o[1] == ro[1] { return ip }
+    }
+    for ip in ifaces {
+        let .Some(o) = me_v4_octets(ip) else { continue }
+        if o[0] == ro[0] { return ip }
+    }
+    primary
+}
+pub fn me_match_local_v6(ifaces: [p2p_core.IpAddr], remote: p2p_core.IpAddr) -> p2p_core.IpAddr {
+    let lo = me_v6_loopback()
+    if remote.is_loopback() && me_addr_in(ifaces, lo) { return lo }
+    if ifaces.is_empty() { return lo }
+    if me_v6_octets(remote) is .Some(ro) {
+        for ip in ifaces {
+            let .Some(o) = me_v6_octets(ip) else { continue }
+            let same = true
+            for i in 0u64..8 {
+                if o[i] != ro[i] { same = false }
+            }
+            if same { return ip }
+        }
+    }
+    for ip in ifaces {
+        if ip.is_v6() && !ip.is_loopback() { return ip }
+    }
+    ifaces[0]
+}
+@derive(Copy, Eq)
+priv struct MeRoute {
+    conn: p2p_core.ConnId
+    from: Option<p2p_core.SocketAddr>
+    selected: bool
+}
+pub struct UdpDemux {
+    routes: std.SecureMap<Vec<u8>, MeRoute>
+    route_keys: std.VecDeque<Vec<u8>>
+    ufrags: std.SecureMap<str, p2p_core.ConnId>
+    ufrag_keys: std.VecDeque<str>
+    txids: std.SecureMap<Vec<u8>, MeRoute>
+    txid_keys: std.VecDeque<Vec<u8>>
+}
+pub fn me_demux_new(seed: [u8; 16]) -> UdpDemux {
+    UdpDemux {
+        routes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)), route_keys: std.VecDeque.new(), ufrags: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)), ufrag_keys: std.VecDeque.new(), txids: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)), txid_keys: std.VecDeque.new(), }
+}
+priv fn me_addr_key(via_turn: bool, a: p2p_core.SocketAddr) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(20)
+    b.push_byte(if via_turn { 0x01u8 } else { 0x00u8 })
+    match a.ip {
+        .V4 { octets } => {
+            b.push_byte(4u8)
+            b.push_bytes(octets)
+        }
+        .V6 { octets } => {
+            b.push_byte(6u8)
+            b.push_bytes(octets)
+        }
+    }
+    b.push_u16_be(a.port)
+    b.into_vec()
+}
+priv fn me_txid_key(via_turn: bool, raw: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(13)
+    b.push_byte(if via_turn { 0x01u8 } else { 0x00u8 })
+    if raw.len() >= 20 { b.push_bytes(raw[8..20]) }
+    b.into_vec()
+}
+priv fn me_order_remove_bytes(mut q: std.VecDeque<Vec<u8>>, key: Vec<u8>) {
+    let nq: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    while q.pop_front() is .Some(k) {
+        if k != key { nq.push_back(move k) }
+    }
+    q = nq
+}
+priv fn me_order_remove_str(mut q: std.VecDeque<str>, key: str) {
+    let nq: std.VecDeque<str> = std.VecDeque.new()
+    while q.pop_front() is .Some(k) {
+        if k != key { nq.push_back(move k) }
+    }
+    q = nq
+}
+priv fn me_route_put(mut d: UdpDemux, key: Vec<u8>, route: MeRoute, replace_selected: bool) {
+    if d.routes.contains(key) {
+        if d.routes.get_cloned(key) is .Some(prev) {
+            if prev.selected && !replace_selected {
+                if prev.conn == route.conn {
+                    // Keep the validated selected local candidate; later probes from another
+                    // local address must not rewrite the selected route.
+                }
+                return
+            }
+            if prev.selected && replace_selected && prev.conn != route.conn {
+                // A newly selected pair replaces a stale selected owner for the same peer.
+            }
+        }
+        let _ = d.routes.remove(key)
+        me_order_remove_bytes(mut d.route_keys, key)
+    } else {
+        while d.routes.len() >= ME_MAX_UDP_ROUTES {
+            let .Some(old) = d.route_keys.pop_front() else { break }
+            let _ = d.routes.remove(old)
+        }
+    }
+    let order_key = key.clone()
+    d.routes.insert(key.clone(), route)
+    d.route_keys.push_back(move order_key)
+}
+priv fn me_txid_put(mut d: UdpDemux, key: Vec<u8>, route: MeRoute) {
+    if d.txids.contains(key) {
+        let _ = d.txids.remove(key)
+        me_order_remove_bytes(mut d.txid_keys, key)
+    } else {
+        while d.txids.len() >= ME_MAX_STUN_TXIDS {
+            let .Some(old) = d.txid_keys.pop_front() else { break }
+            let _ = d.txids.remove(old)
+        }
+    }
+    let order_key = key.clone()
+    d.txids.insert(key.clone(), route)
+    d.txid_keys.push_back(move order_key)
+}
+priv fn me_ufrag_put(mut d: UdpDemux, ufrag: str, conn: p2p_core.ConnId) {
+    if d.ufrags.contains_str(ufrag) {
+        let _ = d.ufrags.remove(ufrag)
+        me_order_remove_str(mut d.ufrag_keys, ufrag)
+    } else {
+        while d.ufrags.len() >= ME_MAX_UDP_UFRAGS {
+            let .Some(old) = d.ufrag_keys.pop_front() else { break }
+            let _ = d.ufrags.remove(old)
+        }
+    }
+    let order_key = ufrag.clone()
+    d.ufrags.insert(ufrag.clone(), conn)
+    d.ufrag_keys.push_back(move order_key)
+}
+pub fn me_demux_set_ufrag(mut d: UdpDemux, old_ufrag: str, new_ufrag: str, conn: p2p_core.ConnId) {
+    if !old_ufrag.is_empty() {
+        if d.ufrags.get_cloned_str(old_ufrag) is .Some(c) && c == conn {
+            let _ = d.ufrags.remove(old_ufrag)
+            me_order_remove_str(mut d.ufrag_keys, old_ufrag)
+        }
+    }
+    if !new_ufrag.is_empty() { me_ufrag_put(mut d, new_ufrag, conn) }
+}
+pub fn me_demux_note_route(mut d: UdpDemux, conn: p2p_core.ConnId, local_addr: Option<p2p_core.SocketAddr>, remote: p2p_core.SocketAddr,) {
+    me_route_put(mut d, me_addr_key(false, remote), MeRoute { conn, from: local_addr, selected: false }, false)
+}
+pub fn me_demux_note_selected(mut d: UdpDemux, conn: p2p_core.ConnId, local_addr: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, via_turn: bool) {
+    me_route_put(mut d, me_addr_key(via_turn, remote), MeRoute { conn, from: .Some(local_addr), selected: true }, true)
+}
+priv fn me_demux_note_outbound_ns(mut d: UdpDemux, via_turn: bool, conn: p2p_core.ConnId, from: Option<p2p_core.SocketAddr>, to: p2p_core.SocketAddr, raw: [u8]) {
+    if p2p_stun.ms_is_stun_packet(raw) && raw.len() >= 20 {
+        let is_response = (raw[0] & 0x01u8) != 0
+        let is_error = (raw[1] & 0x10u8) != 0
+        if !is_response && !is_error {
+            // STUN Request only registers its transaction ID; until a validator or
+            // selected pair installs a route, inbound DTLS stays unroutable.
+            me_txid_put(mut d, me_txid_key(via_turn, raw), MeRoute { conn, from, selected: false })
+        } else if is_response && !is_error {
+            // A Successful response required authenticated ICE MESSAGE-INTEGRITY,
+            // so the peer address is validated for this connection.
+            me_route_put(mut d, me_addr_key(via_turn, to), MeRoute { conn, from, selected: false }, false)
+        }
+    } else if p2p_core.mc_demux(raw) == p2p_core.DemuxKind.Dtls {
+        me_route_put(mut d, me_addr_key(via_turn, to), MeRoute { conn, from, selected: false }, false)
+    }
+}
+pub fn me_demux_note_outbound(mut d: UdpDemux, conn: p2p_core.ConnId, from: Option<p2p_core.SocketAddr>, to: p2p_core.SocketAddr, raw: [u8],) {
+    me_demux_note_outbound_ns(mut d, false, conn, from, to, raw)
+}
+pub fn me_demux_note_outbound_turn(mut d: UdpDemux, conn: p2p_core.ConnId, from: Option<p2p_core.SocketAddr>, to: p2p_core.SocketAddr, raw: [u8],) {
+    me_demux_note_outbound_ns(mut d, true, conn, from, to, raw)
+}
+pub fn me_demux_remove_conn(mut d: UdpDemux, conn: p2p_core.ConnId) {
+    let rkeys = d.routes.keys()
+    for k in rkeys {
+        if d.routes.get_cloned(k) is .Some(r) && r.conn == conn {
+            let _ = d.routes.remove(k)
+            me_order_remove_bytes(mut d.route_keys, k)
+        }
+    }
+    let tkeys = d.txids.keys()
+    for k in tkeys {
+        if d.txids.get_cloned(k) is .Some(r) && r.conn == conn {
+            let _ = d.txids.remove(k)
+            me_order_remove_bytes(mut d.txid_keys, k)
+        }
+    }
+    let ukeys = d.ufrags.keys()
+    for u in ukeys {
+        if d.ufrags.get_cloned_str(u) is .Some(c) && c == conn {
+            let _ = d.ufrags.remove(u)
+            me_order_remove_str(mut d.ufrag_keys, u)
+        }
+    }
+}
+pub fn me_stun_username_local_ufrag(raw: [u8]) -> Option<str> {
+    if !p2p_stun.ms_is_stun_packet(raw) { return .None }
+    let pos: u64 = 20
+    let len = raw.len()
+    while p2p_core.mc_sat_add(pos, 4) <= len {
+        let typ = std.bytes.load_u16_be(raw, pos)
+        let vlen = std.bytes.load_u16_be(raw, pos + 2).to_u64()
+        let vstart = p2p_core.mc_sat_add(pos, 4)
+        let vend = p2p_core.mc_sat_add(vstart, vlen)
+        if vend > len { break }
+        if typ == p2p_stun.ATTR_USERNAME {
+            let colon: Option<u64> = .None
+            let i: u64 = 0
+            while i < vlen {
+                if raw[vstart + i] == ':' {
+                    colon = .Some(i)
+                    break
+                }
+                i += 1
+            }
+            let .Some(c) = colon else { return .None }
+            if c == 0 { return .None }
+            let prefix = std.text.from_utf8_slice(raw[vstart..vstart + c]) catch {
+                std.Malformed { .. } => return .None
+            }
+            return .Some(prefix)
+        }
+        pos = p2p_core.mc_sat_add(vstart, p2p_stun.ms_pad4(vlen))
+    }
+    .None
+}
+priv fn me_demux_lookup_ns(d: UdpDemux, via_turn: bool, remote: p2p_core.SocketAddr, raw: [u8],) -> Option<(p2p_core.ConnId, Option<p2p_core.SocketAddr>)> {
+    if p2p_stun.ms_is_stun_packet(raw) {
+        if raw.len() >= 20 {
+            let tk = me_txid_key(via_turn, raw)
+            if d.txids.get_cloned(tk) is .Some(r) { return .Some((r.conn, r.from)) }
+        }
+        if raw.len() >= 20 && (raw[0] & 0x01u8) == 0 && (raw[1] & 0x10u8) == 0 {
+            if me_stun_username_local_ufrag(raw) is .Some(ufrag) {
+                if d.ufrags.get_cloned_str(ufrag) is .Some(c) { return .Some((c, .None)) }
+            }
+        }
+        if d.routes.get_cloned(me_addr_key(via_turn, remote)) is .Some(r) { return .Some((r.conn, r.from)) }
+        return .None
+    }
+    if p2p_core.mc_demux(raw) == p2p_core.DemuxKind.Dtls {
+        if d.routes.get_cloned(me_addr_key(via_turn, remote)) is .Some(r) { return .Some((r.conn, r.from)) }
+    }
+    .None
+}
+pub fn me_demux_lookup(d: UdpDemux, remote: p2p_core.SocketAddr, raw: [u8],) -> Option<(p2p_core.ConnId, Option<p2p_core.SocketAddr>)> {
+    me_demux_lookup_ns(d, false, remote, raw)
+}
+pub fn me_demux_lookup_turn(d: UdpDemux, remote: p2p_core.SocketAddr, raw: [u8],) -> Option<(p2p_core.ConnId, Option<p2p_core.SocketAddr>)> {
+    me_demux_lookup_ns(d, true, remote, raw)
+}

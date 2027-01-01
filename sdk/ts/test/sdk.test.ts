@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { toArrayBuffer } from "bun:ffi"
-import { BROWSER_CHUNK_BYTES, bindBrowser, splitChunks, type BrowserConn } from "../src/browser.ts"
+import { BROWSER_CHUNK_BYTES, BrowserConn, bindBrowser, splitChunks } from "../src/browser.ts"
 import {
   CloseReason,
   ConnClosedError,
@@ -39,19 +39,32 @@ import {
 } from "../src/ffi.ts"
 import {
   PAIR_STATUS_BYTE,
+  RELAY_BP_BIN_TAG,
+  RELAY_BP_FRAME_BYTES,
   SignalClient,
   SignalRequestError,
   buildPairPublishMessage,
+  decodeRelayBpFrame,
   decodeRelayFrame,
+  encodeRelayBpFrame,
   encodeRelayFrame,
   identityFromSeed,
   jitteredBackoffMs,
+  parseAuthedLimits,
   signPairPublish,
   verifyPairRecord,
   type InboundSignal,
 } from "../src/signal.ts"
 import { buildStunBindingRequest, parseStunBindingResponse } from "../src/stun.ts"
-import { MAX_RAW_FRAME_BYTES, MAX_RELAY_DATA_BYTES, toHex } from "../src/types.ts"
+import {
+  MAX_RAW_FRAME_BYTES,
+  MAX_RELAY_DATA_BYTES,
+  RELAY_BP_FLAG_DROPPED,
+  RELAY_BP_FLAG_PAUSE,
+  RELAY_BP_FLAG_RESUME,
+  toHex,
+  type RelayBackpressure,
+} from "../src/types.ts"
 import { startMockRelay, type MockRelay } from "./mock-relay.ts"
 
 const enc = new TextEncoder()
@@ -59,6 +72,54 @@ const dec = new TextDecoder()
 
 function randomSeed(): Uint8Array {
   return crypto.getRandomValues(new Uint8Array(32))
+}
+
+async function captureError(fn: () => unknown): Promise<unknown> {
+  try {
+    await fn()
+    return undefined
+  } catch (err) {
+    return err
+  }
+}
+
+class TestWebSocket {
+  readyState = WebSocket.OPEN
+  binaryType: BinaryType = "arraybuffer"
+  onmessage: ((ev: MessageEvent) => void) | null = null
+  onerror: (() => void) | null = null
+  onclose: ((ev: CloseEvent) => void) | null = null
+  readonly sent: Array<string | Uint8Array> = []
+  readonly closeCalls: Array<{ code: number; reason: string }> = []
+  private readonly throwOn1008: boolean
+
+  constructor(throwOn1008 = false) {
+    this.throwOn1008 = throwOn1008
+  }
+
+  send(data: unknown): void {
+    if (typeof data === "string") this.sent.push(data)
+    else if (data instanceof ArrayBuffer) this.sent.push(new Uint8Array(data).slice())
+    else if (ArrayBuffer.isView(data)) {
+      this.sent.push(new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice())
+    }
+  }
+
+  close(code = 1000, reason = ""): void {
+    if (this.throwOn1008 && code === 1008) {
+      throw new DOMException("browser WebSocket close code 1008 is not allowed", "InvalidAccessError")
+    }
+    this.closeCalls.push({ code, reason })
+  }
+
+  emit(msg: unknown): void {
+    this.onmessage?.({ data: typeof msg === "string" ? msg : JSON.stringify(msg) } as MessageEvent)
+  }
+
+  emitBinary(bytes: Uint8Array): void {
+    const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+    this.onmessage?.({ data: buf } as MessageEvent)
+  }
 }
 
 function waitForDirect(conn: PeerConn, timeoutMs = 10_000): Promise<PathMode> {
@@ -374,6 +435,318 @@ describe("SignalClient", () => {
       c2.close()
     }
   })
+
+  test("relay_bp framing and strict authed limits parsing", () => {
+    const pk = new Uint8Array(32).map((_, i) => i)
+    const frame = encodeRelayBpFrame(pk, RELAY_BP_FLAG_PAUSE | RELAY_BP_FLAG_DROPPED, 0x0102_0304)
+    expect(frame.byteLength).toBe(RELAY_BP_FRAME_BYTES)
+    expect(frame[0]).toBe(RELAY_BP_BIN_TAG)
+    expect(frame[0]).toBe(0x02)
+    expect(Array.from(frame.subarray(1, 33))).toEqual(Array.from(pk))
+    expect(frame[33]).toBe(0x05)
+    expect(Array.from(frame.subarray(34))).toEqual([0x01, 0x02, 0x03, 0x04])
+    const decoded = decodeRelayBpFrame(frame)
+    expect(decoded).not.toBeNull()
+    expect(decoded!.flags).toBe(0x05)
+    expect(decoded!.availBytes).toBe(0x0102_0304)
+    expect(Array.from(decoded!.peerKey)).toEqual(Array.from(pk))
+
+    expect(decodeRelayBpFrame(new Uint8Array(37))).toBeNull()
+    expect(decodeRelayBpFrame(new Uint8Array(39))).toBeNull()
+    const wrongTag = frame.slice()
+    wrongTag[0] = 0x01
+    expect(decodeRelayBpFrame(wrongTag)).toBeNull()
+    for (const bad of [0, 0x03, 0x08, 0x81]) {
+      const f = frame.slice()
+      f[33] = bad
+      expect(decodeRelayBpFrame(f)).toBeNull()
+    }
+    for (const ok of [0x01, 0x02, 0x04, 0x05, 0x06]) {
+      const f = frame.slice()
+      f[33] = ok
+      expect(decodeRelayBpFrame(f)?.flags).toBe(ok)
+    }
+    expect(() => encodeRelayBpFrame(new Uint8Array(31), 1, 0)).toThrow(RangeError)
+    expect(() => encodeRelayBpFrame(pk, 256, 0)).toThrow(RangeError)
+    expect(() => encodeRelayBpFrame(pk, 1, -1)).toThrow(RangeError)
+    expect(() => encodeRelayBpFrame(pk, 1, 0x1_0000_0000)).toThrow(RangeError)
+
+    const valid = { max_relay_data_bytes: 4096, max_tx_buf_bytes: 8192, rate_per_sec: 60, rate_burst: 120 }
+    expect(parseAuthedLimits(valid)).toEqual({
+      maxRelayDataBytes: 4096,
+      maxTxBufBytes: 8192,
+      ratePerSec: 60,
+      rateBurst: 120,
+    })
+    expect(parseAuthedLimits({ max_relay_data_bytes: 135, max_tx_buf_bytes: 135, rate_per_sec: 0, rate_burst: 0 })).toEqual({
+      maxRelayDataBytes: 135,
+      maxTxBufBytes: 135,
+      ratePerSec: 0,
+      rateBurst: 0,
+    })
+    expect(parseAuthedLimits({
+      max_relay_data_bytes: 65_536,
+      max_tx_buf_bytes: 458_752,
+      rate_per_sec: 0xffff_ffff,
+      rate_burst: 0xffff_ffff,
+    })).not.toBeNull()
+    expect(parseAuthedLimits({ max_relay_data_bytes: 4096, max_tx_buf_bytes: 8192, rate_per_sec: 60 })).toBeNull()
+    expect(parseAuthedLimits({ ...valid, max_relay_data_bytes: 134 })).toBeNull()
+    expect(parseAuthedLimits({ ...valid, max_relay_data_bytes: 65_537 })).toBeNull()
+    expect(parseAuthedLimits({ ...valid, max_tx_buf_bytes: 4095 })).toBeNull()
+    expect(parseAuthedLimits({ ...valid, rate_per_sec: -1 })).toBeNull()
+    expect(parseAuthedLimits({ ...valid, rate_burst: 0x1_0000_0000 })).toBeNull()
+    expect(parseAuthedLimits({ ...valid, rate_burst: 1.5 })).toBeNull()
+    expect(parseAuthedLimits({ ...valid, max_relay_data_bytes: "4096" })).toBeNull()
+  })
+
+  test("authed missing or invalid relay limits is rejected strictly", async () => {
+    const id = await identityFromSeed(randomSeed())
+    const variants: Array<Record<string, unknown>> = [
+      { type: "authed", peer_key_hex: id.id },
+      { type: "authed", peer_key_hex: id.id, max_relay_data_bytes: 134, max_tx_buf_bytes: 458_752, rate_per_sec: 60, rate_burst: 120 },
+      { type: "authed", peer_key_hex: id.id, max_relay_data_bytes: 65_537, max_tx_buf_bytes: 458_752, rate_per_sec: 60, rate_burst: 120 },
+      { type: "authed", peer_key_hex: id.id, max_relay_data_bytes: 4096, max_tx_buf_bytes: 4095, rate_per_sec: 60, rate_burst: 120 },
+      { type: "authed", peer_key_hex: id.id, max_relay_data_bytes: 4096, max_tx_buf_bytes: 8192, rate_per_sec: -1, rate_burst: 120 },
+      { type: "authed", peer_key_hex: id.id, max_relay_data_bytes: 4096, max_tx_buf_bytes: 8192, rate_per_sec: 60, rate_burst: 0x1_0000_0000 },
+    ]
+    for (const authedMsg of variants) {
+      let closeCode = 0
+      let closeReason = ""
+      const errors: Array<{ code: string; message: string }> = []
+      const server = Bun.serve<Record<string, never>>({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req, srv) {
+          const ok = srv.upgrade(req, { data: {} })
+          if (ok) return undefined
+          return new Response("not found", { status: 404 })
+        },
+        websocket: {
+          open(ws) {
+            ws.send(JSON.stringify({ type: "challenge", nonce_hex: "11".repeat(32) }))
+          },
+          message(ws, message) {
+            if (typeof message !== "string") return
+            const parsed = JSON.parse(message) as { type?: string }
+            if (parsed.type === "auth") ws.send(JSON.stringify(authedMsg))
+          },
+          close(_ws, code, reason) {
+            closeCode = code
+            closeReason = reason
+          },
+        },
+      })
+      const sc = new SignalClient({
+        url: `ws://127.0.0.1:${server.port!}/ws`,
+        identity: id,
+        keepaliveMs: 0,
+        reconnect: false,
+        onError: (e) => errors.push(e),
+      })
+      try {
+        await expect(sc.ready(2000)).rejects.toThrow()
+        expect(sc.authed).toBe(false)
+        expect(sc.limits).toBeNull()
+        expect(errors).toEqual([{ code: "invalid_authed", message: "authed missing or invalid relay limits" }])
+        await Bun.sleep(30)
+        expect(closeCode).toBe(4000)
+        expect(closeReason).toBe("invalid_authed")
+      } finally {
+        sc.close()
+        server.stop(true)
+      }
+    }
+  })
+
+  test("SignalClient exposes limits and dispatches relay_bp to onBackpressure", async () => {
+    const custom = startMockRelay({
+      limits: { maxRelayDataBytes: 4096, maxTxBufBytes: 8192, ratePerSec: 60, rateBurst: 120 },
+    })
+    const idA = await identityFromSeed(randomSeed())
+    const idB = await identityFromSeed(randomSeed())
+    const bps: RelayBackpressure[] = []
+    const sc = new SignalClient({
+      url: custom.url,
+      identity: idA,
+      keepaliveMs: 0,
+      onBackpressure: (bp) => bps.push({ peerKey: bp.peerKey.slice(), flags: bp.flags, availBytes: bp.availBytes }),
+    })
+    const sc2 = new SignalClient({ url: custom.url, identity: idB, keepaliveMs: 0 })
+    try {
+      await Promise.all([sc.ready(2000), sc2.ready(2000)])
+      expect(sc.limits).toEqual({ maxRelayDataBytes: 4096, maxTxBufBytes: 8192, ratePerSec: 60, rateBurst: 120 })
+      expect(custom.sendBackpressure(sc.id, idB.publicKey, RELAY_BP_FLAG_PAUSE, 0)).toBe(true)
+      expect(custom.sendBackpressure(sc.id, idB.publicKey, RELAY_BP_FLAG_RESUME | RELAY_BP_FLAG_DROPPED, 4096)).toBe(true)
+      await Bun.sleep(80)
+      expect(bps).toEqual([
+        { peerKey: idB.publicKey, flags: RELAY_BP_FLAG_PAUSE, availBytes: 0 },
+        { peerKey: idB.publicKey, flags: RELAY_BP_FLAG_RESUME | RELAY_BP_FLAG_DROPPED, availBytes: 4096 },
+      ])
+      expect(custom.sendBackpressure("ff".repeat(32), idB.publicKey, RELAY_BP_FLAG_PAUSE, 0)).toBe(false)
+      expect(sc.sendRelay(idB.publicKey, new Uint8Array(4096).fill(1))).toBe(true)
+      expect(() => sc.sendRelay(idB.publicKey, new Uint8Array(4097).fill(1))).toThrow(RangeError)
+      sc.updateUrls([custom.url])
+      expect(sc.limits).toBeNull()
+      sc.close()
+      expect(sc.limits).toBeNull()
+    } finally {
+      sc.close()
+      sc2.close()
+      custom.stop()
+    }
+  })
+
+  test("pair_published matches publish seq and rate_limited still propagates to onError", async () => {
+    const id = await identityFromSeed(randomSeed())
+    const lookupId = await identityFromSeed(randomSeed())
+    const fake = new TestWebSocket()
+    const errors: Array<{ code: string; message: string }> = []
+    const sc = new SignalClient({
+      url: "ws://relay.invalid/ws",
+      identity: id,
+      keepaliveMs: 0,
+      reconnect: false,
+      createWebSocket: () => fake as unknown as WebSocket,
+      onError: (e) => errors.push(e),
+    })
+    try {
+      fake.emit({
+        type: "authed",
+        peer_key_hex: id.id,
+        max_relay_data_bytes: 65_536,
+        max_tx_buf_bytes: 458_752,
+        rate_per_sec: 60,
+        rate_burst: 120,
+      })
+      expect(sc.authed).toBe(true)
+
+      const p1 = sc.pairPublish({ lookupKey: lookupId, seq: 2, status: "open", timeoutMs: 2000 })
+      for (let i = 0; i < 100 && fake.sent.length < 1; i++) await Bun.sleep(1)
+      expect(fake.sent.length).toBe(1)
+      let resolved = false
+      void p1.then(() => {
+        resolved = true
+      })
+      fake.emit({ type: "pair_published", lookup_pub_hex: lookupId.id, seq: 1, status: "open", ttl_secs: 300 })
+      await Bun.sleep(10)
+      expect(resolved).toBe(false)
+      fake.emit({ type: "pair_published", lookup_pub_hex: lookupId.id, seq: 2, status: "open", ttl_secs: 300 })
+      await expect(p1).resolves.toEqual({ lookupPubHex: lookupId.id, seq: 2, status: "open", ttlSecs: 300 })
+
+      const p2 = sc.pairPublish({ lookupKey: lookupId, seq: 3, status: "used", timeoutMs: 2000 })
+      for (let i = 0; i < 100 && fake.sent.length < 2; i++) await Bun.sleep(1)
+      fake.emit({ type: "error", code: "rate_limited", message: "slow down" })
+      const err = await p2.catch((e) => e)
+      expect(err).toBeInstanceOf(SignalRequestError)
+      expect((err as SignalRequestError).code).toBe("rate_limited")
+      expect(errors).toEqual([{ code: "rate_limited", message: "slow down" }])
+    } finally {
+      sc.close()
+    }
+  })
+
+  test("invalid_authed closes with 4000, invalidates immediately, and never throws InvalidAccessError", async () => {
+    const id = await identityFromSeed(randomSeed())
+    const fake = new TestWebSocket(true)
+    const errors: Array<{ code: string; message: string }> = []
+    const sc = new SignalClient({
+      url: "ws://relay.invalid/ws",
+      identity: id,
+      keepaliveMs: 0,
+      reconnect: false,
+      createWebSocket: () => fake as unknown as WebSocket,
+      onError: (e) => errors.push(e),
+    })
+    try {
+      const readyP = sc.ready(500)
+      fake.emit({ type: "authed", peer_key_hex: id.id })
+      const err = await readyP.catch((e) => e)
+      expect(err).toBeInstanceOf(SignalRequestError)
+      expect((err as SignalRequestError).code).toBe("invalid_authed")
+      expect(sc.authed).toBe(false)
+      expect(sc.limits).toBeNull()
+      expect(errors).toEqual([{ code: "invalid_authed", message: "authed missing or invalid relay limits" }])
+      expect(fake.closeCalls).toEqual([{ code: 4000, reason: "invalid_authed" }])
+      expect(fake.onmessage).toBeNull()
+      expect(fake.onclose).toBeNull()
+      expect(sc.sendRelay(new Uint8Array(32), new Uint8Array(1))).toBe(false)
+    } finally {
+      sc.close()
+    }
+  })
+
+  test("binary relay frames are ignored before authentication", async () => {
+    const id = await identityFromSeed(randomSeed())
+    const fake = new TestWebSocket()
+    const relays: Array<{ from: string; len: number }> = []
+    const sc = new SignalClient({
+      url: "ws://relay.invalid/ws",
+      identity: id,
+      keepaliveMs: 0,
+      reconnect: false,
+      createWebSocket: () => fake as unknown as WebSocket,
+      onRelay: (from, payload) => relays.push({ from: toHex(from), len: payload.byteLength }),
+    })
+    try {
+      const frame = encodeRelayFrame(new Uint8Array(32).fill(7), new Uint8Array([1, 2, 3]))
+      fake.emitBinary(frame)
+      expect(relays).toEqual([])
+      fake.emit({
+        type: "authed",
+        peer_key_hex: id.id,
+        max_relay_data_bytes: 65_536,
+        max_tx_buf_bytes: 458_752,
+        rate_per_sec: 60,
+        rate_burst: 120,
+      })
+      fake.emitBinary(frame)
+      expect(relays).toEqual([{ from: "07".repeat(32), len: 3 }])
+    } finally {
+      sc.close()
+    }
+  })
+})
+
+describe("BrowserConn", () => {
+  test("relay fallback enforces negotiated maxRelayDataBytes", async () => {
+    const custom = startMockRelay({
+      limits: { maxRelayDataBytes: 4096, maxTxBufBytes: 8192, ratePerSec: 60, rateBurst: 120 },
+    })
+    const id = await identityFromSeed(randomSeed())
+    const sc = new SignalClient({ url: custom.url, identity: id, keepaliveMs: 0 })
+    const globals = globalThis as unknown as { RTCPeerConnection?: unknown }
+    const prevRtc = globals.RTCPeerConnection
+    globals.RTCPeerConnection = class {
+      onicecandidate: unknown = null
+      ondatachannel: unknown = null
+      oniceconnectionstatechange: unknown = null
+      iceConnectionState = "connecting"
+      iceGatheringState = "complete"
+      localDescription: unknown = null
+      remoteDescription: unknown = null
+      createDataChannel(): unknown {
+        return { binaryType: "", bufferedAmountLowThreshold: 0, readyState: "connecting", close() {} }
+      }
+      createOffer(): Promise<unknown> {
+        return Promise.resolve({ type: "offer", sdp: "v=0\r\n" })
+      }
+      close(): void {}
+    }
+    try {
+      await sc.ready(2000)
+      const conn = new BrowserConn(sc, new Uint8Array(32).fill(3), "b".repeat(64), [], 0, true, () => {})
+      conn._onRelay(new Uint8Array([1]))
+      expect(conn.mode).toBe("relay")
+      const err = await captureError(() => conn.send(new Uint8Array(4097)))
+      expect(err).toBeInstanceOf(RangeError)
+      conn.close()
+    } finally {
+      globals.RTCPeerConnection = prevRtc
+      sc.close()
+      custom.stop()
+    }
+  })
 })
 
 describe("Bun native PeerEndpoint (bun:ffi)", () => {
@@ -410,6 +783,93 @@ describe("Bun native PeerEndpoint (bun:ffi)", () => {
       expect(ca.stats().udpPacketsTx).toBe(0)
     } finally {
       await Promise.all([a.close(), b.close()])
+    }
+  })
+
+  test("relayLimits reflects authed limits and relay_bp backpressure is accepted", async () => {
+    const custom = startMockRelay({
+      limits: { maxRelayDataBytes: 4096, maxTxBufBytes: 8192, ratePerSec: 60, rateBurst: 120 },
+    })
+    const a = await bind({ secretKey: randomSeed(), relayUrl: custom.url, stunAddr: false, udp: false })
+    const b = await bind({ secretKey: randomSeed(), relayUrl: custom.url, stunAddr: false, udp: false })
+    try {
+      expect(a.relayLimits).toEqual({ maxRelayDataBytes: 4096, maxTxBufBytes: 8192, ratePerSec: 60, rateBurst: 120 })
+      expect(b.relayLimits).toEqual({ maxRelayDataBytes: 4096, maxTxBufBytes: 8192, ratePerSec: 60, rateBurst: 120 })
+      const [ca, cb] = await Promise.all([a.connect(b.id), b.accept()])
+      expect(ca.mode).toBe("relay")
+      expect(custom.sendBackpressure(b.id, a.publicKey, RELAY_BP_FLAG_PAUSE, 0)).toBe(true)
+      expect(custom.sendBackpressure(b.id, a.publicKey, RELAY_BP_FLAG_RESUME, 8192)).toBe(true)
+      await Bun.sleep(30)
+      const sa = ca.openStream()
+      await sa.write(enc.encode("after-backpressure"))
+      const sb = (await cb!.acceptStream())!
+      expect(dec.decode((await sb.read())!)).toBe("after-backpressure")
+    } finally {
+      await Promise.all([a.close(), b.close()])
+      custom.stop()
+    }
+    expect(a.relayLimits).toBeNull()
+  })
+
+  test("negotiated max frame size is enforced and permanent flush failures reject and drain", async () => {
+    const custom = startMockRelay({
+      limits: { maxRelayDataBytes: 4096, maxTxBufBytes: 8192, ratePerSec: 60, rateBurst: 120 },
+    })
+    const a = await bind({ secretKey: randomSeed(), relayUrl: custom.url, stunAddr: false, udp: false })
+    const b = await bind({ secretKey: randomSeed(), relayUrl: custom.url, stunAddr: false, udp: false })
+    try {
+      const [ca, cb] = await Promise.all([a.connect(b.id), b.accept()])
+      expect(ca.maxFrameBytes).toBe(4096 - 39)
+      expect(cb!.maxFrameBytes).toBe(4096 - 39)
+      const sa = ca.openStream()
+      const errWrite = await captureError(() => sa.write(new Uint8Array(ca.maxFrameBytes + 1)))
+      expect(errWrite).toBeInstanceOf(RangeError)
+      const errMany = await captureError(() =>
+        sa.writeMany([new Uint8Array(1), new Uint8Array(ca.maxFrameBytes + 1)]),
+      )
+      expect(errMany).toBeInstanceOf(RangeError)
+      expect(() => ca.send(new Uint8Array(ca.maxFrameBytes + 1))).toThrow(RangeError)
+      await sa.write(new Uint8Array(ca.maxFrameBytes))
+      const sb = (await cb!.acceptStream())!
+      expect((await sb.read())?.byteLength).toBe(ca.maxFrameBytes)
+
+      type TxItem = { data: Uint8Array; resolve: () => void; reject: (err: unknown) => void }
+      type TxQueue = { items: Array<TxItem | undefined>; head: number; finPending: boolean }
+      const internals = ca as unknown as {
+        txQueues: Map<number, TxQueue>
+        _flushTx(): boolean
+      }
+      let rejected: unknown
+      const p = new Promise<void>((resolve, reject) => {
+        internals.txQueues.set(sa.id, {
+          items: [
+            {
+              data: new Uint8Array(MAX_FRAME_BYTES + 1),
+              resolve: () => resolve(),
+              reject: (err) => {
+                rejected = err
+                reject(err)
+              },
+            },
+            {
+              data: new Uint8Array([9, 8, 7]),
+              resolve: () => resolve(),
+              reject: (err) => reject(err),
+            },
+          ],
+          head: 0,
+          finPending: false,
+        })
+      })
+      internals._flushTx()
+      const flushErr = await p.catch((err) => err)
+      expect(flushErr).toBeInstanceOf(RangeError)
+      expect(rejected).toBeInstanceOf(RangeError)
+      expect(internals.txQueues.has(sa.id)).toBe(false)
+      expect(Array.from((await sb.read()) ?? [])).toEqual([9, 8, 7])
+    } finally {
+      await Promise.all([a.close(), b.close()])
+      custom.stop()
     }
   })
 

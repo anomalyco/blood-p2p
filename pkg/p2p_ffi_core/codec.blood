@@ -2,8 +2,8 @@
 /// for the `p2p_ffi` C ABI and WASM32 wrapper.
 namespace p2p_ffi_core
 
-/// ABI version (`major << 16 | minor << 8 | patch` = 2.0.0).
-pub const BP_VERSION: u32 = 0x00020000u32
+/// ABI version (`major << 16 | minor << 8 | patch` = 2.1.0).
+pub const BP_VERSION: u32 = 0x00020100u32
 
 /// Sentinel returned by `bp_conn_next_deadline_ns` when no timer is armed or the handle is invalid.
 pub const BP_NO_DEADLINE: u64 = 0xffff_ffff_ffff_ffffu64

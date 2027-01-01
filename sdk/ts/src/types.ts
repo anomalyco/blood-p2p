@@ -3,10 +3,42 @@ export const DEFAULT_STUN_ADDR = "p2p.anoma.ly:3478"
 
 /** Maximum payload of a binary `relay_data` WebSocket frame (64 KiB). */
 export const MAX_RELAY_DATA_BYTES = 65_536
+/** Minimum relay_data payload (25 B relay AEAD + 14 B carrier header + 96 B identity proof). */
+export const MIN_RELAY_DATA_BYTES = 135
+/** Default per-connection advertised data TX buffer (448 KiB). */
+export const DEFAULT_MAX_TX_BUF_BYTES = 458_752
+/** Default signaling per-peer token bucket refill rate (tokens per second). */
+export const DEFAULT_RELAY_RATE_PER_SEC = 60
+/** Default signaling per-peer token bucket burst capacity. */
+export const DEFAULT_RELAY_RATE_BURST = 120
 /** Maximum single carrier-mode frame: 65536 - 25 (relay AEAD) - 14 (carrier header). */
 export const MAX_FRAME_BYTES = 65_497
 /** Maximum single frame in `raw_datachannel_mode` (negotiated SCTP cap). */
 export const MAX_RAW_FRAME_BYTES = 262_144
+
+/** Backpressure flag: receiver TX queue crossed the high watermark (sender should pause). */
+export const RELAY_BP_FLAG_PAUSE = 0x01
+/** Backpressure flag: receiver TX queue drained below the low watermark (sender may resume). */
+export const RELAY_BP_FLAG_RESUME = 0x02
+/** Backpressure flag: at least one forwarded frame was dropped at the receiver. */
+export const RELAY_BP_FLAG_DROPPED = 0x04
+/** Mask of all defined backpressure flags. */
+export const RELAY_BP_FLAG_MASK = 0x07
+
+/** Negotiated per-connection relay limits carried in the `authed` signaling reply. */
+export interface RelayLimits {
+  readonly maxRelayDataBytes: number
+  readonly maxTxBufBytes: number
+  readonly ratePerSec: number
+  readonly rateBurst: number
+}
+
+/** Decoded `relay_bp` backpressure notification from the relay. */
+export interface RelayBackpressure {
+  readonly peerKey: Uint8Array
+  readonly flags: number
+  readonly availBytes: number
+}
 
 export type PathMode = "none" | "relay" | "direct-v4" | "direct-v6" | "direct-lan"
 export type ConnPhase = "init" | "connecting" | "relay-only" | "connected" | "draining" | "closed"

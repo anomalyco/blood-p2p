@@ -22,6 +22,8 @@ pub const MR_CL_AUTH_TIMEOUT_NS: u64 = 10_000_000_000
 pub const MR_CL_PING_INTERVAL_NS: u64 = 15_000_000_000
 /// Authenticated link receive-idle timeout in nanoseconds (45 s).
 pub const MR_CL_IDLE_TIMEOUT_NS: u64 = 45_000_000_000
+/// Cluster frame tag for 1-hop backpressure notification (`from_key || to_key || flags || avail`, 69 B).
+pub const MR_CL_TAG_RELAY_BP: u8 = 0x0A
 
 priv const MR_CL_TAG_HELLO: u8 = 0x01
 priv const MR_CL_TAG_AUTH: u8 = 0x02
@@ -69,6 +71,7 @@ pub enum ClFrame {
     Ping
     Pong
     PairPub { delta: PairPubDelta }
+    RelayBp { from_key: [u8; 32], to_key: [u8; 32], flags: u8, avail_bytes: u32 }
 }
 
 /// Result of attempting to decode one length-prefixed cluster frame from a byte stream.
@@ -290,6 +293,14 @@ pub fn mr_cl_decode_frame(buf: [u8]) -> ClDecodeResult {
     } else if tag == MR_CL_TAG_PAIR_PUB {
         let .Some(delta) = mr_cl_decode_pair_pub(body) else { return .ProtocolError }
         .Frame { frame: .PairPub { delta }, consumed: total }
+    } else if tag == MR_CL_TAG_RELAY_BP {
+        if blen != 69 { return .ProtocolError }
+        let flags = body[64]
+        if !mr_sig_bp_flags_valid(flags) { return .ProtocolError }
+        .Frame { frame: .RelayBp {
+            from_key: mr_cl_copy_32(body, 0), to_key: mr_cl_copy_32(body, 32),
+            flags, avail_bytes: mr_cl_read_u32_be(body, 65),
+        }, consumed: total }
     } else {
         .ProtocolError
     }
@@ -400,6 +411,13 @@ pub fn mr_sig_deliver_remote_bin(sig: SigServer, from_key: [u8; 32], to_key: [u8
     if payload.len() > MR_SIG_MAX_RELAY_DATA { return }
     let .Some(target) = mr_sig_lookup_local_key(sig, mr_key32(to_key)) else { return }
     out.push(.Deliver { out: SigOut.SendBinary { peer: target, data: mr_sig_encode_relay_bin(from_key, payload) } })
+}
+
+/// Delivers a 1-hop `RelayBp` notification to a locally connected `to_key` peer only.
+pub fn mr_sig_deliver_remote_bp(sig: SigServer, from_key: [u8; 32], to_key: [u8; 32], flags: u8, avail_bytes: u32, mut out: Vec<ClusterOut>) {
+    if !mr_sig_bp_flags_valid(flags) { return }
+    let .Some(target) = mr_sig_lookup_local_key(sig, mr_key32(to_key)) else { return }
+    out.push(.Deliver { out: SigOut.SendBinary { peer: target, data: mr_sig_encode_relay_bp(from_key, flags, avail_bytes) } })
 }
 
 /// Creates a new sans-IO `Cluster` instance.
@@ -574,6 +592,7 @@ pub fn mr_cl_on_frame(mut cl: Cluster, mut sig: SigServer, link: LinkId, frame: 
             out.push(.Send { link, bytes: mr_cl_encode_pong(), control: true })
         }
         .PairPub { delta } => mr_sig_apply_remote_pair_pub(mut sig, delta, now_ns)
+        .RelayBp { from_key, to_key, flags, avail_bytes } => mr_sig_deliver_remote_bp(sig, from_key, to_key, flags, avail_bytes, mut out)
         .Pong | .Hello { .. } | .Auth { .. } => ()
     }
     out

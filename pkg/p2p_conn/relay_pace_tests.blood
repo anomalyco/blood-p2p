@@ -1,0 +1,817 @@
+/// Deterministic sans-IO simulation of a 448 KiB drop-tail relay TX queue.
+/// Models p2p_relay_srv/conn_io.blood:231: a forwarded binary relay_data WS
+/// frame costs 33 bytes relay_data header + WS header (2/4/10 bytes) + payload,
+/// and is dropped whole when queued bytes + frame total exceeds 458_752.
+namespace p2p_conn
+
+priv const RP_CHUNK_BYTES: u64 = 65_497
+priv const RP_QUEUE_CAP: u64 = 458_752
+priv const RPT_NS_PER_MS: u64 = 1_000_000
+priv const RPT_NS_PER_SEC: u64 = 1_000_000_000
+
+priv struct RpQueued {
+    remaining: u64
+    payload: Vec<u8>
+}
+
+priv struct RpInFlight {
+    due_ms: u64
+    bytes: Vec<u8>
+}
+
+priv struct RpSim {
+    a: P2pConn
+    b: P2pConn
+    total_bytes: u64
+    start_ms: u64
+    one_way_ms: u64
+    drain_per_ms: u64
+    rate_enabled: bool
+    rate_burst: u64
+    rate_per_sec: u64
+    tokens: u64
+    rem_num: u64
+    last_refill_ns: u64
+    queue: std.VecDeque<RpQueued>
+    queue_bytes: u64
+    queue_cap: u64
+    to_b: std.VecDeque<RpInFlight>
+    to_a: std.VecDeque<RpInFlight>
+    app_sent: u64
+    dropped_frames: u64
+    rate_dropped_frames: u64
+    delivered_bytes: u64
+    a_closed: bool
+    b_closed: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct RpResult {
+    completed: bool
+    elapsed_ms: u64
+    delivered_bytes: u64
+    dropped_frames: u64
+    rate_dropped_frames: u64
+    bytes_tx_relay: u64
+    cwnd: u64
+    max_cwnd: u64
+}
+
+priv fn rp_test_config(a: bool) -> P2pConfig needs { crypto.Crypto } {
+    let seed = if a { [21u8; 32] } else { [42u8; 32] }
+    let other = if a { [42u8; 32] } else { [21u8; 32] }
+    let cfg = mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, seed, a,
+        if a { "left" } else { "right" }, if a { "localAlicePassword123455" } else { "localBobPassword1234567" },
+        if a { 9 } else { 5 })
+    cfg.expected_peer_key = .Some(p2p_core.mc_ed25519_public(other))
+    cfg.idle_timeout_ms = 0
+    cfg.path.idle_timeout_ms = 0
+    cfg.path.probe_interval_ms = 0
+    cfg.path.clock_jump_threshold_ms = 0
+    cfg
+}
+
+priv fn rp_ws_hdr_len(payload_len: u64) -> u64 {
+    if payload_len < 126 { 2 } else if payload_len <= 65_535 { 4 } else { 10 }
+}
+
+priv fn rp_dec3(milli: u64) -> str {
+    let whole = milli / 1000
+    let frac = milli % 1000
+    let pad = if frac >= 100 { "" } else if frac >= 10 { "0" } else { "00" }
+    "${whole}.${pad}${frac}"
+}
+
+priv fn rp_setup_push(mut q: std.VecDeque<(bool, Vec<u8>)>, left: bool, move actions: Vec<P2pAction>) {
+    for act in move actions {
+        match move act {
+            .SendRelay { bytes } => q.push_back((left, move bytes)),
+            _ => ()
+        }
+    }
+}
+
+priv fn rp_setup_route(mut a: P2pConn, mut b: P2pConn, left: bool, move actions: Vec<P2pAction>, now_ns: u64) needs { crypto.Crypto } {
+    let q: std.VecDeque<(bool, Vec<u8>)> = std.VecDeque.new()
+    rp_setup_push(mut q, left, move actions)
+    while !q.is_empty() {
+        let .Some(pair) = q.pop_front() else { break }
+        let (from_a, bytes) = pair
+        let reply = if from_a {
+            mn_on_relay_data(mut b, bytes, now_ns)
+        } else {
+            mn_on_relay_data(mut a, bytes, now_ns)
+        }
+        rp_setup_push(mut q, !from_a, move reply)
+    }
+}
+
+priv fn rp_take_token(mut s: RpSim, now_ns: u64) -> bool {
+    if !s.rate_enabled { return true }
+    let burst = s.rate_burst
+    let rate = s.rate_per_sec
+    if now_ns > s.last_refill_ns && rate > 0 {
+        let dt_ns = p2p_core.mc_sat_sub(now_ns, s.last_refill_ns)
+        let dt_secs = dt_ns / RPT_NS_PER_SEC
+        let dt_rem = dt_ns % RPT_NS_PER_SEC
+        let add_secs = dt_secs.saturating_mul(rate)
+        let num = s.rem_num.saturating_add(dt_rem.saturating_mul(rate))
+        let add_sub = num / RPT_NS_PER_SEC
+        let rem2 = num % RPT_NS_PER_SEC
+        let total = s.tokens.saturating_add(add_secs).saturating_add(add_sub)
+        if total >= burst {
+            s.tokens = burst
+            s.rem_num = 0
+        } else {
+            s.tokens = total
+            s.rem_num = rem2
+        }
+        s.last_refill_ns = now_ns
+    }
+    if s.tokens == 0 { return false }
+    s.tokens -= 1
+    true
+}
+
+priv fn rp_relay_accept(mut s: RpSim, move bytes: Vec<u8>) {
+    let bin_len = p2p_relay.MR_SIG_BIN_HDR_BYTES + bytes.len()
+    let total = rp_ws_hdr_len(bin_len) + bin_len
+    if p2p_core.mc_sat_add(s.queue_bytes, total) > s.queue_cap {
+        s.dropped_frames += 1
+        return
+    }
+    s.queue.push_back(RpQueued { remaining: total, payload: move bytes })
+    s.queue_bytes += total
+}
+
+priv fn rp_forward_frame(mut s: RpSim, move bytes: Vec<u8>, now_ms: u64) {
+    if s.rate_enabled {
+        let now_ns = now_ms.saturating_mul(RPT_NS_PER_MS)
+        if !rp_take_token(mut s, now_ns) {
+            s.rate_dropped_frames += 1
+            return
+        }
+    }
+    rp_relay_accept(mut s, move bytes)
+}
+
+priv fn rp_handle_b_actions(mut s: RpSim, move actions: Vec<P2pAction>, now_ms: u64) {
+    for act in move actions {
+        match move act {
+            .SendRelay { bytes } => {
+                s.to_a.push_back(RpInFlight { due_ms: now_ms + s.one_way_ms, bytes: move bytes })
+            },
+            .Event { ev } => {
+                match move ev {
+                    .Frame { bytes, .. } => { s.delivered_bytes += bytes.len() },
+                    .Closed { .. } => { s.b_closed = true },
+                    _ => ()
+                }
+            },
+            .SendUdp { .. } => (),
+            .SendSignal { .. } => ()
+        }
+    }
+}
+
+priv fn rp_handle_a_actions(mut s: RpSim, move actions: Vec<P2pAction>, now_ms: u64) {
+    for act in move actions {
+        match move act {
+            .SendRelay { bytes } => rp_forward_frame(mut s, move bytes, now_ms),
+            .Event { ev } => {
+                match move ev {
+                    .Closed { .. } => { s.a_closed = true },
+                    _ => ()
+                }
+            },
+            .SendUdp { .. } => (),
+            .SendSignal { .. } => ()
+        }
+    }
+}
+
+priv fn rp_deliver_due_b(mut s: RpSim, now_ms: u64) needs { crypto.Crypto } {
+    while !s.to_b.is_empty() {
+        let .Some(front) = s.to_b.front() else { break }
+        if front.due_ms > now_ms { break }
+        let .Some(item) = s.to_b.pop_front() else { break }
+        let RpInFlight { bytes, .. } = move item
+        let now_ns = now_ms.saturating_mul(RPT_NS_PER_MS)
+        let actions = mn_on_relay_data(mut s.b, bytes, now_ns)
+        rp_handle_b_actions(mut s, move actions, now_ms)
+    }
+}
+
+priv fn rp_deliver_due_a(mut s: RpSim, now_ms: u64) needs { crypto.Crypto } {
+    while !s.to_a.is_empty() {
+        let .Some(front) = s.to_a.front() else { break }
+        if front.due_ms > now_ms { break }
+        let .Some(item) = s.to_a.pop_front() else { break }
+        let RpInFlight { bytes, .. } = move item
+        let now_ns = now_ms.saturating_mul(RPT_NS_PER_MS)
+        let actions = mn_on_relay_data(mut s.a, bytes, now_ns)
+        rp_handle_a_actions(mut s, move actions, now_ms)
+    }
+}
+
+priv fn rp_timers(mut s: RpSim, now_ms: u64) needs { crypto.Crypto } {
+    let now_ns = now_ms.saturating_mul(RPT_NS_PER_MS)
+    let a_actions = mn_on_timer(mut s.a, now_ns)
+    rp_handle_a_actions(mut s, move a_actions, now_ms)
+    let b_actions = mn_on_timer(mut s.b, now_ns)
+    rp_handle_b_actions(mut s, move b_actions, now_ms)
+}
+
+priv fn rp_try_send(mut s: RpSim, chunk: [u8], now_ms: u64) needs { crypto.Crypto } {
+    if s.a_closed || s.b_closed { return }
+    let now_ns = now_ms.saturating_mul(RPT_NS_PER_MS)
+    while s.app_sent < s.total_bytes {
+        let remaining = s.total_bytes - s.app_sent
+        let n = std.num.min(remaining, RP_CHUNK_BYTES)
+        let (res, actions) = mn_send(mut s.a, 0, chunk[..n], now_ns)
+        if res == .Sent {
+            s.app_sent += n
+            rp_handle_a_actions(mut s, move actions, now_ms)
+        } else {
+            if res == .Closed { s.a_closed = true }
+            break
+        }
+    }
+}
+
+priv fn rp_drain_relay(mut s: RpSim, now_ms: u64) {
+    let budget = s.drain_per_ms
+    while budget > 0 && !s.queue.is_empty() {
+        let .Some(item) = s.queue.pop_front() else { break }
+        if item.remaining <= budget {
+            let n = item.remaining
+            let RpQueued { payload, .. } = move item
+            budget -= n
+            s.queue_bytes = p2p_core.mc_sat_sub(s.queue_bytes, n)
+            s.to_b.push_back(RpInFlight { due_ms: now_ms + s.one_way_ms, bytes: move payload })
+        } else {
+            item.remaining -= budget
+            s.queue_bytes = p2p_core.mc_sat_sub(s.queue_bytes, budget)
+            budget = 0
+            s.queue.push_front(move item)
+        }
+    }
+}
+
+priv fn rp_limits(rate_enabled: bool, max_tx_buf: u64) -> p2p_relay.RelayLimits {
+    p2p_relay.RelayLimits {
+        max_relay_data_bytes: p2p_relay.MR_SIG_MAX_RELAY_DATA,
+        max_tx_buf_bytes: max_tx_buf,
+        rate_per_sec: if rate_enabled { 60u32 } else { 0u32 },
+        rate_burst: if rate_enabled { 120u32 } else { 0u32 },
+    }
+}
+
+priv fn rp_run_lim(total_bytes: u64, rtt_ms: u64, drain_bps: u64, rate_enabled: bool, max_ms: u64, max_tx_buf: u64) -> RpResult needs { crypto.Crypto } {
+    let start_ms: u64 = 1
+    let start_ns = start_ms.saturating_mul(RPT_NS_PER_MS)
+    let mut_a = mn_new(rp_test_config(true), [7u8; 32], 1797700000, start_ns)
+    let mut_b = mn_new(rp_test_config(false), [13u8; 32], 1797700000, start_ns)
+    let lim = rp_limits(rate_enabled, max_tx_buf)
+    let _ = mn_set_relay_limits(mut mut_a, lim, start_ns)
+    let _ = mn_set_relay_limits(mut mut_b, lim, start_ns)
+    let a = mut_a
+    let b = mut_b
+    let x = mn_set_relay_ready(mut a, true, start_ns)
+    let y = mn_set_relay_ready(mut b, true, start_ns)
+    rp_setup_route(mut a, mut b, true, move x, start_ns)
+    rp_setup_route(mut a, mut b, false, move y, start_ns)
+    assert mn_phase(a) == .RelayOnly && mn_phase(b) == .RelayOnly
+
+    let sim = RpSim {
+        a: move a,
+        b: move b,
+        total_bytes,
+        start_ms,
+        one_way_ms: rtt_ms / 2,
+        drain_per_ms: drain_bps / 1000,
+        rate_enabled,
+        rate_burst: 120,
+        rate_per_sec: 60,
+        tokens: 120,
+        rem_num: 0,
+        last_refill_ns: start_ns,
+        queue: std.VecDeque.new(),
+        queue_bytes: 0,
+        queue_cap: max_tx_buf,
+        to_b: std.VecDeque.new(),
+        to_a: std.VecDeque.new(),
+        app_sent: 0,
+        dropped_frames: 0,
+        rate_dropped_frames: 0,
+        delivered_bytes: 0,
+        a_closed: false,
+        b_closed: false,
+    }
+    let chunk = std.bytes.Bytes.zeroed(RP_CHUNK_BYTES).into_vec()
+    let end_ms = start_ms.saturating_add(max_ms)
+    let t = start_ms
+    let completed_ms: Option<u64> = .None
+    while t <= end_ms {
+        rp_deliver_due_b(mut sim, t)
+        rp_deliver_due_a(mut sim, t)
+        if sim.delivered_bytes >= sim.total_bytes {
+            completed_ms = .Some(t)
+            break
+        }
+        rp_timers(mut sim, t)
+        rp_try_send(mut sim, chunk.view_of(), t)
+        rp_drain_relay(mut sim, t)
+        if sim.a_closed || sim.b_closed { break }
+        t += 1
+    }
+    let stats = mn_stats(sim.a)
+    let pstats = mn_relay_pace_stats(sim.a)
+    let completed = completed_ms is .Some(_)
+    let elapsed_ms = if completed_ms is .Some(done) { done - start_ms } else { max_ms }
+    let result = RpResult {
+        completed,
+        elapsed_ms,
+        delivered_bytes: sim.delivered_bytes,
+        dropped_frames: sim.dropped_frames,
+        rate_dropped_frames: sim.rate_dropped_frames,
+        bytes_tx_relay: stats.bytes_tx_relay,
+        cwnd: pstats.cwnd_bytes,
+        max_cwnd: pstats.max_cwnd_bytes,
+    }
+    mn_wipe(mut sim.a)
+    mn_wipe(mut sim.b)
+    result
+}
+
+priv fn rp_run(total_bytes: u64, rtt_ms: u64, drain_bps: u64, rate_enabled: bool, max_ms: u64) -> RpResult needs { crypto.Crypto } {
+    rp_run_lim(total_bytes, rtt_ms, drain_bps, rate_enabled, max_ms, p2p_relay.MR_SIG_DEFAULT_MAX_TX_BUF)
+}
+
+priv fn rp_mbps_milli(r: RpResult) -> u64 {
+    if r.elapsed_ms == 0 { return 0 }
+    r.delivered_bytes / r.elapsed_ms
+}
+
+priv fn rp_retransmit_ratio_milli(r: RpResult) -> u64 {
+    if r.delivered_bytes == 0 { return 0 }
+    (r.bytes_tx_relay.saturating_mul(1000)) / r.delivered_bytes
+}
+
+test "drop_tail: 448 KiB relay queue pacing across 4 MiB and 10 MiB transfers" { provide { crypto.Unaudited } {
+    let r1 = rp_run(4_194_304, 20, 10_000_000, false, 30_000)
+    let r2 = rp_run(4_194_304, 50, 5_000_000, false, 30_000)
+    let r3 = rp_run(10_485_760, 20, 10_000_000, true, 60_000)
+    assert r1.completed && r2.completed && r3.completed
+    assert r1.dropped_frames == 0 && r2.dropped_frames == 0 && r3.dropped_frames == 0
+    assert r3.rate_dropped_frames == 0
+    assert r1.elapsed_ms < 2000
+    assert r1.bytes_tx_relay == 4_194_304 && r3.bytes_tx_relay == 10_485_760
+}}
+priv fn rp_run_preauth(total_bytes: u64, max_ms: u64) -> RpResult needs { crypto.Crypto } {
+    let start_ms: u64 = 1
+    let start_ns = start_ms.saturating_mul(RPT_NS_PER_MS)
+    let a = mn_new(rp_test_config(true), [7u8; 32], 1797700000, start_ns)
+    let b = mn_new(rp_test_config(false), [13u8; 32], 1797700000, start_ns)
+    let ha = mn_set_relay_ready(mut a, true, start_ns)
+    let hb = mn_set_relay_ready(mut b, true, start_ns)
+    let chunk = std.bytes.Bytes.zeroed(RP_CHUNK_BYTES).into_vec()
+    let app_sent: u64 = 0
+    while app_sent < total_bytes {
+        let remaining = total_bytes - app_sent
+        let n = std.num.min(remaining, RP_CHUNK_BYTES)
+        let (res, acts) = mn_send(mut a, 0, chunk.view_of()[..n], start_ns)
+        assert res == .Sent && acts.is_empty()
+        app_sent += n
+    }
+    assert app_sent == total_bytes && mn_stats(a).bytes_tx_relay == 0
+    let sim = RpSim {
+        a: move a, b: move b, total_bytes, start_ms, one_way_ms: 10, drain_per_ms: 10_000,
+        rate_enabled: false, rate_burst: 0, rate_per_sec: 0, tokens: 0, rem_num: 0,
+        last_refill_ns: start_ns, queue: std.VecDeque.new(), queue_bytes: 0, queue_cap: RP_QUEUE_CAP,
+        to_b: std.VecDeque.new(), to_a: std.VecDeque.new(), app_sent: total_bytes,
+        dropped_frames: 0, rate_dropped_frames: 0, delivered_bytes: 0,
+        a_closed: false, b_closed: false,
+    }
+    let hq: std.VecDeque<(bool, Vec<u8>)> = std.VecDeque.new()
+    rp_setup_push(mut hq, true, move ha)
+    rp_setup_push(mut hq, false, move hb)
+    while !hq.is_empty() {
+        let .Some(pair) = hq.pop_front() else { break }
+        let (from_a, bytes) = pair
+        let actions = if from_a {
+            mn_on_relay_data(mut sim.b, bytes, start_ns)
+        } else {
+            mn_on_relay_data(mut sim.a, bytes, start_ns)
+        }
+        for act in move actions {
+            match move act {
+                .SendRelay { bytes } => {
+                    let tag = bytes[0]
+                    if tag == 1 || tag == 2 {
+                        hq.push_back((!from_a, move bytes))
+                    } else if tag == 3 {
+                        rp_relay_accept(mut sim, move bytes)
+                    } else {
+                        p2p_core.mc_wipe_vec(mut bytes)
+                    }
+                },
+                _ => ()
+            }
+        }
+    }
+    assert sim.a.relay_verified && sim.b.relay_verified
+    assert mn_phase(sim.a) == .RelayOnly && mn_phase(sim.b) == .RelayOnly
+    assert !sim.queue.is_empty()
+    let end_ms = start_ms.saturating_add(max_ms)
+    let t = start_ms
+    let completed_ms: Option<u64> = .None
+    while t <= end_ms {
+        rp_deliver_due_b(mut sim, t)
+        rp_deliver_due_a(mut sim, t)
+        if sim.delivered_bytes >= sim.total_bytes {
+            completed_ms = .Some(t)
+            break
+        }
+        rp_timers(mut sim, t)
+        rp_drain_relay(mut sim, t)
+        if sim.a_closed || sim.b_closed { break }
+        t += 1
+    }
+    let stats = mn_stats(sim.a)
+    let pstats = mn_relay_pace_stats(sim.a)
+    let completed = completed_ms is .Some(_)
+    let elapsed_ms = if completed_ms is .Some(done) { done - start_ms } else { max_ms }
+    let result = RpResult {
+        completed, elapsed_ms, delivered_bytes: sim.delivered_bytes,
+        dropped_frames: sim.dropped_frames, rate_dropped_frames: sim.rate_dropped_frames,
+        bytes_tx_relay: stats.bytes_tx_relay, cwnd: pstats.cwnd_bytes, max_cwnd: pstats.max_cwnd_bytes,
+    }
+    mn_wipe(mut sim.a)
+    mn_wipe(mut sim.b)
+    result
+}
+
+test "relay limits adapt cwnd for 128 KiB and 2 MiB TX buffers with zero drops" { provide { crypto.Unaudited } {
+    assert MN_RELAY_WIRE_OVERHEAD == 82
+    assert mn_relay_wire_len(65_511) == 65_579
+    let def = mn_relay_limits_default()
+    assert def.max_relay_data_bytes == 65_536 && def.max_tx_buf_bytes == 458_752
+    assert def.rate_per_sec == 0 && def.rate_burst == 0
+    let r128 = rp_run_lim(4_194_304, 20, 10_000_000, false, 30_000, 131_072)
+    let r2m = rp_run_lim(4_194_304, 20, 10_000_000, false, 30_000, 2_097_152)
+    assert r128.completed && r2m.completed
+    assert r128.dropped_frames == 0 && r2m.dropped_frames == 0
+    assert r128.max_cwnd == 94_371 && r128.cwnd == 94_371
+    assert r2m.max_cwnd == 1_509_949 && r2m.cwnd == 1_509_949
+    assert r128.bytes_tx_relay == 4_194_304 && r2m.bytes_tx_relay == 4_194_304
+}}
+
+test "pre-auth 4 MiB buffered burst drains over 448 KiB drop-tail relay with zero drops" { provide { crypto.Unaudited } {
+    let r = rp_run_preauth(4_194_304, 30_000)
+    assert r.completed && r.dropped_frames == 0 && r.rate_dropped_frames == 0
+    assert r.delivered_bytes == 4_194_304 && r.bytes_tx_relay == 4_194_304
+    assert r.elapsed_ms < 3000
+}}
+
+test "relay bp: PAUSE stops send, 2s safety unpause, PAUSE|DROPPED halves cwnd and repairs quickly" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    let base = mn_relay_cwnd(p.a)
+    assert base == 262_316
+    assert mn_relay_pace_stats(p.a).max_cwnd_bytes == 330_301
+    let _ = mn_on_relay_backpressure(mut p.a, p2p_relay.MR_SIG_BP_FLAG_PAUSE, 0, p.now)
+    assert mn_relay_paused(p.a) && mn_relay_pace_stats(p.a).bp_pauses == 1
+    assert mn_relay_cwnd(p.a) == (base * 3) / 4
+    let (blocked, acts) = mn_send(mut p.a, 5, "blocked", p.now)
+    assert blocked == .WouldBlock && acts.is_empty()
+    let _ = mn_on_relay_backpressure(mut p.a, 0, 0, p.now)
+    let _ = mn_on_relay_backpressure(mut p.a, 0x81, 0, p.now)
+    assert mn_relay_pace_stats(p.a).bp_pauses == 1
+    let pause_end = mn_after_ms(p.now, 2000)
+    assert mn_next_deadline_ns(p.a) is .Some(dl) && dl <= pause_end
+    let _ = mn_on_timer(mut p.a, mn_after_ms(p.now, 1999))
+    assert mn_relay_paused(p.a)
+    let _ = mn_on_timer(mut p.a, pause_end)
+    assert !mn_relay_paused(p.a)
+    let (sent, _) = mn_send(mut p.a, 5, "ok", p.now)
+    assert sent == .Sent
+
+    let q = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut q)
+    mn_relay(mut q)
+    let qbase = mn_relay_cwnd(q.a)
+    let (st, dropped_frame) = mn_send(mut q.a, 7, [7u8; 16], q.now)
+    assert st == .Sent && dropped_frame.len() == 1
+    let _ = dropped_frame
+    let dropped_acts = mn_on_relay_backpressure(mut q.a, p2p_relay.MR_SIG_BP_FLAG_PAUSE | p2p_relay.MR_SIG_BP_FLAG_DROPPED, 0, q.now)
+    assert dropped_acts.is_empty() && mn_relay_paused(q.a)
+    assert mn_relay_cwnd(q.a) == qbase / 2
+    assert mn_relay_pace_stats(q.a).bp_drops == 1 && mn_relay_pace_stats(q.a).bp_pauses == 1
+    let t = mn_after_ms(q.now, 10)
+    let resume_acts = mn_on_relay_backpressure(mut q.a, p2p_relay.MR_SIG_BP_FLAG_RESUME, 400_000, t)
+    assert resume_acts.is_empty() && !mn_relay_paused(q.a)
+    assert mn_relay_pace_stats(q.a).bp_resumes == 1
+    let repair_at = mn_after_ms(t, 50)
+    assert mn_next_deadline_ns(q.a) is .Some(dl) && dl <= repair_at
+    let rtx = mn_on_timer(mut q.a, repair_at)
+    assert rtx.len() == 1 && rtx[0] is .SendRelay { .. }
+    mn_route(mut q, true, move rtx)
+    assert q.right.frames.len() == 1 && q.right.frames[0].len() == 16 && q.right.frames[0][0] == 7u8
+}}
+
+test "relay bp: RESUME pumps queued unsent frames" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    let lim = p2p_relay.RelayLimits { max_relay_data_bytes: 65_536, max_tx_buf_bytes: 131_072, rate_per_sec: 0, rate_burst: 0 }
+    let _ = mn_set_relay_limits(mut p.a, lim, p.now)
+    assert mn_relay_cwnd(p.a) == 94_371
+    let ha = mn_set_relay_ready(mut p.a, true, p.now)
+    let hb = mn_set_relay_ready(mut p.b, true, p.now)
+    let ai = mn_wire(ha, 1)
+    let bi = mn_wire(hb, 1)
+    let chunk = [0x33u8; 65_497]
+    for _ in 0u64..3 {
+        let (st, acts) = mn_send(mut p.a, 0, chunk, p.now)
+        assert st == .Sent && acts.is_empty()
+    }
+    assert mn_stats(p.a).bytes_tx_relay == 0 && mn_car_has_unacked(p.a.carrier)
+    let ax = mn_on_relay_data(mut p.a, bi, p.now)
+    let bx = mn_on_relay_data(mut p.b, ai, p.now)
+    let auth_b = mn_wire(bx, 2)
+    mn_route(mut p, true, move ax)
+    let flushed = mn_on_relay_data(mut p.a, auth_b, p.now)
+    assert p.a.relay_verified && mn_phase(p.a) == .RelayOnly
+    let _ = mn_on_relay_backpressure(mut p.a, p2p_relay.MR_SIG_BP_FLAG_PAUSE, 0, p.now)
+    assert mn_relay_paused(p.a)
+    mn_route(mut p, true, move flushed)
+    assert p.right.frames.len() == 1
+    assert p.a.pace.has_unsent && mn_car_has_unacked(p.a.carrier)
+    let pumped = mn_on_relay_backpressure(mut p.a, p2p_relay.MR_SIG_BP_FLAG_RESUME, 0, p.now)
+    assert !mn_relay_paused(p.a)
+    assert pumped.len() == 1 && pumped[0] is .SendRelay { .. }
+    mn_route(mut p, true, move pumped)
+    assert p.right.frames.len() == 3 && !mn_car_has_unacked(p.a.carrier)
+}}
+
+test "relay fast retransmit repairs one dropped middle frame on third duplicate ACK" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    let (s0, a0) = mn_send(mut p.a, 0, [0u8], p.now)
+    let (s1, a1) = mn_send(mut p.a, 0, [1u8], p.now)
+    let (s2, a2) = mn_send(mut p.a, 0, [2u8], p.now)
+    let (s3, a3) = mn_send(mut p.a, 0, [3u8], p.now)
+    let (s4, a4) = mn_send(mut p.a, 0, [4u8], p.now)
+    assert s0 == .Sent && s1 == .Sent && s2 == .Sent && s3 == .Sent && s4 == .Sent
+    assert a1.len() == 1
+    p.now = 100_000_000
+    mn_route(mut p, true, move a0)
+    assert p.right.frames.len() == 1
+    mn_route(mut p, true, move a2)
+    mn_route(mut p, true, move a3)
+    assert mn_relay_pace_stats(p.a).fast_rtx == 0
+    let r4 = mn_on_relay_data(mut p.b, mn_wire(a4, 3), p.now)
+    let cwnd_before_repair = mn_relay_cwnd(p.a)
+    let repair = mn_on_relay_data(mut p.a, mn_wire(r4, 3), p.now)
+    assert repair.len() == 1 && repair[0] is .SendRelay { .. }
+    assert mn_relay_pace_stats(p.a).fast_rtx == 1
+    assert mn_relay_cwnd(p.a) == cwnd_before_repair / 2
+    assert mn_stats(p.a).bytes_tx_relay == 6
+    mn_route(mut p, true, move repair)
+    assert p.right.frames.len() == 5
+    for i in 0u64..5 {
+        assert p.right.frames[i].len() == 1 && p.right.frames[i][0] == i.to_u8()
+    }
+    assert !mn_car_has_unacked(p.a.carrier)
+    assert mn_relay_pace_stats(p.a).fast_rtx == 1
+}}
+
+test "restart ice with candidates embeds fresh host and srflx in offer from relayed state" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    assert mn_selected_local_addr(p.a) is .None
+    assert mn_local_ufrag(p.a) == "left"
+    let host_addr = mn_test_addr(true, 46001)
+    let srflx_addr = mn_test_addr(true, 46002)
+    let host = p2p_ice.Candidate {
+        foundation: "host46001", component: 1, priority: p2p_ice.mi_candidate_priority(.Host, 1, host_addr.ip),
+        addr: host_addr, kind: .Host, related: .None, generation: 1,
+    }
+    let srflx = p2p_ice.Candidate {
+        foundation: "srflx46002", component: 1, priority: p2p_ice.mi_candidate_priority(.Srflx, 1, srflx_addr.ip),
+        addr: srflx_addr, kind: .Srflx, related: .Some(host_addr), generation: 1,
+    }
+    let prflx = p2p_ice.Candidate {
+        foundation: "prflx46003", component: 1, priority: p2p_ice.mi_candidate_priority(.Prflx, 1, host_addr.ip),
+        addr: host_addr, kind: .Prflx, related: .None, generation: 1,
+    }
+    let cands: Vec<p2p_ice.Candidate> = []
+    cands.push(host)
+    cands.push(srflx)
+    cands.push(prflx)
+    let (offer, actions) = mn_restart_ice_with_candidates(mut p.a, "freshufrag", "freshPassword123456789", 77, cands, p.now)
+    assert offer.contains("a=ice-ufrag:freshufrag")
+    assert offer.contains("a=candidate:host46001")
+    assert offer.contains("a=candidate:srflx46002")
+    assert !offer.contains("prflx46003")
+    assert mn_local_ufrag(p.a) == "freshufrag" && mn_awaiting_answer(p.a)
+    assert mn_selected_local_addr(p.a) is .None
+    assert p.a.ice.local_candidates.len() == 2
+    assert p.a.ice.local_candidates[0].addr == host_addr && p.a.ice.local_candidates[0].kind == .Host
+    assert p.a.ice.local_candidates[1].addr == srflx_addr && p.a.ice.local_candidates[1].kind == .Srflx
+    let has_signal = false
+    for act in actions {
+        if act is .SendSignal { kind, .. } && kind == "ice_restart" { has_signal = true }
+    }
+    assert has_signal
+}}
+
+test "direct path is not throttled by tiny relay limits or relay PAUSE" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    mn_upgrade(mut p)
+    let lim = p2p_relay.RelayLimits { max_relay_data_bytes: 65_536, max_tx_buf_bytes: 131_072, rate_per_sec: 1, rate_burst: 1 }
+    let _ = mn_set_relay_limits(mut p.a, lim, p.now)
+    let _ = mn_on_relay_backpressure(mut p.a, p2p_relay.MR_SIG_BP_FLAG_PAUSE | p2p_relay.MR_SIG_BP_FLAG_DROPPED, 0, p.now)
+    assert mn_relay_paused(p.a)
+    for n in 0u64..8 { mn_number(mut p, n.to_u8()) }
+    mn_ordered(p.right, 8)
+    assert p.left.closed is .None && p.right.closed is .None
+    assert mn_relay_in_flight(p.a) == 0
+    assert mn_relay_paused(p.a)
+}}
+
+test "expired relay pacing deadlines clear on timer for direct and relay paths" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    mn_upgrade(mut p)
+    assert mn_via_channel(p.a)
+    let base = p.now
+    mn_on_relay_rate_limited(mut p.a, base)
+    let _ = mn_on_relay_backpressure(mut p.a, p2p_relay.MR_SIG_BP_FLAG_PAUSE, 0, base)
+    assert mn_relay_paused(p.a)
+    assert p.a.pace.rate_pause_until_ns is .Some(_)
+    let past = mn_after_ms(base, 2500)
+    let _ = mn_on_timer(mut p.a, past)
+    assert !mn_relay_paused(p.a)
+    assert p.a.pace.rate_pause_until_ns is .None
+    assert !p.a.pace.want_rate_wake
+    match mn_next_deadline_ns(p.a) {
+        .Some(dl) => assert dl > past,
+        .None => ()
+    }
+
+    let r = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut r)
+    mn_relay(mut r)
+    let (st, acts) = mn_send(mut r.a, 0, [1u8; 32], r.now)
+    assert st == .Sent && acts.len() == 1
+    let rbase = mn_relay_cwnd(r.a)
+    let dropped = mn_on_relay_backpressure(mut r.a, p2p_relay.MR_SIG_BP_FLAG_DROPPED, 0, r.now)
+    assert dropped.is_empty() && !mn_relay_paused(r.a)
+    assert mn_relay_pace_stats(r.a).bp_drops == 1 && mn_relay_cwnd(r.a) == rbase / 2
+    let repair = mn_after_ms(r.now, 50)
+    assert mn_next_deadline_ns(r.a) is .Some(dl) && dl <= repair
+    let rtx = mn_on_timer(mut r.a, repair)
+    assert rtx.len() == 1 && rtx[0] is .SendRelay { .. }
+
+    let q = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut q)
+    mn_relay(mut q)
+    mn_on_relay_rate_limited(mut q.a, q.now)
+    let until = mn_after_ms(q.now, 100)
+    assert mn_next_deadline_ns(q.a) == .Some(until)
+    let _ = mn_on_timer(mut q.a, until + 1)
+    assert q.a.pace.rate_pause_until_ns is .None
+    match mn_next_deadline_ns(q.a) {
+        .Some(dl) => assert dl > until + 1,
+        .None => ()
+    }
+}}
+
+test "relay RTO resends only head frame on delayed ACK burst without spurious fast_rtx" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    let chunk = std.bytes.Bytes.zeroed(RP_CHUNK_BYTES).into_vec()
+    let to_b: std.VecDeque<RpInFlight> = std.VecDeque.new()
+    let to_a: std.VecDeque<RpInFlight> = std.VecDeque.new()
+    let t0 = p.now / RPT_NS_PER_MS
+    let base_bytes = mn_stats(p.a).bytes_tx_relay
+    for _ in 0u64..4 {
+        let now_ns = p.now
+        let (st, acts) = mn_send(mut p.a, 0, chunk.view_of(), now_ns)
+        assert st == .Sent
+        for act in move acts {
+            match act {
+                .SendRelay { bytes } => to_b.push_back(RpInFlight { due_ms: t0 + 5, bytes: move bytes }),
+                _ => ()
+            }
+        }
+    }
+    assert mn_stats(p.a).bytes_tx_relay == base_bytes + 4 * RP_CHUNK_BYTES
+    let delivered = 0u64
+    for ms in t0..(t0 + 900) {
+        let now_ns = ms.saturating_mul(RPT_NS_PER_MS)
+        p.now = now_ns
+        while !to_b.is_empty() {
+            let .Some(front) = to_b.front() else { break }
+            if front.due_ms > ms { break }
+            let .Some(item) = to_b.pop_front() else { break }
+            let RpInFlight { bytes, .. } = move item
+            let acts = mn_on_relay_data(mut p.b, bytes, now_ns)
+            for act in move acts {
+                match act {
+                    .SendRelay { bytes } => {
+                        let due = if bytes[0] == 3 { ms + 550 } else { ms + 5 }
+                        to_a.push_back(RpInFlight { due_ms: due, bytes: move bytes })
+                    },
+                    .Event { ev } => {
+                        match ev { .Frame { bytes, .. } => { delivered += bytes.len() }, _ => () }
+                    },
+                    _ => ()
+                }
+            }
+        }
+        while !to_a.is_empty() {
+            let .Some(front) = to_a.front() else { break }
+            if front.due_ms > ms { break }
+            let .Some(item) = to_a.pop_front() else { break }
+            let RpInFlight { bytes, .. } = move item
+            let acts = mn_on_relay_data(mut p.a, bytes, now_ns)
+            for act in move acts {
+                match act {
+                    .SendRelay { bytes } => to_b.push_back(RpInFlight { due_ms: ms + 5, bytes: move bytes }),
+                    _ => ()
+                }
+            }
+        }
+        let ta = mn_on_timer(mut p.a, now_ns)
+        for act in move ta {
+            match act {
+                .SendRelay { bytes } => to_b.push_back(RpInFlight { due_ms: ms + 5, bytes: move bytes }),
+                _ => ()
+            }
+        }
+        let tb = mn_on_timer(mut p.b, now_ns)
+        for act in move tb {
+            match act {
+                .SendRelay { bytes } => to_a.push_back(RpInFlight { due_ms: ms + 5, bytes: move bytes }),
+                _ => ()
+            }
+        }
+    }
+    assert delivered == 4 * RP_CHUNK_BYTES
+    assert !mn_car_has_unacked(p.a.carrier)
+    assert mn_relay_pace_stats(p.a).fast_rtx == 0
+    let extra = mn_stats(p.a).bytes_tx_relay - base_bytes - 4 * RP_CHUNK_BYTES
+    assert extra <= RP_CHUNK_BYTES
+}}
+
+test "shrinking relay payload limit aborts oversize queued frame instead of blocking" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    let chunk = std.bytes.Bytes.zeroed(RP_CHUNK_BYTES).into_vec()
+    let (st, acts) = mn_send(mut p.a, 0, chunk.view_of(), p.now)
+    assert st == .Sent && acts.len() == 1
+    assert mn_relay_limits(p.a).max_relay_data_bytes == 65_536
+    let small = p2p_relay.RelayLimits { max_relay_data_bytes: 32_768, max_tx_buf_bytes: 131_072, rate_per_sec: 0, rate_burst: 0 }
+    let aborted = mn_set_relay_limits(mut p.a, small, p.now)
+    assert p.a.phase == .Closed
+    let has_abort = false
+    let has_closed = false
+    for act in move aborted {
+        match act {
+            .SendRelay { .. } => { has_abort = true },
+            .Event { ev } => { if ev is .Closed { reason: .Transient, .. } { has_closed = true } },
+            _ => ()
+        }
+    }
+    assert has_abort && has_closed
+
+    let d = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut d)
+    mn_relay(mut d)
+    mn_upgrade(mut d)
+    let (st2, _) = mn_send(mut d.a, 0, chunk.view_of(), d.now)
+    assert st2 == .Sent
+    let alive = mn_set_relay_limits(mut d.a, small, d.now)
+    assert alive.is_empty() && d.a.phase == .Connected && mn_via_channel(d.a)
+    mn_path_set_direct(mut d.a.path, false, .None, 0)
+    let fo: Vec<P2pAction> = []
+    mn_choose(mut d.a, mn_after_ms(d.now, 5000), mut fo)
+    let closed_t = false
+    for act in move fo {
+        match act {
+            .Event { ev } => { if ev is .Closed { reason: .Transient, .. } { closed_t = true } },
+            _ => ()
+        }
+    }
+    assert closed_t && d.a.phase == .Closed
+}}

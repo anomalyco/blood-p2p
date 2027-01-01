@@ -98,6 +98,7 @@ pub struct P2pConn {
     phase: ConnPhase
     path: PathState
     carrier: CarrierState
+    pace: RelayPace
     ice: p2p_ice.IceAgent
     priv cert: p2p_core.McDtlsCert
     priv rng: p2p_core.McPrng
@@ -184,7 +185,7 @@ pub fn mn_new(cfg: P2pConfig, seed: [u8; 32], now_secs: u64, now_ns: u64) -> P2p
     carrier.next_local_stream = if cfg.is_initiator { 0u16 } else { 1u16 }
     let proto_ok = mn_valid_protocol(cfg.protocol)
     let c = P2pConn {
-        id: cfg.id, phase: .Init, path, carrier,
+        id: cfg.id, phase: .Init, path, carrier, pace: mn_pace_new(mn_relay_limits_default(), now_ns),
         ice: p2p_ice.mi_new(ic, ice_seed), cert, rng, ed_seed: cfg.ed25519_seed,
         expected_peer_key: cfg.expected_peer_key, peer_key: .None, initiator: cfg.is_initiator,
         raw: cfg.raw_datachannel_mode, label, protocol: cfg.protocol.clone(), drain_ms: cfg.drain_timeout_ms,
@@ -284,7 +285,7 @@ priv fn mn_packets(mut c: P2pConn, packets: [Vec<u8>], now: u64, mut out: Vec<P2
 
 priv fn mn_message_limit(c: P2pConn) -> u64 {
     if c.raw { std.num.max(1u64, std.num.min(c.carrier.max_rx_bytes, 262144)) }
-    else { p2p_relay.MR_SIG_MAX_RELAY_DATA - MN_RELAY_OVERHEAD }
+    else { c.pace.limits.max_relay_data_bytes - MN_RELAY_OVERHEAD }
 }
 
 priv fn mn_start_sctp(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
@@ -493,8 +494,13 @@ priv fn mn_try_send(mut c: P2pConn, stream_id: u16, bytes: [u8], now_ns: u64) ->
                 mn_car_clear_rtx(mut c.carrier)
                 return (.Sent, out)
             }
-            let status = mn_write(mut c, via, move frame, now_ns, mut out)
-            if status != .Sent { mn_car_rollback(mut c.carrier, stream_id, created) }
+            let status = if via {
+                let s = mn_write(mut c, true, move frame, now_ns, mut out)
+                if s != .Sent { mn_car_rollback(mut c.carrier, stream_id, created) }
+                s
+            } else {
+                mn_pace_try_send_relay(mut c, stream_id, created, move frame, now_ns, mut out)
+            }
             (status, out)
         }
     }
@@ -526,7 +532,8 @@ pub fn mn_close(mut c: P2pConn, now_ns: u64) -> Vec<P2pAction> needs { crypto.Cr
         if c.path.active != .None {
             mn_car_arm_conn(mut c.carrier, now_ns, MN_RTO_MS)
             let end = mn_car_encode_conn_fin(c.carrier)
-            let _ = mn_write(mut c, via, move end, now_ns, mut out)
+            let sent = mn_write(mut c, via, move end, now_ns, mut out)
+            if sent == .Sent && !via { c.carrier.conn_fin_epoch = c.carrier.relay_epoch }
         }
     }
     mn_check_drain(mut c, mut out)
@@ -544,6 +551,7 @@ pub fn mn_on_timer(mut c: P2pConn, now_ns: u64) -> Vec<P2pAction> needs { crypto
     }
     mn_path_step(mut c, now_ns, mut out)
     if c.phase == .Closed { return out }
+    if !c.raw { mn_pace_tick_timers(mut c.pace, now_ns) }
     mn_relay_timer(mut c.relay, now_ns, mut out)
     if c.remote_addr is .Some(_) && std.mem.take(mut c.dtls) is .Some(d) {
         let events = p2p_dtls.md_on_timer(mut d, now_ns)
@@ -556,8 +564,12 @@ pub fn mn_on_timer(mut c: P2pConn, now_ns: u64) -> Vec<P2pAction> needs { crypto
         mn_sctp_out(mut c, move events, now_ns, mut out)
     }
     if c.path.active != .None && !c.raw && !mn_sctp_tx_busy(c) {
-        let retry = mn_car_collect_retransmits(mut c.carrier, now_ns)
-        mn_replay(mut c, move retry, now_ns, mut out)
+        if c.path.via_channel {
+            let retry = mn_car_collect_retransmits(mut c.carrier, now_ns)
+            mn_replay(mut c, move retry, now_ns, mut out)
+        } else if c.path.active == .Relay {
+            mn_pace_relay_timer(mut c, now_ns, mut out)
+        }
     }
     if !c.raw && c.carrier.next_fc_rtx_ns is .Some(at) && now_ns >= at {
         mn_fc_retry_pending(mut c, now_ns, mut out)
@@ -581,6 +593,9 @@ pub fn mn_next_deadline_ns(c: P2pConn) -> Option<u64> {
     }
     if !mn_sctp_tx_busy(c) { next = mn_earlier(next, c.carrier.next_rtx_ns) }
     next = mn_earlier(next, c.carrier.next_fc_rtx_ns)
+    if !c.raw && !c.path.via_channel && c.path.active == .Relay {
+        next = mn_earlier(next, mn_pace_next_deadline_ns(c.pace))
+    }
     next = mn_earlier(next, c.relay.retry)
     next = mn_earlier(next, c.direct_reprobe)
     // A normally scheduled idle timer must not look like a suspended process.
@@ -589,4 +604,47 @@ pub fn mn_next_deadline_ns(c: P2pConn) -> Option<u64> {
         return .Some(p2p_core.mc_sat_add(last, jump / 2))
     }
     next
+}
+
+priv fn mn_pace_on_tx_acked(mut cs: CarrierState, i: u64, frame_len: u64, epoch: u64) {
+    if i < cs.streams.len() {
+        cs.streams[i].dup_acks = 0
+        cs.streams[i].dup_ack_seq = 0
+        if cs.streams[i].unacked.is_empty() {
+            cs.streams[i].rto_count = 0
+            cs.streams[i].rtx_head = false
+        }
+    }
+    if cs.relay_epoch != 0 && epoch == cs.relay_epoch {
+        cs.last_acked_relay_wire = p2p_core.mc_sat_add(cs.last_acked_relay_wire, mn_relay_wire_len(frame_len))
+    }
+}
+priv fn mn_pace_dup_ack(mut cs: CarrierState, sid: u16, ack: u32) {
+    let .Some(i) = mn_st_find(cs, sid) else { return }
+    let .Some(first) = cs.streams[i].unacked.front() else { return }
+    if first.seq != ack || cs.relay_epoch == 0 || first.relay_epoch != cs.relay_epoch { return }
+    if cs.streams[i].dup_ack_seq == ack {
+        cs.streams[i].dup_acks = cs.streams[i].dup_acks.saturating_add(1)
+    } else {
+        cs.streams[i].dup_ack_seq = ack
+        cs.streams[i].dup_acks = 1
+    }
+    if cs.streams[i].dup_acks == 3 { cs.fast_rtx_sid = .Some(sid) }
+}
+priv fn mn_pace_release_tx(mut cs: CarrierState, frame_len: u64, epoch: u64) {
+    if cs.relay_epoch != 0 && epoch == cs.relay_epoch {
+        cs.released_relay_wire = p2p_core.mc_sat_add(cs.released_relay_wire, mn_relay_wire_len(frame_len))
+    }
+}
+priv fn mn_pace_absorb_released(mut c: P2pConn) {
+    let n = c.carrier.released_relay_wire
+    if n > 0 {
+        c.carrier.released_relay_wire = 0
+        c.pace.in_flight_bytes = p2p_core.mc_sat_sub(c.pace.in_flight_bytes, n)
+    }
+}
+priv fn mn_pace_begin_frame(mut c: P2pConn) {
+    c.carrier.last_acked_relay_wire = 0
+    c.carrier.released_relay_wire = 0
+    c.carrier.fast_rtx_sid = .None
 }

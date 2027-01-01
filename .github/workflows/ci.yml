@@ -50,7 +50,7 @@ jobs:
       - name: Sanitizer and guard tests (ASan, UBSan, --guard)
         run: |
           set -euo pipefail
-          PKGS="pkg/p2p_core pkg/p2p_stun pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_relay pkg/p2p_conn pkg/p2p_pair pkg/p2p_verify pkg/p2p_io pkg/p2p_ffi pkg/p2p_relay_srv"
+          PKGS="pkg/p2p_core pkg/p2p_stun pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_relay pkg/p2p_conn pkg/p2p_pair pkg/p2p_verify pkg/p2p_io pkg/p2p_endpoint pkg/p2p_probe pkg/p2p_ffi pkg/p2p_relay_srv"
           blood --no-color --frozen test --engine native --asan --timeout 180 $PKGS
           blood --no-color --frozen test --engine native --ubsan --timeout 180 $PKGS
           blood --no-color --frozen test --engine native --guard pkg/p2p_core pkg/p2p_dtls pkg/p2p_sctp pkg/p2p_ice pkg/p2p_conn pkg/p2p_pair pkg/p2p_ffi
@@ -60,6 +60,7 @@ jobs:
           set -euo pipefail
           mkdir -p .build
           blood --no-color --frozen build p2p_io.main --release -o .build/p2p-peer
+          blood --no-color --frozen build p2p_probe.main --release -o .build/p2p-probe
           # LLVM 21/22 crash in wasm32 ThinLTO ISel on std.text.eq_ignore_ascii_case
           # (llvm.wasm.anytrue), while LLVM 18 rejects getelementptr nuw emitted by
           # Blood's wasm32 SHA-256 IR. Install matching clang-23 + lld-23 like blood2.
@@ -158,7 +159,7 @@ jobs:
           blood --no-color build p2p_ffi.main --emit cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.so
           bp_count="$(nm -D --defined-only .build/libblood_p2p.so | awk '$3 ~ /^bp_/ { print $3 }' | wc -l | tr -d ' ')"
           echo "bp_* exports: $bp_count"
-          test "$bp_count" -eq 39
+          test "$bp_count" -eq 42
           if readelf -d .build/libblood_p2p.so | grep NEEDED | grep -qiE 'libcrypto|libssl'; then
             echo "::error::libblood_p2p.so dynamically links libcrypto/libssl"
             exit 1
@@ -316,8 +317,8 @@ jobs:
           printf '%s\n' "$bp_exports"
           bp_count="$(printf '%s\n' "$bp_exports" | sed '/^$/d' | wc -l | tr -d ' ')"
           echo "libblood_p2p.so bp_* exports: $bp_count"
-          if [ "$bp_count" -ne 39 ]; then
-            echo "::error::expected 39 bp_* exports, got $bp_count"
+          if [ "$bp_count" -ne 42 ]; then
+            echo "::error::expected 42 bp_* exports, got $bp_count"
             exit 1
           fi
 
@@ -336,13 +337,14 @@ jobs:
           set -euo pipefail
           mkdir -p .build/xcf
           blood --no-color build p2p_io.main --release -o .build/p2p-peer
+          blood --no-color build p2p_probe.main --release -o .build/p2p-probe
           blood --no-color build p2p_ffi.main --cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.dylib
           # Omit --frozen so Blood can fetch the pinned macos-x64 crypto.awslc archive on demand.
           blood --no-color build p2p_ffi.main --target x86_64-apple-darwin --emit cdylib --release --emit-header .build/blood_p2p-x64.h -o .build/libblood_p2p-x64.dylib
           lipo -info .build/libblood_p2p-x64.dylib
           x64_exports="$(nm -gU .build/libblood_p2p-x64.dylib | grep -c ' _bp_')"
           echo "libblood_p2p-x64.dylib bp_* exports: $x64_exports"
-          test "$x64_exports" -eq 39
+          test "$x64_exports" -eq 42
           # Temporary until Blood's link_apple.blood allows --staticlib with Ffi.archives
           # (v0.0.28 rejects crypto.awslc's -l/ld_flags on --staticlib; switch back to p2p_ffi.main once fixed).
           for spec in macos-arm64:macos-arm64 ios-arm64:ios-arm64 ios-sim-arm64:ios-arm64-simulator; do
@@ -497,7 +499,7 @@ jobs:
       - name: Verify blood_p2p.dll exports and production file size cap
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($f in @('p2p-peer.exe', 'p2p-relay.exe', 'blood_p2p.dll', 'blood_p2p.lib', 'blood_p2p.h')) {
+          foreach ($f in @('p2p-peer.exe', 'p2p-probe.exe', 'p2p-relay.exe', 'blood_p2p.dll', 'blood_p2p.lib', 'blood_p2p.h')) {
             $p = Join-Path $env:P2P_OUT_DIR $f
             if (-not (Test-Path -LiteralPath $p)) { throw "missing artifact: $p" }
           }
@@ -509,7 +511,7 @@ jobs:
           if ($rc -ne 0) { throw "llvm-readobj failed: $rc" }
           $bmExports = @($expLines | Where-Object { $_ -match '^\s*Name:\s+bp_' })
           Write-Host "blood_p2p.dll bp_* exports: $($bmExports.Count)"
-          if ($bmExports.Count -ne 39) { throw "expected 39 bp_* exports, got $($bmExports.Count)" }
+          if ($bmExports.Count -ne 42) { throw "expected 42 bp_* exports, got $($bmExports.Count)" }
 
           $prodFiles = @(Get-ChildItem -LiteralPath 'pkg' -Recurse -File -Filter '*.blood' | Where-Object { $_.Name -notlike '*_tests.blood' })
           foreach ($pf in $prodFiles) {

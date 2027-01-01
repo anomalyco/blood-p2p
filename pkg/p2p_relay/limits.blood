@@ -1,0 +1,188 @@
+/// First-class v1 relay limits, binary backpressure codec, and signaling helpers.
+namespace p2p_relay
+
+/// Binary WebSocket frame tag for server-emitted `relay_bp` backpressure notifications.
+pub const MR_SIG_BIN_TAG_RELAY_BP: u8 = 0x02
+/// Fixed byte length of a `relay_bp` frame (`tag[1] || peer_key[32] || flags[1] || avail_bytes[4 be]`).
+pub const MR_SIG_BP_FRAME_BYTES: u64 = 38
+/// Backpressure flag: receiver TX queue crossed the high watermark (sender should pause).
+pub const MR_SIG_BP_FLAG_PAUSE: u8 = 0x01
+/// Backpressure flag: receiver TX queue drained below the low watermark (sender may resume).
+pub const MR_SIG_BP_FLAG_RESUME: u8 = 0x02
+/// Backpressure flag: at least one forwarded frame was dropped at the receiver.
+pub const MR_SIG_BP_FLAG_DROPPED: u8 = 0x04
+/// Mask of all defined backpressure flags.
+pub const MR_SIG_BP_FLAG_MASK: u8 = 0x07
+/// Minimum relay_data payload (25 B relay AEAD + 14 B carrier header + 96 B identity proof).
+pub const MR_SIG_MIN_RELAY_DATA: u64 = 135
+/// Default per-connection advertised data TX buffer (448 KiB).
+pub const MR_SIG_DEFAULT_MAX_TX_BUF: u64 = 458_752
+/// Default signaling per-peer token bucket refill rate (tokens per second).
+pub const MR_SIG_DEFAULT_RATE_PER_SEC: u32 = 60
+/// Default signaling per-peer token bucket burst capacity.
+pub const MR_SIG_DEFAULT_RATE_BURST: u32 = 120
+
+/// Negotiated per-connection relay limits carried in the `authed` signaling reply.
+@derive(Copy, Eq, Show)
+pub struct RelayLimits {
+    max_relay_data_bytes: u64
+    max_tx_buf_bytes: u64
+    rate_per_sec: u32
+    rate_burst: u32
+}
+
+/// Decoded `relay_bp` backpressure frame.
+@derive(Copy, Eq, Show)
+pub struct RelayBp {
+    peer_key: [u8; 32]
+    flags: u8
+    avail_bytes: u32
+}
+
+/// Builds an empty `SigMsg` with only `kind` (`"type"`) populated.
+pub fn mr_sig_msg(kind: str) -> SigMsg {
+    SigMsg {
+        kind: kind.clone(),
+        nonce_hex: .None,
+        peer_key_hex: .None,
+        sig_hex: .None,
+        from_peer: .None,
+        to: .None,
+        sdp: .None,
+        candidate: .None,
+        sdp_mid: .None,
+        code: .None,
+        message: .None,
+        lookup_pub_hex: .None,
+        seq: .None,
+        status: .None,
+        ttl_secs: .None,
+        protocol: .None,
+        reason: .None,
+        max_relay_data_bytes: .None,
+        max_tx_buf_bytes: .None,
+        rate_per_sec: .None,
+        rate_burst: .None,
+    }
+}
+
+/// Encodes a binary `relay_data` WebSocket frame: `0x01 || peer_key[32] || payload`.
+pub fn mr_sig_encode_relay_bin(peer_key: [u8; 32], payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(MR_SIG_BIN_HDR_BYTES + payload.len())
+    out.push_byte(MR_SIG_BIN_TAG_RELAY_DATA)
+    out.push_bytes(peer_key)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// Decodes a binary `relay_data` WebSocket frame (`0x01 || peer_key[32] || payload[..<=65536]`).
+pub fn mr_sig_decode_relay_bin(data: [u8]) -> Result<([u8; 32], Vec<u8>), p2p_core.P2pErr> {
+    if data.len() < MR_SIG_BIN_HDR_BYTES { return .Err(p2p_core.P2pErr.Truncated) }
+    if data[0] != MR_SIG_BIN_TAG_RELAY_DATA { return .Err(p2p_core.P2pErr.Unsupported) }
+    let plen = data.len() - MR_SIG_BIN_HDR_BYTES
+    if plen > MR_SIG_MAX_RELAY_DATA { return .Err(p2p_core.P2pErr.TooLarge) }
+    let pk: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut pk, data[1..MR_SIG_BIN_HDR_BYTES])
+    let payload = std.bytes.Bytes.with_capacity(plen)
+    payload.push_bytes(data[MR_SIG_BIN_HDR_BYTES..data.len()])
+    .Ok((pk, payload.into_vec()))
+}
+
+/// Encodes a `relay_bp` frame: `0x02 || peer_key[32] || flags[1] || avail_bytes[4 be]`.
+pub fn mr_sig_encode_relay_bp(peer_key: [u8; 32], flags: u8, avail_bytes: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(MR_SIG_BP_FRAME_BYTES)
+    out.push_byte(MR_SIG_BIN_TAG_RELAY_BP)
+    out.push_bytes(peer_key)
+    out.push_byte(flags)
+    out.push_u32_be(avail_bytes)
+    out.into_vec()
+}
+
+/// Decodes a `relay_bp` frame, rejecting wrong tags, lengths, and invalid flag combinations.
+pub fn mr_sig_decode_relay_bp(data: [u8]) -> Result<RelayBp, p2p_core.P2pErr> {
+    if data.len() < MR_SIG_BP_FRAME_BYTES { return .Err(p2p_core.P2pErr.Truncated) }
+    if data.len() > MR_SIG_BP_FRAME_BYTES { return .Err(p2p_core.P2pErr.TooLarge) }
+    if data[0] != MR_SIG_BIN_TAG_RELAY_BP { return .Err(p2p_core.P2pErr.Unsupported) }
+    let flags = data[33]
+    if !mr_sig_bp_flags_valid(flags) { return .Err(p2p_core.P2pErr.InvalidFormat) }
+    let key: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut key, data[1..33])
+    let avail = mr_cl_read_u32_be(data, 34)
+    .Ok(RelayBp { peer_key: key, flags, avail_bytes: avail })
+}
+
+/// Returns `true` when `flags` is a non-zero subset of `MR_SIG_BP_FLAG_MASK` without both PAUSE and RESUME.
+pub fn mr_sig_bp_flags_valid(flags: u8) -> bool {
+    if flags == 0 || (flags & (std.u8.MAX ^ MR_SIG_BP_FLAG_MASK)) != 0 { return false }
+    if (flags & MR_SIG_BP_FLAG_PAUSE) != 0 && (flags & MR_SIG_BP_FLAG_RESUME) != 0 { return false }
+    true
+}
+
+/// Computes the effective relay limits advertised to clients from `cfg`.
+pub fn mr_sig_limits_from_cfg(cfg: SigConfig) -> RelayLimits {
+    let max_data = std.num.min(
+        std.num.max(cfg.max_relay_data_bytes, MR_SIG_MIN_RELAY_DATA),
+        MR_SIG_MAX_RELAY_DATA,
+    )
+    let max_tx = std.num.max(max_data, cfg.max_tx_buf_bytes)
+    RelayLimits {
+        max_relay_data_bytes: max_data,
+        max_tx_buf_bytes: max_tx,
+        rate_per_sec: cfg.rate_per_sec,
+        rate_burst: cfg.rate_burst,
+    }
+}
+
+/// Populates all four limit fields on `msg` from `cfg`.
+pub fn mr_sig_apply_authed_limits(mut msg: SigMsg, cfg: SigConfig) {
+    let lim = mr_sig_limits_from_cfg(cfg)
+    msg.max_relay_data_bytes = .Some(lim.max_relay_data_bytes)
+    msg.max_tx_buf_bytes = .Some(lim.max_tx_buf_bytes)
+    msg.rate_per_sec = .Some(lim.rate_per_sec)
+    msg.rate_burst = .Some(lim.rate_burst)
+}
+
+/// Strictly parses the four limit fields from an `authed` message.
+pub fn mr_sig_parse_authed_limits(msg: SigMsg) -> Result<RelayLimits, p2p_core.P2pErr> {
+    let .Some(max_data) = msg.max_relay_data_bytes else { return .Err(p2p_core.P2pErr.InvalidFormat) }
+    let .Some(max_tx) = msg.max_tx_buf_bytes else { return .Err(p2p_core.P2pErr.InvalidFormat) }
+    let .Some(rate_per_sec) = msg.rate_per_sec else { return .Err(p2p_core.P2pErr.InvalidFormat) }
+    let .Some(rate_burst) = msg.rate_burst else { return .Err(p2p_core.P2pErr.InvalidFormat) }
+    if max_data < MR_SIG_MIN_RELAY_DATA || max_data > MR_SIG_MAX_RELAY_DATA {
+        return .Err(p2p_core.P2pErr.InvalidFormat)
+    }
+    if max_tx < max_data { return .Err(p2p_core.P2pErr.InvalidFormat) }
+    .Ok(RelayLimits {
+        max_relay_data_bytes: max_data,
+        max_tx_buf_bytes: max_tx,
+        rate_per_sec,
+        rate_burst,
+    })
+}
+
+/// Returns the verified Ed25519 public key of `peer` if it is connected and authenticated.
+pub fn mr_sig_peer_key(s: SigServer, peer: p2p_core.PeerId) -> Option<[u8; 32]> {
+    let .Some(idx) = mr_sig_lookup(s, peer) else { return .None }
+    if !s.slots[idx].authed { return .None }
+    .Some(s.slots[idx].peer_key)
+}
+
+/// Finds the locally connected authenticated `PeerId` owning `peer_key`.
+pub fn mr_sig_find_local_peer(s: SigServer, peer_key: [u8; 32]) -> Option<p2p_core.PeerId> {
+    mr_sig_lookup_local_key(s, mr_key32(peer_key))
+}
+
+/// Finds the cluster link owning the remote route for `peer_key`.
+pub fn mr_sig_find_remote_link(s: SigServer, peer_key: [u8; 32]) -> Option<LinkId> {
+    if s.remote.get_cloned(mr_key32(peer_key)) is .Some(route) { .Some(route.link) } else { .None }
+}
+
+/// Encodes a 1-hop cluster `RelayBp` frame (`from_key || to_key || flags || avail_bytes[4 be]`).
+pub fn mr_cl_encode_relay_bp(from_key: [u8; 32], to_key: [u8; 32], flags: u8, avail_bytes: u32) -> Vec<u8> {
+    let out = mr_cl_begin(MR_CL_TAG_RELAY_BP, 69)
+    out.push_bytes(from_key)
+    out.push_bytes(to_key)
+    out.push_byte(flags)
+    out.push_u32_be(avail_bytes)
+    out.into_vec()
+}

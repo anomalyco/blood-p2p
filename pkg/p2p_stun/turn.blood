@@ -181,6 +181,17 @@ pub fn turn_channel_for(c: TurnClient, peer: p2p_core.SocketAddr) -> Option<u16>
     .None
 }
 
+/// Returns the current lifecycle state of `c`.
+pub fn turn_state(c: TurnClient) -> TurnState { c.state }
+
+/// Returns true iff `c` holds a ready permission for `ip` that expires after `now_ns`.
+pub fn turn_has_permission(c: TurnClient, ip: p2p_core.IpAddr, now_ns: u64) -> bool {
+    for p in c.perms {
+        if p.ip == ip && p.ready && now_ns < p.expires_ns { return true }
+    }
+    false
+}
+
 priv fn turn_wipe_secrets(mut c: TurnClient) {
     p2p_core.mc_wipe_vec(mut c.password)
     p2p_core.mc_wipe(mut c.key)

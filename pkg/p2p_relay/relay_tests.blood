@@ -1899,3 +1899,157 @@ test "TURN alloc_epoch tracks lifecycle and mr_turn_abort_alloc_port emits signe
     assert p2p_stun.ms_find_error(err_msg) is .Some(p2p_stun.StunError { code: 508, .. })
     assert mr_turn_abort_alloc_port(mut srv, ports[0], now + 6 * T_MS) is .None
 }}
+
+test "signaling authed limits strict parse, configurable binary cap, and relay_bp rejection" { provide { crypto.Unaudited } {
+    let cfg = mrt_sig_cfg()
+    let s = mr_sig_new(cfg, [0x31; 32]); defer mr_sig_wipe(mut s)
+    let .Ok((pa, acc)) = mr_sig_accept(mut s, 0) else { assert false; return }
+    let ch = mrt_expect_json(acc, 0, pa)?
+    let .Some(nhex) = ch.nonce_hex else { assert false; return }
+    let nv = p2p_core.mc_hex_decode(nhex)?
+    let nonce: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut nonce, nv)
+    let seed_a: [u8; 32] = [0x41; 32]
+    let pk_a = p2p_core.mc_ed25519_public(seed_a)
+    let req = mr_sig_msg("auth")
+    req.peer_key_hex = .Some(p2p_core.mc_hex_encode(pk_a))
+    req.sig_hex = .Some(p2p_core.mc_hex_encode(mr_sig_sign_challenge(seed_a, nonce)))
+    let aout = mr_sig_on_text(mut s, pa, std.json.encode(req), T_MS)
+    let authed = mrt_expect_json(aout, 0, pa)?
+    assert authed.kind == "authed"
+    assert authed.max_relay_data_bytes is .Some(_) && authed.max_tx_buf_bytes is .Some(_) && authed.rate_per_sec is .Some(_) && authed.rate_burst is .Some(_)
+    let lim0 = match mr_sig_parse_authed_limits(authed) { .Ok(l) => l, .Err(_) => { assert false; return } }
+    let exp0 = mr_sig_limits_from_cfg(cfg)
+    assert lim0 == exp0
+    assert mr_sig_peer_key(s, pa) == .Some(pk_a)
+    assert mr_sig_find_local_peer(s, pk_a) == .Some(pa)
+    assert mr_sig_find_remote_link(s, pk_a) is .None
+
+    let m = mr_sig_msg("authed")
+    mr_sig_apply_authed_limits(mut m, cfg)
+    let j = std.json.encode(m)
+    let m2 = mrt_decode_sig(j)?
+    if mr_sig_parse_authed_limits(m2) is .Ok(l2) { assert l2 == exp0 } else { assert false }
+    let mA = mr_sig_msg("authed"); mr_sig_apply_authed_limits(mut mA, cfg); mA.max_relay_data_bytes = .None
+    assert mr_sig_parse_authed_limits(mA) is .Err(_)
+    let mB = mr_sig_msg("authed"); mr_sig_apply_authed_limits(mut mB, cfg); mB.max_tx_buf_bytes = .None
+    assert mr_sig_parse_authed_limits(mB) is .Err(_)
+    let mC = mr_sig_msg("authed"); mr_sig_apply_authed_limits(mut mC, cfg); mC.rate_per_sec = .None
+    assert mr_sig_parse_authed_limits(mC) is .Err(_)
+    let mD = mr_sig_msg("authed"); mr_sig_apply_authed_limits(mut mD, cfg); mD.rate_burst = .None
+    assert mr_sig_parse_authed_limits(mD) is .Err(_)
+    let mE = mr_sig_msg("authed"); mr_sig_apply_authed_limits(mut mE, cfg); mE.max_relay_data_bytes = .Some(MR_SIG_MIN_RELAY_DATA - 1)
+    assert mr_sig_parse_authed_limits(mE) is .Err(_)
+    let mF = mr_sig_msg("authed"); mr_sig_apply_authed_limits(mut mF, cfg); mF.max_relay_data_bytes = .Some(MR_SIG_MAX_RELAY_DATA + 1)
+    assert mr_sig_parse_authed_limits(mF) is .Err(_)
+    let mG = mr_sig_msg("authed"); mr_sig_apply_authed_limits(mut mG, cfg); mG.max_relay_data_bytes = .Some(1_000); mG.max_tx_buf_bytes = .Some(999)
+    assert mr_sig_parse_authed_limits(mG) is .Err(_)
+
+    let c_lo = SigConfig { max_peers: 8, max_queue_per_peer: 16, rate_burst: 20, rate_per_sec: 10, auth_timeout_ms: 5_000, idle_timeout_ms: 30_000, max_tx_buf_bytes: 100, max_relay_data_bytes: 1 }
+    let l_lo = mr_sig_limits_from_cfg(c_lo)
+    assert l_lo.max_relay_data_bytes == MR_SIG_MIN_RELAY_DATA && l_lo.max_tx_buf_bytes == MR_SIG_MIN_RELAY_DATA
+    let c_hi = SigConfig { max_peers: 8, max_queue_per_peer: 16, rate_burst: 20, rate_per_sec: 10, auth_timeout_ms: 5_000, idle_timeout_ms: 30_000, max_tx_buf_bytes: 100, max_relay_data_bytes: 999_999 }
+    let l_hi = mr_sig_limits_from_cfg(c_hi)
+    assert l_hi.max_relay_data_bytes == MR_SIG_MAX_RELAY_DATA && l_hi.max_tx_buf_bytes == MR_SIG_MAX_RELAY_DATA
+
+    let bp_out = mr_sig_on_binary(mut s, pa, mr_sig_encode_relay_bp(pk_a, MR_SIG_BP_FLAG_PAUSE, 4096), 2 * T_MS)
+    assert mrt_expect_json(bp_out, 0, pa)?.code == .Some("unknown_type")
+    let bp1 = mr_sig_on_binary(mut s, pa, [0x02u8], 3 * T_MS)
+    assert mrt_expect_json(bp1, 0, pa)?.code == .Some("unknown_type")
+
+    let cfg2 = SigConfig { max_peers: 8, max_queue_per_peer: 16, rate_burst: 100, rate_per_sec: 100, auth_timeout_ms: 5_000, idle_timeout_ms: 30_000, max_tx_buf_bytes: 500, max_relay_data_bytes: 200 }
+    let s2 = mr_sig_new(cfg2, [0x32; 32]); defer mr_sig_wipe(mut s2)
+    let (pa2, _) = mrt_auth_peer(mut s2, [0x42; 32], 10 * T_MS)?
+    let (pb2, _) = mrt_auth_peer(mut s2, [0x43; 32], 10 * T_MS)?
+    let pk_b2 = p2p_core.mc_ed25519_public([0x43; 32])
+    let p200 = std.bytes.Bytes.zeroed(200)
+    let ok200 = mr_sig_on_binary(mut s2, pa2, mr_sig_encode_relay_bin(pk_b2, p200.view_of()), 20 * T_MS)
+    assert ok200.len() == 1 && (ok200[0] is SigOut.SendBinary { peer: t200, .. } && t200 == pb2)
+    let p201 = std.bytes.Bytes.zeroed(201)
+    let bad201 = mr_sig_on_binary(mut s2, pa2, mr_sig_encode_relay_bin(pk_b2, p201.view_of()), 21 * T_MS)
+    assert mrt_expect_json(bad201, 0, pa2)?.code == .Some("too_large")
+}}
+
+test "relay_bp frame codec roundtrip and validation" {
+    let from: [u8; 32] = [0x11; 32]
+    let to: [u8; 32] = [0x22; 32]
+    let enc = mr_sig_encode_relay_bp(from, MR_SIG_BP_FLAG_PAUSE | MR_SIG_BP_FLAG_DROPPED, 0x0102_0304)
+    assert enc.len() == MR_SIG_BP_FRAME_BYTES && enc[0] == MR_SIG_BIN_TAG_RELAY_BP
+    let .Ok(bp) = mr_sig_decode_relay_bp(enc) else { assert false; return }
+    assert bp.peer_key == from && bp.flags == 5 && bp.avail_bytes == 0x0102_0304
+    let .Ok(bp_r) = mr_sig_decode_relay_bp(mr_sig_encode_relay_bp(to, MR_SIG_BP_FLAG_RESUME, 0)) else { assert false; return }
+    assert bp_r.peer_key == to && bp_r.flags == 2 && bp_r.avail_bytes == 0
+    let short = std.bytes.Bytes.with_capacity(37)
+    for i in 0u64..37 { short.push_byte(enc[i]) }
+    assert mr_sig_decode_relay_bp(short.view_of()) == .Err(p2p_core.P2pErr.Truncated)
+    let long = std.bytes.Bytes.with_capacity(39)
+    long.push_bytes(enc)
+    long.push_byte(0)
+    assert mr_sig_decode_relay_bp(long.view_of()) == .Err(p2p_core.P2pErr.TooLarge)
+    let wrong = enc.clone()
+    wrong[0] = MR_SIG_BIN_TAG_RELAY_DATA
+    assert mr_sig_decode_relay_bp(wrong) == .Err(p2p_core.P2pErr.Unsupported)
+    assert mr_sig_decode_relay_bp(mr_sig_encode_relay_bp(from, 0, 1)) == .Err(p2p_core.P2pErr.InvalidFormat)
+    assert mr_sig_decode_relay_bp(mr_sig_encode_relay_bp(from, 0x08, 1)) == .Err(p2p_core.P2pErr.InvalidFormat)
+    assert mr_sig_decode_relay_bp(mr_sig_encode_relay_bp(from, 0x03, 1)) == .Err(p2p_core.P2pErr.InvalidFormat)
+    assert mr_sig_bp_flags_valid(0x01) && mr_sig_bp_flags_valid(0x02) && mr_sig_bp_flags_valid(0x04)
+    assert mr_sig_bp_flags_valid(0x05) && mr_sig_bp_flags_valid(0x06)
+    if mr_sig_bp_flags_valid(0x07) { assert false }
+    if mr_sig_bp_flags_valid(0x00) { assert false }
+    if mr_sig_bp_flags_valid(0x03) { assert false }
+    if mr_sig_bp_flags_valid(0x08) { assert false }
+}
+
+test "cluster RelayBp tag 0x0A encode decode validate and strict 1-hop delivery" { provide { crypto.Unaudited } {
+    let from: [u8; 32] = [0x11; 32]
+    let to: [u8; 32] = [0x22; 32]
+    let raw = mr_cl_encode_relay_bp(from, to, MR_SIG_BP_FLAG_PAUSE | MR_SIG_BP_FLAG_DROPPED, 4242)
+    assert raw.len() == 74 && raw[4] == MR_CL_TAG_RELAY_BP
+    let .Frame { frame, consumed } = mr_cl_decode_frame(raw) else { assert false; return }
+    assert consumed == 74
+    let .RelayBp { from_key, to_key, flags, avail_bytes } = frame else { assert false; return }
+    assert from_key == from && to_key == to && flags == 5 && avail_bytes == 4242
+    let badf = raw.clone(); badf[69] = 0x03
+    assert mr_cl_decode_frame(badf) == .ProtocolError
+    let badf0 = raw.clone(); badf0[69] = 0x00
+    assert mr_cl_decode_frame(badf0) == .ProtocolError
+    let badf8 = raw.clone(); badf8[69] = 0x08
+    assert mr_cl_decode_frame(badf8) == .ProtocolError
+    let badlen = std.bytes.Bytes.with_capacity(73)
+    badlen.push_u32_be(69)
+    badlen.push_byte(MR_CL_TAG_RELAY_BP)
+    for i in 0u64..68 { badlen.push_byte(0) }
+    assert mr_cl_decode_frame(badlen.view_of()) == .ProtocolError
+
+    let secret: [u8; 32] = [0x66; 32]
+    let sa = mr_sig_new(mrt_sig_cfg(), [0x01; 32]); defer mr_sig_wipe(mut sa)
+    let sb = mr_sig_new(mrt_sig_cfg(), [0x02; 32]); defer mr_sig_wipe(mut sb)
+    mr_sig_enable_cluster(mut sa, [0x01; 16])
+    mr_sig_enable_cluster(mut sb, [0x02; 16])
+    let ca = mr_cl_new([0x01; 16], "10.22.1.1:7946", secret, [0x11; 32]); defer mr_cl_wipe(mut ca)
+    let cb = mr_cl_new([0x02; 16], "10.22.2.1:7946", secret, [0x22; 32]); defer mr_cl_wipe(mut cb)
+    let (pa, _) = mrt_auth_peer(mut sa, [0x51; 32], 10 * T_MS)?
+    let (pb, _) = mrt_auth_peer(mut sb, [0x52; 32], 10 * T_MS)?
+    let pk_a = p2p_core.mc_ed25519_public([0x51; 32])
+    let pk_b = p2p_core.mc_ed25519_public([0x52; 32])
+    let pk_c = p2p_core.mc_ed25519_public([0x53; 32])
+    let (lab, lba) = mrt_cl_connect(mut ca, mut sa, mut cb, mut sb, 20 * T_MS)
+    for o in mr_cl_flush_presence(mut ca, mut sa, 21 * T_MS) {
+        if o is .Send { link, bytes, .. } && link == lab { let _ = mrt_cl_feed_raw(mut cb, mut sb, lba, bytes, 22 * T_MS) }
+    }
+    assert mr_sig_find_remote_link(sb, pk_a) is .Some(_)
+    // Node B notifies remote sender Alice on A about congested local Bob: from_key=pk_b, to_key=pk_a.
+    let bp_frame = mr_cl_encode_relay_bp(pk_b, pk_a, MR_SIG_BP_FLAG_PAUSE, 777)
+    let out = mrt_cl_feed_raw(mut ca, mut sa, lab, bp_frame, 30 * T_MS)
+    assert out.len() == 1
+    let .Deliver { out: .SendBinary { peer: dp, data } } = out[0] else { assert false; return }
+    assert dp == pa
+    let .Ok(dec) = mr_sig_decode_relay_bp(data) else { assert false; return }
+    assert dec.peer_key == pk_b && dec.flags == MR_SIG_BP_FLAG_PAUSE && dec.avail_bytes == 777
+    // Non-local to_key is dropped (strict 1-hop, never re-forwarded to another link).
+    let drop_frame = mr_cl_encode_relay_bp(pk_b, pk_c, MR_SIG_BP_FLAG_PAUSE, 1)
+    assert mrt_cl_feed_raw(mut ca, mut sa, lab, drop_frame, 31 * T_MS).is_empty()
+    let out_bad: Vec<ClusterOut> = []
+    mr_sig_deliver_remote_bp(sb, pk_b, pk_a, 0x03, 1, mut out_bad)
+    assert out_bad.is_empty()
+}}

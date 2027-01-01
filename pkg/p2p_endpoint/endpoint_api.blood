@@ -1,0 +1,433 @@
+/// Connection, stream, dial/accept, telemetry, and pairing public API.
+namespace p2p_endpoint
+
+/// Returns whether a live connection has completed its handshake.
+pub fn me_conn_is_connected(ep: Endpoint, conn: p2p_core.ConnId) -> bool {
+    let idx = conn.slot.to_u64()
+    if conn.is_valid() && idx < ep.store.slots.len() && ep.store.slots[idx] is .Some(e) && e.id == conn {
+        return e.connected && !e.closed
+    }
+    false
+}
+
+/// Returns whether a connection ID has been closed (retained in recent history).
+pub fn me_conn_is_closed(ep: Endpoint, conn: p2p_core.ConnId) -> bool {
+    me_snapshot_index(ep, conn) is .Some(_)
+}
+
+/// Returns the close reason and retryability of a recently closed connection.
+pub fn me_conn_close_reason(ep: Endpoint, conn: p2p_core.ConnId) -> Option<(p2p_conn.CloseReason, bool)> {
+    if me_snapshot_index(ep, conn) is .Some(i) {
+        if ep.store.recent_closed.get(i) is .Some(sn) {
+            return .Some((sn.reason, sn.retryable))
+        }
+    }
+    .None
+}
+
+/// Returns the protocol bound to a live or recently closed connection.
+pub fn me_conn_protocol(ep: Endpoint, conn: p2p_core.ConnId) -> Option<str> {
+    let idx = conn.slot.to_u64()
+    if conn.is_valid() && idx < ep.store.slots.len() && ep.store.slots[idx] is .Some(e) && e.id == conn {
+        return .Some(e.protocol.clone())
+    }
+    if me_snapshot_index(ep, conn) is .Some(i) {
+        if ep.store.recent_closed.get(i) is .Some(sn) { return .Some(sn.protocol.clone()) }
+    }
+    .None
+}
+
+/// Returns the public handle for a live or recently closed connection.
+pub fn me_conn_info(ep: Endpoint, conn: p2p_core.ConnId) -> Option<Conn> {
+    let idx = conn.slot.to_u64()
+    if conn.is_valid() && idx < ep.store.slots.len() && ep.store.slots[idx] is .Some(e) && e.id == conn {
+        return .Some(me_entry_handle(e))
+    }
+    if me_snapshot_index(ep, conn) is .Some(i) {
+        if ep.store.recent_closed.get(i) is .Some(sn) { return .Some(sn.info) }
+    }
+    .None
+}
+
+/// Returns detailed path info for a live or recently closed connection.
+pub fn me_path_info(mut ep: Endpoint, conn: p2p_core.ConnId) -> Option<EndpointPathInfo> {
+    let taken = me_store_take(mut ep.store, conn)
+    match move taken {
+        .Some(entry_mut) => {
+            me_entry_sample(mut entry_mut)
+            let out = me_entry_path_info(ep, entry_mut, false)
+            me_store_restore(mut ep.store, move entry_mut)
+            .Some(out)
+        }
+        .None => {
+            if me_snapshot_index(ep, conn) is .Some(i) {
+                if ep.store.recent_closed.get(i) is .Some(sn) { return .Some(me_clone_path_info(sn.path)) }
+            }
+            .None
+        }
+    }
+}
+
+/// Returns aggregate transport stats for a live or recently closed connection.
+pub fn me_stats(mut ep: Endpoint, conn: p2p_core.ConnId) -> Option<EndpointStats> {
+    let taken = me_store_take(mut ep.store, conn)
+    match move taken {
+        .Some(entry_mut) => {
+            me_entry_sample(mut entry_mut)
+            let out = me_entry_stats(ep, entry_mut, false)
+            me_store_restore(mut ep.store, move entry_mut)
+            .Some(out)
+        }
+        .None => {
+            if me_snapshot_index(ep, conn) is .Some(i) {
+                if ep.store.recent_closed.get(i) is .Some(sn) { return .Some(me_clone_stats(sn.stats)) }
+            }
+            .None
+        }
+    }
+}
+
+/// Begins graceful close of one connection.
+pub fn me_close_conn(mut ep: Endpoint, conn: p2p_core.ConnId)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    let now = std.sys.Clock.now()
+    let taken = me_store_take(mut ep.store, conn)
+    let .Some(entry_mut) = taken else { return }
+    if entry_mut.closed { return }
+    me_entry_sample(mut entry_mut)
+    let actions = p2p_conn.mn_close(mut entry_mut.conn, now)
+    me_entry_sample(mut entry_mut)
+    me_dispatch(mut ep, mut entry_mut, move actions, now)
+    if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+}
+
+/// Immediately aborts a connection, optionally rejecting and lingering for delivery.
+pub fn me_abort_conn(mut ep: Endpoint, conn: p2p_core.ConnId, reason: p2p_conn.CloseReason, linger_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let now = std.sys.Clock.now()
+    let taken = me_store_take(mut ep.store, conn)
+    let .Some(entry_mut) = taken else { return }
+    if !entry_mut.closed {
+        if !entry_mut.connected {
+            me_send_reject(mut ep, entry_mut.remote_key, reason, entry_mut.protocol, now)
+        }
+        me_entry_sample(mut entry_mut)
+        let actions = p2p_conn.mn_abort(mut entry_mut.conn, reason)
+        me_dispatch(mut ep, mut entry_mut, move actions, now)
+        if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+    }
+    if linger_ms > 0 {
+        let deadline = me_after_ms(now, linger_ms)
+        while std.sys.Clock.now() < deadline {
+            let cur = std.sys.Clock.now()
+            let rem_ns = p2p_core.mc_sat_sub(deadline, cur)
+            let rem_ms = (rem_ns + 999_999) / 1_000_000
+            let _ = me_step(mut ep, std.num.min(std.num.max(rem_ms, 1u64), 10u64))
+        }
+    }
+}
+
+/// Waits until a connection is on a direct path, or closes, or times out.
+pub fn me_wait_direct(mut ep: Endpoint, conn: p2p_core.ConnId, timeout_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let deadline = me_deadline_opt(timeout_ms)
+    loop {
+        if me_path_info(mut ep, conn) is .Some(p) {
+            if me_is_direct(p.mode) { return true }
+        }
+        if me_conn_is_closed(ep, conn) { return false }
+        if me_conn_info(ep, conn) is .None { return false }
+        let now = std.sys.Clock.now()
+        if deadline is .Some(d) && now >= d { return false }
+        let _ = me_step(mut ep, me_wait_ms_for(deadline, now))
+    }
+}
+
+/// Waits until a connection finishes closing/draining.
+pub fn me_wait_drained(mut ep: Endpoint, conn: p2p_core.ConnId, timeout_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let deadline = me_deadline_opt(timeout_ms)
+    loop {
+        if me_conn_is_closed(ep, conn) { return true }
+        if me_conn_info(ep, conn) is .None { return false }
+        let now = std.sys.Clock.now()
+        if deadline is .Some(d) && now >= d { return false }
+        let _ = me_step(mut ep, me_wait_ms_for(deadline, now))
+    }
+}
+
+/// Opens a local bidirectional stream (stream 0 for raw datachannel connections).
+pub fn me_open_stream(mut ep: Endpoint, conn: p2p_core.ConnId) -> Result<Stream, EndpointErr> {
+    let taken = me_store_take(mut ep.store, conn)
+    let .Some(entry_mut) = taken else {
+        if me_conn_close_reason(ep, conn) is .Some(pair) {
+            return .Err(.ConnClosed { reason: pair.0, retryable: pair.1 })
+        }
+        return .Err(.Closed)
+    }
+    if entry_mut.closed { return .Err(.Closed) }
+    if entry_mut.raw_datachannel {
+        if me_stream_find(entry_mut, 0u16) is .Some(old_idx) {
+            let done = entry_mut.streams[old_idx].reset_code is .Some(_)
+                || (entry_mut.streams[old_idx].remote_fin && entry_mut.streams[old_idx].local_fin && entry_mut.streams[old_idx].rx.is_empty())
+            if done { me_stream_reset_state(mut entry_mut, old_idx) }
+        }
+        let idx = me_stream_ensure(mut entry_mut, 0u16, false)
+        entry_mut.streams[idx].announced = true
+        me_store_restore(mut ep.store, move entry_mut)
+        return .Ok(Stream { conn, id: 0u16 })
+    }
+    let opened = p2p_conn.mn_open_stream(mut entry_mut.conn)
+    match opened {
+        .Ok(sid) => {
+            if me_stream_find(entry_mut, sid) is .Some(old_idx) { me_stream_reset_state(mut entry_mut, old_idx) }
+            let idx = me_stream_ensure(mut entry_mut, sid, false)
+            entry_mut.streams[idx].announced = true
+            me_store_restore(mut ep.store, move entry_mut)
+            .Ok(Stream { conn, id: sid })
+        }
+        .Err(err) => {
+            me_store_restore(mut ep.store, move entry_mut)
+            match err {
+                .Closed => .Err(.ConnClosed { reason: .LocalClose, retryable: false })
+                .Full => .Err(.Full)
+                .Unsupported => .Err(.InvalidConfig { msg: "streams unsupported in raw mode" })
+                other => .Err(.P2p { err: other })
+            }
+        }
+    }
+}
+
+/// Pops the next peer-opened stream on a connection.
+pub fn me_try_accept_stream(mut ep: Endpoint, conn: p2p_core.ConnId) -> Option<Stream> {
+    let taken = me_store_take(mut ep.store, conn)
+    let .Some(entry_mut) = taken else { return .None }
+    if entry_mut.closed { return .None }
+    for i in 0u64..entry_mut.streams.len() {
+        if entry_mut.streams[i].incoming {
+            entry_mut.streams[i].incoming = false
+            let sid = entry_mut.streams[i].id
+            me_store_restore(mut ep.store, move entry_mut)
+            return .Some(Stream { conn, id: sid })
+        }
+    }
+    me_store_restore(mut ep.store, move entry_mut)
+    .None
+}
+
+/// Waits for the next peer-opened stream on a connection.
+pub fn me_accept_stream(mut ep: Endpoint, conn: p2p_core.ConnId, timeout_ms: u64) -> Result<Stream, EndpointErr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let deadline = me_deadline_opt(timeout_ms)
+    loop {
+        if me_try_accept_stream(mut ep, conn) is .Some(s) { return .Ok(s) }
+        if me_conn_is_closed(ep, conn) {
+            if me_conn_close_reason(ep, conn) is .Some(pair) {
+                return .Err(.ConnClosed { reason: pair.0, retryable: pair.1 })
+            }
+            return .Err(.Closed)
+        }
+        if me_conn_info(ep, conn) is .None { return .Err(.Closed) }
+        let now = std.sys.Clock.now()
+        if deadline is .Some(d) && now >= d { return .Err(.TimedOut) }
+        let _ = me_step(mut ep, me_wait_ms_for(deadline, now))
+    }
+}
+
+/// Non-blocking single-frame send on a connection/stream.
+pub fn me_try_send(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16, bytes: [u8]) -> p2p_core.SendResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    let now = std.sys.Clock.now()
+    let taken = me_store_take(mut ep.store, conn)
+    let .Some(entry_mut) = taken else { return .Closed }
+    if entry_mut.closed { return .Closed }
+    let max = me_max_frame_bytes(ep, entry_mut.raw_datachannel)
+    if bytes.len() > max {
+        me_store_restore(mut ep.store, move entry_mut)
+        return .InvalidFormat
+    }
+    let raw = entry_mut.raw_datachannel
+    let sid: u16 = if raw { 0u16 } else { stream_id }
+    let via_channel = p2p_conn.mn_via_channel(entry_mut.conn)
+    if !raw && !via_channel && entry_mut.path_mode == .Relay {
+        if !me_sig_can_send_relay_data(mut ep.sig, now) {
+            me_store_restore(mut ep.store, move entry_mut)
+            return .WouldBlock
+        }
+    }
+    me_entry_sample(mut entry_mut)
+    let sent = p2p_conn.mn_send(mut entry_mut.conn, sid, bytes, now)
+    let (status, actions) = sent
+    me_entry_sample(mut entry_mut)
+    me_dispatch(mut ep, mut entry_mut, move actions, now)
+    if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+    status
+}
+
+/// Sends one frame, waiting for TX window/path availability up to timeout_ms.
+pub fn me_send(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16, bytes: [u8], timeout_ms: u64) -> Result<(), EndpointErr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let deadline = me_deadline_opt(timeout_ms)
+    if me_conn_info(ep, conn) is .Some(info) {
+        if bytes.len() > me_max_frame_bytes(ep, info.raw_datachannel) { return .Err(.TooLarge) }
+    }
+    loop {
+        if me_conn_is_closed(ep, conn) {
+            if me_conn_close_reason(ep, conn) is .Some(pair) {
+                return .Err(.ConnClosed { reason: pair.0, retryable: pair.1 })
+            }
+            return .Err(.Closed)
+        }
+        let st = me_try_send(mut ep, conn, stream_id, bytes)
+        match st {
+            .Sent => return .Ok(())
+            .Closed => {
+                if me_conn_close_reason(ep, conn) is .Some(pair) {
+                    return .Err(.ConnClosed { reason: pair.0, retryable: pair.1 })
+                }
+                return .Err(.Closed)
+            }
+            .InvalidFormat => return .Err(.TooLarge)
+            .WouldBlock | .Full => {
+                let now = std.sys.Clock.now()
+                if deadline is .Some(d) && now >= d { return .Err(.TimedOut) }
+                let _ = me_step(mut ep, me_wait_ms_for(deadline, now))
+            }
+        }
+    }
+}
+
+/// Non-blocking single-frame receive on a connection/stream.
+pub fn me_try_recv(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16) -> RecvResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    let now = std.sys.Clock.now()
+    let taken = me_store_take(mut ep.store, conn)
+    let .Some(entry_mut) = taken else {
+        if me_conn_close_reason(ep, conn) is .Some(pair) {
+            return .Closed { reason: pair.0, retryable: pair.1 }
+        }
+        return .Closed { reason: .Aborted, retryable: false }
+    }
+    if entry_mut.closed {
+        let reason = if entry_mut.close_reason is .Some(r) { r } else { p2p_conn.CloseReason.Aborted }
+        return .Closed { reason, retryable: entry_mut.close_retryable }
+    }
+    let sid: u16 = if entry_mut.raw_datachannel { 0u16 } else { stream_id }
+    let found = me_stream_find(entry_mut, sid)
+    let .Some(idx) = found else {
+        me_store_restore(mut ep.store, move entry_mut)
+        return .Empty
+    }
+    if entry_mut.streams[idx].reset_code is .Some(code) {
+        me_store_restore(mut ep.store, move entry_mut)
+        return .Reset { code }
+    }
+    let popped = entry_mut.streams[idx].rx.pop_front()
+    if popped is .Some(bytes) {
+        let n = bytes.len()
+        entry_mut.streams[idx].rx_bytes = p2p_core.mc_sat_sub(entry_mut.streams[idx].rx_bytes, n)
+        entry_mut.rx_bytes_total = p2p_core.mc_sat_sub(entry_mut.rx_bytes_total, n)
+        entry_mut.rx_msgs_total = p2p_core.mc_sat_sub(entry_mut.rx_msgs_total, 1)
+        let raw = entry_mut.raw_datachannel
+        let manual = entry_mut.manual_rx_credit
+        let high = entry_mut.rx_high_water
+        if !raw && manual {
+            entry_mut.streams[idx].pending_credit = p2p_core.mc_sat_add(entry_mut.streams[idx].pending_credit, n)
+            let step = std.num.max(1u64, high / 4)
+            if entry_mut.streams[idx].pending_credit >= step || entry_mut.streams[idx].rx_bytes == 0 {
+                let credit = entry_mut.streams[idx].pending_credit
+                entry_mut.streams[idx].pending_credit = 0
+                if credit > 0 {
+                    let actions = p2p_conn.mn_stream_rx_consumed(mut entry_mut.conn, sid, credit, now)
+                    me_entry_sample(mut entry_mut)
+                    me_dispatch(mut ep, mut entry_mut, move actions, now)
+                    if entry_mut.closed { return .Data { bytes } }
+                }
+            }
+        }
+        me_store_restore(mut ep.store, move entry_mut)
+        return .Data { bytes }
+    }
+    if entry_mut.streams[idx].remote_fin {
+        me_store_restore(mut ep.store, move entry_mut)
+        return .Eof
+    }
+    me_store_restore(mut ep.store, move entry_mut)
+    .Empty
+}
+
+/// Receives one frame from a stream, waiting up to timeout_ms.
+pub fn me_recv(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16, timeout_ms: u64) -> Result<Option<Vec<u8>>, EndpointErr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let deadline = me_deadline_opt(timeout_ms)
+    loop {
+        let res = me_try_recv(mut ep, conn, stream_id)
+        match res {
+            .Data { bytes } => return .Ok(.Some(bytes))
+            .Eof => return .Ok(.None)
+            .Reset { code } => return .Err(.StreamReset { stream_id, code })
+            .Closed { reason, retryable } => return .Err(.ConnClosed { reason, retryable })
+            .Empty => {
+                let now = std.sys.Clock.now()
+                if deadline is .Some(d) && now >= d { return .Err(.TimedOut) }
+                let _ = me_step(mut ep, me_wait_ms_for(deadline, now))
+            }
+        }
+    }
+}
+
+/// Half-closes the local send side of a stream.
+pub fn me_close_stream(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    let now = std.sys.Clock.now()
+    let taken = me_store_take(mut ep.store, conn)
+    let .Some(entry_mut) = taken else { return }
+    if entry_mut.closed { return }
+    let sid: u16 = if entry_mut.raw_datachannel { 0u16 } else { stream_id }
+    if me_stream_find(entry_mut, sid) is .Some(idx) { entry_mut.streams[idx].local_fin = true }
+    let actions = p2p_conn.mn_close_stream(mut entry_mut.conn, sid, now)
+    me_entry_sample(mut entry_mut)
+    me_dispatch(mut ep, mut entry_mut, move actions, now)
+    if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+}
+
+/// Resets a stream in both directions.
+pub fn me_reset_stream(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16, code: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    let now = std.sys.Clock.now()
+    let taken = me_store_take(mut ep.store, conn)
+    let .Some(entry_mut) = taken else { return }
+    if entry_mut.closed { return }
+    let sid: u16 = if entry_mut.raw_datachannel { 0u16 } else { stream_id }
+    if me_stream_find(entry_mut, sid) is .Some(idx) {
+        me_stream_clear_rx(mut entry_mut, idx)
+        entry_mut.streams[idx].pending_credit = 0
+        entry_mut.streams[idx].local_fin = true
+        entry_mut.streams[idx].remote_fin = true
+        entry_mut.streams[idx].reset_code = .Some(code)
+    }
+    let actions = p2p_conn.mn_reset_stream(mut entry_mut.conn, sid, code, now)
+    me_entry_sample(mut entry_mut)
+    me_dispatch(mut ep, mut entry_mut, move actions, now)
+    if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+}
+
+/// Reports application-consumed RX bytes to replenish manual stream credit.
+pub fn me_stream_rx_consumed(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16, bytes: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    let now = std.sys.Clock.now()
+    let taken = me_store_take(mut ep.store, conn)
+    let .Some(entry_mut) = taken else { return }
+    if entry_mut.closed || entry_mut.raw_datachannel || !entry_mut.manual_rx_credit || bytes == 0 {
+        me_store_restore(mut ep.store, move entry_mut)
+        return
+    }
+    let actions = p2p_conn.mn_stream_rx_consumed(mut entry_mut.conn, stream_id, bytes, now)
+    me_entry_sample(mut entry_mut)
+    me_dispatch(mut ep, mut entry_mut, move actions, now)
+    if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+}
+
+
+
+

@@ -1,0 +1,504 @@
+/// Generation-stamped connection/stream state, recently closed snapshots, pending auth/pair records.
+namespace p2p_endpoint
+
+/// Pending manual-authorization offer TTL in milliseconds.
+pub const ME_PENDING_AUTH_TTL_MS: u64 = 15_000
+/// Maximum simultaneous pending manual-authorization offers.
+pub const ME_PENDING_AUTH_MAX: u64 = 256
+/// Maximum buffered remote candidates while awaiting an answer.
+pub const ME_PENDING_CAND_MAX: u64 = 128
+/// Maximum retained recently closed snapshots.
+pub const ME_RECENT_CLOSED_MAX: u64 = 64
+/// Maximum retained glare dial redirects.
+pub const ME_GLARE_REDIRECT_MAX: u64 = 64
+/// Maximum queued endpoint events before dropping the oldest FrameReady.
+pub const ME_EVENT_QUEUE_MAX: u64 = 4096
+/// Maximum retained pairing results.
+pub const ME_PAIR_RESULTS_MAX: u64 = 64
+/// Maximum queued endpoint RX messages per connection (including zero-length frames).
+pub const ME_MAX_CONN_RX_MSGS: u64 = 8192
+/// Maximum queued endpoint RX messages per stream (including zero-length frames).
+pub const ME_MAX_STREAM_RX_MSGS: u64 = 4096
+/// Soft cap on retained endpoint stream states; completed entries are pruned first.
+pub const ME_MAX_ENDPOINT_STREAMS: u64 = 2048
+
+/// Per-stream queued RX state and flow-control bookkeeping.
+pub struct StreamState {
+    id: u16
+    rx: std.VecDeque<Vec<u8>>
+    rx_bytes: u64
+    pending_credit: u64
+    remote_fin: bool
+    local_fin: bool
+    reset_code: Option<u16>
+    announced: bool
+    incoming: bool
+}
+
+/// Live connection slot entry.
+pub struct ConnEntry {
+    id: p2p_core.ConnId
+    conn: p2p_conn.P2pConn
+    remote_key: [u8; 32]
+    protocol: str
+    is_initiator: bool
+    raw_datachannel: bool
+    connected: bool
+    closed: bool
+    close_reason: Option<p2p_conn.CloseReason>
+    close_retryable: bool
+    rx_high_water: u64
+    manual_rx_credit: bool
+    max_rx_bytes: u64
+    rx_bytes_total: u64
+    rx_msgs_total: u64
+    accept_token: u64
+    expected_peer_key: Option<[u8; 32]>
+    dial_pin: PeerPin
+    dial_opts: Option<ConnOptions>
+    offer_failed: bool
+    ignore_relay_until_answer: bool
+    pending_remote_cands: std.VecDeque<str>
+    streams: Vec<StreamState>
+    udp_packets_tx: u64
+    udp_packets_rx: u64
+    relay_frames_tx: u64
+    relay_frames_rx: u64
+    path_mode: p2p_core.PathMode
+    path_phase: p2p_conn.ConnPhase
+    path_rtt_ms: u64
+    path_ice_gen: u64
+    path_peer_key: Option<[u8; 32]>
+    path_local_addr: Option<p2p_core.SocketAddr>
+    path_remote_addr: Option<p2p_core.SocketAddr>
+    path_unacked_bytes: u64
+    native: p2p_conn.ConnStats
+    pace: p2p_conn.RelayPaceStats
+}
+
+/// Snapshot retained for a connection shortly after it closes.
+pub struct ClosedSnapshot {
+    info: Conn
+    protocol: str
+    path: EndpointPathInfo
+    stats: EndpointStats
+    reason: p2p_conn.CloseReason
+    retryable: bool
+}
+
+/// Generation-stamped connection slot table with peer lookup, free list, and recent close history.
+pub struct ConnStore {
+    slots: Vec<Option<ConnEntry>>
+    free: Vec<u64>
+    next_gen: u64
+    by_peer: std.SecureMap<str, p2p_core.ConnId>
+    live_count: u64
+    max_conns: u64
+    recent_closed: std.VecDeque<ClosedSnapshot>
+    glare_redirects: std.VecDeque<(p2p_core.ConnId, p2p_core.ConnId)>
+}
+
+/// Pending manual-authorization inbound offer.
+pub struct PendingAuth {
+    token: u64
+    peer_key: [u8; 32]
+    sdp: str
+    protocol: str
+    accept_token: u64
+    created_ns: u64
+}
+
+/// Pairing request kind.
+@derive(Copy, Eq)
+pub enum PairReqKind {
+    Publish
+    Lookup
+}
+
+/// Outstanding pairing request awaiting a relay response.
+@derive(Eq)
+pub struct PendingPair {
+    kind: PairReqKind
+    lookup_pub: [u8; 32]
+    seq: u64
+    deadline_ns: Option<u64>
+    token: u64
+    sync_wait: bool
+}
+
+/// Settled pairing response retained for the waiting API call.
+pub struct PairResult {
+    kind: PairReqKind
+    lookup_pub: [u8; 32]
+    token: u64
+    record_pub: Option<PairPublished>
+    record_found: Option<PairFound>
+    is_err: bool
+    err_code: str
+    err_message: str
+}
+
+/// Lowercase hex key string for peer map lookups.
+pub fn me_key_hex(key: [u8; 32]) -> str { p2p_core.mc_hex_encode(key) }
+
+/// Public handle for an entry.
+pub fn me_entry_handle(entry: ConnEntry) -> Conn {
+    Conn {
+        id: entry.id, remote_key: entry.remote_key,
+        is_initiator: entry.is_initiator, raw_datachannel: entry.raw_datachannel,
+    }
+}
+
+/// Refreshes the entry's cached native path/stats snapshot while the connection is alive.
+pub fn me_entry_sample(mut entry: ConnEntry) {
+    let info = p2p_conn.mn_describe(entry.conn)
+    entry.native = p2p_conn.mn_stats(entry.conn)
+    if info.phase == .Closed { return }
+    entry.pace = p2p_conn.mn_relay_pace_stats(entry.conn)
+    entry.path_mode = info.mode
+    entry.path_phase = info.phase
+    entry.path_rtt_ms = info.rtt_ms
+    entry.path_ice_gen = info.ice_gen
+    entry.path_peer_key = info.peer_key
+    entry.path_local_addr = info.local_addr
+    entry.path_remote_addr = info.remote_addr
+    entry.path_unacked_bytes = info.unacked_bytes
+}
+
+/// Builds path info from cached fields; `closed` forces the terminal phase marker.
+pub fn me_entry_path_info(ep: Endpoint, entry: ConnEntry, closed: bool) -> EndpointPathInfo {
+    EndpointPathInfo {
+        mode: entry.path_mode,
+        phase: if closed { .Closed } else { entry.path_phase },
+        rtt_ms: entry.path_rtt_ms,
+        ice_gen: entry.path_ice_gen,
+        peer_key: entry.path_peer_key,
+        local_addr: entry.path_local_addr,
+        remote_addr: entry.path_remote_addr,
+        srflx_addr: me_stun_srflx(ep.stun),
+        turn_addr: me_turn_relayed(ep.turn),
+        unacked_bytes: entry.path_unacked_bytes,
+        protocol: entry.protocol.clone(),
+        raw_datachannel: entry.raw_datachannel,
+    }
+}
+
+/// Builds aggregate stats from cached native counters plus endpoint counters.
+pub fn me_entry_stats(ep: Endpoint, entry: ConnEntry, closed: bool) -> EndpointStats {
+    EndpointStats {
+        mode: entry.path_mode,
+        phase: if closed { .Closed } else { entry.path_phase },
+        rtt_ms: entry.path_rtt_ms,
+        bytes_tx_direct: entry.native.bytes_tx_direct,
+        bytes_tx_relay: entry.native.bytes_tx_relay,
+        bytes_rx_direct: entry.native.bytes_rx_direct,
+        bytes_rx_relay: entry.native.bytes_rx_relay,
+        udp_packets_tx: entry.udp_packets_tx,
+        udp_packets_rx: entry.udp_packets_rx,
+        relay_frames_tx: entry.relay_frames_tx,
+        relay_frames_rx: entry.relay_frames_rx,
+        direct_upgrades: entry.native.direct_upgrades,
+        relay_failovers: entry.native.relay_failovers,
+        ice_restarts: entry.native.ice_restarts,
+        clock_jumps: entry.native.clock_jumps,
+        dup_frames_dropped: entry.native.dup_frames_dropped,
+        tx_full_count: entry.native.tx_full_count,
+        unacked_bytes: entry.path_unacked_bytes,
+        local_addr: entry.path_local_addr,
+        remote_addr: entry.path_remote_addr,
+        srflx_addr: me_stun_srflx(ep.stun),
+        relay_cwnd_bytes: entry.pace.cwnd_bytes,
+        relay_max_cwnd_bytes: entry.pace.max_cwnd_bytes,
+        relay_in_flight_bytes: entry.pace.in_flight_bytes,
+        relay_paused: entry.pace.paused,
+        relay_bp_pauses: entry.pace.bp_pauses,
+        relay_bp_resumes: entry.pace.bp_resumes,
+        relay_bp_drops: entry.pace.bp_drops,
+        relay_rate_limited: entry.pace.rate_limited,
+        relay_fast_rtx: entry.pace.fast_rtx,
+    }
+}
+
+/// Copies path info for return from a retained closed snapshot.
+pub fn me_clone_path_info(p: EndpointPathInfo) -> EndpointPathInfo {
+    EndpointPathInfo {
+        mode: p.mode, phase: p.phase, rtt_ms: p.rtt_ms, ice_gen: p.ice_gen,
+        peer_key: p.peer_key, local_addr: p.local_addr, remote_addr: p.remote_addr,
+        srflx_addr: p.srflx_addr, turn_addr: p.turn_addr, unacked_bytes: p.unacked_bytes,
+        protocol: p.protocol.clone(), raw_datachannel: p.raw_datachannel,
+    }
+}
+
+/// Copies stats for return from a retained closed snapshot.
+pub fn me_clone_stats(s: EndpointStats) -> EndpointStats {
+    EndpointStats {
+        mode: s.mode, phase: s.phase, rtt_ms: s.rtt_ms,
+        bytes_tx_direct: s.bytes_tx_direct, bytes_tx_relay: s.bytes_tx_relay,
+        bytes_rx_direct: s.bytes_rx_direct, bytes_rx_relay: s.bytes_rx_relay,
+        udp_packets_tx: s.udp_packets_tx, udp_packets_rx: s.udp_packets_rx,
+        relay_frames_tx: s.relay_frames_tx, relay_frames_rx: s.relay_frames_rx,
+        direct_upgrades: s.direct_upgrades, relay_failovers: s.relay_failovers,
+        ice_restarts: s.ice_restarts, clock_jumps: s.clock_jumps,
+        dup_frames_dropped: s.dup_frames_dropped, tx_full_count: s.tx_full_count,
+        unacked_bytes: s.unacked_bytes, local_addr: s.local_addr, remote_addr: s.remote_addr,
+        srflx_addr: s.srflx_addr, relay_cwnd_bytes: s.relay_cwnd_bytes,
+        relay_max_cwnd_bytes: s.relay_max_cwnd_bytes, relay_in_flight_bytes: s.relay_in_flight_bytes,
+        relay_paused: s.relay_paused, relay_bp_pauses: s.relay_bp_pauses,
+        relay_bp_resumes: s.relay_bp_resumes, relay_bp_drops: s.relay_bp_drops,
+        relay_rate_limited: s.relay_rate_limited, relay_fast_rtx: s.relay_fast_rtx,
+    }
+}
+
+/// Creates a new connection store.
+pub fn me_store_new(max_conns: u64, seed: [u8; 16]) -> ConnStore {
+    ConnStore {
+        slots: [], free: [], next_gen: 1,
+        by_peer: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)),
+        live_count: 0, max_conns,
+        recent_closed: std.VecDeque.new(), glare_redirects: std.VecDeque.new(),
+    }
+}
+
+/// Reserves a fresh generation-stamped slot index and connection ID.
+pub fn me_store_reserve_id(mut store: ConnStore) -> Result<(u64, p2p_core.ConnId), EndpointErr> {
+    if store.next_gen == 0 { return .Err(.Full) }
+    if store.live_count >= store.max_conns { return .Err(.Full) }
+    let idx: u64 = if store.free.len() > 0 {
+        let .Some(i) = store.free.try_pop() else { return .Err(.Full) }
+        i
+    } else {
+        store.slots.len()
+    }
+    if idx > std.u32.MAX.to_u64() { return .Err(.Full) }
+    let gen = store.next_gen
+    store.next_gen = if gen == std.u64.MAX { 0 } else { gen + 1 }
+    let id = p2p_core.ConnId { slot: idx.to_u32(), gen }
+    .Ok((idx, id))
+}
+
+/// Returns a reserved-but-unused slot index to the free list.
+pub fn me_store_unreserve(mut store: ConnStore, idx: u64) {
+    store.free.push(idx)
+}
+
+/// Inserts a live entry at its reserved slot index and indexes it by peer key.
+pub fn me_store_insert(mut store: ConnStore, idx: u64, id: p2p_core.ConnId, move entry: ConnEntry) {
+    let key = me_key_hex(entry.remote_key)
+    if idx == store.slots.len() {
+        store.slots.push(.Some(move entry))
+    } else {
+        store.slots[idx] = .Some(move entry)
+    }
+    store.live_count = p2p_core.mc_sat_add(store.live_count, 1)
+    store.by_peer.insert(key, id)
+}
+
+/// Takes the live entry for `id` out of its slot.
+pub fn me_store_take(mut store: ConnStore, id: p2p_core.ConnId) -> Option<ConnEntry> {
+    if !id.is_valid() { return .None }
+    let idx = id.slot.to_u64()
+    if idx >= store.slots.len() { return .None }
+    if store.slots[idx] is .Some(e) && e.id == id {
+        return std.mem.take(mut store.slots[idx])
+    }
+    .None
+}
+
+/// Puts a temporarily extracted live entry back into its slot.
+pub fn me_store_restore(mut store: ConnStore, move entry: ConnEntry) {
+    let idx = entry.id.slot.to_u64()
+    if idx < store.slots.len() {
+        store.slots[idx] = .Some(move entry)
+    }
+}
+
+/// Records a newly live entry in the peer-key index.
+pub fn me_store_index_peer(mut store: ConnStore, id: p2p_core.ConnId, remote_key: [u8; 32]) {
+    store.by_peer.insert(me_key_hex(remote_key), id)
+}
+
+/// Removes the peer-key index entry when it still points at `id`.
+pub fn me_store_unindex_peer(mut store: ConnStore, id: p2p_core.ConnId, remote_key: [u8; 32]) {
+    let key = me_key_hex(remote_key)
+    if store.by_peer.get_cloned_str(key) is .Some(cur) && cur == id {
+        let _ = store.by_peer.remove(key)
+    }
+}
+
+/// Finds the live connection ID for a peer key.
+pub fn me_store_find_live(store: ConnStore, key: [u8; 32]) -> Option<p2p_core.ConnId> {
+    store.by_peer.get_cloned_str(me_key_hex(key))
+}
+
+/// Finds the live connection ID by lowercase hex key.
+pub fn me_store_find_live_hex(store: ConnStore, hex: str) -> Option<p2p_core.ConnId> {
+    store.by_peer.get_cloned_str(hex)
+}
+
+/// Collects all live connection IDs.
+pub fn me_store_collect_ids(store: ConnStore) -> Vec<p2p_core.ConnId> {
+    let out: Vec<p2p_core.ConnId> = []
+    for slot in store.slots {
+        if slot is .Some(e) { out.push(e.id) }
+    }
+    out
+}
+
+/// Finds the active slot index for an ID, if present.
+pub fn me_store_slot_index(store: ConnStore, id: p2p_core.ConnId) -> Option<u64> {
+    if !id.is_valid() { return .None }
+    let idx = id.slot.to_u64()
+    if idx < store.slots.len() && store.slots[idx] is .Some(e) && e.id == id { return .Some(idx) }
+    .None
+}
+
+/// Retains a recently closed snapshot (bounded FIFO).
+pub fn me_store_push_closed(mut store: ConnStore, move snap: ClosedSnapshot) {
+    while store.recent_closed.len() >= ME_RECENT_CLOSED_MAX {
+        let .Some(old) = store.recent_closed.pop_front() else { break }
+        let _ = old
+    }
+    store.recent_closed.push_back(move snap)
+}
+
+/// Records a glare redirect from the yielded dialer ID to the new responder ID.
+pub fn me_store_push_glare(mut store: ConnStore, old_id: p2p_core.ConnId, new_id: p2p_core.ConnId) {
+    while store.glare_redirects.len() >= ME_GLARE_REDIRECT_MAX {
+        let .Some(old) = store.glare_redirects.pop_front() else { break }
+        let _ = old
+    }
+    store.glare_redirects.push_back((old_id, new_id))
+}
+
+/// Follows a recorded glare redirect, if any.
+pub fn me_store_glare_next(store: ConnStore, id: p2p_core.ConnId) -> Option<p2p_core.ConnId> {
+    for i in 0u64..store.glare_redirects.len() {
+        if store.glare_redirects.get(i) is .Some(pair) {
+            if pair.0 == id { return .Some(pair.1) }
+        }
+    }
+    .None
+}
+
+/// Marks a slot index free after its entry closed.
+pub fn me_store_free_slot(mut store: ConnStore, idx: u64) {
+    store.live_count = p2p_core.mc_sat_sub(store.live_count, 1)
+    store.free.push(idx)
+}
+
+/// Endpoint RX admission decision for one delivered frame.
+@derive(Copy, Eq)
+pub enum RxAdmit {
+    Ok
+    StreamOverflow
+    ConnOverflow
+}
+
+/// Checks per-stream and per-connection queued RX byte and message bounds.
+pub fn me_rx_admit(raw: bool, n: u64, st_bytes: u64, st_msgs: u64, total_bytes: u64, total_msgs: u64, st_cap: u64, conn_cap: u64) -> RxAdmit {
+    if raw {
+        let limit = std.num.max(st_cap, 16_777_216u64)
+        if n > limit || p2p_core.mc_sat_add(st_bytes, n) > limit || st_msgs >= ME_MAX_STREAM_RX_MSGS {
+            return .StreamOverflow
+        }
+        return .Ok
+    }
+    if p2p_core.mc_sat_add(total_bytes, n) > conn_cap || total_msgs >= ME_MAX_CONN_RX_MSGS {
+        return .ConnOverflow
+    }
+    if n > st_cap || p2p_core.mc_sat_add(st_bytes, n) > st_cap || st_msgs >= ME_MAX_STREAM_RX_MSGS {
+        return .StreamOverflow
+    }
+    .Ok
+}
+
+/// Wipes queued RX frames for one stream and subtracts them from connection totals.
+pub fn me_stream_clear_rx(mut entry: ConnEntry, idx: u64) {
+    if idx >= entry.streams.len() { return }
+    let nmsgs = entry.streams[idx].rx.len()
+    while entry.streams[idx].rx.pop_front() is .Some(buf) {
+        p2p_core.mc_wipe_vec(mut buf)
+    }
+    let bytes = entry.streams[idx].rx_bytes
+    entry.streams[idx].rx_bytes = 0
+    entry.rx_bytes_total = p2p_core.mc_sat_sub(entry.rx_bytes_total, bytes)
+    entry.rx_msgs_total = p2p_core.mc_sat_sub(entry.rx_msgs_total, nmsgs)
+}
+
+/// Resets one endpoint stream state for a fresh stream incarnation.
+pub fn me_stream_reset_state(mut entry: ConnEntry, idx: u64) {
+    if idx >= entry.streams.len() { return }
+    me_stream_clear_rx(mut entry, idx)
+    entry.streams[idx].pending_credit = 0
+    entry.streams[idx].remote_fin = false
+    entry.streams[idx].local_fin = false
+    entry.streams[idx].reset_code = .None
+    entry.streams[idx].announced = false
+    entry.streams[idx].incoming = false
+}
+
+priv fn me_stream_prune_one(mut entry: ConnEntry) -> bool {
+    for i in 0u64..entry.streams.len() {
+        let done = entry.streams[i].reset_code is .Some(_)
+            || (entry.streams[i].remote_fin && entry.streams[i].local_fin && entry.streams[i].rx.is_empty())
+        if done {
+            me_stream_clear_rx(mut entry, i)
+            let rm = entry.streams.remove(i) catch { std.NotFound => return false }
+            let _ = rm
+            return true
+        }
+    }
+    false
+}
+
+/// Finds or creates a stream state, returning its index.
+pub fn me_stream_ensure(mut entry: ConnEntry, sid: u16, incoming: bool) -> u64 {
+    for i in 0u64..entry.streams.len() {
+        if entry.streams[i].id == sid { return i }
+    }
+    if entry.streams.len() >= ME_MAX_ENDPOINT_STREAMS {
+        let _ = me_stream_prune_one(mut entry)
+    }
+    let idx = entry.streams.len()
+    entry.streams.push(StreamState {
+        id: sid, rx: std.VecDeque.new(), rx_bytes: 0, pending_credit: 0,
+        remote_fin: false, local_fin: false, reset_code: .None, announced: false, incoming,
+    })
+    idx
+}
+
+/// Finds an existing stream index.
+pub fn me_stream_find(entry: ConnEntry, sid: u16) -> Option<u64> {
+    for i in 0u64..entry.streams.len() {
+        if entry.streams[i].id == sid { return .Some(i) }
+    }
+    .None
+}
+
+/// Wipes queued RX bytes for all streams and drops the stream table.
+pub fn me_entry_wipe_streams(mut entry: ConnEntry) {
+    for i in 0u64..entry.streams.len() {
+        while entry.streams[i].rx.pop_front() is .Some(buf) {
+            p2p_core.mc_wipe_vec(mut buf)
+        }
+    }
+    entry.streams = []
+    entry.rx_bytes_total = 0
+    entry.rx_msgs_total = 0
+}
+
+/// Returns the number of pending manual-authorization offers for `peer_key`.
+pub fn me_auth_has_peer(auths: [PendingAuth], peer_key: [u8; 32]) -> bool {
+    for a in auths {
+        if p2p_core.mc_ct_eq(a.peer_key, peer_key) { return true }
+    }
+    false
+}
+/// Finds a recently closed snapshot index by connection ID.
+pub fn me_snapshot_index(ep: Endpoint, conn: p2p_core.ConnId) -> Option<u64> {
+    for i in 0u64..ep.store.recent_closed.len() {
+        let sn = ep.store.recent_closed.get(i)
+        if sn is .Some(v) && v.info.id == conn { return .Some(i) }
+    }
+    .None
+}

@@ -170,9 +170,7 @@ priv fn mn_retired_base(c: P2pConn) -> Option<p2p_core.SocketAddr> {
     c.local_addr
 }
 
-/// Stage replacement addresses before restart, or trickle them afterwards.
-/// Never carry a retired local socket into the next generation's checklist.
-pub fn mn_on_network_change(mut c: P2pConn, new_ufrag: str, new_pwd: str, new_tie: u64, now_ns: u64) -> (str, Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_ice_restart_core(mut c: P2pConn, new_ufrag: str, new_pwd: str, new_tie: u64, now_ns: u64, fresh: bool, candidates: Vec<p2p_ice.Candidate>) -> (str, Vec<P2pAction>) needs { crypto.Crypto } {
     if c.phase == .Closed || c.phase == .Draining { return ("", []) }
     // The remote password is private to ICE. Build a fresh generation so
     // mi_wipe retires both passwords and all pending checks atomically.
@@ -186,10 +184,16 @@ pub fn mn_on_network_change(mut c: P2pConn, new_ufrag: str, new_pwd: str, new_ti
     let out: Vec<P2pAction> = []
     let old = mn_retired_base(c)
     mn_detach(mut c, now_ns, mut out)
-    if old is .None { p2p_ice.mi_clear_local_candidates(mut c.ice) }
-    for cand in c.ice.local_candidates {
-        if cand.kind != .Prflx && old != .Some(cand.addr) && cand.related != old {
-            p2p_ice.mi_add_local_candidate(mut next, cand, now_ns)
+    if fresh {
+        for cand in candidates {
+            if cand.kind != .Prflx { p2p_ice.mi_add_local_candidate(mut next, cand, now_ns) }
+        }
+    } else {
+        if old is .None { p2p_ice.mi_clear_local_candidates(mut c.ice) }
+        for cand in c.ice.local_candidates {
+            if cand.kind != .Prflx && old != .Some(cand.addr) && cand.related != old {
+                p2p_ice.mi_add_local_candidate(mut next, cand, now_ns)
+            }
         }
     }
     p2p_ice.mi_wipe(mut c.ice)
@@ -201,4 +205,76 @@ pub fn mn_on_network_change(mut c: P2pConn, new_ufrag: str, new_pwd: str, new_ti
     c.ice_paused = true
     let sdp = mn_sdp(mut c, .Actpass, "ice_restart", mut out)
     (sdp, out)
+}
+
+/// Stage replacement addresses before restart, or trickle them afterwards.
+/// Never carry a retired local socket into the next generation's checklist.
+pub fn mn_on_network_change(mut c: P2pConn, new_ufrag: str, new_pwd: str, new_tie: u64, now_ns: u64) -> (str, Vec<P2pAction>) needs { crypto.Crypto } {
+    let none: Vec<p2p_ice.Candidate> = []
+    mn_ice_restart_core(mut c, new_ufrag, new_pwd, new_tie, now_ns, false, none)
+}
+
+/// Restarts ICE with caller-supplied fresh local candidates embedded in the
+/// `ice_restart` offer, skipping peer-reflexive entries.
+pub fn mn_restart_ice_with_candidates(mut c: P2pConn, new_ufrag: str, new_pwd: str, new_tie: u64, candidates: Vec<p2p_ice.Candidate>, now_ns: u64) -> (str, Vec<P2pAction>) needs { crypto.Crypto } {
+    mn_ice_restart_core(mut c, new_ufrag, new_pwd, new_tie, now_ns, true, candidates)
+}
+
+pub fn mn_local_ufrag(c: P2pConn) -> str { c.ice.local_ufrag.clone() }
+
+pub fn mn_awaiting_answer(c: P2pConn) -> bool { c.awaiting_answer }
+
+pub fn mn_selected_local_addr(c: P2pConn) -> Option<p2p_core.SocketAddr> { c.local_addr }
+pub fn mn_selected_remote_addr(c: P2pConn) -> Option<p2p_core.SocketAddr> { c.remote_addr }
+pub fn mn_peer_key(c: P2pConn) -> Option<[u8; 32]> { c.peer_key }
+
+priv fn mn_relay_wire_len(frame_len: u64) -> u64 {
+    let bin_len = p2p_core.mc_sat_add(p2p_core.mc_sat_add(frame_len, 25), p2p_relay.MR_SIG_BIN_HDR_BYTES)
+    let ws_hdr = if bin_len < 126 { 2u64 } else if bin_len <= 65_535 { 4u64 } else { 10u64 }
+    p2p_core.mc_sat_add(bin_len, ws_hdr)
+}
+priv fn mn_pace_refill(mut p: RelayPace, now_ns: u64) {
+    if p.eff_rate == 0 || now_ns <= p.last_refill_ns { return }
+    let dt_ns = p2p_core.mc_sat_sub(now_ns, p.last_refill_ns)
+    let num = p.rem_num.saturating_add((dt_ns % RP_NS_PER_SEC).saturating_mul(p.eff_rate))
+    let total = p.tokens.saturating_add((dt_ns / RP_NS_PER_SEC).saturating_mul(p.eff_rate)).saturating_add(num / RP_NS_PER_SEC)
+    let full = total >= p.eff_burst
+    p.tokens = if full { p.eff_burst } else { total }
+    p.rem_num = if full { 0 } else { num % RP_NS_PER_SEC }
+    p.last_refill_ns = now_ns
+}
+priv fn mn_pace_can_send_data(mut p: RelayPace, wire: u64, now_ns: u64, head: bool) -> bool {
+    if p.paused {
+        let .Some(dl) = p.pause_deadline_ns else { return false }
+        if now_ns < dl { return false }
+        p.paused = false
+        p.pause_deadline_ns = .None
+    }
+    if p.rate_pause_until_ns is .Some(dl) && now_ns < dl {
+        p.want_rate_wake = true
+        return false
+    }
+    p.rate_pause_until_ns = .None
+    if !head && p.in_flight_bytes > 0 && p2p_core.mc_sat_add(p.in_flight_bytes, wire) > p.cwnd_bytes { return false }
+    mn_pace_refill(mut p, now_ns)
+    if p.eff_rate > 0 && p.tokens == 0 {
+        p.want_rate_wake = true
+        return false
+    }
+    true
+}
+priv fn mn_pace_note_sent(mut p: RelayPace, now_ns: u64) {
+    mn_pace_refill(mut p, now_ns)
+    if p.eff_rate > 0 && p.tokens > 0 { p.tokens -= 1 }
+}
+priv fn mn_pace_next_deadline_ns(p: RelayPace) -> Option<u64> {
+    let next: Option<u64> = .None
+    if p.paused { next = mn_earlier(next, p.pause_deadline_ns) }
+    if p.rate_pause_until_ns is .Some(dl) { next = mn_earlier(next, .Some(dl)) }
+    if p.eff_rate > 0 && p.tokens == 0 && (p.want_rate_wake || p.has_unsent) {
+        let needed = p2p_core.mc_sat_sub(RP_NS_PER_SEC, p.rem_num)
+        let wait_ns = (needed + p.eff_rate - 1) / p.eff_rate
+        next = mn_earlier(next, .Some(p2p_core.mc_sat_add(p.last_refill_ns, wait_ns)))
+    }
+    next
 }

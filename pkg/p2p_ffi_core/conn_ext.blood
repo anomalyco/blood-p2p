@@ -510,3 +510,75 @@ pub fn bp_conn_stream_rx_consumed_impl(
     bp_enqueue(mut eng.slots[idx].queue, move actions)
     BP_OK
 }
+
+/// Applies negotiated relay limits (`max_relay_data_bytes` in `135..=65536`, `max_tx_buf_bytes >= max_relay_data_bytes`).
+pub fn bp_conn_set_relay_limits_impl(
+    engine: u64,
+    conn: u64,
+    max_relay_data_bytes: u64,
+    max_tx_buf_bytes: u64,
+    rate_per_sec: u32,
+    rate_burst: u32,
+    now_ns: u64,
+) -> i32 needs { crypto.Crypto } {
+    if max_relay_data_bytes < p2p_relay.MR_SIG_MIN_RELAY_DATA || max_relay_data_bytes > p2p_relay.MR_SIG_MAX_RELAY_DATA {
+        return BP_ERR_INVALID
+    }
+    if max_tx_buf_bytes < max_relay_data_bytes { return BP_ERR_INVALID }
+    let eng = match std.hot.try_box_claim<BmEngine>(engine) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BmEngine>(engine, move eng) }
+    let .Some(idx) = bp_find_slot(eng, conn) else { return BP_ERR_INVALID }
+    let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BP_ERR_INVALID }
+    let limits = p2p_relay.RelayLimits {
+        max_relay_data_bytes,
+        max_tx_buf_bytes,
+        rate_per_sec,
+        rate_burst,
+    }
+    let actions = p2p_conn.mn_set_relay_limits(mut c, limits, now_ns)
+    eng.slots[idx].conn = .Some(move c)
+    bp_enqueue(mut eng.slots[idx].queue, move actions)
+    BP_OK
+}
+
+/// Delivers a decoded `relay_bp` backpressure notification and queues any resulting actions.
+pub fn bp_conn_on_relay_bp_impl(
+    engine: u64,
+    conn: u64,
+    flags: u8,
+    avail_bytes: u32,
+    now_ns: u64,
+) -> i32 needs { crypto.Crypto } {
+    if !p2p_relay.mr_sig_bp_flags_valid(flags) { return BP_ERR_INVALID }
+    let eng = match std.hot.try_box_claim<BmEngine>(engine) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BmEngine>(engine, move eng) }
+    let .Some(idx) = bp_find_slot(eng, conn) else { return BP_ERR_INVALID }
+    let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BP_ERR_INVALID }
+    let actions = p2p_conn.mn_on_relay_backpressure(mut c, flags, avail_bytes, now_ns)
+    eng.slots[idx].conn = .Some(move c)
+    bp_enqueue(mut eng.slots[idx].queue, move actions)
+    BP_OK
+}
+
+/// Notifies `conn` that the relay rate-limited its signaling/relay traffic.
+pub fn bp_conn_on_relay_rate_limited_impl(engine: u64, conn: u64, now_ns: u64) -> i32 {
+    let eng = match std.hot.try_box_claim<BmEngine>(engine) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BmEngine>(engine, move eng) }
+    let .Some(idx) = bp_find_slot(eng, conn) else { return BP_ERR_INVALID }
+    let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BP_ERR_INVALID }
+    p2p_conn.mn_on_relay_rate_limited(mut c, now_ns)
+    eng.slots[idx].conn = .Some(move c)
+    BP_OK
+}

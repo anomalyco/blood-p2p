@@ -1,0 +1,594 @@
+/// Signaling event handling, inbound offer admission/authorization, glare yield, and pairing settlement.
+namespace p2p_endpoint
+
+@derive(Copy, Eq)
+priv enum RespFail {
+    Full
+    Closed
+    Invalid
+}
+
+/// Appends moved actions onto another action batch.
+pub fn me_append_acts(mut dst: Vec<p2p_conn.P2pAction>, mut src: Vec<p2p_conn.P2pAction>) {
+    let i: u64 = 0
+    while i < src.len() {
+        let a = std.mem.replace(mut src[i], p2p_conn.P2pAction.SendRelay { bytes: [] })
+        dst.push(move a)
+        i += 1
+    }
+}
+
+
+priv fn me_auth_has_token(auths: [PendingAuth], token: u64) -> bool {
+    for a in auths { if a.token == token { return true } }
+    false
+}
+
+priv fn me_alloc_auth_token(mut ep: Endpoint) -> u64 {
+    let tok = if ep.next_auth_token == 0 { 1u64 } else { ep.next_auth_token }
+    let guard: u64 = 0
+    while guard < ME_PENDING_AUTH_MAX && me_auth_has_token(ep.pending_auth.view_of(), tok) {
+        tok = if tok == std.u64.MAX { 1u64 } else { tok + 1u64 }
+        guard += 1
+    }
+    ep.next_auth_token = if tok == std.u64.MAX { 1u64 } else { tok + 1u64 }
+    tok
+}
+
+priv fn me_find_pending_auth_peer(auths: [PendingAuth], peer_key: [u8; 32], protocol: str) -> Option<u64> {
+    for i in 0u64..auths.len() {
+        let a = auths[i]
+        if p2p_core.mc_ct_eq(a.peer_key, peer_key) && (protocol.is_empty() || a.protocol == protocol) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn me_relay_apply_all(mut ep: Endpoint, limits: p2p_relay.RelayLimits, swap: bool, now_ns: u64) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    let ids = me_store_collect_ids(ep.store)
+    for cid in ids {
+        let taken = me_store_take(mut ep.store, cid)
+        let .Some(entry_mut) = taken else { continue }
+        if entry_mut.closed || entry_mut.raw_datachannel {
+            me_store_restore(mut ep.store, move entry_mut)
+            continue
+        }
+        me_entry_sample(mut entry_mut)
+        let a1 = p2p_conn.mn_set_relay_limits(mut entry_mut.conn, limits, now_ns)
+        me_entry_sample(mut entry_mut)
+        me_dispatch(mut ep, mut entry_mut, move a1, now_ns)
+        if !entry_mut.closed {
+            let a2 = if swap {
+                p2p_conn.mn_update_relay(mut entry_mut.conn, true, now_ns)
+            } else {
+                p2p_conn.mn_set_relay_ready(mut entry_mut.conn, true, now_ns)
+            }
+            me_entry_sample(mut entry_mut)
+            me_dispatch(mut ep, mut entry_mut, move a2, now_ns)
+        }
+        if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+    }
+}
+
+priv fn me_relay_ready_all(mut ep: Endpoint, ready: bool, now_ns: u64) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    let ids = me_store_collect_ids(ep.store)
+    for cid in ids {
+        let taken = me_store_take(mut ep.store, cid)
+        let .Some(entry_mut) = taken else { continue }
+        if entry_mut.closed || entry_mut.raw_datachannel {
+            me_store_restore(mut ep.store, move entry_mut)
+            continue
+        }
+        me_entry_sample(mut entry_mut)
+        let acts = p2p_conn.mn_set_relay_ready(mut entry_mut.conn, ready, now_ns)
+        me_entry_sample(mut entry_mut)
+        me_dispatch(mut ep, mut entry_mut, move acts, now_ns)
+        if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+    }
+}
+
+
+priv fn me_start_responder(
+    mut ep: Endpoint, from: [u8; 32], sdp: str, protocol: str, accept_token: u64,
+    raw_dc: bool, pin: PeerPin, dial_opts: Option<ConnOptions>, rx_high: u64, manual_credit: bool,
+    now_ns: u64,
+) -> Result<Option<p2p_core.ConnId>, RespFail>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let reserved = me_store_reserve_id(mut ep.store)
+    let (idx, id) = match reserved {
+        .Ok(pair) => pair
+        .Err(_) => {
+            me_release_accept_token_raw(mut ep, accept_token)
+            me_send_reject(mut ep, from, .Transient, protocol, now_ns)
+            return .Err(.Full)
+        }
+    }
+    let made = me_make_entry(
+        ep, id, from, false, raw_dc, protocol, pin, dial_opts, rx_high, manual_credit, accept_token, now_ns,
+    )
+    let entry0 = match made {
+        .Ok(e) => e
+        .Err(_) => {
+            me_store_unreserve(mut ep.store, idx)
+            me_release_accept_token_raw(mut ep, accept_token)
+            me_send_reject(mut ep, from, .Transient, protocol, now_ns)
+            return .Err(.Invalid)
+        }
+    }
+    me_store_insert(mut ep.store, idx, id, move entry0)
+    let taken = me_store_take(mut ep.store, id)
+    let .Some(entry_mut) = taken else {
+        me_release_accept_token_raw(mut ep, accept_token)
+        return .Err(.Closed)
+    }
+    me_demux_set_ufrag(mut ep.demux, "", p2p_conn.mn_local_ufrag(entry_mut.conn), id)
+    me_attach_current_candidates(ep, mut entry_mut.conn, 0u32, now_ns)
+    let acts: Vec<p2p_conn.P2pAction> = []
+    if !raw_dc && me_sig_is_authed(ep.sig) {
+        if me_sig_limits(ep.sig) is .Some(lim) {
+            let a1 = p2p_conn.mn_set_relay_limits(mut entry_mut.conn, lim, now_ns)
+            me_append_acts(mut acts, mut a1)
+        }
+    }
+    let offered = p2p_conn.mn_on_offer(mut entry_mut.conn, sdp, now_ns)
+    match offered {
+        .Ok(pair) => {
+            let (answer, actions) = pair
+            let _ = answer
+            me_append_acts(mut acts, mut actions)
+            if !raw_dc && me_sig_is_authed(ep.sig) {
+                let a3 = p2p_conn.mn_set_relay_ready(mut entry_mut.conn, true, now_ns)
+                me_append_acts(mut acts, mut a3)
+            }
+            me_entry_sample(mut entry_mut)
+            me_dispatch(mut ep, mut entry_mut, move acts, now_ns)
+            if entry_mut.closed { return .Ok(.None) }
+            me_store_restore(mut ep.store, move entry_mut)
+            .Ok(.Some(id))
+        }
+        .Err(e) => {
+            let _ = e
+            me_entry_sample(mut entry_mut)
+            let ab = p2p_conn.mn_abort(mut entry_mut.conn, .Aborted)
+            me_dispatch(mut ep, mut entry_mut, move ab, now_ns)
+            if !entry_mut.closed {
+                me_release_accept_token_raw(mut ep, entry_mut.accept_token)
+                p2p_conn.mn_wipe(mut entry_mut.conn)
+                me_entry_wipe_streams(mut entry_mut)
+            }
+            me_send_reject(mut ep, from, .Aborted, protocol, now_ns)
+            .Ok(.None)
+        }
+    }
+}
+
+priv fn me_finish_inbound_offer(
+    mut ep: Endpoint, from: [u8; 32], sdp: str, protocol: str, accept_token: u64,
+    raw_dc: bool, pin: PeerPin, dial_opts: Option<ConnOptions>, rx_high: u64, manual_credit: bool,
+    emit_incoming: bool, now_ns: u64,
+) -> Result<Option<Conn>, EndpointErr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    if me_store_find_live(ep.store, from) is .Some(cid) {
+        let taken = me_store_take(mut ep.store, cid)
+        let proto = if taken is .Some(e) { e.protocol.clone() } else { "" }
+        match move taken {
+            .Some(em) => me_store_restore(mut ep.store, move em)
+            .None => ()
+        }
+        me_release_accept_token_raw(mut ep, accept_token)
+        if proto != protocol {
+            me_send_reject(mut ep, from, .Busy, protocol, now_ns)
+        }
+        return .Ok(.None)
+    }
+    let started = me_start_responder(
+        mut ep, from, sdp, protocol, accept_token, raw_dc, pin, dial_opts, rx_high, manual_credit, now_ns,
+    )
+    match move started {
+        .Ok(.Some(id)) => {
+            let info = Conn { id, remote_key: from, is_initiator: false, raw_datachannel: raw_dc }
+            if emit_incoming {
+                ep.incoming_conns.push_back(info)
+                me_push_event(mut ep, EndpointEvent.IncomingConn { conn: info, protocol: protocol.clone() })
+            }
+            .Ok(.Some(info))
+        }
+        .Ok(.None) => .Ok(.None)
+        .Err(fail) => {
+            if fail == .Full { .Err(.Full) }
+            else if fail == .Closed { .Err(.Closed) }
+            else { .Err(.InvalidConfig { msg: "connection init failed" }) }
+        }
+    }
+}
+
+/// Removes one connection ID from the queued incoming accept list.
+pub fn me_incoming_remove(mut ep: Endpoint, cid: p2p_core.ConnId) {
+    let has = for i in 0u64..ep.incoming_conns.len() {
+        if ep.incoming_conns.get(i) is .Some(c) && c.id == cid { break true }
+    } else { false }
+    if !has { return }
+    let nq: std.VecDeque<Conn> = std.VecDeque.new()
+    while ep.incoming_conns.pop_front() is .Some(c) {
+        if c.id != cid { nq.push_back(move c) }
+    }
+    ep.incoming_conns = nq
+}
+
+/// Authorizes or rejects a pending manual-authorization inbound offer.
+pub fn me_authorize_offer(mut ep: Endpoint, token: u64, reject_reason: Option<p2p_conn.CloseReason>) -> Result<Option<Conn>, EndpointErr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let idx: Option<u64> = .None
+    for i in 0u64..ep.pending_auth.len() {
+        if ep.pending_auth[i].token == token { idx = .Some(i); break }
+    }
+    let .Some(i) = idx else { return .Ok(.None) }
+    let pa = ep.pending_auth.remove(i) catch { std.NotFound => return .Ok(.None) }
+    let now = std.sys.Clock.now()
+    if reject_reason is .Some(reason) {
+        me_release_accept_token_raw(mut ep, pa.accept_token)
+        me_send_reject(mut ep, pa.peer_key, reason, pa.protocol, now)
+        return .Ok(.None)
+    }
+    let raw_dc = ep.raw_datachannel
+    let rx_high = ep.rx_high_water_bytes
+    let manual_credit = if raw_dc { false } else { ep.conn_opts.manual_rx_credit }
+    let pin: PeerPin = if raw_dc { .None } else { .RemoteKey }
+    me_finish_inbound_offer(
+        mut ep, pa.peer_key, pa.sdp, pa.protocol, pa.accept_token,
+        raw_dc, pin, .None, rx_high, manual_credit, false, now,
+    )
+}
+
+priv fn me_handle_offer_existing(
+    mut ep: Endpoint, cid: p2p_core.ConnId, from: [u8; 32], sdp: str, protocol: str, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let taken = me_store_take(mut ep.store, cid)
+    let .Some(entry_mut) = taken else { return }
+    if entry_mut.closed { return }
+    if entry_mut.protocol != protocol {
+        me_store_restore(mut ep.store, move entry_mut)
+        me_send_reject(mut ep, from, .Busy, protocol, now_ns)
+        return
+    }
+    if entry_mut.is_initiator && !entry_mut.connected {
+        if me_key_lt(ep.pub_key, from) {
+            entry_mut.ignore_relay_until_answer = true
+            me_store_restore(mut ep.store, move entry_mut)
+            return
+        }
+        if me_key_lt(from, ep.pub_key) {
+            let old_id = cid
+            let old_raw = entry_mut.raw_datachannel
+            let old_pin = entry_mut.dial_pin
+            let old_rx = entry_mut.rx_high_water
+            let old_manual = entry_mut.manual_rx_credit
+            let old_opts = std.mem.take(mut entry_mut.dial_opts)
+            me_entry_sample(mut entry_mut)
+            let ab = p2p_conn.mn_abort(mut entry_mut.conn, .LocalClose)
+            me_dispatch(mut ep, mut entry_mut, move ab, now_ns)
+            if !entry_mut.closed {
+                me_entry_wipe_streams(mut entry_mut)
+                p2p_conn.mn_wipe(mut entry_mut.conn)
+            }
+            let started = me_start_responder(
+                mut ep, from, sdp, protocol, 0u64, old_raw, old_pin, old_opts, old_rx, old_manual, now_ns,
+            )
+            match started {
+                .Ok(.Some(new_id)) => me_store_push_glare(mut ep.store, old_id, new_id)
+                .Ok(.None) => ()
+                .Err(e) => {
+                    let _ = e
+                    me_send_reject(mut ep, from, .Transient, protocol, now_ns)
+                }
+            }
+            return
+        }
+    }
+    let gen = p2p_conn.mn_describe(entry_mut.conn).ice_gen.to_u32()
+    me_attach_current_candidates(ep, mut entry_mut.conn, gen, now_ns)
+    let offered = p2p_conn.mn_on_offer(mut entry_mut.conn, sdp, now_ns)
+    match offered {
+        .Ok(pair) => {
+            let (answer, actions) = pair
+            let _ = answer
+            let acts = actions
+            me_entry_sample(mut entry_mut)
+            me_dispatch(mut ep, mut entry_mut, move acts, now_ns)
+            if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+        }
+        .Err(e) => {
+            let _ = e
+            if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+        }
+    }
+}
+
+priv fn me_handle_sig_offer(mut ep: Endpoint, from: [u8; 32], sdp: str, protocol: str, now_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let hex = me_key_hex(from)
+    if me_store_find_live_hex(ep.store, hex) is .Some(cid) {
+        me_handle_offer_existing(mut ep, cid, from, sdp, protocol, now_ns)
+        return
+    }
+    if me_auth_has_peer(ep.pending_auth.view_of(), from) {
+        me_send_reject(mut ep, from, .Busy, protocol, now_ns)
+        return
+    }
+    let accept_token: u64 = 0u64
+    let adm = me_accept_admit_ep(mut ep, protocol, me_source_tag_from_key(from), now_ns)
+    match adm {
+        .Rejected { reason } => {
+            me_send_reject(mut ep, from, reason, protocol, now_ns)
+            return
+        }
+        .Accepted { token } => { accept_token = token }
+    }
+    if ep.authorize is .Some(cb) {
+        let reason_opt = cb(from, protocol)
+        if reason_opt is .Some(reason) {
+            me_release_accept_token_raw(mut ep, accept_token)
+            me_send_reject(mut ep, from, reason, protocol, now_ns)
+            return
+        }
+    }
+    if ep.manual_authorize {
+        if ep.pending_auth.len() >= ME_PENDING_AUTH_MAX {
+            me_release_accept_token_raw(mut ep, accept_token)
+            me_send_reject(mut ep, from, .Transient, protocol, now_ns)
+            return
+        }
+        let tok = me_alloc_auth_token(mut ep)
+        ep.pending_auth.push(PendingAuth {
+            token: tok, peer_key: from, sdp: sdp.clone(), protocol: protocol.clone(),
+            accept_token, created_ns: now_ns,
+        })
+        me_push_event(mut ep, EndpointEvent.IncomingOffer { token: tok, peer_key: from, protocol: protocol.clone() })
+        return
+    }
+    let raw_dc = ep.raw_datachannel
+    let rx_high = ep.rx_high_water_bytes
+    let manual_credit = if raw_dc { false } else { ep.conn_opts.manual_rx_credit }
+    let pin: PeerPin = if raw_dc { .None } else { .RemoteKey }
+    let res = me_finish_inbound_offer(
+        mut ep, from, sdp, protocol, accept_token, raw_dc, pin, .None, rx_high, manual_credit, true, now_ns,
+    )
+    match res {
+        .Ok(_) => ()
+        .Err(e) => { let _ = e }
+    }
+}
+
+priv fn me_handle_sig_ice_restart(mut ep: Endpoint, from: [u8; 32], sdp: str, now_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    let .Some(cid) = me_store_find_live(ep.store, from) else { return }
+    let taken = me_store_take(mut ep.store, cid)
+    let .Some(entry_mut) = taken else { return }
+    if entry_mut.closed { return }
+    let gen = p2p_conn.mn_describe(entry_mut.conn).ice_gen.to_u32()
+    me_attach_current_candidates(ep, mut entry_mut.conn, gen, now_ns)
+    let offered = p2p_conn.mn_on_offer(mut entry_mut.conn, sdp, now_ns)
+    match offered {
+        .Ok(pair) => {
+            let (answer, actions) = pair
+            let _ = answer
+            me_entry_sample(mut entry_mut)
+            me_dispatch(mut ep, mut entry_mut, move actions, now_ns)
+            if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+        }
+        .Err(e) => {
+            let _ = e
+            if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+        }
+    }
+}
+
+priv fn me_handle_sig_answer(mut ep: Endpoint, from: [u8; 32], sdp: str, now_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    let .Some(cid) = me_store_find_live(ep.store, from) else { return }
+    let taken = me_store_take(mut ep.store, cid)
+    let .Some(entry_mut) = taken else { return }
+    if entry_mut.closed { return }
+    entry_mut.ignore_relay_until_answer = false
+    let answered = p2p_conn.mn_on_answer(mut entry_mut.conn, sdp, now_ns)
+    match answered {
+        .Ok(actions) => {
+            me_entry_sample(mut entry_mut)
+            me_dispatch(mut ep, mut entry_mut, move actions, now_ns)
+            if !entry_mut.closed {
+                let cands = std.mem.take(mut entry_mut.pending_remote_cands)
+                while cands.pop_front() is .Some(line) {
+                    if entry_mut.closed { break }
+                    let acts = p2p_conn.mn_on_remote_candidate(mut entry_mut.conn, line, now_ns)
+                    me_entry_sample(mut entry_mut)
+                    me_dispatch(mut ep, mut entry_mut, move acts, now_ns)
+                }
+                if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+            }
+        }
+        .Err(e) => {
+            let _ = e
+            if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+        }
+    }
+}
+
+priv fn me_handle_sig_candidate(mut ep: Endpoint, from: [u8; 32], candidate: str, now_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    let .Some(cid) = me_store_find_live(ep.store, from) else { return }
+    let taken = me_store_take(mut ep.store, cid)
+    let .Some(entry_mut) = taken else { return }
+    if entry_mut.closed { return }
+    if p2p_conn.mn_awaiting_answer(entry_mut.conn) {
+        if entry_mut.pending_remote_cands.len() < ME_PENDING_CAND_MAX {
+            entry_mut.pending_remote_cands.push_back(candidate.clone())
+        }
+        me_store_restore(mut ep.store, move entry_mut)
+        return
+    }
+    let actions = p2p_conn.mn_on_remote_candidate(mut entry_mut.conn, candidate, now_ns)
+    me_entry_sample(mut entry_mut)
+    me_dispatch(mut ep, mut entry_mut, move actions, now_ns)
+    if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+}
+
+priv fn me_handle_sig_reject(mut ep: Endpoint, from: [u8; 32], reason: p2p_conn.CloseReason, protocol: str, now_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    let aidx = me_find_pending_auth_peer(ep.pending_auth.view_of(), from, protocol)
+    if aidx is .Some(i) {
+        let pa = ep.pending_auth.remove(i) catch { std.NotFound => return }
+        me_release_accept_token_raw(mut ep, pa.accept_token)
+    }
+    let .Some(cid) = me_store_find_live(ep.store, from) else { return }
+    let taken = me_store_take(mut ep.store, cid)
+    let .Some(entry_mut) = taken else { return }
+    if entry_mut.closed { return }
+    if !entry_mut.connected && (protocol.is_empty() || protocol == entry_mut.protocol) {
+        me_entry_sample(mut entry_mut)
+        let ab = p2p_conn.mn_abort(mut entry_mut.conn, reason)
+        me_dispatch(mut ep, mut entry_mut, move ab, now_ns)
+        if !entry_mut.closed {
+            p2p_conn.mn_wipe(mut entry_mut.conn)
+            me_entry_wipe_streams(mut entry_mut)
+        }
+    } else {
+        me_store_restore(mut ep.store, move entry_mut)
+    }
+}
+
+priv fn me_handle_sig_relay_data(mut ep: Endpoint, from: [u8; 32], payload: Vec<u8>, now_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    let .Some(cid) = me_store_find_live(ep.store, from) else { return }
+    let taken = me_store_take(mut ep.store, cid)
+    let .Some(entry_mut) = taken else { return }
+    if entry_mut.closed { return }
+    if entry_mut.raw_datachannel || entry_mut.ignore_relay_until_answer {
+        me_store_restore(mut ep.store, move entry_mut)
+        return
+    }
+    entry_mut.relay_frames_rx = p2p_core.mc_sat_add(entry_mut.relay_frames_rx, 1)
+    let actions = p2p_conn.mn_on_relay_data(mut entry_mut.conn, payload.view_of(), now_ns)
+    me_entry_sample(mut entry_mut)
+    me_dispatch(mut ep, mut entry_mut, move actions, now_ns)
+    if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+}
+
+priv fn me_handle_sig_relay_bp(mut ep: Endpoint, bp: p2p_relay.RelayBp, now_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    let .Some(cid) = me_store_find_live(ep.store, bp.peer_key) else { return }
+    let taken = me_store_take(mut ep.store, cid)
+    let .Some(entry_mut) = taken else { return }
+    if entry_mut.closed {
+        return
+    }
+    if entry_mut.raw_datachannel {
+        me_store_restore(mut ep.store, move entry_mut)
+        return
+    }
+    let actions = p2p_conn.mn_on_relay_backpressure(mut entry_mut.conn, bp.flags, bp.avail_bytes, now_ns)
+    me_entry_sample(mut entry_mut)
+    me_dispatch(mut ep, mut entry_mut, move actions, now_ns)
+    if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+}
+
+
+
+
+
+priv fn me_handle_sig_event(mut ep: Endpoint, move ev: SigEvent, now_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    match move ev {
+        .Authed { url, limits } => {
+            me_push_event(mut ep, EndpointEvent.RelayState { authed: true, url: url.clone(), limits: .Some(limits) })
+            let swap = ep.relay_swapping
+            if swap { ep.relay_swapping = false }
+            me_relay_apply_all(mut ep, limits, swap, now_ns)
+        }
+        .Disconnected { url, fatal } => {
+            let _ = fatal
+            me_push_event(mut ep, EndpointEvent.RelayState { authed: false, url: url.clone(), limits: .None })
+            me_fail_pending_pair(mut ep, "disconnected", "signal disconnected")
+            if !ep.relay_swapping {
+                me_relay_ready_all(mut ep, false, now_ns)
+            }
+        }
+        .Offer { from, sdp, protocol } => {
+            me_handle_sig_offer(mut ep, from, sdp, protocol, now_ns)
+        }
+        .Answer { from, sdp } => {
+            me_handle_sig_answer(mut ep, from, sdp, now_ns)
+        }
+        .IceRestart { from, sdp } => {
+            me_handle_sig_ice_restart(mut ep, from, sdp, now_ns)
+        }
+        .Candidate { from, candidate, sdp_mid } => {
+            let _ = sdp_mid
+            me_handle_sig_candidate(mut ep, from, candidate, now_ns)
+        }
+        .Reject { from, reason, protocol } => {
+            me_handle_sig_reject(mut ep, from, reason, protocol, now_ns)
+        }
+        .RelayData { from, payload } => {
+            me_handle_sig_relay_data(mut ep, from, payload, now_ns)
+        }
+        .RelayBp { bp } => {
+            me_handle_sig_relay_bp(mut ep, bp, now_ns)
+        }
+        .PairPublished { record } => {
+            me_push_event(mut ep, EndpointEvent.PairPublished { record })
+            let idx = me_find_pending_pub_seq(ep.pending_pair.view_of(), record.lookup_pub, record.seq)
+            if idx is .Some(i) {
+                let pp = ep.pending_pair.remove(i) catch { std.NotFound => return }
+                if pp.sync_wait {
+                    me_push_pair_result(mut ep, PairResult {
+                        kind: .Publish, lookup_pub: record.lookup_pub, token: pp.token,
+                        record_pub: .Some(record), record_found: .None,
+                        is_err: false, err_code: "", err_message: "",
+                    })
+                }
+            }
+        }
+        .PairFound { record } => {
+            let ev_rec = me_pair_found_clone(record)
+            me_push_event(mut ep, EndpointEvent.PairFound { lookup_pub: record.lookup_pub, record: .Some(ev_rec) })
+            let idx = me_find_pending_lookup(ep.pending_pair.view_of(), record.lookup_pub)
+            if idx is .Some(i) {
+                let pp = ep.pending_pair.remove(i) catch { std.NotFound => return }
+                if pp.sync_wait {
+                    me_push_pair_result(mut ep, PairResult {
+                        kind: .Lookup, lookup_pub: record.lookup_pub, token: pp.token,
+                        record_pub: .None, record_found: .Some(record),
+                        is_err: false, err_code: "", err_message: "",
+                    })
+                }
+            }
+        }
+        .Error { code, message, fatal } => {
+            let _ = fatal
+            if code == "rate_limited" {
+                me_sig_on_rate_limited(mut ep.sig, now_ns)
+                let ids = me_store_collect_ids(ep.store)
+                for cid in ids {
+                    let taken = me_store_take(mut ep.store, cid)
+                    let .Some(entry_mut) = taken else { continue }
+                    if entry_mut.closed || entry_mut.raw_datachannel {
+                        me_store_restore(mut ep.store, move entry_mut)
+                        continue
+                    }
+                    p2p_conn.mn_on_relay_rate_limited(mut entry_mut.conn, now_ns)
+                    me_entry_sample(mut entry_mut)
+                    me_store_restore(mut ep.store, move entry_mut)
+                }
+            }
+            if me_settle_pair_error(mut ep, code, message) { return }
+            me_push_event(mut ep, EndpointEvent.SignalError { err: SignalError { code: code.clone(), message: message.clone() } })
+        }
+    }
+}
+
+/// Processes a batch of signaling events in order.
+pub fn me_handle_sig_events(mut ep: Endpoint, move evs: Vec<SigEvent>, now_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    for ev in move evs { me_handle_sig_event(mut ep, ev, now_ns) }
+}

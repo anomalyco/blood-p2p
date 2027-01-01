@@ -269,6 +269,8 @@ $AllPkgs = @(
     'pkg/p2p_pair',
     'pkg/p2p_verify',
     'pkg/p2p_io',
+    'pkg/p2p_endpoint',
+    'pkg/p2p_probe',
     'pkg/p2p_ffi',
     'pkg/p2p_relay_srv'
 )
@@ -284,7 +286,7 @@ try {
     }
 
     if (-not $SkipLint) {
-        Write-Host '==> lint (all 14 packages)'
+        Write-Host '==> lint (all 16 packages)'
         foreach ($p in ($AllPkgs + @('pkg/p2p_ffi_core', 'pkg/p2p_ffi_wasm'))) {
             Invoke-Native -Exe $BloodBin -Arguments @('--db', $DbDir, '--no-color', 'lint', $p) -Label "blood lint $p"
         }
@@ -314,12 +316,16 @@ try {
         New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
         $profileFlag = if ($Dev) { '--dev' } else { '--release' }
         $peerOut = Join-Path $OutDir 'p2p-peer.exe'
+        $probeOut = Join-Path $OutDir 'p2p-probe.exe'
         $relayOut = Join-Path $OutDir 'p2p-relay.exe'
         $dllOut = Join-Path $OutDir 'blood_p2p.dll'
         $hdrOut = Join-Path $OutDir 'blood_p2p.h'
 
         Write-Host "==> build p2p-peer.exe ($profileFlag)"
         Invoke-Native -Exe $BloodBin -Arguments @('--db', $DbDir, '--no-color', 'build', 'p2p_io.main', $profileFlag, '-o', $peerOut) -Label 'build p2p-peer.exe'
+
+        Write-Host "==> build p2p-probe.exe ($profileFlag)"
+        Invoke-Native -Exe $BloodBin -Arguments @('--db', $DbDir, '--no-color', 'build', 'p2p_probe.main', $profileFlag, '-o', $probeOut) -Label 'build p2p-probe.exe'
 
         Write-Host "==> build p2p-relay.exe ($profileFlag)"
         Invoke-Native -Exe $BloodBin -Arguments @('--db', $DbDir, '--no-color', 'build', 'p2p_relay_srv.main', $profileFlag, '-o', $relayOut) -Label 'build p2p-relay.exe'
@@ -328,7 +334,7 @@ try {
         Invoke-Native -Exe $BloodBin -Arguments @('--db', $DbDir, '--no-color', 'build', 'p2p_ffi.main', '--emit', 'cdylib', $profileFlag, '--emit-header', $hdrOut, '-o', $dllOut) -Label 'build blood_p2p.dll'
 
         Write-Host "==> built artifacts in $OutDir"
-        Get-ChildItem -LiteralPath $OutDir | Where-Object { $_.Name -in @('p2p-peer.exe', 'p2p-relay.exe', 'blood_p2p.dll', 'blood_p2p.lib', 'blood_p2p.h') } | ForEach-Object {
+        Get-ChildItem -LiteralPath $OutDir | Where-Object { $_.Name -in @('p2p-peer.exe', 'p2p-probe.exe', 'p2p-relay.exe', 'blood_p2p.dll', 'blood_p2p.lib', 'blood_p2p.h') } | ForEach-Object {
             Write-Host ("  {0} ({1} bytes)" -f $_.Name, $_.Length)
         }
     }

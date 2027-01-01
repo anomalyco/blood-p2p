@@ -11,7 +11,7 @@ import {
   type PathMode,
 } from "./types.ts"
 
-export const BP_VERSION = 0x0002_0000
+export const BP_VERSION = 0x0002_0100
 export const BP_NO_DEADLINE = 0xffff_ffff_ffff_ffffn
 
 export const BP_OK = 0
@@ -93,6 +93,9 @@ const SYMBOLS = {
   bp_conn_on_remote_candidate: { args: [U64, U64, PTR, U64, U64], returns: I32 },
   bp_conn_on_network_change: { args: [U64, U64, PTR, U64, PTR, U64, U64, U64, PTR, U64], returns: I32 },
   bp_conn_set_relay_ready: { args: [U64, U64, U32, U64], returns: I32 },
+  bp_conn_set_relay_limits: { args: [U64, U64, U64, U64, U32, U32, U64], returns: I32 },
+  bp_conn_on_relay_bp: { args: [U64, U64, U8, U32, U64], returns: I32 },
+  bp_conn_on_relay_rate_limited: { args: [U64, U64, U64], returns: I32 },
   bp_conn_update_relay: { args: [U64, U64, U32, U64], returns: I32 },
   bp_conn_on_udp_v4: { args: [U64, U64, U32, U16, U32, U16, PTR, U64, U64], returns: I32 },
   bp_conn_on_udp_v6: { args: [U64, U64, PTR, U64, U16, PTR, U64, U16, PTR, U64, U64], returns: I32 },

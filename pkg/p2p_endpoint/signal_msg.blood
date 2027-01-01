@@ -1,0 +1,399 @@
+/// Signaling message builders, strict v1 parsers, pairing helpers, and endpoint rate bucket.
+namespace p2p_endpoint
+
+/// Parsed signaling event emitted by the WebSocket transport layer.
+@derive(Eq)
+pub enum SigEvent {
+    Authed { url: str, limits: p2p_relay.RelayLimits }
+    Disconnected { url: str, fatal: bool }
+    Offer { from: [u8; 32], sdp: str, protocol: str }
+    Answer { from: [u8; 32], sdp: str }
+    IceRestart { from: [u8; 32], sdp: str }
+    Candidate { from: [u8; 32], candidate: str, sdp_mid: Option<str> }
+    Reject { from: [u8; 32], reason: p2p_conn.CloseReason, protocol: str }
+    RelayData { from: [u8; 32], payload: Vec<u8> }
+    RelayBp { bp: p2p_relay.RelayBp }
+    PairPublished { record: PairPublished }
+    PairFound { record: PairFound }
+    Error { code: str, message: str, fatal: bool }
+}
+
+/// Result of parsing one inbound signaling text frame.
+@derive(Eq)
+pub enum SigTextAction {
+    None
+    SendAuth { json: str }
+    Authed { limits: p2p_relay.RelayLimits }
+    InvalidAuthed { code: str, message: str }
+    Event { ev: SigEvent }
+}
+
+/// Decodes exactly 64 hex characters into a 32-byte array.
+priv fn me_hex_to_32(hex: str) -> Option<[u8; 32]> {
+    if hex.len() != 64 { return .None }
+    let raw = p2p_core.mc_hex_decode(hex) catch { err => { let _ = err; return .None } }
+    if raw.len() != 32 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, raw)
+    .Some(out)
+}
+
+/// Decodes exactly 128 hex characters into a 64-byte array.
+priv fn me_hex_to_64(hex: str) -> Option<[u8; 64]> {
+    if hex.len() != 128 { return .None }
+    let raw = p2p_core.mc_hex_decode(hex) catch { err => { let _ = err; return .None } }
+    if raw.len() != 64 { return .None }
+    let out: [u8; 64] = [0u8; 64]
+    let _ = std.slice.copy_bytes(mut out, raw)
+    .Some(out)
+}
+
+/// Builds a signed `auth` JSON message for the supplied 32-byte challenge nonce.
+pub fn me_sig_build_auth(seed: [u8; 32], pub_key: [u8; 32], nonce: [u8; 32]) -> str needs { crypto.Crypto } {
+    let nc = nonce
+    defer p2p_core.mc_wipe(mut nc)
+    let sig = p2p_relay.mr_sig_sign_challenge(seed, nc)
+    let m = p2p_relay.mr_sig_msg("auth")
+    m.peer_key_hex = .Some(p2p_core.mc_hex_encode(pub_key))
+    m.sig_hex = .Some(p2p_core.mc_hex_encode(sig))
+    std.json.encode(m)
+}
+
+/// Builds an `offer` JSON message; `protocol` is omitted when empty.
+pub fn me_sig_build_offer(to: [u8; 32], sdp: str, protocol: str) -> str {
+    let m = p2p_relay.mr_sig_msg("offer")
+    m.to = .Some(p2p_core.mc_hex_encode(to))
+    m.sdp = .Some(sdp.clone())
+    if !protocol.is_empty() { m.protocol = .Some(protocol.clone()) }
+    std.json.encode(m)
+}
+
+/// Builds an `answer` or `ice_restart` JSON message.
+pub fn me_sig_build_sdp(kind: str, to: [u8; 32], sdp: str) -> str {
+    let m = p2p_relay.mr_sig_msg(kind)
+    m.to = .Some(p2p_core.mc_hex_encode(to))
+    m.sdp = .Some(sdp.clone())
+    std.json.encode(m)
+}
+
+/// Builds a `candidate` JSON message with an optional `sdp_mid`.
+pub fn me_sig_build_candidate(to: [u8; 32], candidate: str, sdp_mid: Option<str>) -> str {
+    let m = p2p_relay.mr_sig_msg("candidate")
+    m.to = .Some(p2p_core.mc_hex_encode(to))
+    m.candidate = .Some(candidate.clone())
+    if sdp_mid is .Some(mid) { m.sdp_mid = .Some(mid.clone()) }
+    std.json.encode(m)
+}
+
+/// Builds a `reject` JSON message carrying the one-byte close reason code.
+pub fn me_sig_build_reject(to: [u8; 32], reason: p2p_conn.CloseReason, protocol: str) -> str {
+    let m = p2p_relay.mr_sig_msg("reject")
+    m.to = .Some(p2p_core.mc_hex_encode(to))
+    m.reason = .Some(p2p_conn.mn_close_reason_code(reason).to_u64())
+    if !protocol.is_empty() { m.protocol = .Some(protocol.clone()) }
+    std.json.encode(m)
+}
+
+/// Builds the 63-byte `pair_publish` signing preimage.
+pub fn me_pair_preimage(seq: u64, status: PairStatus, host_pub: [u8; 32]) -> [u8; 63] {
+    let msg: [u8; 63] = [0u8; 63]
+    let domain = "blood-p2p.v1.pair-pub"
+    for i in 0u64..21 { msg[i] = domain.byte(i) }
+    msg[21] = 0x00
+    msg[22] = ((seq >> 56) & 0xFF).to_u8()
+    msg[23] = ((seq >> 48) & 0xFF).to_u8()
+    msg[24] = ((seq >> 40) & 0xFF).to_u8()
+    msg[25] = ((seq >> 32) & 0xFF).to_u8()
+    msg[26] = ((seq >> 24) & 0xFF).to_u8()
+    msg[27] = ((seq >> 16) & 0xFF).to_u8()
+    msg[28] = ((seq >> 8) & 0xFF).to_u8()
+    msg[29] = (seq & 0xFF).to_u8()
+    msg[30] = me_pair_status_byte(status)
+    for i in 0u64..32 { msg[31 + i] = host_pub[i] }
+    msg
+}
+
+/// Signs and encodes a `pair_publish` request, clamping `ttl_secs` to `1..=300`.
+pub fn me_sig_build_pair_publish(
+    lookup_seed: [u8; 32], host_pub: [u8; 32], seq: u64, status: PairStatus, ttl_secs: u64,
+) -> ([u8; 32], str) needs { crypto.Crypto } {
+    let ttl = std.num.min(std.num.max(ttl_secs, 1u64), p2p_relay.MR_PAIR_MAX_TTL_SECS)
+    let lookup_pub = p2p_core.mc_ed25519_public(lookup_seed)
+    let pre = me_pair_preimage(seq, status, host_pub)
+    let sig = p2p_core.mc_ed25519_sign(lookup_seed, pre)
+    let m = p2p_relay.mr_sig_msg("pair_publish")
+    m.lookup_pub_hex = .Some(p2p_core.mc_hex_encode(lookup_pub))
+    m.peer_key_hex = .Some(p2p_core.mc_hex_encode(host_pub))
+    m.seq = .Some(seq)
+    m.status = .Some(me_pair_status_str(status).clone())
+    m.ttl_secs = .Some(ttl)
+    m.sig_hex = .Some(p2p_core.mc_hex_encode(sig))
+    (lookup_pub, std.json.encode(m))
+}
+
+/// Builds a `pair_lookup` JSON request for the given lookup public key.
+pub fn me_sig_build_pair_lookup(lookup_pub: [u8; 32]) -> str {
+    let m = p2p_relay.mr_sig_msg("pair_lookup")
+    m.lookup_pub_hex = .Some(p2p_core.mc_hex_encode(lookup_pub))
+    std.json.encode(m)
+}
+
+/// Verifies the host Ed25519 signature on a `pair_found` record under `lookup_pub`.
+pub fn me_pair_verify_found(rec: PairFound) -> bool needs { crypto.Crypto } {
+    let pre = me_pair_preimage(rec.seq, rec.status, rec.peer_key)
+    p2p_core.mc_ed25519_verify(rec.lookup_pub, pre, rec.sig)
+}
+
+/// Parses one inbound JSON text frame into a client action or signaling event.
+pub fn me_sig_parse_text(
+    text: str, seed: [u8; 32], pub_key: [u8; 32], _url: str, authed: bool,
+) -> SigTextAction needs { crypto.Crypto } {
+    if text.len() > p2p_relay.MR_SIG_MAX_JSON_BYTES { return .None }
+    let msg: p2p_relay.SigMsg = std.json.decode<p2p_relay.SigMsg>(text) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if msg.kind == "challenge" {
+        if authed { return .None }
+        let .Some(nonce_hex) = msg.nonce_hex else { return .None }
+        if nonce_hex.len() != 64 { return .None }
+        let raw = p2p_core.mc_hex_decode(nonce_hex) catch { err => { let _ = err; return .None } }
+        defer p2p_core.mc_wipe_vec(mut raw)
+        if raw.len() != 32 { return .None }
+        let nc: [u8; 32] = [0u8; 32]
+        let _ = std.slice.copy_bytes(mut nc, raw)
+        defer p2p_core.mc_wipe(mut nc)
+        let json = me_sig_build_auth(seed, pub_key, nc)
+        return .SendAuth { json }
+    }
+    if msg.kind == "authed" {
+        match p2p_relay.mr_sig_parse_authed_limits(msg) {
+            .Ok(limits) => return .Authed { limits }
+            .Err(_) => return .InvalidAuthed {
+                code: "invalid_authed",
+                message: "authed missing or invalid relay limits",
+            }
+        }
+    }
+    if msg.kind == "offer" {
+        if !authed { return .None }
+        let .Some(from_hex) = msg.from_peer else { return .None }
+        let .Some(sdp) = msg.sdp else { return .None }
+        let .Some(from) = me_hex_to_32(from_hex) else { return .None }
+        let protocol = ""
+        if msg.protocol is .Some(p) {
+            if !p2p_relay.mr_sig_valid_protocol(p) { return .None }
+            protocol = p.clone()
+        }
+        return .Event { ev: SigEvent.Offer { from, sdp: sdp.clone(), protocol } }
+    }
+    if msg.kind == "answer" || msg.kind == "ice_restart" {
+        if !authed { return .None }
+        let .Some(from_hex) = msg.from_peer else { return .None }
+        let .Some(sdp) = msg.sdp else { return .None }
+        let .Some(from) = me_hex_to_32(from_hex) else { return .None }
+        if msg.kind == "answer" {
+            return .Event { ev: SigEvent.Answer { from, sdp: sdp.clone() } }
+        }
+        return .Event { ev: SigEvent.IceRestart { from, sdp: sdp.clone() } }
+    }
+    if msg.kind == "candidate" {
+        if !authed { return .None }
+        let .Some(from_hex) = msg.from_peer else { return .None }
+        let .Some(candidate) = msg.candidate else { return .None }
+        let .Some(from) = me_hex_to_32(from_hex) else { return .None }
+        let sdp_mid: Option<str> = match msg.sdp_mid {
+            .Some(mid) => .Some(mid.clone())
+            .None => .None
+        }
+        return .Event { ev: SigEvent.Candidate { from, candidate: candidate.clone(), sdp_mid } }
+    }
+    if msg.kind == "reject" {
+        if !authed { return .None }
+        let .Some(from_hex) = msg.from_peer else { return .None }
+        let .Some(reason_raw) = msg.reason else { return .None }
+        if reason_raw > 255 { return .None }
+        let .Some(from) = me_hex_to_32(from_hex) else { return .None }
+        let protocol = ""
+        if msg.protocol is .Some(p) {
+            if !p2p_relay.mr_sig_valid_protocol(p) { return .None }
+            protocol = p.clone()
+        }
+        let reason: p2p_conn.CloseReason = match p2p_conn.mn_close_reason_from_code(reason_raw.to_u8()) {
+            .Some(r) => r
+            .None => .Aborted
+        }
+        return .Event { ev: SigEvent.Reject { from, reason, protocol } }
+    }
+    if msg.kind == "pair_published" {
+        if !authed { return .None }
+        let .Some(lookup_hex) = msg.lookup_pub_hex else { return .None }
+        let .Some(seq) = msg.seq else { return .None }
+        let .Some(status_str) = msg.status else { return .None }
+        let .Some(ttl_secs) = msg.ttl_secs else { return .None }
+        let .Some(lookup_pub) = me_hex_to_32(lookup_hex) else { return .None }
+        let .Some(status) = me_pair_status_parse(status_str) else { return .None }
+        let record = PairPublished { lookup_pub, seq, status, ttl_secs }
+        return .Event { ev: SigEvent.PairPublished { record } }
+    }
+    if msg.kind == "pair_found" {
+        if !authed { return .None }
+        let .Some(lookup_hex) = msg.lookup_pub_hex else { return .None }
+        let .Some(peer_hex) = msg.peer_key_hex else { return .None }
+        let .Some(sig_hex) = msg.sig_hex else { return .None }
+        let .Some(seq) = msg.seq else { return .None }
+        let .Some(status_str) = msg.status else { return .None }
+        let .Some(lookup_pub) = me_hex_to_32(lookup_hex) else { return .None }
+        let .Some(peer_key) = me_hex_to_32(peer_hex) else { return .None }
+        let .Some(sig) = me_hex_to_64(sig_hex) else { return .None }
+        let .Some(status) = me_pair_status_parse(status_str) else { return .None }
+        let record = PairFound { lookup_pub, peer_key, seq, status, sig }
+        return .Event { ev: SigEvent.PairFound { record } }
+    }
+    if msg.kind == "pong" { return .None }
+    if msg.kind == "error" {
+        let code = match msg.code { .Some(c) => c.clone(), .None => "unknown" }
+        let message = match msg.message { .Some(m) => m.clone(), .None => "" }
+        let fatal = code == "auth_failed" || code == "duplicate_login"
+        return .Event { ev: SigEvent.Error { code, message, fatal } }
+    }
+    .None
+}
+
+/// Decodes one binary WebSocket frame into a relay data or backpressure event.
+pub fn me_sig_parse_binary(data: [u8]) -> Option<SigEvent> {
+    if data.len() == 0 { return .None }
+    if data[0] == p2p_relay.MR_SIG_BIN_TAG_RELAY_DATA {
+        match p2p_relay.mr_sig_decode_relay_bin(data) {
+            .Ok((from, payload)) => return .Some(SigEvent.RelayData { from, payload })
+            .Err(_) => return .None
+        }
+    }
+    if data[0] == p2p_relay.MR_SIG_BIN_TAG_RELAY_BP {
+        match p2p_relay.mr_sig_decode_relay_bp(data) {
+            .Ok(bp) => return .Some(SigEvent.RelayBp { bp })
+            .Err(_) => return .None
+        }
+    }
+    .None
+}
+
+/// Client-side token bucket mirroring the relay's whole + fractional-nanosecond refill accounting.
+@derive(Copy)
+pub struct EndpointRateBucket {
+    rate_per_sec: u32
+    rate_burst: u32
+    eff_rate: u32
+    eff_burst: u32
+    tokens: u32
+    rem_num: u64
+    last_refill_ns: u64
+    pause_until_ns: Option<u64>
+    want_wake: bool
+}
+
+/// Creates an unconfigured (unlimited) bucket.
+pub fn me_rb_new() -> EndpointRateBucket {
+    EndpointRateBucket {
+        rate_per_sec: 0, rate_burst: 0, eff_rate: 0, eff_burst: 0,
+        tokens: 0, rem_num: 0, last_refill_ns: 0, pause_until_ns: .None, want_wake: false,
+    }
+}
+
+/// Configures the effective rate/burst with a conservative safety margin and resets tokens.
+pub fn me_rb_configure(mut rb: EndpointRateBucket, rate_per_sec: u32, rate_burst: u32, now_ns: u64) {
+    let r: u64 = rate_per_sec.to_u64()
+    let b: u64 = rate_burst.to_u64()
+    let er: u64 = if r >= 20 { (r * 9) / 10 }
+        else if r >= 5 { r - 1 }
+        else { r }
+    let eb: u64 = if b >= 8 { (b * 3) / 4 }
+        else if b >= 1 { b }
+        else { 1 }
+    rb.rate_per_sec = rate_per_sec
+    rb.rate_burst = rate_burst
+    rb.eff_rate = er.to_u32()
+    rb.eff_burst = eb.to_u32()
+    rb.tokens = rb.eff_burst
+    rb.rem_num = 0
+    rb.last_refill_ns = now_ns
+    rb.pause_until_ns = .None
+    rb.want_wake = false
+}
+
+priv fn me_rb_refill(mut rb: EndpointRateBucket, now_ns: u64) {
+    if rb.rate_per_sec == 0 || rb.eff_rate == 0 { return }
+    if now_ns <= rb.last_refill_ns { return }
+    let rate: u64 = rb.eff_rate.to_u64()
+    let burst: u64 = rb.eff_burst.to_u64()
+    let dt_ns = p2p_core.mc_sat_sub(now_ns, rb.last_refill_ns)
+    let dt_secs = dt_ns / ME_NS_PER_SEC
+    let dt_rem = dt_ns % ME_NS_PER_SEC
+    let add_secs = dt_secs.saturating_mul(rate)
+    let num = rb.rem_num.saturating_add(dt_rem.saturating_mul(rate))
+    let add_sub = num / ME_NS_PER_SEC
+    let rem2 = num % ME_NS_PER_SEC
+    let total = rb.tokens.to_u64().saturating_add(add_secs).saturating_add(add_sub)
+    if total >= burst {
+        rb.tokens = rb.eff_burst
+        rb.rem_num = 0
+    } else {
+        rb.tokens = total.to_u32()
+        rb.rem_num = rem2
+    }
+    rb.last_refill_ns = now_ns
+}
+
+/// Returns true when a token is currently available (unlimited when `rate_per_sec == 0`).
+pub fn me_rb_can_take(mut rb: EndpointRateBucket, now_ns: u64) -> bool {
+    if rb.rate_per_sec == 0 { return true }
+    if rb.pause_until_ns is .Some(until) {
+        if now_ns < until {
+            rb.want_wake = true
+            return false
+        }
+        rb.pause_until_ns = .None
+    }
+    me_rb_refill(mut rb, now_ns)
+    if rb.tokens == 0 {
+        rb.want_wake = true
+        return false
+    }
+    true
+}
+
+/// Accounts for one sent token after refilling the bucket.
+pub fn me_rb_note_sent(mut rb: EndpointRateBucket, now_ns: u64) {
+    if rb.rate_per_sec == 0 { return }
+    if rb.pause_until_ns is .Some(until) && now_ns >= until { rb.pause_until_ns = .None }
+    me_rb_refill(mut rb, now_ns)
+    if rb.tokens > 0 { rb.tokens -= 1 } else { rb.tokens = 0 }
+    rb.want_wake = false
+}
+
+/// Applies a 100 ms client pause after the relay reports `rate_limited`.
+pub fn me_rb_on_rate_limited(mut rb: EndpointRateBucket, now_ns: u64) {
+    rb.tokens = 0
+    rb.pause_until_ns = .Some(p2p_core.mc_sat_add(now_ns, 100_000_000))
+}
+
+/// Advances bucket timers and clears satisfied wake requests.
+pub fn me_rb_on_timer(mut rb: EndpointRateBucket, now_ns: u64) {
+    if rb.pause_until_ns is .Some(dl) && now_ns >= dl { rb.pause_until_ns = .None }
+    me_rb_refill(mut rb, now_ns)
+    if rb.pause_until_ns is .None && (rb.eff_rate == 0 || rb.tokens > 0) {
+        rb.want_wake = false
+    }
+}
+
+/// Returns the wall deadline when the next token or pause expiry should wake the poll loop.
+pub fn me_rb_next_ready_ns(rb: EndpointRateBucket) -> Option<u64> {
+    if !rb.want_wake { return .None }
+    if rb.pause_until_ns is .Some(until) { return .Some(until) }
+    if rb.tokens == 0 && rb.eff_rate > 0 {
+        let rate: u64 = rb.eff_rate.to_u64()
+        let need = if rb.rem_num < ME_NS_PER_SEC { ME_NS_PER_SEC - rb.rem_num } else { 1u64 }
+        let wait_ns = (need + rate - 1) / rate
+        return .Some(p2p_core.mc_sat_add(rb.last_refill_ns, wait_ns))
+    }
+    .None
+}

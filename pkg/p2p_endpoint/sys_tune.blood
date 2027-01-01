@@ -1,0 +1,47 @@
+/// Socket buffer tuning and default-interface detection.
+namespace p2p_endpoint
+
+/// Best-effort raise of UDP socket receive/send buffers, stepping down on small maxsockbuf kernels.
+priv fn me_tune_fd_udp_bufs(fd: std.os.Fd) needs { std.os.Libc } {
+    if std.os.target() is .Wasm { return }
+    let sizes: [i32; 4] = [8388608, 4194304, 2097152, 1048576]
+    for sz in sizes {
+        let ok = try { std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, sz)?; true } catch { std.os.Errno { .. } => false }
+        if ok { break }
+    }
+    for sz in sizes {
+        let ok = try { std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, sz)?; true } catch { std.os.Errno { .. } => false }
+        if ok { break }
+    }
+}
+
+/// Detects the source IP the OS would use for a default route via a connected UDP socket probe.
+priv fn me_detect_default_ip(v6: bool) -> Option<p2p_core.IpAddr> needs { std.sys.Net, std.os.Libc } {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return .None }
+    let family = if v6 { std.sys.IpFamily.V6 } else { std.sys.IpFamily.V4 }
+    let fd = std.sys.Net.socket(family, std.sys.SockKind.Datagram) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let dst: std.sys.SocketAddr = if v6 {
+        let o = [0x20u8, 0x01u8, 0x48u8, 0x60u8, 0x48u8, 0x60u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x88u8, 0x88u8]
+        std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(o), 53u16)
+    } else {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([8u8, 8u8, 8u8, 8u8]), 53u16)
+    }
+    let (sa, salen) = std.os.sockaddr_encode(dst)
+    std.os.Libc.connect(fd.borrow().raw_fd(), sa, salen) catch {
+        std.os.Errno { .. } => return .None
+    }
+    let sock: std.os.SockAddrIn = std.os.sockaddr_in(0u16, 0u32)
+    let slen: std.os.SockLen = std.os.SockLen { len: salen }
+    std.os.Libc.getsockname(fd.borrow().raw_fd(), mut sock, mut slen) catch {
+        std.os.Errno { .. } => return .None
+    }
+    let sys_addr = std.os.sockaddr_decode(sock, slen.len) catch {
+        std.os.Errno { .. } => return .None
+    }
+    let ip = me_from_sys_addr(sys_addr).ip
+    if ip.is_unspecified() || ip.is_multicast() || ip.is_v6() != v6 { return .None }
+    .Some(ip)
+}

@@ -1,0 +1,301 @@
+/// Relay TX backpressure state, `relay_bp` delivery, and `SigOut` dispatch for `ConnTable`.
+namespace p2p_relay_srv
+
+/// Maximum distinct paused senders tracked per congested destination connection.
+priv const MRS_BP_MAX_SENDERS_PER_DEST: u64 = 64
+/// Maximum total `(dest, sender)` backpressure entries across all connections.
+priv const MRS_BP_MAX_TOTAL_ENTRIES: u64 = 16_384
+/// Minimum interval between repeated backpressure notices for one `(sender, dest)` pair (20 ms).
+priv const MRS_BP_MIN_INTERVAL_NS: u64 = 20_000_000
+/// Extra TX headroom above `max_data_tx_bytes` for `relay_bp` frames (leaves 48 KiB control reserve untouched).
+priv const MRS_BP_DATA_CAP_EXTRA: u64 = 16_384
+
+@derive(Copy, Eq)
+priv struct BpEntry {
+    dest_idx: u64
+    sender_key: [u8; 32]
+    last_notice_ns: u64
+    last_flags: u8
+}
+
+priv struct BpState {
+    entries: Map<u64, Vec<BpEntry>>
+    total_entries: u64
+    pauses: u64
+    resumes: u64
+    drops: u64
+    last_drop_bp_ns: Option<u64>
+}
+
+priv fn mrs_bp_new() -> BpState {
+    BpState { entries: Map.new(), total_entries: 0, pauses: 0, resumes: 0, drops: 0, last_drop_bp_ns: .None }
+}
+
+priv fn mrs_bp_high_water(ct: ConnTable) -> u64 { (ct.max_data_tx_bytes * 3) / 4 }
+
+priv fn mrs_bp_low_water(ct: ConnTable) -> u64 { ct.max_data_tx_bytes / 4 }
+
+priv fn mrs_bp_find(ct: ConnTable, dest_idx: u64, sender_key: [u8; 32]) -> Option<u64> {
+    let .Some(bucket) = ct.bp.entries.get_view(dest_idx) else { return .None }
+    for i in 0u64..bucket.len() {
+        if bucket[i].sender_key == sender_key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mrs_bp_can_add(ct: ConnTable, dest_idx: u64) -> bool {
+    if ct.bp.total_entries >= MRS_BP_MAX_TOTAL_ENTRIES { return false }
+    let per_dest = match ct.bp.entries.get_view(dest_idx) {
+        .Some(bucket) => bucket.len()
+        .None => 0u64
+    }
+    per_dest < MRS_BP_MAX_SENDERS_PER_DEST
+}
+
+/// Removes every backpressure entry owned by destination connection `dest_idx`.
+priv fn mrs_bp_clear_dest(mut ct: ConnTable, dest_idx: u64) {
+    if ct.bp.total_entries == 0 { return }
+    if ct.bp.entries.remove(dest_idx) is .Some(removed) {
+        ct.bp.total_entries = p2p_core.mc_sat_sub(ct.bp.total_entries, removed.len())
+    }
+}
+
+/// Records a paused state and decides whether to emit a notice now (immediate on first pause or
+/// first DROPPED after a plain PAUSE; otherwise at most once per `MRS_BP_MIN_INTERVAL_NS`).
+priv fn mrs_bp_notice(
+    mut ct: ConnTable, dest_idx: u64, sender_key: [u8; 32], flags: u8, now_ns: u64,
+) -> bool {
+    let found = mrs_bp_find(ct, dest_idx, sender_key)
+    let is_new = found is .None
+    let prev_flags: u8 = 0
+    let last_ns: u64 = 0
+    if found is .Some(i) {
+        if ct.bp.entries.get_view(dest_idx) is .Some(bucket) {
+            prev_flags = bucket[i].last_flags
+            last_ns = bucket[i].last_notice_ns
+        }
+    }
+    if is_new && !mrs_bp_can_add(ct, dest_idx) { return false }
+    let want_drop = (flags & p2p_relay.MR_SIG_BP_FLAG_DROPPED) != 0
+    let prev_has_drop = (prev_flags & p2p_relay.MR_SIG_BP_FLAG_DROPPED) != 0
+    let immediate = is_new || (want_drop && !prev_has_drop)
+    if !immediate && now_ns < p2p_core.mc_sat_add(last_ns, MRS_BP_MIN_INTERVAL_NS) { return false }
+    if found is .Some(i) {
+        let _ = ct.bp.entries.modify(dest_idx, |mut bucket| {
+            bucket[i].last_notice_ns = now_ns
+            bucket[i].last_flags = flags
+        })
+    } else {
+        ct.bp.entries.push_entry(dest_idx, BpEntry {
+            dest_idx, sender_key, last_notice_ns: now_ns, last_flags: flags,
+        })
+        ct.bp.total_entries = ct.bp.total_entries.saturating_add(1)
+    }
+    if (flags & p2p_relay.MR_SIG_BP_FLAG_PAUSE) != 0 { ct.bp.pauses = ct.bp.pauses.saturating_add(1) }
+    if (flags & p2p_relay.MR_SIG_BP_FLAG_DROPPED) != 0 { ct.bp.drops = ct.bp.drops.saturating_add(1) }
+    true
+}
+
+/// Sends one `relay_bp` frame on `idx` using `max_data_tx_bytes + 16 KiB` cap; silently drops
+/// on cap/global-budget overflow and never disconnects the sender.
+priv fn mrs_send_bp_idx(
+    mut ct: ConnTable, idx: u64, payload: [u8],
+    mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if idx >= ct.slots.len() { return }
+    let taken = mrs_conn_take(mut ct, idx)
+    let conn = match move taken { .Some(c) => c, .None => return }
+    let hdr: [u8; 10] = [0u8; 10]
+    let hlen = ws_encode_header(WS_OP_BINARY, payload.len(), mut hdr)
+    let total = p2p_core.mc_sat_add(hlen, payload.len())
+    let pending_before = conn.tx.len() - conn.tx_off
+    let cap = p2p_core.mc_sat_add(ct.max_data_tx_bytes, MRS_BP_DATA_CAP_EXTRA)
+    if p2p_core.mc_sat_add(pending_before, total) > cap || !mrs_ct_has_budget(ct, conn, total, 0) {
+        mrs_conn_put(mut ct, idx, move conn)
+        return
+    }
+    let fd_opt = std.mem.take(mut conn.fd)
+    let fd = match move fd_opt {
+        .Some(f) => f
+        .None => {
+            if mrs_phase_is_timed(conn.phase) { mrs_dec_timed(mut ct) }
+            mrs_partial_clear(mut ct, idx); mrs_bp_clear_dest(mut ct, idx); ct.free.push(idx); mrs_conn_drop(move conn); return
+        }
+    }
+    let ok = true
+    if conn.tx_off == conn.tx.len() {
+        let would_block = false
+        let wrote = try { std.sys.Net.send_vectored2(fd, hdr[0..hlen], payload)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .WouldBlock { would_block = true } else { ok = false }
+                0u64
+            }
+        }
+        if ok && wrote == 0 && !would_block { ok = false }
+        if ok && wrote < total {
+            let queued = if wrote < hlen {
+                mrs_conn_queue2(mut conn, hdr[wrote..hlen], payload, ct.max_tx_bytes)
+            } else {
+                mrs_conn_queue(mut conn, payload[(wrote - hlen)..payload.len()], ct.max_tx_bytes)
+            }
+            if !queued { ok = false }
+        }
+    } else {
+        let queued = mrs_conn_queue2(mut conn, hdr[0..hlen], payload, ct.max_tx_bytes)
+        if !queued { ok = false }
+    }
+    let pending = conn.tx_off < conn.tx.len()
+    if ok { ok = mrs_set_writable(mut conn, fd, idx, pending, mut poller) }
+    if std.mem.replace(mut conn.fd, .Some(move fd)) is .Some(old_fd) { std.sys.Net.close_quiet(move old_fd) }
+    mrs_conn_put(mut ct, idx, move conn)
+    if !ok { mrs_conn_close(mut ct, idx, mut sig, mut poller) }
+}
+
+priv fn mrs_send_bp_peer(
+    mut ct: ConnTable, peer: p2p_core.PeerId, data: [u8],
+    mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(idx) = mrs_find_peer_conn(ct, peer) else { return }
+    mrs_send_bp_idx(mut ct, idx, data, mut sig, mut poller, now_ns)
+}
+
+/// Delivers a `relay_bp` to `sender_key` locally or across a 1-hop cluster link.
+priv fn mrs_bp_emit(
+    mut ct: ConnTable, sender_key: [u8; 32], dest_key: [u8; 32], flags: u8, avail: u32,
+    mut sig: p2p_relay.SigServer, mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if p2p_relay.mr_sig_find_local_peer(sig, sender_key) is .Some(sp) {
+        let data = p2p_relay.mr_sig_encode_relay_bp(dest_key, flags, avail)
+        mrs_send_bp_peer(mut ct, sp, data, mut sig, mut poller, now_ns)
+        return
+    }
+    if cluster.enabled {
+        if p2p_relay.mr_sig_find_remote_link(sig, sender_key) is .Some(link) {
+            let frame = p2p_relay.mr_cl_encode_relay_bp(dest_key, sender_key, flags, avail)
+            cluster_io_send_data(mut cluster, link, frame, mut sig, mut poller, now_ns)
+        }
+    }
+}
+
+/// Emits a rate-limited DROPPED notice for a destination that has no queued backlog to pause on.
+priv fn mrs_bp_emit_transient_drop(
+    mut ct: ConnTable, sender_key: [u8; 32], dest_key: [u8; 32], avail: u32,
+    mut sig: p2p_relay.SigServer, mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if ct.bp.last_drop_bp_ns is .Some(last)
+        && now_ns < p2p_core.mc_sat_add(last, MRS_BP_MIN_INTERVAL_NS) { return }
+    ct.bp.last_drop_bp_ns = .Some(now_ns)
+    ct.bp.drops = ct.bp.drops.saturating_add(1)
+    mrs_bp_emit(mut ct, sender_key, dest_key, p2p_relay.MR_SIG_BP_FLAG_DROPPED, avail, mut sig, mut cluster, mut poller, now_ns)
+}
+
+/// Emits RESUME notices for every paused sender of `dest_idx` once its TX queue drains to low water.
+priv fn mrs_bp_maybe_resume(
+    mut ct: ConnTable, dest_idx: u64,
+    mut sig: p2p_relay.SigServer, mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if ct.bp.total_entries == 0 || !ct.bp.entries.contains(dest_idx) { return }
+    let pending_after: u64 = if dest_idx < ct.slots.len() {
+        match ct.slots[dest_idx] {
+            .Some(c) => c.tx.len() - c.tx_off
+            .None => 0u64
+        }
+    } else { 0u64 }
+    if pending_after > mrs_bp_low_water(ct) { return }
+    let .Some(to_resume) = ct.bp.entries.remove(dest_idx) else { return }
+    ct.bp.total_entries = p2p_core.mc_sat_sub(ct.bp.total_entries, to_resume.len())
+    let avail = std.num.min(
+        std.u32.MAX.to_u64(), p2p_core.mc_sat_sub(ct.max_data_tx_bytes, pending_after),
+    ).to_u32()
+    let dest_key: [u8; 32] = [0u8; 32]
+    let have_key = if dest_idx < ct.slots.len() {
+        match ct.slots[dest_idx] {
+            .Some(c) => if c.phase is .WebSocket { peer } {
+                if p2p_relay.mr_sig_peer_key(sig, peer) is .Some(k) {
+                    let _ = std.slice.copy_bytes(mut dest_key, k)
+                    true
+                } else { false }
+            } else { false }
+            .None => false
+        }
+    } else { false }
+    for e in to_resume {
+        ct.bp.resumes = ct.bp.resumes.saturating_add(1)
+        if have_key {
+            mrs_bp_emit(mut ct, e.sender_key, dest_key, p2p_relay.MR_SIG_BP_FLAG_RESUME, avail, mut sig, mut cluster, mut poller, now_ns)
+        }
+    }
+}
+
+/// Flushes `idx` and emits RESUME notices to any senders paused on it.
+priv fn mrs_conn_flush_bp(
+    mut ct: ConnTable, idx: u64,
+    mut sig: p2p_relay.SigServer, mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    mrs_conn_flush(mut ct, idx, mut sig, mut poller)
+    mrs_bp_maybe_resume(mut ct, idx, mut sig, mut cluster, mut poller, now_ns)
+}
+
+/// Forwards one server-stamped `relay_data` binary frame and raises backpressure when needed.
+priv fn mrs_dispatch_relay_data(
+    mut ct: ConnTable, peer: p2p_core.PeerId, data: [u8],
+    mut sig: p2p_relay.SigServer, mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(dest_idx) = mrs_find_peer_conn(ct, peer) else { return }
+    let .Some(dest_key) = p2p_relay.mr_sig_peer_key(sig, peer) else { return }
+    let sender_key: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut sender_key, data[1..p2p_relay.MR_SIG_BIN_HDR_BYTES])
+    let (dropped, pending_after) = mrs_send_ws_idx(
+        mut ct, dest_idx, WS_OP_BINARY, data, true, mut sig, mut poller, now_ns,
+    )
+    let avail = std.num.min(
+        std.u32.MAX.to_u64(), p2p_core.mc_sat_sub(ct.max_data_tx_bytes, pending_after),
+    ).to_u32()
+    let high = mrs_bp_high_water(ct)
+    let low = mrs_bp_low_water(ct)
+    if dropped {
+        if pending_after <= low {
+            mrs_bp_maybe_resume(mut ct, dest_idx, mut sig, mut cluster, mut poller, now_ns)
+            mrs_bp_emit_transient_drop(mut ct, sender_key, dest_key, avail, mut sig, mut cluster, mut poller, now_ns)
+        } else {
+            let flags = p2p_relay.MR_SIG_BP_FLAG_PAUSE | p2p_relay.MR_SIG_BP_FLAG_DROPPED
+            if mrs_bp_notice(mut ct, dest_idx, sender_key, flags, now_ns) {
+                mrs_bp_emit(mut ct, sender_key, dest_key, flags, avail, mut sig, mut cluster, mut poller, now_ns)
+            }
+        }
+    } else if pending_after >= high {
+        let flags = p2p_relay.MR_SIG_BP_FLAG_PAUSE
+        if mrs_bp_notice(mut ct, dest_idx, sender_key, flags, now_ns) {
+            mrs_bp_emit(mut ct, sender_key, dest_key, flags, avail, mut sig, mut cluster, mut poller, now_ns)
+        }
+    } else if pending_after <= low && ct.bp.total_entries > 0 {
+        mrs_bp_maybe_resume(mut ct, dest_idx, mut sig, mut cluster, mut poller, now_ns)
+    }
+}
+
+/// Dispatches all `SigServer`/`Cluster` actions, applying relay backpressure for binary frames.
+priv fn mrs_dispatch_sig_outs(
+    mut ct: ConnTable, outs: Vec<p2p_relay.SigOut>,
+    mut sig: p2p_relay.SigServer, mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    cluster_io_sync_presence(mut cluster, mut sig, mut poller, now_ns)
+    for item in outs {
+        match item {
+            .SendJson { peer, json, discardable } => mrs_send_ws_peer(mut ct, peer, WS_OP_TEXT, std.bytes.of_str(json), discardable, mut sig, mut poller, now_ns)
+            .SendBinary { peer, data } => {
+                if data.len() >= p2p_relay.MR_SIG_BIN_HDR_BYTES && data[0] == p2p_relay.MR_SIG_BIN_TAG_RELAY_DATA {
+                    mrs_dispatch_relay_data(mut ct, peer, data, mut sig, mut cluster, mut poller, now_ns)
+                } else if data.len() > 0 && data[0] == p2p_relay.MR_SIG_BIN_TAG_RELAY_BP {
+                    mrs_send_bp_peer(mut ct, peer, data, mut sig, mut poller, now_ns)
+                } else {
+                    mrs_send_ws_peer(mut ct, peer, WS_OP_BINARY, data, true, mut sig, mut poller, now_ns)
+                }
+            }
+            .Disconnect { peer, reason } => {
+                let close_body = ws_encode_close_payload(ws_close_code(reason), reason)
+                mrs_send_ws_peer(mut ct, peer, WS_OP_CLOSE, close_body, false, mut sig, mut poller, now_ns)
+            }
+            .ClusterSend { link, frame } => cluster_io_send_data(mut cluster, link, frame, mut sig, mut poller, now_ns)
+        }
+    }
+}

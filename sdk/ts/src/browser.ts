@@ -231,8 +231,9 @@ export class BrowserConn implements Carrier {
       return
     }
     if (this._mode === "relay") {
-      if (message.byteLength > MAX_RELAY_DATA_BYTES) {
-        throw new RangeError(`frame of ${message.byteLength} bytes exceeds max ${MAX_RELAY_DATA_BYTES}`)
+      const max = this.signal.limits?.maxRelayDataBytes ?? MAX_RELAY_DATA_BYTES
+      if (message.byteLength > max) {
+        throw new RangeError(`frame of ${message.byteLength} bytes exceeds max ${max}`)
       }
       if (!this.signal.sendRelay(this.remoteKey, message)) {
         throw new ConnClosedError(CloseReason.Transient, true)

@@ -95,10 +95,11 @@ priv fn mrs_run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.St
     let sig_cfg = p2p_relay.SigConfig {
         max_peers: config.max_conns,
         max_queue_per_peer: 64,
-        rate_burst: 120,
-        rate_per_sec: 60,
+        rate_burst: config.rate_burst,
+        rate_per_sec: config.rate_per_sec,
         auth_timeout_ms: 15_000,
         idle_timeout_ms: 120_000,
+        max_tx_buf_bytes: config.max_data_tx_bytes,
     }
     let sig = p2p_relay.mr_sig_new(sig_cfg, sig_seed)
     p2p_core.mc_wipe(mut sig_seed)
@@ -117,9 +118,11 @@ priv fn mrs_run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.St
     }
     let cl_mode = if cluster.enabled { cluster.advertise.clone() } else { "off" }
     let ip_str = p2p_ice.mi_format_ip(config.public_ip)
-    std.sys.Stdio.eprintln("p2p-relay listening on ${config.hostname}: http/ws=$sock_mode max_conns=${config.max_conns} udp=$ip_str:${config.turn_port} relay=${config.port_min}-${config.port_max} realm=${config.realm} cluster=$cl_mode")
+    std.sys.Stdio.eprintln("p2p-relay listening on ${config.hostname}: http/ws=$sock_mode max_conns=${config.max_conns} udp=$ip_str:${config.turn_port} relay=${config.port_min}-${config.port_max} realm=${config.realm} cluster=$cl_mode max_data_tx=${config.max_data_tx_bytes} rate=${config.rate_per_sec}/${config.rate_burst}")
 
-    let ct = mrs_ct_new(config.max_conns)
+    let ct = mrs_ct_new_with_tx(config.max_conns, config.max_data_tx_bytes)
+    let stats_period_ns = config.stats_interval_secs.saturating_mul(1_000_000_000)
+    let next_stats_ns = if stats_period_ns > 0 { p2p_core.mc_sat_add(start_mono, stats_period_ns) } else { std.u64.MAX }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(512)
     while true {
         let mono_ns = std.sys.Clock.now()
@@ -143,7 +146,7 @@ priv fn mrs_run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.St
             } else if tok >= MRS_TOKEN_CONN_BASE && tok < MRS_TOKEN_CONN_END {
                 let idx = tok - MRS_TOKEN_CONN_BASE
                 if ev.readable { mrs_on_conn_readable(mut ct, idx, mut sig, mut cluster, mut poller, now_mono) }
-                if ev.writable { mrs_conn_flush(mut ct, idx, mut sig, mut poller) }
+                if ev.writable { mrs_conn_flush_bp(mut ct, idx, mut sig, mut cluster, mut poller, now_mono) }
                 if ev.hangup || ev.error { mrs_conn_close(mut ct, idx, mut sig, mut poller) }
             }
         }
@@ -155,6 +158,10 @@ priv fn mrs_run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.St
         cluster_io_sync_presence(mut cluster, mut sig, mut poller, now_mono)
         cluster_io_on_timer(mut cluster, mut sig, mut poller, now_mono)
         turn_io_on_timer(mut turn_io, mut poller)
+        if stats_period_ns > 0 && now_mono >= next_stats_ns {
+            std.sys.Stdio.eprintln("p2p-relay stats: dropped_data_tx=${ct.dropped_data_tx} bp_pause=${ct.bp.pauses} bp_resume=${ct.bp.resumes} bp_drop=${ct.bp.drops}")
+            next_stats_ns = p2p_core.mc_sat_add(now_mono, stats_period_ns)
+        }
     }
 
     for i in 0u64..ct.slots.len() { mrs_conn_close(mut ct, i, mut sig, mut poller) }
