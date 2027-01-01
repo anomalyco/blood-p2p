@@ -644,3 +644,174 @@ test "direct path is not throttled by tiny relay limits or relay PAUSE" { provid
     assert mn_relay_in_flight(p.a) == 0
     assert mn_relay_paused(p.a)
 }}
+
+test "expired relay pacing deadlines clear on timer for direct and relay paths" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    mn_upgrade(mut p)
+    assert mn_via_channel(p.a)
+    let base = p.now
+    mn_on_relay_rate_limited(mut p.a, base)
+    let _ = mn_on_relay_backpressure(mut p.a, p2p_relay.MR_SIG_BP_FLAG_PAUSE, 0, base)
+    assert mn_relay_paused(p.a)
+    assert p.a.pace.rate_pause_until_ns is .Some(_)
+    let past = mn_after_ms(base, 2500)
+    let _ = mn_on_timer(mut p.a, past)
+    assert !mn_relay_paused(p.a)
+    assert p.a.pace.rate_pause_until_ns is .None
+    assert !p.a.pace.want_rate_wake
+    match mn_next_deadline_ns(p.a) {
+        .Some(dl) => assert dl > past,
+        .None => ()
+    }
+
+    let r = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut r)
+    mn_relay(mut r)
+    let (st, acts) = mn_send(mut r.a, 0, [1u8; 32], r.now)
+    assert st == .Sent && acts.len() == 1
+    let rbase = mn_relay_cwnd(r.a)
+    let dropped = mn_on_relay_backpressure(mut r.a, p2p_relay.MR_SIG_BP_FLAG_DROPPED, 0, r.now)
+    assert dropped.is_empty() && !mn_relay_paused(r.a)
+    assert mn_relay_pace_stats(r.a).bp_drops == 1 && mn_relay_cwnd(r.a) == rbase / 2
+    let repair = mn_after_ms(r.now, 50)
+    assert mn_next_deadline_ns(r.a) is .Some(dl) && dl <= repair
+    let rtx = mn_on_timer(mut r.a, repair)
+    assert rtx.len() == 1 && rtx[0] is .SendRelay { .. }
+
+    let q = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut q)
+    mn_relay(mut q)
+    mn_on_relay_rate_limited(mut q.a, q.now)
+    let until = mn_after_ms(q.now, 100)
+    assert mn_next_deadline_ns(q.a) == .Some(until)
+    let _ = mn_on_timer(mut q.a, until + 1)
+    assert q.a.pace.rate_pause_until_ns is .None
+    match mn_next_deadline_ns(q.a) {
+        .Some(dl) => assert dl > until + 1,
+        .None => ()
+    }
+}}
+
+test "relay RTO resends only head frame on delayed ACK burst without spurious fast_rtx" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    let chunk = std.bytes.Bytes.zeroed(RP_CHUNK_BYTES).into_vec()
+    let to_b: std.VecDeque<RpInFlight> = std.VecDeque.new()
+    let to_a: std.VecDeque<RpInFlight> = std.VecDeque.new()
+    let t0 = p.now / RPT_NS_PER_MS
+    let base_bytes = mn_stats(p.a).bytes_tx_relay
+    for _ in 0u64..4 {
+        let now_ns = p.now
+        let (st, acts) = mn_send(mut p.a, 0, chunk.view_of(), now_ns)
+        assert st == .Sent
+        for act in move acts {
+            match act {
+                .SendRelay { bytes } => to_b.push_back(RpInFlight { due_ms: t0 + 5, bytes: move bytes }),
+                _ => ()
+            }
+        }
+    }
+    assert mn_stats(p.a).bytes_tx_relay == base_bytes + 4 * RP_CHUNK_BYTES
+    let delivered = 0u64
+    for ms in t0..(t0 + 900) {
+        let now_ns = ms.saturating_mul(RPT_NS_PER_MS)
+        p.now = now_ns
+        while !to_b.is_empty() {
+            let .Some(front) = to_b.front() else { break }
+            if front.due_ms > ms { break }
+            let .Some(item) = to_b.pop_front() else { break }
+            let RpInFlight { bytes, .. } = move item
+            let acts = mn_on_relay_data(mut p.b, bytes, now_ns)
+            for act in move acts {
+                match act {
+                    .SendRelay { bytes } => {
+                        let due = if bytes[0] == 3 { ms + 550 } else { ms + 5 }
+                        to_a.push_back(RpInFlight { due_ms: due, bytes: move bytes })
+                    },
+                    .Event { ev } => {
+                        match ev { .Frame { bytes, .. } => { delivered += bytes.len() }, _ => () }
+                    },
+                    _ => ()
+                }
+            }
+        }
+        while !to_a.is_empty() {
+            let .Some(front) = to_a.front() else { break }
+            if front.due_ms > ms { break }
+            let .Some(item) = to_a.pop_front() else { break }
+            let RpInFlight { bytes, .. } = move item
+            let acts = mn_on_relay_data(mut p.a, bytes, now_ns)
+            for act in move acts {
+                match act {
+                    .SendRelay { bytes } => to_b.push_back(RpInFlight { due_ms: ms + 5, bytes: move bytes }),
+                    _ => ()
+                }
+            }
+        }
+        let ta = mn_on_timer(mut p.a, now_ns)
+        for act in move ta {
+            match act {
+                .SendRelay { bytes } => to_b.push_back(RpInFlight { due_ms: ms + 5, bytes: move bytes }),
+                _ => ()
+            }
+        }
+        let tb = mn_on_timer(mut p.b, now_ns)
+        for act in move tb {
+            match act {
+                .SendRelay { bytes } => to_a.push_back(RpInFlight { due_ms: ms + 5, bytes: move bytes }),
+                _ => ()
+            }
+        }
+    }
+    assert delivered == 4 * RP_CHUNK_BYTES
+    assert !mn_car_has_unacked(p.a.carrier)
+    assert mn_relay_pace_stats(p.a).fast_rtx == 0
+    let extra = mn_stats(p.a).bytes_tx_relay - base_bytes - 4 * RP_CHUNK_BYTES
+    assert extra <= RP_CHUNK_BYTES
+}}
+
+test "shrinking relay payload limit aborts oversize queued frame instead of blocking" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    let chunk = std.bytes.Bytes.zeroed(RP_CHUNK_BYTES).into_vec()
+    let (st, acts) = mn_send(mut p.a, 0, chunk.view_of(), p.now)
+    assert st == .Sent && acts.len() == 1
+    assert mn_relay_limits(p.a).max_relay_data_bytes == 65_536
+    let small = p2p_relay.RelayLimits { max_relay_data_bytes: 32_768, max_tx_buf_bytes: 131_072, rate_per_sec: 0, rate_burst: 0 }
+    let aborted = mn_set_relay_limits(mut p.a, small, p.now)
+    assert p.a.phase == .Closed
+    let has_abort = false
+    let has_closed = false
+    for act in move aborted {
+        match act {
+            .SendRelay { .. } => { has_abort = true },
+            .Event { ev } => { if ev is .Closed { reason: .Transient, .. } { has_closed = true } },
+            _ => ()
+        }
+    }
+    assert has_abort && has_closed
+
+    let d = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut d)
+    mn_relay(mut d)
+    mn_upgrade(mut d)
+    let (st2, _) = mn_send(mut d.a, 0, chunk.view_of(), d.now)
+    assert st2 == .Sent
+    let alive = mn_set_relay_limits(mut d.a, small, d.now)
+    assert alive.is_empty() && d.a.phase == .Connected && mn_via_channel(d.a)
+    mn_path_set_direct(mut d.a.path, false, .None, 0)
+    let fo: Vec<P2pAction> = []
+    mn_choose(mut d.a, mn_after_ms(d.now, 5000), mut fo)
+    let closed_t = false
+    for act in move fo {
+        match act {
+            .Event { ev } => { if ev is .Closed { reason: .Transient, .. } { closed_t = true } },
+            _ => ()
+        }
+    }
+    assert closed_t && d.a.phase == .Closed
+}}

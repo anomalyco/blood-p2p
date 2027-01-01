@@ -59,6 +59,8 @@ pub struct CarrierStream {
     priv rx_win_pending: bool
     priv dup_acks: u32 = 0
     priv dup_ack_seq: u32 = 0
+    priv rto_count: u32 = 0
+    priv rtx_head: bool = false
     priv fin_epoch: u64 = 0
     priv reset_epoch: u64 = 0
 }

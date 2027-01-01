@@ -270,6 +270,8 @@ priv fn me_turn_queue(mut tm: TurnMux, peer: p2p_core.SocketAddr, data: [u8]) ->
 }
 priv fn me_turn_apply_outs(mut tm: TurnMux, mut c: p2p_stun.TurnClient, mut outs: Vec<p2p_stun.TurnOut>, now_ns: u64,) -> Vec<p2p_stun.TurnOut> {
     let res: Vec<p2p_stun.TurnOut> = []
+    let st = p2p_stun.turn_state(c)
+    if st == p2p_stun.TurnState.Failed || st == p2p_stun.TurnState.Closed { tm.relayed = .None }
     for item in mut outs {
         let o = std.mem.replace(mut item, me_turn_dummy_out())
         match move o {
@@ -300,8 +302,11 @@ priv fn me_turn_apply_outs(mut tm: TurnMux, mut c: p2p_stun.TurnClient, mut outs
                 res.push(p2p_stun.TurnOut.ChannelBound { peer, channel })
             }
             .Failed { err } => {
+                tm.relayed = .None
+                tm.permitted_ips = []
                 tm.pending_perm_ips = []
                 tm.pending_chan_peers = []
+                me_turn_wipe_queue(mut tm)
                 res.push(p2p_stun.TurnOut.Failed { err })
             }
             .Closed => {
@@ -387,7 +392,7 @@ pub fn me_turn_send_to_peer(mut tm: TurnMux, peer: p2p_core.SocketAddr, data: [u
     let taken = std.mem.replace(mut tm.client, .None)
     let c = match move taken { .Some(x) => x, .None => return [] }
     let out: Vec<p2p_stun.TurnOut> = []
-    if !tm.permitted_ips.contains(peer.ip) {
+    if !p2p_stun.turn_has_permission(c, peer.ip, now_ns) {
         if !tm.pending_perm_ips.contains(peer.ip) {
             let req = p2p_stun.turn_ensure_permission(mut c, peer, now_ns)
             let emitted = me_turn_outs_have_send(req.view_of())

@@ -42,11 +42,14 @@ priv fn pp_keygen_cmd(seed_opt: Option<[u8; 32]>) -> u8 needs { std.sys.Stdio, s
 // ---------- stun ----------
 @derive(Copy)
 struct PpStunRes { mapped: Option<p2p_core.SocketAddr>, rtt_ms: Option<u64> }
-priv fn pp_stun_resolve(addr: str) -> Option<p2p_core.SocketAddr> needs { std.sys.Dns } {
-    let .Ok((host, port)) = p2p_endpoint.me_parse_host_port(addr) else { return .None }
-    let addrs = match p2p_endpoint.me_resolve_addrs(host, port, true) { .Ok(v) => v, .Err(_) => return .None }
-    for a in addrs { if a.ip.is_v4() { return .Some(a) } }
-    .None
+priv fn pp_stun_resolve(addr: str) -> Result<p2p_core.SocketAddr, str> needs { std.sys.Dns } {
+    let .Ok((host, port)) = p2p_endpoint.me_parse_host_port(addr) else { return .Err("invalid stun address") }
+    let addrs = match p2p_endpoint.me_resolve_addrs(host, port, true) {
+        .Ok(v) => v
+        .Err(_) => return .Err("dns resolution failed")
+    }
+    for a in addrs { if a.ip.is_v4() { return .Ok(a) } }
+    .Err("no IPv4 address")
 }
 priv fn pp_probe_one(mut sock: p2p_endpoint.UdpSock, mut poller: std.sys.Poller, target: Option<p2p_core.SocketAddr>, timeout_ms: u64) -> PpStunRes needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
     let empty = PpStunRes { mapped: .None, rtt_ms: .None }; let .Some(addr) = target else { return empty }
@@ -89,15 +92,23 @@ priv fn pp_is_direct_mapped(mapped: p2p_core.SocketAddr, local: p2p_core.SocketA
     for a in locals { let ip = p2p_core.IpAddr.V4 { octets: a.octets() }; if ip == mapped.ip { return true } }
     false
 }
-priv fn pp_nat_classify(r1: PpStunRes, r2: PpStunRes, has2: bool, local: p2p_core.SocketAddr, bind: p2p_core.SocketAddr) -> str needs { std.sys.Net } {
+/// Classifies STUN outcomes without network I/O, reporting DNS_ERROR when no target resolved.
+priv fn pp_nat_classify_pair(m1: Option<p2p_core.SocketAddr>, m2: Option<p2p_core.SocketAddr>, has2: bool, resolved1: bool, resolved2: bool) -> str {
+    if !resolved1 && (!has2 || !resolved2) { return "DNS_ERROR" }
     if !has2 {
-        if r1.mapped is .Some(_) { return "SINGLE_STUN" }
+        if m1 is .Some(_) { return "SINGLE_STUN" }
         return "UDP_BLOCKED"
     }
-    if r1.mapped is .None && r2.mapped is .None { return "UDP_BLOCKED" }
-    if r1.mapped is .None || r2.mapped is .None { return "SINGLE_STUN" }
-    let .Some(a1) = r1.mapped else { return "SINGLE_STUN" }; let .Some(a2) = r2.mapped else { return "SINGLE_STUN" }
+    if m1 is .None && m2 is .None { return "UDP_BLOCKED" }
+    if m1 is .None || m2 is .None { return "SINGLE_STUN" }
+    let .Some(a1) = m1 else { return "SINGLE_STUN" }; let .Some(a2) = m2 else { return "SINGLE_STUN" }
     if a1 != a2 { return "EDM_SYMMETRIC" }
+    "SAME"
+}
+priv fn pp_nat_classify(r1: PpStunRes, r2: PpStunRes, has2: bool, resolved1: bool, resolved2: bool, local: p2p_core.SocketAddr, bind: p2p_core.SocketAddr) -> str needs { std.sys.Net } {
+    let base = pp_nat_classify_pair(r1.mapped, r2.mapped, has2, resolved1, resolved2)
+    if base != "SAME" { return base }
+    let .Some(a1) = r1.mapped else { return "SINGLE_STUN" }
     if pp_is_direct_mapped(a1, local, bind) { return "DIRECT" }
     "EIM"
 }
@@ -107,12 +118,16 @@ priv fn pp_stun_cmd(a: StunArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std
         .Ok(s) => s
         .Err(e) => { let _ = std.sys.Poll.close(mut poller) catch { e => { let _ = e; () } }; pp_emit_error("udp bind failed: $e"); return 1 }
     }
-    let local = sock.local; let r1 = pp_probe_one(mut sock, mut poller, pp_stun_resolve(a.stun), a.timeout_ms); let has2 = a.stun2 is .Some(_); let r2 = if a.stun2 is .Some(s2) { pp_probe_one(mut sock, mut poller, pp_stun_resolve(s2), a.timeout_ms) }
+    let local = sock.local; let r1_target: Option<p2p_core.SocketAddr> = .None; let r1_err = ""
+    match pp_stun_resolve(a.stun) { .Ok(addr) => r1_target = .Some(addr), .Err(e) => r1_err = e }
+    let has2 = a.stun2 is .Some(_); let r2_target: Option<p2p_core.SocketAddr> = .None; let r2_err = ""
+    if a.stun2 is .Some(s2) { match pp_stun_resolve(s2) { .Ok(addr) => r2_target = .Some(addr), .Err(e) => r2_err = e } }
+    let r1 = pp_probe_one(mut sock, mut poller, r1_target, a.timeout_ms); let r2 = if has2 { pp_probe_one(mut sock, mut poller, r2_target, a.timeout_ms) }
         else { PpStunRes { mapped: .None, rtt_ms: .None } }
     p2p_endpoint.me_udp_close(mut sock, mut poller); p2p_endpoint.me_udp_drop(move sock)
     let _ = std.sys.Poll.close(mut poller) catch { e => { let _ = e; () } }
-    let nat = pp_nat_classify(r1, r2, has2, local, a.bind)
-    pp_emit("{\"event\":\"stun\",\"local\":${pp_json_opt_addr(.Some(local))},\"stun1\":${pp_json_opt_addr(r1.mapped)},\"stun1_rtt_ms\":${pp_json_opt_u64(r1.rtt_ms)},\"stun2\":${pp_json_opt_addr(r2.mapped)},\"stun2_rtt_ms\":${pp_json_opt_u64(r2.rtt_ms)},\"nat\":${pp_json_str(nat)}}")
+    let nat = pp_nat_classify(r1, r2, has2, r1_target is .Some(_), r2_target is .Some(_), local, a.bind)
+    pp_emit("{\"event\":\"stun\",\"local\":${pp_json_opt_addr(.Some(local))},\"stun1\":${pp_json_opt_addr(r1.mapped)},\"stun1_rtt_ms\":${pp_json_opt_u64(r1.rtt_ms)},\"stun1_err\":${pp_json_str(r1_err)},\"stun2\":${pp_json_opt_addr(r2.mapped)},\"stun2_rtt_ms\":${pp_json_opt_u64(r2.rtt_ms)},\"stun2_err\":${pp_json_str(r2_err)},\"nat\":${pp_json_str(nat)}}")
     0
 }
 // ---------- shared endpoint setup / telemetry ----------
@@ -182,10 +197,10 @@ priv fn pp_make_report(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId, role
     }
 }
 // ---------- listen ----------
-struct LStream { id: u16, bytes: u64, sha: std.crypto.Sha256, eof: bool, stopped: bool, done_sent: bool, tx_closed: bool, pending: std.VecDeque<Vec<u8>>, pending_bytes: u64, final_hex: str }
+struct LStream { id: u16, bytes: u64, sha: std.crypto.Sha256, eof: bool, stopped: bool, reset: bool, receipt_queued: bool, done_sent: bool, tx_closed: bool, pending: std.VecDeque<Vec<u8>>, pending_bytes: u64, final_hex: str }
 struct LConn { conn: p2p_endpoint.Conn, streams: Vec<LStream>, conn_sha: std.crypto.Sha256, tx_sha: std.crypto.Sha256, bytes_rx: u64, bytes_tx: u64, paused_once: bool, closed: bool, half_closed: bool, complete: bool, started_ns: u64, last_activity_ns: u64 }
 priv fn pp_new_lstream(id: u16) -> LStream {
-    LStream { id, bytes: 0, sha: std.crypto.Sha256.new(), eof: false, stopped: false, done_sent: false, tx_closed: false, pending: std.VecDeque.new(), pending_bytes: 0, final_hex: "" }
+    LStream { id, bytes: 0, sha: std.crypto.Sha256.new(), eof: false, stopped: false, reset: false, receipt_queued: false, done_sent: false, tx_closed: false, pending: std.VecDeque.new(), pending_bytes: 0, final_hex: "" }
 }
 priv fn pp_new_lconn(c: p2p_endpoint.Conn, raw_dc: bool, now: u64) -> LConn {
     let lc = LConn { conn: c, streams: [], conn_sha: std.crypto.Sha256.new(), tx_sha: std.crypto.Sha256.new(), bytes_rx: 0, bytes_tx: 0, paused_once: false, closed: false, half_closed: false, complete: false, started_ns: now, last_activity_ns: now }
@@ -196,9 +211,18 @@ priv fn pp_has_stream(lc: LConn, sid: u16) -> bool {
     for s in lc.streams { if s.id == sid { return true } }
     false
 }
+priv fn pp_lconn_any_reset(lc: LConn) -> bool {
+    for s in lc.streams { if s.reset { return true } }
+    false
+}
 priv fn pp_lconn_all_done(lc: LConn) -> bool {
     if lc.streams.len() == 0 { return false }
-    for s in lc.streams { if !s.done_sent { return false } }
+    for s in lc.streams { if !s.done_sent || !s.receipt_queued || s.reset { return false } }
+    true
+}
+priv fn pp_lconn_terminal(lc: LConn) -> bool {
+    if lc.streams.len() == 0 { return false }
+    for s in lc.streams { if !s.done_sent && !s.reset { return false } }
     true
 }
 priv fn pp_lconn_pending_empty(lc: LConn) -> bool {
@@ -206,9 +230,9 @@ priv fn pp_lconn_pending_empty(lc: LConn) -> bool {
     true
 }
 priv fn pp_listen_finish(mut ep: p2p_endpoint.Endpoint, lc: LConn, sink: bool, expect_bytes: u64) -> (bool, PpReport) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
-    let cid = lc.conn.id; let remote_key = lc.conn.remote_key; let bytes_rx = lc.bytes_rx; let bytes_tx = lc.bytes_tx; let delivered = if sink {
-        pp_lconn_all_done(lc) && lc.streams.len() > 0 && (expect_bytes == 0 || bytes_rx >= expect_bytes)
-    } else { if expect_bytes > 0 { bytes_tx >= expect_bytes } else { bytes_tx == bytes_rx } }
+    let cid = lc.conn.id; let remote_key = lc.conn.remote_key; let bytes_rx = lc.bytes_rx; let bytes_tx = lc.bytes_tx; let any_reset = pp_lconn_any_reset(lc); let delivered = if sink {
+        pp_lconn_all_done(lc) && !any_reset && lc.streams.len() > 0 && (expect_bytes == 0 || bytes_rx >= expect_bytes)
+    } else { if any_reset { false } else if expect_bytes > 0 { bytes_tx >= expect_bytes } else { bytes_tx == bytes_rx } }
     let rx_sha = lc.conn_sha; let tx_sha = lc.tx_sha; let rx_hex = std.enc.hex_str(rx_sha.finish()); let tx_hex = std.enc.hex_str(tx_sha.finish())
     let s_a = rx_hex.clone(); let s_b = if sink { rx_hex.clone() } else { tx_hex.clone() }; let smatch = if sink { true } else { rx_hex == tx_hex }; let elapsed_ns = p2p_core.mc_sat_sub(std.sys.Clock.now(), lc.started_ns)
     let rep = pp_make_report(mut ep, cid, "listen", delivered, bytes_tx, bytes_rx, s_a, s_b, smatch, elapsed_ns, bytes_rx, remote_key)
@@ -265,7 +289,7 @@ priv fn pp_listen_loop(mut ep: p2p_endpoint.Endpoint, a: ListenArgs) -> u8 needs
                             }
                             .Empty => { keep = false }
                             .Eof => { conns[ci].streams[si].eof = true; keep = false }
-                            .Reset { code: _c } => { conns[ci].streams[si].eof = true; conns[ci].streams[si].stopped = true; keep = false }
+                            .Reset { code: _c } => { conns[ci].streams[si].reset = true; conns[ci].streams[si].eof = true; conns[ci].streams[si].stopped = true; keep = false }
                             .Closed { reason: _rs, retryable: _rt } => { conns[ci].closed = true; keep = false }
                         }
                     }
@@ -276,7 +300,7 @@ priv fn pp_listen_loop(mut ep: p2p_endpoint.Endpoint, a: ListenArgs) -> u8 needs
                         let digest: [u8; 32] = conns[ci].streams[si].sha.finish(); conns[ci].streams[si].final_hex = std.enc.hex_str(digest)
                         let line = pp_format_done_receipt(conns[ci].streams[si].bytes, conns[ci].streams[si].final_hex); let b = std.bytes.Bytes.with_capacity(line.len()); b.push_str(line)
                         let fb = b.into_vec(); conns[ci].streams[si].pending_bytes = p2p_core.mc_sat_add(conns[ci].streams[si].pending_bytes, fb.len())
-                        conns[ci].streams[si].pending.push_back(move fb); conns[ci].streams[si].stopped = true
+                        conns[ci].streams[si].pending.push_back(move fb); conns[ci].streams[si].receipt_queued = true; conns[ci].streams[si].stopped = true
                     }
                 }
                 let flushed: u64 = 0
@@ -295,7 +319,7 @@ priv fn pp_listen_loop(mut ep: p2p_endpoint.Endpoint, a: ListenArgs) -> u8 needs
                     else if res is .Closed { conns[ci].closed = true; break }
                     else if res is .InvalidFormat { conns[ci].closed = true; ok_all = false; break }
                 }
-                if sink && conns[ci].streams[si].stopped && !conns[ci].streams[si].done_sent && conns[ci].streams[si].pending.is_empty() {
+                if sink && conns[ci].streams[si].stopped && !conns[ci].streams[si].done_sent && conns[ci].streams[si].receipt_queued && !conns[ci].streams[si].reset && conns[ci].streams[si].pending.is_empty() {
                     conns[ci].streams[si].done_sent = true
                     if !raw_dc && !conns[ci].streams[si].tx_closed { p2p_endpoint.me_close_stream(mut ep, cid, sid); conns[ci].streams[si].tx_closed = true }
                 }
@@ -306,9 +330,11 @@ priv fn pp_listen_loop(mut ep: p2p_endpoint.Endpoint, a: ListenArgs) -> u8 needs
             }
             if !conns[ci].complete && !conns[ci].closed {
                 if sink {
-                    if pp_lconn_all_done(conns[ci]) && (if expect_bytes > 0 { conns[ci].bytes_rx >= expect_bytes } else { conns[ci].half_closed || conns[ci].closed }) {
-                        conns[ci].complete = true
-                    }
+                    let any_reset = pp_lconn_any_reset(conns[ci])
+                    let base_done = pp_lconn_terminal(conns[ci])
+                    let drain_ok = if any_reset { conns[ci].half_closed || conns[ci].closed }
+                        else if expect_bytes > 0 { conns[ci].bytes_rx >= expect_bytes } else { conns[ci].half_closed || conns[ci].closed }
+                    if base_done && drain_ok { conns[ci].complete = true }
                 } else if expect_bytes > 0 && conns[ci].bytes_tx >= expect_bytes && pp_lconn_pending_empty(conns[ci]) {
                     conns[ci].complete = true
                 }
@@ -341,7 +367,7 @@ priv fn pp_listen_loop(mut ep: p2p_endpoint.Endpoint, a: ListenArgs) -> u8 needs
         if !conns[k].closed { p2p_endpoint.me_close_conn(mut ep, cid) }
     }
     // Drain any still-closing connections concurrently without stalling active peers.
-    let drain_dl = p2p_core.mc_sat_add(std.sys.Clock.now(), 1_500_000_000u64)
+    let drain_dl = p2p_core.mc_sat_add(std.sys.Clock.now(), 3_000_000_000u64)
     while p2p_endpoint.me_conn_count(ep) > 0 && std.sys.Clock.now() < drain_dl {
         let _ = p2p_endpoint.me_step(mut ep, 20u64)
         while p2p_endpoint.me_poll_event(mut ep) is .Some(_) {}
@@ -353,6 +379,12 @@ priv fn pp_listen_loop(mut ep: p2p_endpoint.Endpoint, a: ListenArgs) -> u8 needs
 }
 priv fn pp_listen_cmd(a: ListenArgs) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto } {
     let cfg = match pp_build_config(a.common) { .Ok(c) => c, .Err(msg) => { pp_emit_error(msg); return 1 } }
+    if !a.common.protocol.is_empty() {
+        cfg.accept_pool = .Some(p2p_conn.AcceptConfig {
+            budgets: [p2p_conn.ProtoBudget { protocol: a.common.protocol.clone(), max_pending: 256 }],
+            max_total: 256, ttl_ns: 15_000_000_000, max_per_source: 64,
+        })
+    }
     let ep = match p2p_endpoint.me_bind(cfg) { .Ok(e) => e, .Err(e) => { pp_emit_error("bind failed: $e"); return 1 } }
     p2p_endpoint.me_tune_udp(ep); p2p_endpoint.me_refresh_default_routes(mut ep)
     match p2p_endpoint.me_wait_ready(mut ep, a.common.ready_timeout_ms) {
@@ -394,7 +426,7 @@ priv fn pp_run_bench(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId, raw_dc
             i += 1
         }
     }
-    let chunk = std.Vec.zeroed_u8(chunk_bytes); let bytes_recv: u64 = 0; let done_count: u64 = 0; let timed_out = false; let conn_lost = false; let invalid = false
+    let chunk = std.Vec.zeroed_u8(chunk_bytes); let bytes_recv: u64 = 0; let done_count: u64 = 0; let timed_out = false; let conn_lost = false; let invalid = false; let fail_msg = ""
     while done_count < streams.len() {
         if deadline is .Some(d) && std.sys.Clock.now() >= d { timed_out = true; break }
         let progressed = false; let si: u64 = 0
@@ -407,11 +439,11 @@ priv fn pp_run_bench(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId, raw_dc
                 let n = std.num.min(chunk_bytes, streams[si].total - streams[si].sent); pp_fill_chunk(mut chunk, streams[si].id, streams[si].sent); let view = chunk.view_range(0, n); let res = p2p_endpoint.me_try_send(mut ep, cid, streams[si].id, view)
                 if res is .Sent { streams[si].sha.update(view); streams[si].sent = p2p_core.mc_sat_add(streams[si].sent, n); progressed = true }
                 else if res is .Closed { conn_lost = true }
-                else if res is .InvalidFormat { invalid = true; break }
+                else if res is .InvalidFormat { fail_msg = "bench send invalid format"; invalid = true; break }
             }
             si += 1
         }
-        if invalid { break }
+        if invalid || fail_msg.len() > 0 || conn_lost { break }
         let si2: u64 = 0
         while si2 < streams.len() {
             if !streams[si2].receipt_done {
@@ -419,6 +451,9 @@ priv fn pp_run_bench(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId, raw_dc
                 if r is .Data { bytes } {
                     let n = bytes.len()
                     if n > 0 {
+                        if streams[si2].rx_buf.len() + n > PP_DONE_RX_MAX_BYTES {
+                            fail_msg = "invalid oversized DONE receipt"; invalid = true; break
+                        }
                         streams[si2].rx_buf.push_bytes(bytes); bytes_recv = p2p_core.mc_sat_add(bytes_recv, n)
                         progressed = true; let parsed = pp_parse_done_receipt(streams[si2].rx_buf.view_range(0, streams[si2].rx_buf.len()))
                         if parsed is .Some(rc) {
@@ -427,14 +462,15 @@ priv fn pp_run_bench(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId, raw_dc
                             done_count += 1
                         }
                     }
-                } else if r is .Eof { streams[si2].eof = true }
-                else if r is .Closed { reason: _r, retryable: _t } { conn_lost = true }
-                else if r is .Reset { code: _c } { invalid = true; break }
+                } else if r is .Eof {
+                    streams[si2].eof = true; fail_msg = "bench EOF before DONE receipt"; invalid = true; break
+                } else if r is .Closed { reason: _r, retryable: _t } { conn_lost = true; break }
+                else if r is .Reset { code: _c } { fail_msg = "bench stream reset"; invalid = true; break }
             }
             si2 += 1
         }
-        if invalid || done_count >= streams.len() { break }
-        if pp_drain_events(mut ep, cid) { conn_lost = true }
+        if invalid || fail_msg.len() > 0 || done_count >= streams.len() || conn_lost { break }
+        if pp_drain_events(mut ep, cid) { conn_lost = true; break }
         let wait_ms = if progressed { 0u64 } else { 20u64 }; let _ = p2p_endpoint.me_step(mut ep, wait_ms)
     }
     let local_hexes: Vec<str> = []; let remote_hexes: Vec<str> = []; let bytes_sent: u64 = 0; let all_ok = true; let all_done = true
@@ -449,8 +485,9 @@ priv fn pp_run_bench(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId, raw_dc
         if !streams[i].receipt_ok || streams[i].sent != streams[i].total { all_ok = false }
     }
     let local_comb = pp_combine_digests_hex(local_hexes); let remote_comb = if all_done { pp_combine_digests_hex(remote_hexes) } else { "" }
-    let ok = !timed_out && !invalid && all_done && all_ok && local_comb == remote_comb && local_comb.len() == 64; let err = if ok { "" }
+    let ok = !timed_out && !invalid && fail_msg.len() == 0 && all_done && all_ok && local_comb == remote_comb && local_comb.len() == 64; let err = if ok { "" }
         else if timed_out { "bench timed out" }
+        else if fail_msg.len() > 0 { fail_msg.clone() }
         else if invalid { "bench invalid frame/stream reset" }
         else if !all_done { if conn_lost { "bench connection closed before DONE receipts" } else { "bench incomplete: missing DONE receipts" } }
         else { "bench DONE receipt mismatch" }

@@ -166,6 +166,9 @@ test "listen argument parsing covers defaults and full flag set" {
     assert ppt_is_err(["listen", "--relay"])
     assert ppt_is_err(["listen", "--bind", "not-an-addr"])
     assert ppt_is_err(["listen", "--protocol"])
+    assert ppt_is_err(["listen", "--protocol", "bad protocol"])
+    assert ppt_is_err(["listen", "--protocol", ""])
+    assert ppt_is_err(["listen", "--protocol", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"])
     assert ppt_is_err(["listen", "--bench-bytes", "10"])
     assert ppt_is_err(["listen", "--restart-ice"])
     assert ppt_is_err(["listen", "--timeout-ms", "-1"])
@@ -217,6 +220,23 @@ test "dial argument parsing covers positional key and flags" {
     assert ppt_is_err(["dial", key_hex.clone(), "--sink"])
     assert ppt_is_err(["dial", key_hex.clone(), "--expect-bytes", "10"])
     assert ppt_is_err(["dial", key_hex.clone(), "--rx-pause-ms", "10"])
+    assert ppt_is_err(["dial", key_hex.clone(), "--protocol", "bad protocol"])
+    match ppt_parse(["dial", key_hex.clone(), "--protocol", "bench/1"]) {
+        .Dial { args } => assert args.common.protocol == "bench/1"
+        _ => assert false
+    }
+}
+test "NAT classification distinguishes DNS failure from UDP blocking" {
+    assert pp_nat_classify_pair(.None, .None, false, false, false) == "DNS_ERROR"
+    assert pp_nat_classify_pair(.None, .None, true, false, false) == "DNS_ERROR"
+    assert pp_nat_classify_pair(.None, .None, false, true, false) == "UDP_BLOCKED"
+    assert pp_nat_classify_pair(.None, .None, true, true, true) == "UDP_BLOCKED"
+    let m1 = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [192, 0, 2, 10] }, port: 5000 }
+    let m2 = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [192, 0, 2, 11] }, port: 5000 }
+    assert pp_nat_classify_pair(.Some(m1), .None, false, true, false) == "SINGLE_STUN"
+    assert pp_nat_classify_pair(.Some(m1), .Some(m1), true, true, true) == "SAME"
+    assert pp_nat_classify_pair(.Some(m1), .Some(m2), true, true, true) == "EDM_SYMMETRIC"
+    assert pp_nat_classify_pair(.Some(m1), .None, true, true, false) == "SINGLE_STUN"
 }
 test "JSON escaping, optionals, path classes, and relay limits" {
     assert pp_json_escape("") == ""

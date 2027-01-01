@@ -31,6 +31,19 @@ pub const ME_DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000
 priv const ME_NS_PER_MS: u64 = 1_000_000
 /// Nanoseconds per second.
 priv const ME_NS_PER_SEC: u64 = 1_000_000_000
+/// Returns no deadline for zero timeout, otherwise now plus timeout in milliseconds.
+pub fn me_deadline_opt(timeout_ms: u64) -> Option<u64> needs { std.sys.Clock } {
+    if timeout_ms == 0 { .None } else { .Some(me_after_ms(std.sys.Clock.now(), timeout_ms)) }
+}
+/// Converts a deadline into a poll wait budget in milliseconds, capped at one second.
+pub fn me_wait_ms_for(deadline: Option<u64>, now_ns: u64) -> u64 {
+    if deadline is .Some(d) {
+        if now_ns >= d { return 0u64 }
+        let rem = p2p_core.mc_sat_sub(d, now_ns)
+        return (rem + 999_999) / 1_000_000
+    }
+    1000u64
+}
 /// Poll token for the IPv4 UDP socket.
 priv const ME_TOK_UDP4: u64 = 1
 /// Poll token for the IPv6 UDP socket.

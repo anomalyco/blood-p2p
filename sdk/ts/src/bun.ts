@@ -57,6 +57,7 @@ import {
   DEFAULT_STUN_ADDR,
   MAX_FRAME_BYTES,
   MAX_RAW_FRAME_BYTES,
+  MAX_RELAY_DATA_BYTES,
   RELAY_BP_FLAG_RESUME,
   StreamResetError,
   closeReasonFromCode,
@@ -549,6 +550,13 @@ export class PeerConn {
     return this._mode
   }
 
+  /** Maximum single-frame payload for the active transport and negotiated relay limits. */
+  get maxFrameBytes(): number {
+    if (this.rawDataChannel) return MAX_RAW_FRAME_BYTES
+    const relayMax = this.ep.relayLimits?.maxRelayDataBytes ?? MAX_RELAY_DATA_BYTES
+    return Math.min(MAX_FRAME_BYTES, relayMax - 39)
+  }
+
   get rttMs(): number {
     return this._rttMs
   }
@@ -861,6 +869,9 @@ export class PeerConn {
         this.ep._pollAndSchedule(this)
         return Promise.reject(new ConnClosedError(this._closeReason, this._closeRetryable))
       }
+      if (rc === BP_ERR_INVALID_FORMAT) {
+        return Promise.reject(new RangeError(`frame of ${bytes.byteLength} bytes rejected as invalid format`))
+      }
       if (rc !== BP_ERR_FULL && rc !== BP_ERR_WOULD_BLOCK) {
         return Promise.reject(new Error(`bp_conn_send failed (${rc})`))
       }
@@ -877,6 +888,7 @@ export class PeerConn {
     if (this._closed || this._handle === 0n) {
       return Promise.reject(new ConnClosedError(this._closeReason, this._closeRetryable))
     }
+    for (const c of chunks) this.checkFrameSize(c.byteLength)
     let idx = 0
     const existing = this.txQueues.get(streamId)
     if (!existing || existing.head === existing.items.length) {
@@ -907,6 +919,9 @@ export class PeerConn {
           if (rc === BP_ERR_CLOSED) {
             return Promise.reject(new ConnClosedError(this._closeReason, this._closeRetryable))
           }
+          if (rc === BP_ERR_INVALID_FORMAT) {
+            return Promise.reject(new RangeError("frame in batch rejected as invalid format"))
+          }
           return Promise.reject(new Error(`bp_conn_send_batch failed (${rc})`))
         }
         for (let i = 0; i < rc; i++) this._bytesTx += chunks[start + i]!.byteLength
@@ -929,7 +944,7 @@ export class PeerConn {
         q.items.push({
           data: c,
           resolve: isLast ? resolve : noop,
-          reject: isLast ? reject : noop,
+          reject,
         })
       }
     })
@@ -969,8 +984,16 @@ export class PeerConn {
           if (rc === BP_ERR_CLOSED) {
             this.failStreamTxQueue(streamId, new ConnClosedError(this._closeReason, this._closeRetryable))
             streamFailed = true
+            break
           }
-          break
+          if (rc === BP_ERR_FULL || rc === BP_ERR_WOULD_BLOCK) break
+          const err =
+            rc === BP_ERR_INVALID_FORMAT
+              ? new RangeError(`frame of ${head.data.byteLength} bytes rejected as invalid format`)
+              : new Error(`bp_conn_send failed (${rc})`)
+          q.items[q.head++] = undefined as unknown as PendingTx
+          head.reject(err)
+          continue
         }
         const writer = this.ep._sendBatch
         writer.reset()
@@ -992,8 +1015,17 @@ export class PeerConn {
           if (rc === BP_ERR_CLOSED) {
             this.failStreamTxQueue(streamId, new ConnClosedError(this._closeReason, this._closeRetryable))
             streamFailed = true
+            break
           }
-          break
+          if (rc === BP_ERR_FULL || rc === BP_ERR_WOULD_BLOCK || rc === 0) break
+          const head = q.items[q.head]!
+          const err =
+            rc === BP_ERR_INVALID_FORMAT
+              ? new RangeError(`frame of ${head.data.byteLength} bytes rejected as invalid format`)
+              : new Error(`bp_conn_send_batch failed (${rc})`)
+          q.items[q.head++] = undefined as unknown as PendingTx
+          head.reject(err)
+          continue
         }
         for (let i = 0; i < rc; i++) {
           const item = q.items[start + i]!
@@ -1180,7 +1212,7 @@ export class PeerConn {
   }
 
   private checkFrameSize(len: number): void {
-    const max = this.rawDataChannel ? MAX_RAW_FRAME_BYTES : MAX_FRAME_BYTES
+    const max = this.maxFrameBytes
     if (len > max) throw new RangeError(`frame of ${len} bytes exceeds max ${max}`)
   }
 }

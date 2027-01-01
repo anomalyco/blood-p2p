@@ -9,6 +9,7 @@ priv const ME_AUTH_TIMEOUT_MS: u64 = 15_000
 priv const ME_RX_CAP_BYTES: u64 = 2_097_152
 priv const ME_FLUSH_COMPACT_BYTES: u64 = 32_768
 priv const ME_MIN_TX_CAP_BYTES: u64 = 4_194_304
+priv const ME_CTRL_TX_HEADROOM: u64 = 262_144
 priv const ME_MIN_SEND_CAP_BYTES: u64 = 524_288
 priv const ME_RECV_CHUNK_BYTES: u64 = 65_536
 priv const ME_RECV_MAX_CHUNKS: u64 = 16
@@ -39,6 +40,8 @@ pub struct SignalClient {
     max_backoff_ms: u64
     reconnect: bool
     closed: bool
+    started: bool
+    last_err: Option<SignalError>
     fatal: bool
     fatal_err: Option<SignalError>
     fatal_error_emitted: bool
@@ -91,6 +94,9 @@ priv fn me_sig_is_io_phase(sc: SignalClient) -> bool {
 priv fn me_sig_schedule_failover(mut sc: SignalClient, now_ns: u64) {
     if sc.urls.len() == 0 || sc.closed || sc.fatal || !sc.reconnect {
         sc.phase = if sc.urls.len() == 0 { .Offline } else { .Idle }
+        if !sc.reconnect && sc.urls.len() > 0 && !sc.closed && !sc.fatal && sc.last_err is .None {
+            sc.last_err = .Some(SignalError { code: "disconnected", message: "relay connection failed (reconnect disabled)" })
+        }
         return
     }
     let m = sc.urls.len()
@@ -133,7 +139,31 @@ priv fn me_sig_recv_loop(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> u8 needs { 
     1u8
 }
 
+priv fn me_sig_wire_out_len(sc: SignalClient, plain_len: u64) -> u64 {
+    if !(sc.is_tls && me_stls_is_open(sc.tls)) { return plain_len }
+    let off: u64 = 0
+    let total: u64 = 0
+    while off < plain_len {
+        let chunk = std.num.min(16_384u64, plain_len - off)
+        total = p2p_core.mc_sat_add(total, tls.sealed_len(chunk))
+        off += chunk
+    }
+    total
+}
+
+priv fn me_sig_ctrl_cap(sc: SignalClient) -> u64 {
+    let data_cap = if sc.limits is .Some(lim) {
+        std.num.max(ME_MIN_TX_CAP_BYTES, lim.max_tx_buf_bytes.saturating_mul(4))
+    } else {
+        ME_MIN_TX_CAP_BYTES
+    }
+    p2p_core.mc_sat_add(data_cap, ME_CTRL_TX_HEADROOM)
+}
+
 priv fn me_sig_append_frame(mut sc: SignalClient) -> bool {
+    let needed = me_sig_wire_out_len(sc, sc.frame_tx.len())
+    let pending = sc.wire_tx.len() - sc.tx_off
+    if p2p_core.mc_sat_add(pending, needed) > me_sig_ctrl_cap(sc) { return false }
     if sc.is_tls {
         me_stls_seal(mut sc.tls, sc.frame_tx.view_of(), mut sc.wire_tx)
     } else {
@@ -186,10 +216,14 @@ priv fn me_sig_disconnect(
         sc.fatal = true
         let msg = "signal closed (${ws_code})"
         sc.fatal_err = .Some(SignalError { code: fatal_reason.clone(), message: msg.clone() })
+        sc.last_err = .Some(SignalError { code: fatal_reason.clone(), message: msg.clone() })
         if !sc.fatal_error_emitted {
             sc.fatal_error_emitted = true
             out.push(SigEvent.Error { code: fatal_reason.clone(), message: msg.clone(), fatal: true })
         }
+    }
+    if sc.last_err is .None {
+        sc.last_err = .Some(SignalError { code: "disconnected", message: "signal disconnected" })
     }
     me_sig_teardown(mut sc, mut poller, send_ws_close, ws_code, ws_reason, clean_tls)
     if was_authed || !fatal_reason.is_empty() || sc.fatal { out.push(SigEvent.Disconnected { url, fatal: sc.fatal }) }
@@ -239,7 +273,7 @@ priv fn me_sig_process_plain(
                         if !me_sig_queue_ws_frame(mut sc, ME_WS_OP_TEXT, jb.view_of()) { me_sig_drop(mut sc, mut poller, now_ns, mut out); return }
                     }
                     .Authed { limits } => {
-                        sc.authed = true; sc.attempt = 0; sc.limits = .Some(limits); sc.rb = me_rb_new()
+                        sc.authed = true; sc.attempt = 0; sc.last_err = .None; sc.limits = .Some(limits); sc.rb = me_rb_new()
                         me_rb_configure(mut sc.rb, limits.rate_per_sec, limits.rate_burst, now_ns)
                         sc.phase = .Open
                         sc.next_ping_ns = if sc.keepalive_ms > 0 { me_after_ms(now_ns, sc.keepalive_ms) } else { 0 }
@@ -247,6 +281,7 @@ priv fn me_sig_process_plain(
                         out.push(SigEvent.Authed { url, limits })
                     }
                     .InvalidAuthed { code, message } => {
+                        sc.last_err = .Some(SignalError { code: code.clone(), message: message.clone() })
                         out.push(SigEvent.Error { code, message, fatal: false })
                         me_sig_disconnect(mut sc, mut poller, now_ns, true, 1008u16, "invalid_authed", true, "", mut out); return
                     }
@@ -283,13 +318,17 @@ priv fn me_sig_handle_readable(
     }
     if sc.fd is .None { return false }
     if sc.phase is .WsUpgrading { .. } || sc.phase is .Authenticating { .. } || sc.phase is .Open {
+        let peer_closed = false
         if sc.is_tls && me_stls_is_open(sc.tls) {
             let res = me_stls_open(mut sc.tls, mut sc.wire_rx, mut sc.plain_rx, mut sc.wire_tx)
             if res is .Err { me_sig_drop(mut sc, mut poller, now_ns, mut out); return false }
-            if res is .PeerClosed {
-                me_sig_disconnect(mut sc, mut poller, now_ns, false, 0, "", true, "", mut out)
-                return false
-            }
+            if res is .PeerClosed { peer_closed = true }
+        }
+        if peer_closed {
+            me_sig_process_plain(mut sc, mut poller, now_ns, mut out)
+            if sc.fd is .None { return false }
+            me_sig_disconnect(mut sc, mut poller, now_ns, false, 0, "", true, "", mut out)
+            return false
         }
         me_sig_process_plain(mut sc, mut poller, now_ns, mut out)
         if sc.fd is .None { return false }
@@ -322,7 +361,7 @@ pub fn me_sig_new(
     .Ok(SignalClient {
         seed, pub_key, urls: urls.clone(), url_idx: 0,
         keepalive_ms, min_backoff_ms, max_backoff_ms, reconnect,
-        closed: false, fatal: false, fatal_err: .None, fatal_error_emitted: false,
+        closed: false, started: false, last_err: .None, fatal: false, fatal_err: .None, fatal_error_emitted: false,
         authed: false, limits: .None, phase: if offline { .Offline } else { .Idle },
         fd: .None, want_writable: false, addrs: [], addr_idx: 0, is_tls: false,
         tls: tls_state, ws_reasm: me_ws_reasm_new(ME_MAX_JSON_BYTES), ws_expected_accept: "",
@@ -339,6 +378,7 @@ pub fn me_sig_start(
 ) -> Vec<SigEvent> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     let out = me_sig_drain_pending(mut sc)
     if sc.closed || sc.fatal || sc.urls.len() == 0 { return out }
+    sc.started = true
     if sc.phase is .Idle || sc.phase is .Offline {
         me_sig_start_attempt(mut sc, mut poller, now_ns, mut out)
     }
@@ -382,6 +422,7 @@ pub fn me_sig_on_timer(
 ) -> Vec<SigEvent> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     let out = me_sig_drain_pending(mut sc)
     if sc.closed { return out }
+    me_rb_on_timer(mut sc.rb, now_ns)
     let dl = me_sig_phase_deadline(sc)
     if dl is .Some(d) && now_ns >= d {
         if sc.phase is .Backoff { .. } {
@@ -493,7 +534,8 @@ pub fn me_sig_update_urls(
     let was_authed = sc.authed
     me_sig_teardown(mut sc, mut poller, true, 1000u16, "relay_update", true)
     sc.urls = urls.clone(); sc.url_idx = 0; sc.attempt = 0; sc.fatal = false
-    sc.fatal_err = .None; sc.fatal_error_emitted = false
+    sc.fatal_err = .None; sc.fatal_error_emitted = false; sc.last_err = .None
+    sc.started = sc.urls.len() > 0
     sc.phase = if sc.urls.len() == 0 { .Offline } else { .Idle }
     if was_authed { out.push(SigEvent.Disconnected { url: old_url, fatal: false }) }
     if sc.urls.len() == 0 { return .Ok(out) }
@@ -529,6 +571,18 @@ pub fn me_sig_is_offline(sc: SignalClient) -> bool { sc.urls.len() == 0 || sc.cl
 
 /// Returns whether a fatal auth/duplicate-login condition stopped reconnects.
 pub fn me_sig_is_fatal(sc: SignalClient) -> bool { sc.fatal }
+
+/// Returns whether reconnect-disabled signaling exhausted its attempt and is terminal.
+pub fn me_sig_is_stopped(sc: SignalClient) -> bool {
+    !sc.reconnect && !sc.authed && sc.urls.len() > 0 && sc.started
+        && (sc.phase is .Idle || sc.phase is .Closed)
+}
+
+/// Builds the terminal signaling error for a stopped reconnect-disabled client.
+pub fn me_sig_stopped_err(sc: SignalClient) -> SignalError {
+    if sc.last_err is .Some(e) { return SignalError { code: e.code.clone(), message: e.message.clone() } }
+    SignalError { code: "disconnected", message: "relay connection failed (reconnect disabled)" }
+}
 
 /// Returns the fatal signaling error, if any.
 pub fn me_sig_fatal_err(sc: SignalClient) -> Option<SignalError> {

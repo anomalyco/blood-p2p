@@ -1311,11 +1311,12 @@ priv struct MentWssResult {
     http_101: bool,
     authed: bool,
     limits_ok: bool,
+    fatal_dup: bool,
     ok: bool,
 }
 
 priv fn ment_wss_fail() -> MentWssResult {
-    MentWssResult { tls_est: false, http_101: false, authed: false, limits_ok: false, ok: false }
+    MentWssResult { tls_est: false, http_101: false, authed: false, limits_ok: false, fatal_dup: false, ok: false }
 }
 
 priv fn ment_single_outs_to_frames(move outs: Vec<p2p_relay.SigOut>, mut out_plain: std.bytes.Bytes) {
@@ -1344,7 +1345,7 @@ priv fn ment_accept_one(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sy
     .Some(fd)
 }
 
-priv fn ment_wss_conn_loop(mut ep: Endpoint, move fd: std.os.Fd, leaf_der: [u8], leaf_key: [u8; 32], seed: [u8; 32]) -> MentWssResult
+priv fn ment_wss_conn_loop(mut ep: Endpoint, move fd: std.os.Fd, leaf_der: [u8], leaf_key: [u8; 32], seed: [u8; 32], close_reason: str) -> MentWssResult
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
     let key = tls.ServerKey.p256(leaf_key) catch {
         err => {
@@ -1379,9 +1380,12 @@ priv fn ment_wss_conn_loop(mut ep: Endpoint, move fd: std.os.Fd, leaf_der: [u8],
     let http_101 = false
     let failed = false
     let authed = false
+    let sent_close = false
+    let tls_closed = false
     let deadline = ment_now_ns() + 3_000_000_000u64
-    while !failed && !authed && ment_now_ns() < deadline {
+    while !failed && (!authed || close_reason != "") && ment_now_ns() < deadline {
         let _ = me_step(mut ep, 1u64)
+        if sent_close && me_relay_fatal_err(ep) is .Some(_) { break }
         let eof = false
         for _ in 0u64..8u64 {
             let n = try { std.sys.Net.recv_upto(fd, mut rx, 16_384u64)? } catch {
@@ -1418,7 +1422,7 @@ priv fn ment_wss_conn_loop(mut ep: Endpoint, move fd: std.os.Fd, leaf_der: [u8],
                 }
             }
         }
-        if tls_est && !failed {
+        if tls_est && !failed && !tls_closed {
             let st = std.mem.take(mut sess_opt)
             let sess = match move st { .Some(s) => s, .None => { failed = true; break } }
             let sess_ok = true
@@ -1499,6 +1503,10 @@ priv fn ment_wss_conn_loop(mut ep: Endpoint, move fd: std.os.Fd, leaf_der: [u8],
                 }
                 if me_relay_authed(ep) { authed = true }
             }
+            if authed && close_reason != "" && !sent_close {
+                ment_ws_encode_close(1000u16, close_reason, mut out_plain)
+                sent_close = true
+            }
             if out_plain.len() > 0u64 && !failed {
                 let total = out_plain.len()
                 let view = out_plain.view_of()
@@ -1517,10 +1525,15 @@ priv fn ment_wss_conn_loop(mut ep: Endpoint, move fd: std.os.Fd, leaf_der: [u8],
                 tls.Session.abort(move sess)
                 break
             }
-            let old_s2 = std.mem.replace(mut sess_opt, .Some(move sess))
-            match move old_s2 {
-                .Some(o) => tls.Session.abort(move o)
-                .None => ()
+            if sent_close {
+                tls.Session.close_notify(move sess, mut tx)
+                tls_closed = true
+            } else {
+                let old_s2 = std.mem.replace(mut sess_opt, .Some(move sess))
+                match move old_s2 {
+                    .Some(o) => tls.Session.abort(move o)
+                    .None => ()
+                }
             }
         }
         if tx_off < tx.len() {
@@ -1556,13 +1569,15 @@ priv fn ment_wss_conn_loop(mut ep: Endpoint, move fd: std.os.Fd, leaf_der: [u8],
         && lim.max_tx_buf_bytes == p2p_relay.MR_SIG_DEFAULT_MAX_TX_BUF
         && lim.rate_per_sec == 10_000u32
         && lim.rate_burst == 10_000u32
+    let fatal_dup = close_reason == "duplicate_login"
+        && me_relay_fatal_err(ep) is .Some(fe) && fe.code == "duplicate_login"
     MentWssResult {
-        tls_est, http_101, authed, limits_ok,
+        tls_est, http_101, authed, limits_ok, fatal_dup,
         ok: !failed && tls_est && http_101 && authed && limits_ok,
     }
 }
 
-priv fn ment_wss_auth_scenario() -> MentWssResult
+priv fn ment_wss_auth_scenario(close_reason: str) -> MentWssResult
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 }) catch {
         std.sys.IoError { .. } => return ment_wss_fail()
@@ -1618,7 +1633,7 @@ priv fn ment_wss_auth_scenario() -> MentWssResult
         .Some(f) => f
         .None => return ment_wss_fail()
     }
-    ment_wss_conn_loop(mut ep, move fd, leaf_der.view_of(), leaf_key, [0xC2u8; 32])
+    ment_wss_conn_loop(mut ep, move fd, leaf_der.view_of(), leaf_key, [0xC2u8; 32], close_reason)
 }
 
 test "ep_net_offline_and_empty_roots" {
@@ -1640,6 +1655,8 @@ test "ep_net_offline_and_empty_roots" {
         assert me_relay_authed(ep) == false
         let dial = me_dial(mut ep, [0x22; 32], me_dial_options())
         assert dial is .Err(.Offline)
+        let dial_start = me_dial_start(mut ep, [0x22; 32], me_dial_options())
+        assert dial_start is .Err(.Offline)
         me_close(move ep, .None, 0u64)
     }
 }
@@ -2584,7 +2601,7 @@ test "ep_net_wss_tls13_auth_and_limits" {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
         std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
     } {
-        let res = ment_wss_auth_scenario()
+        let res = ment_wss_auth_scenario("")
         assert res.ok
         assert res.tls_est && res.http_101 && res.authed && res.limits_ok
 
@@ -2948,26 +2965,45 @@ test "ep_net_glare_protocol_auth_pin_abort_pair" {
                 }
             }
             assert saw_pub
+            m.sig.pending_events.push(SigEvent.PairPublished {
+                record: PairPublished { lookup_pub: lp, seq: 1u64, status: .Open, ttl_secs: 60u64 },
+            })
             let pub_res = me_pair_publish(mut m, lookup_seed, 1u64, .Open, 60u64, 500u64)
             let .Ok(rec_pub) = pub_res else { assert false; return }
             assert rec_pub.lookup_pub == lp && rec_pub.seq == 1u64 && rec_pub.status == .Open
 
+            m.sig.pending_events.push(SigEvent.PairPublished {
+                record: PairPublished { lookup_pub: lp, seq: 1u64, status: .Open, ttl_secs: 60u64 },
+            })
+            m.sig.pending_events.push(SigEvent.PairPublished {
+                record: PairPublished { lookup_pub: lp, seq: 2u64, status: .Open, ttl_secs: 60u64 },
+            })
+            let pub_res2 = me_pair_publish(mut m, lookup_seed, 2u64, .Open, 60u64, 500u64)
+            let .Ok(rec_pub2) = pub_res2 else { assert false; return }
+            assert rec_pub2.seq == 2u64
+
             let lr1 = me_pair_lookup_start(mut m, lp)
             assert lr1.is_ok()
             let saw_known = false
+            let known_rec: Option<PairFound> = .None
             let deadline_known = ment_now_ns() + 1_500_000_000u64
             while !saw_known && ment_now_ns() < deadline_known {
                 ment_step_one(mut rl, mut m, 1u64)
                 while me_poll_event(mut m) is .Some(ev) {
                     match move ev {
                         .PairFound { lookup_pub, record } => {
-                            if lookup_pub == lp && record is .Some(_) { saw_known = true }
+                            if lookup_pub == lp && record is .Some(rec) {
+                                saw_known = true
+                                known_rec = .Some(rec.clone())
+                            }
                         }
                         _ => ()
                     }
                 }
             }
             assert saw_known
+            let .Some(kr) = known_rec else { assert false; return }
+            m.sig.pending_events.push(SigEvent.PairFound { record: kr.clone() })
             let lk_res = me_pair_lookup(mut m, lp, true, 500u64)
             let .Ok(lk_opt) = lk_res else { assert false; return }
             let .Some(rec_found) = lk_opt else { assert false; return }
@@ -2991,6 +3027,7 @@ test "ep_net_glare_protocol_auth_pin_abort_pair" {
                 }
             }
             assert saw_unknown
+            m.sig.pending_events.push(SigEvent.Error { code: "not_found", message: "not found", fatal: false })
             let unk_res = me_pair_lookup(mut m, unknown_pub, true, 500u64)
             match unk_res {
                 .Ok(.None) => ()
@@ -3021,3 +3058,237 @@ test "ep_net_ipv6_loopback" {
         me_close(move ep, .None, 0u64)
     }
 }
+
+test "ep_net_fix_security_regressions" {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+    } {
+        let rl = ment_relay_new(ment_sig_cfg(p2p_relay.MR_SIG_DEFAULT_MAX_TX_BUF))?
+        defer ment_relay_close(move rl)
+        let url = ment_relay_url(rl)
+
+        {
+            let a = ment_bind_auth(mut rl, ment_cfg([0xE1; 32], [url.clone()], true))?
+            defer me_close(move a, .None, 0u64)
+            let b = ment_bind_auth(mut rl, ment_cfg([0xE2; 32], [url.clone()], true))?
+            defer me_close(move b, .None, 0u64)
+            let ids = ment_connect_pair(mut rl, mut a, mut b, "reuse/1", false)
+            assert ids is .Some(_)
+            let .Some(pair) = ids else { assert false; return }
+            let ida = pair.0
+            let idb = pair.1
+            let pub_b = me_public_key(b)
+
+            let o1 = me_dial_options()
+            o1.protocol = "reuse/1"
+            o1.expected_peer_key = .Key { key: [0xEEu8; 32] }
+            let r1 = me_dial_start(mut a, pub_b, o1)
+            match r1 {
+                .Err(.ConnClosed { reason, retryable }) => assert reason == .IdentityMismatch && !retryable
+                _ => assert false
+            }
+            assert me_conn_is_connected(a, ida)
+
+            let o2 = me_dial_options()
+            o2.protocol = "reuse/1"
+            o2.raw_datachannel = .Some(true)
+            let r2 = me_dial_start(mut a, pub_b, o2)
+            match r2 {
+                .Err(.ProtocolConflict) => ()
+                _ => assert false
+            }
+            let o3 = me_dial_options()
+            o3.protocol = "other/1"
+            let r3 = me_dial_start(mut a, pub_b, o3)
+            match r3 {
+                .Err(.ProtocolConflict) => ()
+                _ => assert false
+            }
+            let o4 = me_dial_options()
+            o4.protocol = "reuse/1"
+            o4.expected_peer_key = .Key { key: [0xEEu8; 32] }
+            o4.timeout_ms = 100u64
+            let r4 = me_dial(mut a, pub_b, o4)
+            match r4 {
+                .Err(.ConnClosed { reason, retryable }) => assert reason == .IdentityMismatch && !retryable
+                _ => assert false
+            }
+
+            // F2: initial local ufrags are registered for both initiator and responder.
+            let ta = me_store_take(mut a.store, ida)
+            let .Some(ema) = ta else { assert false; return }
+            let uf_a = p2p_conn.mn_local_ufrag(ema.conn)
+            me_store_restore(mut a.store, move ema)
+            assert a.demux.ufrags.contains_str(uf_a)
+            let tb = me_store_take(mut b.store, idb)
+            let .Some(emb) = tb else { assert false; return }
+            let uf_b = p2p_conn.mn_local_ufrag(emb.conn)
+            me_store_restore(mut b.store, move emb)
+            assert b.demux.ufrags.contains_str(uf_b)
+
+            let bogus_remote = ment_v4(198u8, 51u8, 100u8, 99u8, 55555u16)
+            let umsg = p2p_stun.StunMsg {
+                class: p2p_stun.StunClass.Request,
+                method: p2p_stun.StunMethod.Binding,
+                tx_id: [0x7Au8; 12],
+                attrs: [p2p_stun.StunAttr.Username { value: "${uf_a}:remoteufrag" }],
+            }
+            let upkt = p2p_stun.ms_encode(umsg)
+            assert me_demux_lookup(a.demux, bogus_remote, upkt) == .Some((ida, .None))
+
+            let before = me_stats(mut a, ida)
+            let before_rx: u64 = if before is .Some(st) { st.udp_packets_rx } else { 0u64 }
+            let umsg2 = p2p_stun.StunMsg {
+                class: p2p_stun.StunClass.Request,
+                method: p2p_stun.StunMethod.Binding,
+                tx_id: [0x7Bu8; 12],
+                attrs: [p2p_stun.StunAttr.Username { value: "unknownufrag:remoteufrag" }],
+            }
+            let upkt2 = p2p_stun.ms_encode(umsg2)
+            let bogus2 = ment_v4(198u8, 51u8, 100u8, 98u8, 55556u16)
+            assert me_demux_lookup(a.demux, bogus2, upkt2) is .None
+            assert !me_on_udp_packet(mut a, false, bogus2, upkt2, ment_now_ns())
+            let after = me_stats(mut a, ida)
+            let after_rx: u64 = if after is .Some(st) { st.udp_packets_rx } else { 0u64 }
+            assert after_rx == before_rx
+
+            // F22: reusing a stream ID resets stale endpoint stream state.
+            let s0 = match me_open_stream(mut a, ida) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let s2 = match me_open_stream(mut a, ida) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let _ = s0
+            let tb2 = me_store_take(mut b.store, idb)
+            let .Some(bm) = tb2 else { assert false; return }
+            let stale_idx = me_stream_ensure(mut bm, s2.id, false)
+            let stale_b = std.bytes.Bytes.with_capacity(5u64)
+            stale_b.push_str("stale")
+            bm.streams[stale_idx].rx.push_back(stale_b.into_vec())
+            bm.streams[stale_idx].rx_bytes = 5u64
+            bm.streams[stale_idx].reset_code = .Some(9u16)
+            bm.streams[stale_idx].remote_fin = true
+            bm.rx_bytes_total = 5u64
+            bm.rx_msgs_total = 1u64
+            me_store_restore(mut b.store, move bm)
+            let fresh_bytes = std.bytes.of_str("fresh")
+            let sent = false
+            let sent_deadline = ment_now_ns() + 2_000_000_000u64
+            while !sent && ment_now_ns() < sent_deadline {
+                if me_try_send(mut a, ida, s2.id, fresh_bytes.view_of()) == .Sent { sent = true }
+                else { ment_step_pair(mut rl, mut a, mut b, 1u64) }
+            }
+            assert sent
+            let got = false
+            let deadline_s = ment_now_ns() + 2_000_000_000u64
+            while !got && ment_now_ns() < deadline_s {
+                ment_step_pair(mut rl, mut a, mut b, 1u64)
+                match me_try_recv(mut b, idb, s2.id) {
+                    .Data { bytes } => {
+                        if ment_bytes_eq(bytes, fresh_bytes) { got = true }
+                    }
+                    .Reset { .. } => { assert false; return }
+                    .Closed { .. } => { assert false; return }
+                    _ => ()
+                }
+            }
+            assert got
+        }
+
+        {
+            let ep = me_bind(ment_cfg([0xE3; 32], [url.clone()], true))?
+            defer me_close(move ep, .None, 0u64)
+            let od = me_dial_options()
+            let res = me_dial_start(mut ep, [0xE4u8; 32], od)
+            match res {
+                .Err(.NotAuthed) => ()
+                _ => assert false
+            }
+            assert me_conn_count(ep) == 0u64
+        }
+
+        {
+            let dead_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 }) catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            let dead_port = std.sys.Net.local_port(dead_fd) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Net.close_quiet(move dead_fd)
+                    assert false
+                    return
+                }
+            }
+            std.sys.Net.close_quiet(move dead_fd)
+            let dead_url = "ws://127.0.0.1:${dead_port}/ws"
+            let cfg_f = ment_cfg([0xE5; 32], [dead_url], true)
+            cfg_f.reconnect = false
+            let ep_f = me_bind(cfg_f)?
+            defer me_close(move ep_f, .None, 0u64)
+            let wr = me_wait_ready(mut ep_f, 0u64)
+            match wr {
+                .Err(.Signal { code, message }) => assert code.len() > 0 && message.len() > 0
+                _ => assert false
+            }
+            let dr = me_dial(mut ep_f, [0xE6u8; 32], me_dial_options())
+            match dr {
+                .Err(.Signal { code, message }) => assert code.len() > 0 && message.len() > 0
+                _ => assert false
+            }
+        }
+
+        {
+            let a = ment_bind_auth(mut rl, ment_cfg([0xE8; 32], [url.clone()], true))?
+            defer me_close(move a, .None, 0u64)
+            let b = ment_bind_auth(mut rl, ment_cfg([0xE9; 32], [url.clone()], true))?
+            defer me_close(move b, .None, 0u64)
+            let oa = me_dial_options()
+            oa.protocol = "inbound/1"
+            let ca = match me_dial_start(mut a, me_public_key(b), oa) {
+                .Ok(c) => c
+                .Err(_) => { assert false; return }
+            }
+            let linked = false
+            let deadline_l = ment_now_ns() + 2_500_000_000u64
+            while !linked && ment_now_ns() < deadline_l {
+                ment_step_pair(mut rl, mut a, mut b, 1u64)
+                if me_conn_is_connected(a, ca.id) && b.incoming_conns.len() > 0u64 { linked = true }
+            }
+            assert linked && b.incoming_conns.len() > 0u64
+            me_abort_conn(mut a, ca.id, .Shutdown, 0u64)
+            let pruned = false
+            let deadline_p = ment_now_ns() + 2_000_000_000u64
+            while !pruned && ment_now_ns() < deadline_p {
+                ment_step_pair(mut rl, mut a, mut b, 1u64)
+                if b.incoming_conns.len() == 0u64 { pruned = true }
+            }
+            assert pruned && b.incoming_conns.len() == 0u64
+            b.incoming_conns.push_back(Conn {
+                id: p2p_core.ConnId { slot: 0u32, gen: 9999u64 },
+                remote_key: [0u8; 32], is_initiator: false, raw_datachannel: false,
+            })
+            assert me_try_accept(mut b) is .None
+        }
+
+        {
+            let cfg_s = ment_sig_cfg(p2p_relay.MR_SIG_DEFAULT_MAX_TX_BUF)
+            cfg_s.max_relay_data_bytes = 4096u64
+            let rl_s = ment_relay_new(cfg_s)?
+            defer ment_relay_close(move rl_s)
+            let s = ment_bind_auth(mut rl_s, ment_cfg([0xEA; 32], [ment_relay_url(rl_s)], false))?
+            defer me_close(move s, .None, 0u64)
+            assert me_max_frame_bytes(s, false) == 4057u64
+            assert me_max_frame_bytes(s, true) == 262_144u64
+        }
+    }
+}
+
+
+test "ep_net_wss_tls_close_notify_preserves_fatal" {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+    } {
+        let res = ment_wss_auth_scenario("duplicate_login")
+        assert res.tls_est && res.http_101 && res.authed
+        assert res.fatal_dup
+    }
+}
+

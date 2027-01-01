@@ -122,18 +122,22 @@ priv fn me_start_responder(
         me_release_accept_token_raw(mut ep, accept_token)
         return .Err(.Closed)
     }
+    me_demux_set_ufrag(mut ep.demux, "", p2p_conn.mn_local_ufrag(entry_mut.conn), id)
     me_attach_current_candidates(ep, mut entry_mut.conn, 0u32, now_ns)
+    let acts: Vec<p2p_conn.P2pAction> = []
+    if !raw_dc && me_sig_is_authed(ep.sig) {
+        if me_sig_limits(ep.sig) is .Some(lim) {
+            let a1 = p2p_conn.mn_set_relay_limits(mut entry_mut.conn, lim, now_ns)
+            me_append_acts(mut acts, mut a1)
+        }
+    }
     let offered = p2p_conn.mn_on_offer(mut entry_mut.conn, sdp, now_ns)
     match offered {
         .Ok(pair) => {
             let (answer, actions) = pair
             let _ = answer
-            let acts = actions
+            me_append_acts(mut acts, mut actions)
             if !raw_dc && me_sig_is_authed(ep.sig) {
-                if me_sig_limits(ep.sig) is .Some(lim) {
-                    let a2 = p2p_conn.mn_set_relay_limits(mut entry_mut.conn, lim, now_ns)
-                    me_append_acts(mut acts, mut a2)
-                }
                 let a3 = p2p_conn.mn_set_relay_ready(mut entry_mut.conn, true, now_ns)
                 me_append_acts(mut acts, mut a3)
             }
@@ -197,6 +201,19 @@ priv fn me_finish_inbound_offer(
             else { .Err(.InvalidConfig { msg: "connection init failed" }) }
         }
     }
+}
+
+/// Removes one connection ID from the queued incoming accept list.
+pub fn me_incoming_remove(mut ep: Endpoint, cid: p2p_core.ConnId) {
+    let has = for i in 0u64..ep.incoming_conns.len() {
+        if ep.incoming_conns.get(i) is .Some(c) && c.id == cid { break true }
+    } else { false }
+    if !has { return }
+    let nq: std.VecDeque<Conn> = std.VecDeque.new()
+    while ep.incoming_conns.pop_front() is .Some(c) {
+        if c.id != cid { nq.push_back(move c) }
+    }
+    ep.incoming_conns = nq
 }
 
 /// Authorizes or rejects a pending manual-authorization inbound offer.
@@ -520,14 +537,16 @@ priv fn me_handle_sig_event(mut ep: Endpoint, move ev: SigEvent, now_ns: u64)
         }
         .PairPublished { record } => {
             me_push_event(mut ep, EndpointEvent.PairPublished { record })
-            let idx = me_find_pending_pub(ep.pending_pair.view_of(), record.lookup_pub)
+            let idx = me_find_pending_pub_seq(ep.pending_pair.view_of(), record.lookup_pub, record.seq)
             if idx is .Some(i) {
                 let pp = ep.pending_pair.remove(i) catch { std.NotFound => return }
-                let _ = pp
-                me_push_pair_result(mut ep, PairResult {
-                    kind: .Publish, lookup_pub: record.lookup_pub, record_pub: .Some(record), record_found: .None,
-                    is_err: false, err_code: "", err_message: "",
-                })
+                if pp.sync_wait {
+                    me_push_pair_result(mut ep, PairResult {
+                        kind: .Publish, lookup_pub: record.lookup_pub, token: pp.token,
+                        record_pub: .Some(record), record_found: .None,
+                        is_err: false, err_code: "", err_message: "",
+                    })
+                }
             }
         }
         .PairFound { record } => {
@@ -536,11 +555,13 @@ priv fn me_handle_sig_event(mut ep: Endpoint, move ev: SigEvent, now_ns: u64)
             let idx = me_find_pending_lookup(ep.pending_pair.view_of(), record.lookup_pub)
             if idx is .Some(i) {
                 let pp = ep.pending_pair.remove(i) catch { std.NotFound => return }
-                let _ = pp
-                me_push_pair_result(mut ep, PairResult {
-                    kind: .Lookup, lookup_pub: record.lookup_pub, record_pub: .None, record_found: .Some(record),
-                    is_err: false, err_code: "", err_message: "",
-                })
+                if pp.sync_wait {
+                    me_push_pair_result(mut ep, PairResult {
+                        kind: .Lookup, lookup_pub: record.lookup_pub, token: pp.token,
+                        record_pub: .None, record_found: .Some(record),
+                        is_err: false, err_code: "", err_message: "",
+                    })
+                }
             }
         }
         .Error { code, message, fatal } => {

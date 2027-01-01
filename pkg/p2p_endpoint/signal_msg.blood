@@ -376,6 +376,15 @@ pub fn me_rb_on_rate_limited(mut rb: EndpointRateBucket, now_ns: u64) {
     rb.pause_until_ns = .Some(p2p_core.mc_sat_add(now_ns, 100_000_000))
 }
 
+/// Advances bucket timers and clears satisfied wake requests.
+pub fn me_rb_on_timer(mut rb: EndpointRateBucket, now_ns: u64) {
+    if rb.pause_until_ns is .Some(dl) && now_ns >= dl { rb.pause_until_ns = .None }
+    me_rb_refill(mut rb, now_ns)
+    if rb.pause_until_ns is .None && (rb.eff_rate == 0 || rb.tokens > 0) {
+        rb.want_wake = false
+    }
+}
+
 /// Returns the wall deadline when the next token or pause expiry should wake the poll loop.
 pub fn me_rb_next_ready_ns(rb: EndpointRateBucket) -> Option<u64> {
     if !rb.want_wake { return .None }

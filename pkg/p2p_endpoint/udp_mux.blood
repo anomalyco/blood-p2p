@@ -267,6 +267,7 @@ pub fn me_match_local_v6(ifaces: [p2p_core.IpAddr], remote: p2p_core.IpAddr) -> 
 priv struct MeRoute {
     conn: p2p_core.ConnId
     from: Option<p2p_core.SocketAddr>
+    selected: bool
 }
 pub struct UdpDemux {
     routes: std.SecureMap<Vec<u8>, MeRoute>
@@ -280,8 +281,9 @@ pub fn me_demux_new(seed: [u8; 16]) -> UdpDemux {
     UdpDemux {
         routes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)), route_keys: std.VecDeque.new(), ufrags: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)), ufrag_keys: std.VecDeque.new(), txids: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)), txid_keys: std.VecDeque.new(), }
 }
-priv fn me_addr_key(a: p2p_core.SocketAddr) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(19)
+priv fn me_addr_key(via_turn: bool, a: p2p_core.SocketAddr) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(20)
+    b.push_byte(if via_turn { 0x01u8 } else { 0x00u8 })
     match a.ip {
         .V4 { octets } => {
             b.push_byte(4u8)
@@ -295,9 +297,10 @@ priv fn me_addr_key(a: p2p_core.SocketAddr) -> Vec<u8> {
     b.push_u16_be(a.port)
     b.into_vec()
 }
-priv fn me_slice_key(raw: [u8], start: u64, end: u64) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(end - start)
-    if end > start && end <= raw.len() { b.push_bytes(raw[start..end]) }
+priv fn me_txid_key(via_turn: bool, raw: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(13)
+    b.push_byte(if via_turn { 0x01u8 } else { 0x00u8 })
+    if raw.len() >= 20 { b.push_bytes(raw[8..20]) }
     b.into_vec()
 }
 priv fn me_order_remove_bytes(mut q: std.VecDeque<Vec<u8>>, key: Vec<u8>) {
@@ -314,8 +317,20 @@ priv fn me_order_remove_str(mut q: std.VecDeque<str>, key: str) {
     }
     q = nq
 }
-priv fn me_route_put(mut d: UdpDemux, key: Vec<u8>, route: MeRoute) {
+priv fn me_route_put(mut d: UdpDemux, key: Vec<u8>, route: MeRoute, replace_selected: bool) {
     if d.routes.contains(key) {
+        if d.routes.get_cloned(key) is .Some(prev) {
+            if prev.selected && !replace_selected {
+                if prev.conn == route.conn {
+                    // Keep the validated selected local candidate; later probes from another
+                    // local address must not rewrite the selected route.
+                }
+                return
+            }
+            if prev.selected && replace_selected && prev.conn != route.conn {
+                // A newly selected pair replaces a stale selected owner for the same peer.
+            }
+        }
         let _ = d.routes.remove(key)
         me_order_remove_bytes(mut d.route_keys, key)
     } else {
@@ -366,13 +381,33 @@ pub fn me_demux_set_ufrag(mut d: UdpDemux, old_ufrag: str, new_ufrag: str, conn:
     if !new_ufrag.is_empty() { me_ufrag_put(mut d, new_ufrag, conn) }
 }
 pub fn me_demux_note_route(mut d: UdpDemux, conn: p2p_core.ConnId, local_addr: Option<p2p_core.SocketAddr>, remote: p2p_core.SocketAddr,) {
-    me_route_put(mut d, me_addr_key(remote), MeRoute { conn, from: local_addr })
+    me_route_put(mut d, me_addr_key(false, remote), MeRoute { conn, from: local_addr, selected: false }, false)
+}
+pub fn me_demux_note_selected(mut d: UdpDemux, conn: p2p_core.ConnId, local_addr: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, via_turn: bool) {
+    me_route_put(mut d, me_addr_key(via_turn, remote), MeRoute { conn, from: .Some(local_addr), selected: true }, true)
+}
+priv fn me_demux_note_outbound_ns(mut d: UdpDemux, via_turn: bool, conn: p2p_core.ConnId, from: Option<p2p_core.SocketAddr>, to: p2p_core.SocketAddr, raw: [u8]) {
+    if p2p_stun.ms_is_stun_packet(raw) && raw.len() >= 20 {
+        let is_response = (raw[0] & 0x01u8) != 0
+        let is_error = (raw[1] & 0x10u8) != 0
+        if !is_response && !is_error {
+            // STUN Request only registers its transaction ID; until a validator or
+            // selected pair installs a route, inbound DTLS stays unroutable.
+            me_txid_put(mut d, me_txid_key(via_turn, raw), MeRoute { conn, from, selected: false })
+        } else if is_response && !is_error {
+            // A Successful response required authenticated ICE MESSAGE-INTEGRITY,
+            // so the peer address is validated for this connection.
+            me_route_put(mut d, me_addr_key(via_turn, to), MeRoute { conn, from, selected: false }, false)
+        }
+    } else if p2p_core.mc_demux(raw) == p2p_core.DemuxKind.Dtls {
+        me_route_put(mut d, me_addr_key(via_turn, to), MeRoute { conn, from, selected: false }, false)
+    }
 }
 pub fn me_demux_note_outbound(mut d: UdpDemux, conn: p2p_core.ConnId, from: Option<p2p_core.SocketAddr>, to: p2p_core.SocketAddr, raw: [u8],) {
-    me_demux_note_route(mut d, conn, from, to)
-    if p2p_stun.ms_is_stun_packet(raw) && raw.len() >= 20 && (raw[0] & 0x01u8) == 0 && (raw[1] & 0x10u8) == 0 {
-        me_txid_put(mut d, me_slice_key(raw, 8, 20), MeRoute { conn, from })
-    }
+    me_demux_note_outbound_ns(mut d, false, conn, from, to, raw)
+}
+pub fn me_demux_note_outbound_turn(mut d: UdpDemux, conn: p2p_core.ConnId, from: Option<p2p_core.SocketAddr>, to: p2p_core.SocketAddr, raw: [u8],) {
+    me_demux_note_outbound_ns(mut d, true, conn, from, to, raw)
 }
 pub fn me_demux_remove_conn(mut d: UdpDemux, conn: p2p_core.ConnId) {
     let rkeys = d.routes.keys()
@@ -428,10 +463,10 @@ pub fn me_stun_username_local_ufrag(raw: [u8]) -> Option<str> {
     }
     .None
 }
-pub fn me_demux_lookup(d: UdpDemux, remote: p2p_core.SocketAddr, raw: [u8],) -> Option<(p2p_core.ConnId, Option<p2p_core.SocketAddr>)> {
+priv fn me_demux_lookup_ns(d: UdpDemux, via_turn: bool, remote: p2p_core.SocketAddr, raw: [u8],) -> Option<(p2p_core.ConnId, Option<p2p_core.SocketAddr>)> {
     if p2p_stun.ms_is_stun_packet(raw) {
         if raw.len() >= 20 {
-            let tk = me_slice_key(raw, 8, 20)
+            let tk = me_txid_key(via_turn, raw)
             if d.txids.get_cloned(tk) is .Some(r) { return .Some((r.conn, r.from)) }
         }
         if raw.len() >= 20 && (raw[0] & 0x01u8) == 0 && (raw[1] & 0x10u8) == 0 {
@@ -439,11 +474,17 @@ pub fn me_demux_lookup(d: UdpDemux, remote: p2p_core.SocketAddr, raw: [u8],) -> 
                 if d.ufrags.get_cloned_str(ufrag) is .Some(c) { return .Some((c, .None)) }
             }
         }
-        if d.routes.get_cloned(me_addr_key(remote)) is .Some(r) { return .Some((r.conn, r.from)) }
+        if d.routes.get_cloned(me_addr_key(via_turn, remote)) is .Some(r) { return .Some((r.conn, r.from)) }
         return .None
     }
     if p2p_core.mc_demux(raw) == p2p_core.DemuxKind.Dtls {
-        if d.routes.get_cloned(me_addr_key(remote)) is .Some(r) { return .Some((r.conn, r.from)) }
+        if d.routes.get_cloned(me_addr_key(via_turn, remote)) is .Some(r) { return .Some((r.conn, r.from)) }
     }
     .None
+}
+pub fn me_demux_lookup(d: UdpDemux, remote: p2p_core.SocketAddr, raw: [u8],) -> Option<(p2p_core.ConnId, Option<p2p_core.SocketAddr>)> {
+    me_demux_lookup_ns(d, false, remote, raw)
+}
+pub fn me_demux_lookup_turn(d: UdpDemux, remote: p2p_core.SocketAddr, raw: [u8],) -> Option<(p2p_core.ConnId, Option<p2p_core.SocketAddr>)> {
+    me_demux_lookup_ns(d, true, remote, raw)
 }

@@ -1,216 +1,6 @@
 /// Connection, stream, dial/accept, telemetry, and pairing public API.
 namespace p2p_endpoint
 
-priv fn me_deadline_opt(timeout_ms: u64) -> Option<u64> needs { std.sys.Clock } {
-    if timeout_ms == 0 { .None } else { .Some(me_after_ms(std.sys.Clock.now(), timeout_ms)) }
-}
-
-priv fn me_wait_ms_for(deadline: Option<u64>, now_ns: u64) -> u64 {
-    if deadline is .Some(d) {
-        if now_ns >= d { return 0u64 }
-        let rem = p2p_core.mc_sat_sub(d, now_ns)
-        return (rem + 999_999) / 1_000_000
-    }
-    1000u64
-}
-
-
-
-
-/// Waits until signaling is authenticated (or offline) and initial STUN settles, or times out.
-pub fn me_wait_ready(mut ep: Endpoint, timeout_ms: u64) -> Result<(), EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
-    if ep.closed { return .Err(.Closed) }
-    let deadline = me_deadline_opt(timeout_ms)
-    loop {
-        if ep.closed { return .Err(.Closed) }
-        if me_sig_is_fatal(ep.sig) {
-            if me_sig_fatal_err(ep.sig) is .Some(fe) {
-                return .Err(.Signal { code: fe.code.clone(), message: fe.message.clone() })
-            }
-            return .Err(.Signal { code: "fatal", message: "signal fatal" })
-        }
-        let relay_ok = me_sig_is_offline(ep.sig) || me_sig_is_authed(ep.sig)
-        let stun_ok = !me_stun_in_flight(ep.stun) || me_stun_initial_done(ep.stun)
-        if relay_ok && stun_ok { return .Ok(()) }
-        let now = std.sys.Clock.now()
-        if deadline is .Some(d) && now >= d {
-            if relay_ok { return .Ok(()) }
-            return .Err(.TimedOut)
-        }
-        let _ = me_step(mut ep, me_wait_ms_for(deadline, now))
-    }
-}
-
-/// Starts dialing a peer, creating and offering a new connection or returning an existing one.
-pub fn me_dial_start(mut ep: Endpoint, peer_key: [u8; 32], opts: DialOptions) -> Result<Conn, EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto } {
-    if ep.closed { return .Err(.Closed) }
-    let protocol = opts.protocol.clone()
-    if !protocol.is_empty() && !p2p_relay.mr_sig_valid_protocol(protocol) {
-        return .Err(.InvalidProtocol)
-    }
-    if me_store_find_live(ep.store, peer_key) is .Some(cid) {
-        let taken = me_store_take(mut ep.store, cid)
-        let .Some(entry_mut) = taken else { return .Err(.Closed) }
-        let proto = entry_mut.protocol.clone()
-        let info = me_entry_handle(entry_mut)
-        me_store_restore(mut ep.store, move entry_mut)
-        if proto != protocol { return .Err(.ProtocolConflict) }
-        return .Ok(info)
-    }
-    let raw_dc = match opts.raw_datachannel { .Some(v) => v, .None => ep.raw_datachannel }
-    let rx_high = match opts.rx_high_water_bytes {
-        .Some(v) => v
-        .None => match opts.conn {
-            .Some(co) => co.max_stream_rx_bytes
-            .None => ep.rx_high_water_bytes
-        }
-    }
-    if rx_high == 0 { return .Err(.InvalidConfig { msg: "rx_high_water_bytes must be positive" }) }
-    let manual_credit = if raw_dc { false } else {
-        match opts.conn {
-            .Some(co) => co.manual_rx_credit
-            .None => ep.conn_opts.manual_rx_credit
-        }
-    }
-    let pin = opts.expected_peer_key
-    let dial_opts: Option<ConnOptions> = match opts.conn {
-        .Some(co) => .Some(me_clone_conn_opts(co))
-        .None => .None
-    }
-    let reserved = me_store_reserve_id(mut ep.store)
-    let (idx, id) = match reserved {
-        .Ok(p) => p
-        .Err(e) => return .Err(e)
-    }
-    let now = std.sys.Clock.now()
-    let made = me_make_entry(
-        ep, id, peer_key, true, raw_dc, protocol, pin, dial_opts, rx_high, manual_credit, 0u64, now,
-    )
-    let entry0 = match made {
-        .Ok(e) => e
-        .Err(e) => {
-            me_store_unreserve(mut ep.store, idx)
-            return .Err(e)
-        }
-    }
-    me_store_insert(mut ep.store, idx, id, move entry0)
-    let taken = me_store_take(mut ep.store, id)
-    let .Some(entry_mut) = taken else { return .Err(.Closed) }
-    me_attach_current_candidates(ep, mut entry_mut.conn, 0u32, now)
-    let (sdp, actions) = p2p_conn.mn_create_offer(mut entry_mut.conn, now)
-    let acts = actions
-    if sdp.is_empty() {
-        me_store_unindex_peer(mut ep.store, id, peer_key)
-        me_store_free_slot(mut ep.store, idx)
-        p2p_conn.mn_wipe(mut entry_mut.conn)
-        me_entry_wipe_streams(mut entry_mut)
-        return .Err(.InvalidConfig { msg: "offer creation failed" })
-    }
-    if !raw_dc && me_sig_is_authed(ep.sig) {
-        if me_sig_limits(ep.sig) is .Some(lim) {
-            let a2 = p2p_conn.mn_set_relay_limits(mut entry_mut.conn, lim, now)
-            me_append_acts(mut acts, mut a2)
-        }
-        let a3 = p2p_conn.mn_set_relay_ready(mut entry_mut.conn, true, now)
-        me_append_acts(mut acts, mut a3)
-    }
-    me_entry_sample(mut entry_mut)
-    me_dispatch(mut ep, mut entry_mut, move acts, now)
-    if entry_mut.closed {
-        let reason = if entry_mut.close_reason is .Some(r) { r } else { p2p_conn.CloseReason.Aborted }
-        let retry = entry_mut.close_retryable
-        return .Err(.ConnClosed { reason, retryable: retry })
-    }
-    let info = me_entry_handle(entry_mut)
-    me_store_restore(mut ep.store, move entry_mut)
-    .Ok(info)
-}
-
-/// Dials a peer, waits for signaling readiness if needed, and waits for the connection to connect.
-pub fn me_dial(mut ep: Endpoint, peer_key: [u8; 32], opts: DialOptions) -> Result<Conn, EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
-    if ep.closed { return .Err(.Closed) }
-    let protocol = opts.protocol.clone()
-    if !protocol.is_empty() && !p2p_relay.mr_sig_valid_protocol(protocol) {
-        return .Err(.InvalidProtocol)
-    }
-    let existing = me_find_conn(ep, peer_key)
-    if existing is .Some(c) {
-        if me_conn_protocol(ep, c.id) is .Some(p) {
-            if p != protocol { return .Err(.ProtocolConflict) }
-        }
-        if me_conn_is_connected(ep, c.id) { return .Ok(c) }
-    }
-    let offline = me_sig_is_offline(ep.sig)
-    if offline && existing is .None { return .Err(.Offline) }
-    let deadline = me_deadline_opt(opts.timeout_ms)
-    while !offline && !me_sig_is_authed(ep.sig) {
-        if me_sig_is_fatal(ep.sig) {
-            if me_sig_fatal_err(ep.sig) is .Some(fe) {
-                return .Err(.Signal { code: fe.code.clone(), message: fe.message.clone() })
-            }
-            return .Err(.Signal { code: "fatal", message: "signal fatal" })
-        }
-        let now = std.sys.Clock.now()
-        if deadline is .Some(d) && now >= d { return .Err(.TimedOut) }
-        let _ = me_step(mut ep, me_wait_ms_for(deadline, now))
-    }
-    let started = me_dial_start(mut ep, peer_key, opts)
-    let conn = match started {
-        .Ok(c) => c
-        .Err(e) => return .Err(e)
-    }
-    let cur_id = conn.id
-    loop {
-        let id = cur_id
-        let guard: u64 = 0
-        while guard < 32 {
-            let nxt = me_store_glare_next(ep.store, id)
-            if nxt is .Some(nid) {
-                id = nid
-                guard += 1
-            } else {
-                break
-            }
-        }
-        cur_id = id
-        if me_conn_is_connected(ep, cur_id) {
-            if me_conn_info(ep, cur_id) is .Some(ci) { return .Ok(ci) }
-            return .Ok(Conn { id: cur_id, remote_key: peer_key, is_initiator: conn.is_initiator, raw_datachannel: conn.raw_datachannel })
-        }
-        if me_conn_is_closed(ep, cur_id) {
-            if me_conn_close_reason(ep, cur_id) is .Some(pair) {
-                return .Err(.ConnClosed { reason: pair.0, retryable: pair.1 })
-            }
-            return .Err(.ConnClosed { reason: .Aborted, retryable: false })
-        }
-        let now = std.sys.Clock.now()
-        if deadline is .Some(d) && now >= d {
-            let _ = me_abort_conn(mut ep, cur_id, .Transient, 0u64)
-            return .Err(.TimedOut)
-        }
-        let _ = me_step(mut ep, me_wait_ms_for(deadline, now))
-    }
-}
-
-/// Pops the next accepted inbound connection, if any.
-pub fn me_try_accept(mut ep: Endpoint) -> Option<Conn> { ep.incoming_conns.pop_front() }
-
-/// Waits for the next inbound connection.
-pub fn me_accept(mut ep: Endpoint, timeout_ms: u64) -> Result<Conn, EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
-    let deadline = me_deadline_opt(timeout_ms)
-    loop {
-        if ep.incoming_conns.pop_front() is .Some(c) { return .Ok(c) }
-        if ep.closed { return .Err(.Closed) }
-        let now = std.sys.Clock.now()
-        if deadline is .Some(d) && now >= d { return .Err(.TimedOut) }
-        let _ = me_step(mut ep, me_wait_ms_for(deadline, now))
-    }
-}
-
 /// Returns whether a live connection has completed its handshake.
 pub fn me_conn_is_connected(ep: Endpoint, conn: p2p_core.ConnId) -> bool {
     let idx = conn.slot.to_u64()
@@ -377,6 +167,11 @@ pub fn me_open_stream(mut ep: Endpoint, conn: p2p_core.ConnId) -> Result<Stream,
     }
     if entry_mut.closed { return .Err(.Closed) }
     if entry_mut.raw_datachannel {
+        if me_stream_find(entry_mut, 0u16) is .Some(old_idx) {
+            let done = entry_mut.streams[old_idx].reset_code is .Some(_)
+                || (entry_mut.streams[old_idx].remote_fin && entry_mut.streams[old_idx].local_fin && entry_mut.streams[old_idx].rx.is_empty())
+            if done { me_stream_reset_state(mut entry_mut, old_idx) }
+        }
         let idx = me_stream_ensure(mut entry_mut, 0u16, false)
         entry_mut.streams[idx].announced = true
         me_store_restore(mut ep.store, move entry_mut)
@@ -385,6 +180,7 @@ pub fn me_open_stream(mut ep: Endpoint, conn: p2p_core.ConnId) -> Result<Stream,
     let opened = p2p_conn.mn_open_stream(mut entry_mut.conn)
     match opened {
         .Ok(sid) => {
+            if me_stream_find(entry_mut, sid) is .Some(old_idx) { me_stream_reset_state(mut entry_mut, old_idx) }
             let idx = me_stream_ensure(mut entry_mut, sid, false)
             entry_mut.streams[idx].announced = true
             me_store_restore(mut ep.store, move entry_mut)
@@ -445,15 +241,15 @@ pub fn me_try_send(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16, byte
     let taken = me_store_take(mut ep.store, conn)
     let .Some(entry_mut) = taken else { return .Closed }
     if entry_mut.closed { return .Closed }
-    let max = if entry_mut.raw_datachannel { ME_MAX_RAW_FRAME_BYTES } else { ME_MAX_FRAME_BYTES }
+    let max = me_max_frame_bytes(ep, entry_mut.raw_datachannel)
     if bytes.len() > max {
         me_store_restore(mut ep.store, move entry_mut)
         return .InvalidFormat
     }
     let raw = entry_mut.raw_datachannel
     let sid: u16 = if raw { 0u16 } else { stream_id }
-    let mode = p2p_conn.mn_describe(entry_mut.conn).mode
-    if !raw && mode == .Relay {
+    let via_channel = p2p_conn.mn_via_channel(entry_mut.conn)
+    if !raw && !via_channel && entry_mut.path_mode == .Relay {
         if !me_sig_can_send_relay_data(mut ep.sig, now) {
             me_store_restore(mut ep.store, move entry_mut)
             return .WouldBlock
@@ -530,6 +326,8 @@ pub fn me_try_recv(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16) -> R
     if popped is .Some(bytes) {
         let n = bytes.len()
         entry_mut.streams[idx].rx_bytes = p2p_core.mc_sat_sub(entry_mut.streams[idx].rx_bytes, n)
+        entry_mut.rx_bytes_total = p2p_core.mc_sat_sub(entry_mut.rx_bytes_total, n)
+        entry_mut.rx_msgs_total = p2p_core.mc_sat_sub(entry_mut.rx_msgs_total, 1)
         let raw = entry_mut.raw_datachannel
         let manual = entry_mut.manual_rx_credit
         let high = entry_mut.rx_high_water
@@ -602,10 +400,7 @@ pub fn me_reset_stream(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16, 
     if entry_mut.closed { return }
     let sid: u16 = if entry_mut.raw_datachannel { 0u16 } else { stream_id }
     if me_stream_find(entry_mut, sid) is .Some(idx) {
-        while entry_mut.streams[idx].rx.pop_front() is .Some(buf) {
-            p2p_core.mc_wipe_vec(mut buf)
-        }
-        entry_mut.streams[idx].rx_bytes = 0
+        me_stream_clear_rx(mut entry_mut, idx)
         entry_mut.streams[idx].pending_credit = 0
         entry_mut.streams[idx].local_fin = true
         entry_mut.streams[idx].remote_fin = true

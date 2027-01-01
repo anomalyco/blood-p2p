@@ -551,6 +551,7 @@ pub fn mn_on_timer(mut c: P2pConn, now_ns: u64) -> Vec<P2pAction> needs { crypto
     }
     mn_path_step(mut c, now_ns, mut out)
     if c.phase == .Closed { return out }
+    if !c.raw { mn_pace_tick_timers(mut c.pace, now_ns) }
     mn_relay_timer(mut c.relay, now_ns, mut out)
     if c.remote_addr is .Some(_) && std.mem.take(mut c.dtls) is .Some(d) {
         let events = p2p_dtls.md_on_timer(mut d, now_ns)
@@ -592,7 +593,9 @@ pub fn mn_next_deadline_ns(c: P2pConn) -> Option<u64> {
     }
     if !mn_sctp_tx_busy(c) { next = mn_earlier(next, c.carrier.next_rtx_ns) }
     next = mn_earlier(next, c.carrier.next_fc_rtx_ns)
-    next = mn_earlier(next, mn_pace_next_deadline_ns(c.pace))
+    if !c.raw && !c.path.via_channel && c.path.active == .Relay {
+        next = mn_earlier(next, mn_pace_next_deadline_ns(c.pace))
+    }
     next = mn_earlier(next, c.relay.retry)
     next = mn_earlier(next, c.direct_reprobe)
     // A normally scheduled idle timer must not look like a suspended process.
@@ -607,6 +610,10 @@ priv fn mn_pace_on_tx_acked(mut cs: CarrierState, i: u64, frame_len: u64, epoch:
     if i < cs.streams.len() {
         cs.streams[i].dup_acks = 0
         cs.streams[i].dup_ack_seq = 0
+        if cs.streams[i].unacked.is_empty() {
+            cs.streams[i].rto_count = 0
+            cs.streams[i].rtx_head = false
+        }
     }
     if cs.relay_epoch != 0 && epoch == cs.relay_epoch {
         cs.last_acked_relay_wire = p2p_core.mc_sat_add(cs.last_acked_relay_wire, mn_relay_wire_len(frame_len))

@@ -225,6 +225,8 @@ pub fn mn_local_ufrag(c: P2pConn) -> str { c.ice.local_ufrag.clone() }
 pub fn mn_awaiting_answer(c: P2pConn) -> bool { c.awaiting_answer }
 
 pub fn mn_selected_local_addr(c: P2pConn) -> Option<p2p_core.SocketAddr> { c.local_addr }
+pub fn mn_selected_remote_addr(c: P2pConn) -> Option<p2p_core.SocketAddr> { c.remote_addr }
+pub fn mn_peer_key(c: P2pConn) -> Option<[u8; 32]> { c.peer_key }
 
 priv fn mn_relay_wire_len(frame_len: u64) -> u64 {
     let bin_len = p2p_core.mc_sat_add(p2p_core.mc_sat_add(frame_len, 25), p2p_relay.MR_SIG_BIN_HDR_BYTES)
@@ -241,7 +243,7 @@ priv fn mn_pace_refill(mut p: RelayPace, now_ns: u64) {
     p.rem_num = if full { 0 } else { num % RP_NS_PER_SEC }
     p.last_refill_ns = now_ns
 }
-priv fn mn_pace_can_send_data(mut p: RelayPace, wire: u64, now_ns: u64) -> bool {
+priv fn mn_pace_can_send_data(mut p: RelayPace, wire: u64, now_ns: u64, head: bool) -> bool {
     if p.paused {
         let .Some(dl) = p.pause_deadline_ns else { return false }
         if now_ns < dl { return false }
@@ -253,7 +255,7 @@ priv fn mn_pace_can_send_data(mut p: RelayPace, wire: u64, now_ns: u64) -> bool 
         return false
     }
     p.rate_pause_until_ns = .None
-    if p.in_flight_bytes > 0 && p2p_core.mc_sat_add(p.in_flight_bytes, wire) > p.cwnd_bytes { return false }
+    if !head && p.in_flight_bytes > 0 && p2p_core.mc_sat_add(p.in_flight_bytes, wire) > p.cwnd_bytes { return false }
     mn_pace_refill(mut p, now_ns)
     if p.eff_rate > 0 && p.tokens == 0 {
         p.want_rate_wake = true

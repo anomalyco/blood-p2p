@@ -104,7 +104,10 @@ token-bucket rate limit:
 - **Watermarks & `relay_bp` pacing:** `high_water = 3/4 * max_data_tx_bytes`,
   `low_water = 1/4 * max_data_tx_bytes`. When a forwarded `relay_data` frame pushes a
   destination's pending TX to `>= high_water`, the relay sends `PAUSE` to the authenticated
-  sender key; when a frame is dropped it sends `PAUSE | DROPPED`. Notices are rate-limited per
+  sender key; when a frame is dropped with destination backlog above low-water it sends
+  `PAUSE | DROPPED` (when dropped on global buffer-budget exhaustion while destination backlog is
+  at or below low-water, it sends a rate-limited `DROPPED` without retaining a paused entry).
+  Notices are rate-limited per
   `(sender, dest)` to one per `20 ms` (`MRS_BP_MIN_INTERVAL_NS`), except the first
   unpaused-to-paused transition is immediate and a `DROPPED` upgrade after a plain `PAUSE` is
   immediate. On flush, once pending TX drains to `<= low_water`, paused entries are removed and

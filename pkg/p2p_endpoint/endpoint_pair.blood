@@ -1,0 +1,290 @@
+/// Pairing request correlation, result queues, and error settlement.
+namespace p2p_endpoint
+
+/// Returns whether a live connection ID exists in the store.
+pub fn me_store_contains(store: ConnStore, id: p2p_core.ConnId) -> bool {
+    me_store_slot_index(store, id) is .Some(_)
+}
+
+priv fn me_pair_alloc_token(mut ep: Endpoint) -> u64 {
+    let tok = if ep.next_pair_token == 0 { 1u64 } else { ep.next_pair_token }
+    let guard: u64 = 0
+    while guard < ME_PAIR_RESULTS_MAX && ep.pending_pair.len() <= ME_PAIR_RESULTS_MAX {
+        let used = false
+        for i in 0u64..ep.pending_pair.len() {
+            if ep.pending_pair[i].token == tok { used = true }
+        }
+        for i in 0u64..ep.pair_results.len() {
+            if ep.pair_results[i].token == tok { used = true }
+        }
+        if !used { break }
+        tok = if tok == std.u64.MAX { 1u64 } else { tok + 1u64 }
+        guard += 1
+    }
+    ep.next_pair_token = if tok == std.u64.MAX { 1u64 } else { tok + 1u64 }
+    tok
+}
+
+priv fn me_pair_result_take_token(mut ep: Endpoint, token: u64) -> Option<PairResult> {
+    let idx: Option<u64> = .None
+    for i in 0u64..ep.pair_results.len() {
+        if ep.pair_results[i].token == token {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(i) = idx else { return .None }
+    let res = ep.pair_results.remove(i) catch { std.NotFound => return .None }
+    .Some(res)
+}
+
+priv fn me_pair_pending_drop_token(mut ep: Endpoint, token: u64) {
+    let idx: Option<u64> = .None
+    for i in 0u64..ep.pending_pair.len() {
+        if ep.pending_pair[i].token == token {
+            idx = .Some(i)
+            break
+        }
+    }
+    if idx is .Some(i) {
+        let _removed = ep.pending_pair.remove(i) catch { std.NotFound => return }
+        let _ = _removed
+    }
+}
+
+priv fn me_pair_result_drop_token(mut ep: Endpoint, token: u64) {
+    let idx: Option<u64> = .None
+    for i in 0u64..ep.pair_results.len() {
+        if ep.pair_results[i].token == token {
+            idx = .Some(i)
+            break
+        }
+    }
+    if idx is .Some(i) {
+        let _removed = ep.pair_results.remove(i) catch { std.NotFound => return }
+        let _ = _removed
+    }
+}
+
+priv fn me_pair_publish_enqueue(
+    mut ep: Endpoint, lookup_seed: [u8; 32], seq: u64, status: PairStatus, ttl_secs: u64, sync_wait: bool,
+) -> Result<([u8; 32], u64), EndpointErr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    if ep.closed { return .Err(.Closed) }
+    if me_sig_is_offline(ep.sig) { return .Err(.Offline) }
+    if !me_sig_is_authed(ep.sig) { return .Err(.NotAuthed) }
+    let now = std.sys.Clock.now()
+    let built = me_sig_build_pair_publish(lookup_seed, ep.pub_key, seq, status, ttl_secs)
+    let (lookup_pub, json) = built
+    let token = me_pair_alloc_token(mut ep)
+    ep.pending_pair.push(PendingPair {
+        kind: .Publish, lookup_pub, seq, deadline_ns: .None, token, sync_wait,
+    })
+    if !me_send_json_ep(mut ep, json, now) {
+        let n = ep.pending_pair.len()
+        if n > 0 {
+            let _removed = ep.pending_pair.remove(n - 1u64) catch { std.NotFound => return .Err(.NotAuthed) }
+            let _ = _removed
+        }
+        return .Err(.NotAuthed)
+    }
+    .Ok((lookup_pub, token))
+}
+
+priv fn me_pair_lookup_enqueue(mut ep: Endpoint, lookup_pub: [u8; 32], sync_wait: bool) -> Result<u64, EndpointErr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if ep.closed { return .Err(.Closed) }
+    if me_sig_is_offline(ep.sig) { return .Err(.Offline) }
+    if !me_sig_is_authed(ep.sig) { return .Err(.NotAuthed) }
+    let now = std.sys.Clock.now()
+    let json = me_sig_build_pair_lookup(lookup_pub)
+    let token = me_pair_alloc_token(mut ep)
+    ep.pending_pair.push(PendingPair {
+        kind: .Lookup, lookup_pub, seq: 0u64, deadline_ns: .None, token, sync_wait,
+    })
+    if !me_send_json_ep(mut ep, json, now) {
+        let n = ep.pending_pair.len()
+        if n > 0 {
+            let _removed = ep.pending_pair.remove(n - 1u64) catch { std.NotFound => return .Err(.NotAuthed) }
+            let _ = _removed
+        }
+        return .Err(.NotAuthed)
+    }
+    .Ok(token)
+}
+
+/// Starts a pairing publish request, returning the derived lookup public key.
+pub fn me_pair_publish_start(mut ep: Endpoint, lookup_seed: [u8; 32], seq: u64, status: PairStatus, ttl_secs: u64) -> Result<[u8; 32], EndpointErr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    let started = me_pair_publish_enqueue(mut ep, lookup_seed, seq, status, ttl_secs, false)
+    match started {
+        .Ok(pair) => {
+            let (lookup_pub, _token) = pair
+            .Ok(lookup_pub)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Starts a pairing lookup request.
+pub fn me_pair_lookup_start(mut ep: Endpoint, lookup_pub: [u8; 32]) -> Result<(), EndpointErr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started = me_pair_lookup_enqueue(mut ep, lookup_pub, false)
+    match started {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Publishes a signed pairing record and waits for the matching relay acknowledgement.
+pub fn me_pair_publish(mut ep: Endpoint, lookup_seed: [u8; 32], seq: u64, status: PairStatus, ttl_secs: u64, timeout_ms: u64) -> Result<PairPublished, EndpointErr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let started = me_pair_publish_enqueue(mut ep, lookup_seed, seq, status, ttl_secs, true)
+    let (lookup_pub, token) = match started {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let _ = lookup_pub
+    let deadline = me_deadline_opt(timeout_ms)
+    loop {
+        let got = me_pair_result_take_token(mut ep, token)
+        if got is .Some(res) {
+            if res.is_err { return .Err(.Signal { code: res.err_code.clone(), message: res.err_message.clone() }) }
+            if res.record_pub is .Some(rec) { return .Ok(rec) }
+            return .Err(.Signal { code: "invalid_message", message: "missing pair_published record" })
+        }
+        let now = std.sys.Clock.now()
+        if deadline is .Some(d) && now >= d {
+            me_pair_pending_drop_token(mut ep, token)
+            me_pair_result_drop_token(mut ep, token)
+            return .Err(.TimedOut)
+        }
+        let _ = me_step(mut ep, me_wait_ms_for(deadline, now))
+    }
+}
+
+/// Looks up a pairing record, optionally verifying the host signature.
+pub fn me_pair_lookup(mut ep: Endpoint, lookup_pub: [u8; 32], verify: bool, timeout_ms: u64) -> Result<Option<PairFound>, EndpointErr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let started = me_pair_lookup_enqueue(mut ep, lookup_pub, true)
+    let token = match started {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let deadline = me_deadline_opt(timeout_ms)
+    loop {
+        let got = me_pair_result_take_token(mut ep, token)
+        if got is .Some(res) {
+            if res.is_err { return .Err(.Signal { code: res.err_code.clone(), message: res.err_message.clone() }) }
+            if res.record_found is .Some(rec) {
+                if verify && !me_pair_verify_found(rec) {
+                    return .Err(.Signal { code: "invalid_signature", message: "pair_found signature verification failed" })
+                }
+                return .Ok(.Some(rec))
+            }
+            return .Ok(.None)
+        }
+        let now = std.sys.Clock.now()
+        if deadline is .Some(d) && now >= d {
+            me_pair_pending_drop_token(mut ep, token)
+            me_pair_result_drop_token(mut ep, token)
+            return .Err(.TimedOut)
+        }
+        let _ = me_step(mut ep, me_wait_ms_for(deadline, now))
+    }
+}
+
+/// Pushes a pairing result into the bounded result queue.
+pub fn me_push_pair_result(mut ep: Endpoint, move res: PairResult) {
+    while ep.pair_results.len() >= ME_PAIR_RESULTS_MAX {
+        let old = ep.pair_results.swap_remove(0) catch { std.NotFound => break }
+        let _ = old
+    }
+    ep.pair_results.push(res)
+}
+
+/// Fails all pending pairing requests, delivering only to synchronous waiters.
+pub fn me_fail_pending_pair(mut ep: Endpoint, code: str, message: str) {
+    let old = std.mem.take(mut ep.pending_pair)
+    for pp in move old {
+        if pp.sync_wait {
+            me_push_pair_result(mut ep, PairResult {
+                kind: pp.kind, lookup_pub: pp.lookup_pub, token: pp.token,
+                record_pub: .None, record_found: .None,
+                is_err: true, err_code: code.clone(), err_message: message.clone(),
+            })
+        }
+    }
+}
+
+priv fn me_find_pending_kind(pairs: [PendingPair], kind: PairReqKind) -> Option<u64> {
+    for i in 0u64..pairs.len() {
+        if pairs[i].kind == kind { return .Some(i) }
+    }
+    .None
+}
+
+/// Finds a pending publish entry matching both lookup key and requested sequence.
+pub fn me_find_pending_pub_seq(pairs: [PendingPair], lookup_pub: [u8; 32], seq: u64) -> Option<u64> {
+    for i in 0u64..pairs.len() {
+        if pairs[i].kind == .Publish && pairs[i].seq == seq
+            && p2p_core.mc_ct_eq(pairs[i].lookup_pub, lookup_pub) { return .Some(i) }
+    }
+    .None
+}
+
+/// Finds a pending lookup entry matching the lookup key.
+pub fn me_find_pending_lookup(pairs: [PendingPair], lookup_pub: [u8; 32]) -> Option<u64> {
+    for i in 0u64..pairs.len() {
+        if pairs[i].kind == .Lookup && p2p_core.mc_ct_eq(pairs[i].lookup_pub, lookup_pub) { return .Some(i) }
+    }
+    .None
+}
+
+/// Settles a generic signaling error against the oldest matching pending request.
+pub fn me_settle_pair_error(mut ep: Endpoint, code: str, message: str) -> bool {
+    if ep.pending_pair.len() == 0 { return false }
+    if code == "not_found" {
+        let idx = me_find_pending_kind(ep.pending_pair.view_of(), .Lookup)
+        if idx is .Some(i) {
+            let pp = ep.pending_pair.remove(i) catch { std.NotFound => return false }
+            if pp.sync_wait {
+                me_push_pair_result(mut ep, PairResult {
+                    kind: .Lookup, lookup_pub: pp.lookup_pub, token: pp.token,
+                    record_pub: .None, record_found: .None,
+                    is_err: false, err_code: "", err_message: "",
+                })
+            }
+            me_push_event(mut ep, EndpointEvent.PairFound { lookup_pub: pp.lookup_pub, record: .None })
+            return true
+        }
+        return false
+    }
+    if code == "peer_mismatch" || code == "invalid_signature" || code == "stale_seq" || code == "table_full" || code == "quota_exceeded" {
+        let idx = me_find_pending_kind(ep.pending_pair.view_of(), .Publish)
+        if idx is .Some(i) {
+            let pp = ep.pending_pair.remove(i) catch { std.NotFound => return false }
+            if pp.sync_wait {
+                me_push_pair_result(mut ep, PairResult {
+                    kind: .Publish, lookup_pub: pp.lookup_pub, token: pp.token,
+                    record_pub: .None, record_found: .None,
+                    is_err: true, err_code: code.clone(), err_message: message.clone(),
+                })
+            }
+            return true
+        }
+        return false
+    }
+    if code == "invalid_message" || code == "rate_limited" {
+        let pp = ep.pending_pair.remove(0) catch { std.NotFound => return false }
+        if pp.sync_wait {
+            me_push_pair_result(mut ep, PairResult {
+                kind: pp.kind, lookup_pub: pp.lookup_pub, token: pp.token,
+                record_pub: .None, record_found: .None,
+                is_err: true, err_code: code.clone(), err_message: message.clone(),
+            })
+        }
+        return true
+    }
+    false
+}

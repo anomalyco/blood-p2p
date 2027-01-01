@@ -24,10 +24,11 @@ priv struct BpState {
     pauses: u64
     resumes: u64
     drops: u64
+    last_drop_bp_ns: Option<u64>
 }
 
 priv fn mrs_bp_new() -> BpState {
-    BpState { entries: [], total_entries: 0, pauses: 0, resumes: 0, drops: 0 }
+    BpState { entries: [], total_entries: 0, pauses: 0, resumes: 0, drops: 0, last_drop_bp_ns: .None }
 }
 
 priv fn mrs_bp_high_water(ct: ConnTable) -> u64 { (ct.max_data_tx_bytes * 3) / 4 }
@@ -178,6 +179,18 @@ priv fn mrs_bp_emit(
     }
 }
 
+/// Emits a rate-limited DROPPED notice for a destination that has no queued backlog to pause on.
+priv fn mrs_bp_emit_transient_drop(
+    mut ct: ConnTable, sender_key: [u8; 32], dest_key: [u8; 32], avail: u32,
+    mut sig: p2p_relay.SigServer, mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if ct.bp.last_drop_bp_ns is .Some(last)
+        && now_ns < p2p_core.mc_sat_add(last, MRS_BP_MIN_INTERVAL_NS) { return }
+    ct.bp.last_drop_bp_ns = .Some(now_ns)
+    ct.bp.drops = ct.bp.drops.saturating_add(1)
+    mrs_bp_emit(mut ct, sender_key, dest_key, p2p_relay.MR_SIG_BP_FLAG_DROPPED, avail, mut sig, mut cluster, mut poller, now_ns)
+}
+
 /// Emits RESUME notices for every paused sender of `dest_idx` once its TX queue drains to low water.
 priv fn mrs_bp_maybe_resume(
     mut ct: ConnTable, dest_idx: u64,
@@ -248,16 +261,24 @@ priv fn mrs_dispatch_relay_data(
         std.u32.MAX.to_u64(), p2p_core.mc_sat_sub(ct.max_data_tx_bytes, pending_after),
     ).to_u32()
     let high = mrs_bp_high_water(ct)
+    let low = mrs_bp_low_water(ct)
     if dropped {
-        let flags = p2p_relay.MR_SIG_BP_FLAG_PAUSE | p2p_relay.MR_SIG_BP_FLAG_DROPPED
-        if mrs_bp_notice(mut ct, dest_idx, sender_key, flags, now_ns) {
-            mrs_bp_emit(mut ct, sender_key, dest_key, flags, avail, mut sig, mut cluster, mut poller, now_ns)
+        if pending_after <= low {
+            mrs_bp_maybe_resume(mut ct, dest_idx, mut sig, mut cluster, mut poller, now_ns)
+            mrs_bp_emit_transient_drop(mut ct, sender_key, dest_key, avail, mut sig, mut cluster, mut poller, now_ns)
+        } else {
+            let flags = p2p_relay.MR_SIG_BP_FLAG_PAUSE | p2p_relay.MR_SIG_BP_FLAG_DROPPED
+            if mrs_bp_notice(mut ct, dest_idx, sender_key, flags, now_ns) {
+                mrs_bp_emit(mut ct, sender_key, dest_key, flags, avail, mut sig, mut cluster, mut poller, now_ns)
+            }
         }
     } else if pending_after >= high {
         let flags = p2p_relay.MR_SIG_BP_FLAG_PAUSE
         if mrs_bp_notice(mut ct, dest_idx, sender_key, flags, now_ns) {
             mrs_bp_emit(mut ct, sender_key, dest_key, flags, avail, mut sig, mut cluster, mut poller, now_ns)
         }
+    } else if pending_after <= low && ct.bp.total_entries > 0 {
+        mrs_conn_flush_bp(mut ct, dest_idx, mut sig, mut cluster, mut poller, now_ns)
     }
 }
 

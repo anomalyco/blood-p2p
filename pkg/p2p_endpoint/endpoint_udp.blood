@@ -154,23 +154,13 @@ pub fn me_handle_turn_outs(mut ep: Endpoint, move outs: Vec<p2p_stun.TurnOut>, n
             }
             .PeerData { peer, data } => {
                 let relayed = me_turn_relayed(ep.turn)
-                let lookup = me_demux_lookup(ep.demux, peer, data.view_of())
+                let lookup = me_demux_lookup_turn(ep.demux, peer, data.view_of())
                 let local: p2p_core.SocketAddr = if relayed is .Some(ra) { ra } else {
                     p2p_core.SocketAddr { ip: ep.primary_v4, port: ep.udp4_port }
                 }
                 if lookup is .Some((cid, l)) {
                     let use_local = if l is .Some(la) { la } else { local }
                     let _ = me_deliver_udp(mut ep, cid, use_local, peer, data.view_of(), now_ns)
-                } else if data.len() > 0 && data[0] <= 3u8 {
-                    let ids = me_store_collect_ids(ep.store)
-                    for cid in ids {
-                        let _ = me_deliver_udp(mut ep, cid, local, peer, data.view_of(), now_ns)
-                    }
-                } else if ep.store.live_count == 1 {
-                    let ids = me_store_collect_ids(ep.store)
-                    if ids.len() == 1 {
-                        let _ = me_deliver_udp(mut ep, ids[0], local, peer, data.view_of(), now_ns)
-                    }
                 }
             }
             .Failed { err } => { let _ = err }
@@ -191,8 +181,17 @@ pub fn me_deliver_udp(mut ep: Endpoint, cid: p2p_core.ConnId, local: p2p_core.So
     let actions = p2p_conn.mn_on_udp(mut entry_mut.conn, local, remote, raw, now_ns)
     me_entry_sample(mut entry_mut)
     me_dispatch(mut ep, mut entry_mut, move actions, now_ns)
-    if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
+    if !entry_mut.closed {
+        me_note_selected_route(mut ep, entry_mut.id, entry_mut.conn)
+        me_store_restore(mut ep.store, move entry_mut)
+    }
     true
+}
+
+/// Returns whether a source address is an impossible loopback-to-remote packet on a wildcard socket.
+pub fn me_skip_loopback_source(bind_v4: p2p_core.IpAddr, bind_v6: p2p_core.IpAddr, from: p2p_core.SocketAddr, to: p2p_core.SocketAddr) -> bool {
+    if !from.ip.is_loopback() || to.ip.is_loopback() { return false }
+    if from.ip.is_v6() { bind_v6.is_unspecified() } else { bind_v4.is_unspecified() }
 }
 
 /// Computes the local socket address for an inbound datagram on the given family socket.
@@ -204,7 +203,7 @@ priv fn me_local_for(ep: Endpoint, is_v6: bool, remote: p2p_core.SocketAddr) -> 
     }
 }
 
-/// Routes one inbound UDP datagram through STUN, TURN, demux, or STUN fan-out.
+/// Routes one inbound UDP datagram through STUN, TURN, or exact demux lookup.
 pub fn me_on_udp_packet(mut ep: Endpoint, is_v6: bool, remote: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
     if raw.len() == 0 { return false }
     let outcome = me_stun_on_packet(mut ep.stun, remote, raw, now_ns)
@@ -226,30 +225,21 @@ pub fn me_on_udp_packet(mut ep: Endpoint, is_v6: bool, remote: p2p_core.SocketAd
     let lookup = me_demux_lookup(ep.demux, remote, raw)
     if lookup is .Some((cid, l)) {
         let local = if l is .Some(la) { la } else { me_local_for(ep, is_v6, remote) }
-        // Routes are learned from outbound packets (including verified STUN responses)
-        // in me_demux_note_outbound so unauthenticated inbound packets cannot poison
-        // the table or pay a map write per DTLS datagram.
+        // Routes come from validated pairs and authenticated outbound responses. Unknown
+        // STUN/DTLS packets are dropped so one request cannot fan out across connections.
         let _ = me_deliver_udp(mut ep, cid, local, remote, raw, now_ns)
         return true
     }
-    if raw[0] <= 3u8 {
-        let local = me_local_for(ep, is_v6, remote)
-        let ids = me_store_collect_ids(ep.store)
-        let any = false
-        for cid in ids {
-            if me_deliver_udp(mut ep, cid, local, remote, raw, now_ns) { any = true }
-        }
-        if any { return true }
-    }
-    if ep.store.live_count == 1 {
-        let ids = me_store_collect_ids(ep.store)
-        if ids.len() == 1 {
-            let local = me_local_for(ep, is_v6, remote)
-            let _ = me_deliver_udp(mut ep, ids[0], local, remote, raw, now_ns)
-            return true
-        }
-    }
     false
+}
+
+priv fn me_note_selected_route(mut ep: Endpoint, cid: p2p_core.ConnId, c: p2p_conn.P2pConn) {
+    let la = p2p_conn.mn_selected_local_addr(c)
+    let ra = p2p_conn.mn_selected_remote_addr(c)
+    if la is .Some(l) && ra is .Some(r) {
+        let via_turn = me_turn_relayed(ep.turn) == .Some(l)
+        me_demux_note_selected(mut ep.demux, cid, l, r, via_turn)
+    }
 }
 
 /// Queues a deferred ICE restart for a connection ID.
@@ -277,18 +267,30 @@ pub fn me_dispatch(mut ep: Endpoint, mut entry: ConnEntry, move actions: Vec<p2p
         i += 1
         match move a {
             .SendUdp { from, to, bytes } => {
-                entry.udp_packets_tx = p2p_core.mc_sat_add(entry.udp_packets_tx, 1)
                 let buf = bytes
                 let ta_opt = me_turn_relayed(ep.turn)
                 if ta_opt is .Some(ta) && from == .Some(ta) {
-                    me_demux_note_outbound(mut ep.demux, entry.id, .Some(ta), to, buf.view_of())
                     let outs = me_turn_send_to_peer(mut ep.turn, to, buf.view_of(), now_ns)
-                    me_handle_turn_outs(mut ep, move outs, now_ns)
+                    if !outs.is_empty() {
+                        entry.udp_packets_tx = p2p_core.mc_sat_add(entry.udp_packets_tx, 1)
+                        me_demux_note_outbound_turn(mut ep.demux, entry.id, .Some(ta), to, buf.view_of())
+                        me_handle_turn_outs(mut ep, move outs, now_ns)
+                    }
                 } else {
-                    me_demux_note_outbound(mut ep.demux, entry.id, from, to, buf.view_of())
-                    let v6 = to.ip.is_v6()
-                    if (v6 && ep.udp6 is .Some(_)) || (!v6 && ep.udp4 is .Some(_)) {
-                        let _ = me_udp_send_ep(mut ep, v6, to, buf.view_of())
+                    let bogus_loop = match from {
+                        .Some(fa) => me_skip_loopback_source(ep.bind_v4_ip, ep.bind_v6_ip, fa, to),
+                        .None => false,
+                    }
+                    if !bogus_loop {
+                        let v6 = to.ip.is_v6()
+                        let have = if v6 { ep.udp6 is .Some(_) } else { ep.udp4 is .Some(_) }
+                        if have {
+                            let sent = me_udp_send_ep(mut ep, v6, to, buf.view_of())
+                            if sent {
+                                entry.udp_packets_tx = p2p_core.mc_sat_add(entry.udp_packets_tx, 1)
+                                me_demux_note_outbound(mut ep.demux, entry.id, from, to, buf.view_of())
+                            }
+                        }
                     }
                 }
             }
@@ -301,7 +303,7 @@ pub fn me_dispatch(mut ep: Endpoint, mut entry: ConnEntry, move actions: Vec<p2p
             .SendSignal { kind, sdp_or_cand } => {
                 if kind == "offer" {
                     let json = me_sig_build_offer(entry.remote_key, sdp_or_cand, entry.protocol)
-                    let _ = me_send_json_ep(mut ep, json, now_ns)
+                    if !me_send_json_ep(mut ep, json, now_ns) { entry.offer_failed = true }
                 } else if kind == "answer" || kind == "ice_restart" {
                     let json = me_sig_build_sdp(kind, entry.remote_key, sdp_or_cand)
                     let _ = me_send_json_ep(mut ep, json, now_ns)
@@ -315,17 +317,20 @@ pub fn me_dispatch(mut ep: Endpoint, mut entry: ConnEntry, move actions: Vec<p2p
             }
         }
     }
+    if !entry.closed { me_note_selected_route(mut ep, entry.id, entry.conn) }
 }
 
 priv fn me_dispatch_event(mut ep: Endpoint, mut entry: ConnEntry, move ev: p2p_conn.ConnEvent, now_ns: u64) -> Vec<p2p_conn.P2pAction> needs { crypto.Crypto } {
     let extra: Vec<p2p_conn.P2pAction> = []
-    let _ = now_ns
     match move ev {
         .Connected { mode, peer_key } => {
-            if !entry.raw_datachannel && entry.dial_pin == .RemoteKey {
-                if peer_key is .Some(pk) && !p2p_core.mc_ct_eq(pk, entry.remote_key) {
-                    return p2p_conn.mn_abort(mut entry.conn, .IdentityMismatch)
+            if !entry.raw_datachannel {
+                let mismatch = match entry.dial_pin {
+                    .RemoteKey => peer_key is .Some(pk) && !p2p_core.mc_ct_eq(pk, entry.remote_key)
+                    .Key { key } => peer_key is .Some(pk) && !p2p_core.mc_ct_eq(pk, key)
+                    .None => false
                 }
+                if mismatch { return p2p_conn.mn_abort(mut entry.conn, .IdentityMismatch) }
             }
             me_entry_release_token(mut ep, mut entry)
             entry.connected = true
@@ -340,6 +345,7 @@ priv fn me_dispatch_event(mut ep: Endpoint, mut entry: ConnEntry, move ev: p2p_c
         }
         .StreamOpened { stream_id } => {
             let sid: u16 = if entry.raw_datachannel { 0u16 } else { stream_id }
+            if me_stream_find(entry, sid) is .Some(old_idx) { me_stream_reset_state(mut entry, old_idx) }
             let idx = me_stream_ensure(mut entry, sid, true)
             entry.streams[idx].incoming = true
             entry.streams[idx].announced = true
@@ -348,17 +354,27 @@ priv fn me_dispatch_event(mut ep: Endpoint, mut entry: ConnEntry, move ev: p2p_c
         .Frame { stream_id, bytes } => {
             let sid: u16 = if entry.raw_datachannel { 0u16 } else { stream_id }
             let n = bytes.len()
-            if entry.raw_datachannel {
-                let limit = std.num.max(entry.rx_high_water, 16_777_216u64)
-                let idx = me_stream_ensure(mut entry, sid, true)
-                if n > limit || p2p_core.mc_sat_add(entry.streams[idx].rx_bytes, n) > limit {
-                    return p2p_conn.mn_abort(mut entry.conn, .Aborted)
-                }
-            }
+            let raw_dc = entry.raw_datachannel
             let idx = me_stream_ensure(mut entry, sid, true)
+            let admit = me_rx_admit(
+                raw_dc, n, entry.streams[idx].rx_bytes, entry.streams[idx].rx.len(),
+                entry.rx_bytes_total, entry.rx_msgs_total, entry.rx_high_water, entry.max_rx_bytes,
+            )
+            if admit == .ConnOverflow { return p2p_conn.mn_abort(mut entry.conn, .Aborted) }
+            if admit == .StreamOverflow {
+                if raw_dc { return p2p_conn.mn_abort(mut entry.conn, .Aborted) }
+                me_stream_clear_rx(mut entry, idx)
+                entry.streams[idx].pending_credit = 0
+                entry.streams[idx].local_fin = true
+                entry.streams[idx].remote_fin = true
+                entry.streams[idx].reset_code = .Some(p2p_conn.MN_RST_FLOW_CONTROL)
+                return p2p_conn.mn_reset_stream(mut entry.conn, sid, p2p_conn.MN_RST_FLOW_CONTROL, now_ns)
+            }
             let was_empty = entry.streams[idx].rx.len() == 0
             entry.streams[idx].rx.push_back(bytes)
             entry.streams[idx].rx_bytes = p2p_core.mc_sat_add(entry.streams[idx].rx_bytes, n)
+            entry.rx_bytes_total = p2p_core.mc_sat_add(entry.rx_bytes_total, n)
+            entry.rx_msgs_total = p2p_core.mc_sat_add(entry.rx_msgs_total, 1)
             if was_empty {
                 me_push_event(mut ep, EndpointEvent.FrameReady { stream: Stream { conn: entry.id, id: sid } })
             }
@@ -372,10 +388,7 @@ priv fn me_dispatch_event(mut ep: Endpoint, mut entry: ConnEntry, move ev: p2p_c
         .StreamReset { stream_id, code } => {
             let sid: u16 = if entry.raw_datachannel { 0u16 } else { stream_id }
             let idx = me_stream_ensure(mut entry, sid, true)
-            while entry.streams[idx].rx.pop_front() is .Some(buf) {
-                p2p_core.mc_wipe_vec(mut buf)
-            }
-            entry.streams[idx].rx_bytes = 0
+            me_stream_clear_rx(mut entry, idx)
             entry.streams[idx].pending_credit = 0
             entry.streams[idx].remote_fin = true
             entry.streams[idx].reset_code = .Some(code)
@@ -398,6 +411,7 @@ priv fn me_dispatch_event(mut ep: Endpoint, mut entry: ConnEntry, move ev: p2p_c
             me_store_push_closed(mut ep.store, ClosedSnapshot { info, protocol, path, stats, reason, retryable })
             me_store_unindex_peer(mut ep.store, entry.id, entry.remote_key)
             me_demux_remove_conn(mut ep.demux, entry.id)
+            me_incoming_remove(mut ep, entry.id)
             me_store_free_slot(mut ep.store, entry.id.slot.to_u64())
             entry.pending_remote_cands = std.VecDeque.new()
             me_entry_wipe_streams(mut entry)
@@ -504,8 +518,13 @@ pub fn me_relay_url(ep: Endpoint) -> str { me_sig_current_url(ep.sig) }
 /// Returns the negotiated relay limits after authentication.
 pub fn me_relay_limits(ep: Endpoint) -> Option<p2p_relay.RelayLimits> { me_sig_limits(ep.sig) }
 /// Returns the maximum application frame size for the selected mode.
-pub fn me_max_frame_bytes(_ep: Endpoint, raw_datachannel: bool) -> u64 {
-    if raw_datachannel { ME_MAX_RAW_FRAME_BYTES } else { ME_MAX_FRAME_BYTES }
+pub fn me_max_frame_bytes(ep: Endpoint, raw_datachannel: bool) -> u64 {
+    if raw_datachannel { return ME_MAX_RAW_FRAME_BYTES }
+    if me_sig_limits(ep.sig) is .Some(lim) {
+        let max_data = p2p_core.mc_sat_sub(lim.max_relay_data_bytes, 39u64)
+        return std.num.min(max_data, ME_MAX_FRAME_BYTES)
+    }
+    ME_MAX_FRAME_BYTES
 }
 /// Returns the current IPv4 local interface addresses.
 pub fn me_local_addrs_v4(ep: Endpoint) -> Vec<p2p_core.IpAddr> {

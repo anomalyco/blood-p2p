@@ -1874,3 +1874,166 @@ test "ep_unit_rate_bucket" {
     me_rb_note_sent(mut pause, t5 + 100_000_000)
     assert pause.tokens == 29 && !pause.want_wake
 }
+
+test "ep_unit_udp_demux_validation_and_namespaces" {
+    let d = me_demux_new([0x66u8; 16])
+    let c1 = p2p_core.ConnId { slot: 1u32, gen: 1u64 }
+    let c2 = p2p_core.ConnId { slot: 2u32, gen: 2u64 }
+    let local1 = meut_v4(192, 0, 2, 1, 4000)
+    let local2 = meut_v4(192, 0, 2, 2, 4001)
+    let local_sel = meut_v4(192, 0, 2, 1, 4444)
+    let local_d = meut_v4(192, 0, 2, 9, 4999)
+    let remote1 = meut_v4(198, 51, 100, 1, 6000)
+    let remote_s = meut_v4(198, 51, 100, 2, 6001)
+    let remote_e = meut_v4(198, 51, 100, 3, 6002)
+    let remote_t = meut_v4(198, 51, 100, 4, 6003)
+    let dtls_raw: [u8; 6] = [0x16u8, 0xFEu8, 0xFDu8, 0x00u8, 0x00u8, 0x00u8]
+    let tx1 = [0x11u8; 12]
+    let req1 = p2p_stun.ms_encode(p2p_stun.ms_make_binding_req(tx1))
+    me_demux_note_outbound(mut d, c1, .Some(local1), remote1, req1)
+    assert d.routes.len() == 0u64 && d.txids.len() == 1u64
+    assert me_demux_lookup(d, remote1, dtls_raw) is .None
+    let resp1 = p2p_stun.ms_encode(p2p_stun.ms_make_binding_resp(tx1, remote1))
+    assert me_demux_lookup(d, remote1, resp1) == .Some((c1, .Some(local1)))
+
+    let tx2 = [0x22u8; 12]
+    let err_resp = p2p_stun.ms_encode(p2p_stun.ms_make_error_resp(p2p_stun.StunMethod.Binding, tx2, 401u16, "Unauthorized"))
+    me_demux_note_outbound(mut d, c1, .Some(local1), remote_e, err_resp)
+    assert d.routes.len() == 0u64 && d.txids.len() == 1u64
+    assert me_demux_lookup(d, remote_e, dtls_raw) is .None
+    assert me_demux_lookup(d, remote_e, err_resp) is .None
+
+    let tx3 = [0x33u8; 12]
+    let ok_resp = p2p_stun.ms_encode(p2p_stun.ms_make_binding_resp(tx3, remote_s))
+    me_demux_note_outbound(mut d, c1, .Some(local1), remote_s, ok_resp)
+    assert me_demux_lookup(d, remote_s, dtls_raw) == .Some((c1, .Some(local1)))
+
+    let tx4 = [0x44u8; 12]
+    let req4 = p2p_stun.ms_encode(p2p_stun.ms_make_binding_req(tx4))
+    me_demux_note_outbound(mut d, c2, .Some(local2), remote_s, req4)
+    assert me_demux_lookup(d, remote_s, dtls_raw) == .Some((c1, .Some(local1)))
+    let resp4 = p2p_stun.ms_encode(p2p_stun.ms_make_binding_resp(tx4, remote_s))
+    assert me_demux_lookup(d, remote_s, resp4) == .Some((c2, .Some(local2)))
+
+    me_demux_note_selected(mut d, c1, local_sel, remote_s, false)
+    assert me_demux_lookup(d, remote_s, dtls_raw) == .Some((c1, .Some(local_sel)))
+    me_demux_note_route(mut d, c2, .Some(local2), remote_s)
+    assert me_demux_lookup(d, remote_s, dtls_raw) == .Some((c1, .Some(local_sel)))
+    let tx5 = [0x55u8; 12]
+    let ok5 = p2p_stun.ms_encode(p2p_stun.ms_make_binding_resp(tx5, remote_s))
+    me_demux_note_outbound(mut d, c2, .Some(local2), remote_s, ok5)
+    assert me_demux_lookup(d, remote_s, dtls_raw) == .Some((c1, .Some(local_sel)))
+    me_demux_note_selected(mut d, c2, local2, remote_s, false)
+    assert me_demux_lookup(d, remote_s, dtls_raw) == .Some((c2, .Some(local2)))
+
+    let tx_t = [0x77u8; 12]
+    let ok_t = p2p_stun.ms_encode(p2p_stun.ms_make_binding_resp(tx_t, remote_t))
+    me_demux_note_outbound_turn(mut d, c1, .Some(local1), remote_t, ok_t)
+    assert me_demux_lookup(d, remote_t, dtls_raw) is .None
+    assert me_demux_lookup_turn(d, remote_t, dtls_raw) == .Some((c1, .Some(local1)))
+    let tx_t2 = [0x78u8; 12]
+    let req_t = p2p_stun.ms_encode(p2p_stun.ms_make_binding_req(tx_t2))
+    me_demux_note_outbound_turn(mut d, c1, .Some(local1), remote_t, req_t)
+    let resp_t2 = p2p_stun.ms_encode(p2p_stun.ms_make_binding_resp(tx_t2, remote_t))
+    assert me_demux_lookup_turn(d, remote_t, resp_t2) == .Some((c1, .Some(local1)))
+    assert me_demux_lookup(d, remote_t, resp_t2) is .None
+    let tx_d = [0x88u8; 12]
+    let ok_d = p2p_stun.ms_encode(p2p_stun.ms_make_binding_resp(tx_d, remote_t))
+    me_demux_note_outbound(mut d, c1, .Some(local_d), remote_t, ok_d)
+    assert me_demux_lookup(d, remote_t, dtls_raw) == .Some((c1, .Some(local_d)))
+    assert me_demux_lookup_turn(d, remote_t, dtls_raw) == .Some((c1, .Some(local1)))
+
+    me_demux_set_ufrag(mut d, "", "ufr1", c1)
+    let uf_req = meut_username_ufrag_pkt("ufr1", "rem")
+    assert me_demux_lookup(d, remote_e, uf_req) == .Some((c1, .None))
+    me_demux_remove_conn(mut d, c1)
+    assert me_demux_lookup(d, remote_t, dtls_raw) is .None
+    assert me_demux_lookup_turn(d, remote_t, dtls_raw) is .None
+    assert me_demux_lookup(d, remote_e, uf_req) is .None
+    assert me_demux_lookup(d, remote_s, dtls_raw) == .Some((c2, .Some(local2)))
+}
+
+test "ep_unit_udp_skip_loopback_source" {
+    let lo = meut_v4(127, 0, 0, 1, 4000)
+    let lo2 = meut_v4(127, 0, 0, 2, 6000)
+    let wan = meut_v4(203, 0, 113, 1, 5000)
+    let wild4 = meut_ip4(0, 0, 0, 0)
+    let wild6 = meut_ip6([0u8; 16])
+    let lo4 = meut_ip4(127, 0, 0, 1)
+    let v6lo = meut_v6(meut_v6_lo_octets(), 4000)
+    let v6wan = meut_v6(meut_v6_g(0x2001, 0x0DB8, 0x0001, 0x0010), 5000)
+    assert me_skip_loopback_source(wild4, wild6, lo, wan)
+    assert !me_skip_loopback_source(wild4, wild6, lo, lo2)
+    assert !me_skip_loopback_source(lo4, lo4, lo, wan)
+    assert !me_skip_loopback_source(wild4, wild6, wan, lo)
+    assert me_skip_loopback_source(wild4, wild6, v6lo, v6wan)
+    assert !me_skip_loopback_source(lo4, lo4, v6lo, v6wan)
+}
+
+test "ep_unit_rx_admission_caps" {
+    assert me_rx_admit(false, 0u64, 0u64, 4095u64, 0u64, 8191u64, 2_097_152u64, 8_388_608u64) == .Ok
+    assert me_rx_admit(false, 0u64, 0u64, 4096u64, 0u64, 0u64, 2_097_152u64, 8_388_608u64) == .StreamOverflow
+    assert me_rx_admit(false, 0u64, 0u64, 0u64, 0u64, 8192u64, 2_097_152u64, 8_388_608u64) == .ConnOverflow
+    assert me_rx_admit(false, 1u64, 2_097_152u64, 0u64, 0u64, 0u64, 2_097_152u64, 8_388_608u64) == .StreamOverflow
+    assert me_rx_admit(false, 1u64, 0u64, 0u64, 8_388_608u64, 0u64, 2_097_152u64, 8_388_608u64) == .ConnOverflow
+    assert me_rx_admit(false, 100u64, 0u64, 0u64, 0u64, 0u64, 2_097_152u64, 8_388_608u64) == .Ok
+    assert me_rx_admit(true, 0u64, 0u64, 4095u64, 0u64, 0u64, 10_000u64, 8_388_608u64) == .Ok
+    assert me_rx_admit(true, 0u64, 0u64, 4096u64, 0u64, 0u64, 10_000u64, 8_388_608u64) == .StreamOverflow
+    assert me_rx_admit(true, 16_777_216u64, 0u64, 0u64, 0u64, 0u64, 10_000u64, 8_388_608u64) == .Ok
+    assert me_rx_admit(true, 16_777_217u64, 0u64, 0u64, 0u64, 0u64, 10_000u64, 8_388_608u64) == .StreamOverflow
+}
+
+test "ep_unit_rate_bucket_timer_clears_wake" {
+    let t0: u64 = 1_000_000_000
+    let rb = me_rb_new()
+    me_rb_configure(mut rb, 100, 40, t0)
+    rb.tokens = 0
+    rb.want_wake = true
+    me_rb_on_timer(mut rb, t0 + 100_000_000)
+    assert !rb.want_wake && rb.tokens > 0
+    let p = me_rb_new()
+    me_rb_configure(mut p, 100, 40, t0)
+    me_rb_on_rate_limited(mut p, t0)
+    assert !me_rb_can_take(mut p, t0 + 1)
+    assert p.want_wake && me_rb_next_ready_ns(p) == .Some(t0 + 100_000_000)
+    me_rb_on_timer(mut p, t0 + 100_000_000)
+    assert p.pause_until_ns is .None && !p.want_wake && p.tokens > 0
+    let u = me_rb_new()
+    me_rb_configure(mut u, 100, 40, t0)
+    u.tokens = 0
+    u.want_wake = true
+    me_rb_on_timer(mut u, t0 + 1)
+    assert u.want_wake
+    me_rb_on_timer(mut u, t0 + 12_000_000)
+    assert !u.want_wake && u.tokens > 0
+}
+
+test "ep_unit_pair_pending_seq_correlation" {
+    let lp: [u8; 32] = [0x11u8; 32]
+    let lp2: [u8; 32] = [0x22u8; 32]
+    let pairs: Vec<PendingPair> = [
+        PendingPair { kind: .Publish, lookup_pub: lp, seq: 1u64, deadline_ns: .None, token: 1u64, sync_wait: true },
+        PendingPair { kind: .Publish, lookup_pub: lp, seq: 2u64, deadline_ns: .None, token: 2u64, sync_wait: true },
+    ]
+    assert me_find_pending_pub_seq(pairs.view_of(), lp, 1u64) == .Some(0u64)
+    assert me_find_pending_pub_seq(pairs.view_of(), lp, 2u64) == .Some(1u64)
+    assert me_find_pending_pub_seq(pairs.view_of(), lp, 3u64) is .None
+    assert me_find_pending_pub_seq(pairs.view_of(), lp2, 1u64) is .None
+}
+
+test "ep_unit_sig_ws_tx_cap" {
+    provide { std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Net.Live, std.sys.Poll.Live } {
+        let made = me_sig_new([0x31u8; 32], [0x32u8; 32], ["ws://127.0.0.1:1/ws"], 0u64, 10u64, 10u64, true, .None)
+        let .Ok(sc) = made else { assert false; return }
+        let poller = std.sys.Poll.open() catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let cap: u64 = 4_194_304u64 + 262_144u64
+        sc.wire_tx = std.bytes.Bytes.zeroed(cap)
+        let payload = std.bytes.of_str("{}")
+        assert !me_sig_queue_ws_frame(mut sc, 1u8, payload.view_of())
+        sc.wire_tx = std.bytes.Bytes.new()
+        assert me_sig_queue_ws_frame(mut sc, 1u8, payload.view_of())
+        me_sig_close(move sc, mut poller)
+    }
+}

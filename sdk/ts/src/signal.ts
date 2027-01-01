@@ -377,6 +377,7 @@ type PendingPairReq =
   | {
       readonly kind: "publish"
       readonly lookupPubHex: string
+      readonly seq: number
       readonly resolve: (val: PairPublished) => void
       readonly reject: (err: Error) => void
     }
@@ -544,6 +545,10 @@ export class SignalClient {
   sendRelay(dstKey: Uint8Array, payload: Uint8Array): boolean {
     const ws = this.ws
     if (!this._authed || !ws || ws.readyState !== WebSocket.OPEN) return false
+    const maxBytes = this._limits?.maxRelayDataBytes ?? MAX_RELAY_DATA_BYTES
+    if (payload.byteLength > maxBytes) {
+      throw new RangeError(`relay_data payload of ${payload.byteLength} bytes exceeds max ${maxBytes}`)
+    }
     const frame = encodeRelayFrame(dstKey, payload, this.txScratch)
     ws.send(frame as BufferSource)
     return true
@@ -577,6 +582,7 @@ export class SignalClient {
       const entry: PendingPairReq = {
         kind: "publish",
         lookupPubHex,
+        seq: options.seq,
         resolve: (val) => {
           if (timer !== null) clearTimeout(timer)
           resolve(val)
@@ -796,14 +802,27 @@ export class SignalClient {
       case "authed": {
         const limits = parseAuthedLimits(parsed as unknown as Record<string, unknown>)
         if (limits === null) {
+          const wasAuthed = this._authed
           this._authed = false
           this._limits = null
-          this.onError?.({ code: "invalid_authed", message: "authed missing or invalid relay limits" })
-          try {
-            ws.close(1008, "invalid_authed")
-          } catch {
-            // Ignore close errors on half-open sockets.
+          this.stopPing()
+          if (this.ws === ws) {
+            this.ws = null
+            ws.onmessage = null
+            ws.onclose = null
+            ws.onerror = null
+            try {
+              ws.close(4000, "invalid_authed")
+            } catch {
+              // Ignore close errors on half-open sockets.
+            }
           }
+          const err = new SignalRequestError("invalid_authed", "authed missing or invalid relay limits")
+          this.rejectPendingPair(err)
+          this.onError?.({ code: "invalid_authed", message: "authed missing or invalid relay limits" })
+          if (wasAuthed) this.onStateChange?.(false)
+          if (!this.closed && !this.fatal && this.shouldReconnect) this.scheduleReconnect()
+          else this.rejectWaiters(err)
           return
         }
         this._limits = limits
@@ -877,7 +896,9 @@ export class SignalClient {
           return
         }
         const lookupPubHex = parsed.lookup_pub_hex.toLowerCase()
-        const idx = this.pendingPair.findIndex((p) => p.kind === "publish" && p.lookupPubHex === lookupPubHex)
+        const idx = this.pendingPair.findIndex(
+          (p) => p.kind === "publish" && p.lookupPubHex === lookupPubHex && p.seq === parsed.seq,
+        )
         if (idx >= 0) {
           const entry = this.pendingPair.splice(idx, 1)[0]!
           if (entry.kind === "publish") {
@@ -931,7 +952,7 @@ export class SignalClient {
           this.rejectWaiters(err)
           this.rejectPendingPair(err)
         } else if (this.settlePairError(code, message)) {
-          return
+          if (code !== "rate_limited") return
         }
         this.onError?.({ code, message })
         return
@@ -942,6 +963,7 @@ export class SignalClient {
   }
 
   private handleBinary(data: Uint8Array): void {
+    if (!this._authed) return
     if (data.byteLength === 0) return
     if (data[0] === RELAY_BIN_TAG) {
       const decoded = decodeRelayFrame(data)

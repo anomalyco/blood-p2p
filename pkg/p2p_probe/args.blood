@@ -14,6 +14,8 @@ pub const PP_DEFAULT_DIAL_TIMEOUT_MS: u64 = 120_000
 pub const PP_DEFAULT_RAW_CHUNK_BYTES: u64 = 61_440
 /// Maximum trimmed `DONE` receipt byte length.
 pub const PP_DONE_MAX_CHARS: u64 = 128
+/// Maximum accumulated `DONE` receipt RX buffer (valid receipts are <= 92 bytes).
+pub const PP_DONE_RX_MAX_BYTES: u64 = 256
 /// Parsed `keygen` options.
 @derive(Copy)
 pub struct KeygenArgs { seed_hex: Option<[u8; 32]> }
@@ -130,7 +132,10 @@ priv fn pp_parse_flags(tokens: [str], mode: u8) -> Result<RawFlags, str> {
         else if tok == "--bind" {
             let a = pp_parse_sockaddr_arg(val)?
             f.bind = a
-        } else if tok == "--protocol" { f.protocol = val }
+        } else if tok == "--protocol" {
+            if !p2p_relay.mr_sig_valid_protocol(val) { return .Err("invalid --protocol: ${val}") }
+            f.protocol = val
+        }
         else if tok == "--seed-hex" { f.seed_hex = .Some(pp_parse_hex32(val)?) }
         else if tok == "--ready-timeout-ms" { f.ready_timeout_ms = pp_parse_u64(val)? }
         else if tok == "--timeout-ms" { f.timeout_ms = .Some(pp_parse_u64(val)?) }
