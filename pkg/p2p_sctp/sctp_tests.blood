@@ -736,3 +736,31 @@ test "delayed SACK fires well before rto_min on isolated low-RTT packet" { provi
     let _ = sc_on_packet(mut a, sack, sack_at + 2500000)
     assert a.tx.buffered == 0 && a.tx.cc.cwnd == cwnd_before
 }}
+
+test "delayed SACK does not trigger spurious T3 on steady high-RTT path" { provide { crypto.Unaudited } {
+    let (a, b) = sc_test_pair()
+    // Converge SRTT to 380 ms (above rto_min) with RTTVAR driven well below SC_DELAYED_SACK_NS.
+    let rtt: u64 = 380000000
+    let one_way: u64 = rtt / 2
+    for _ in 0u64..24 {
+        sc_sample(mut a.tx.cc, rtt)
+    }
+    assert a.tx.cc.srtt == rtt && 4 * a.tx.cc.rttvar < 10000000
+    let cwnd_before = a.tx.cc.cwnd
+    let ssthresh_before = a.tx.cc.ssthresh
+    let t0: u64 = 1000000
+    let (_, sent) = sc_send(mut a, 0, 53, "ping", false, t0)
+    assert sent.len() == 1
+    let rx_at = t0 + one_way
+    let rx_ev = sc_on_packet(mut b, sent[0], rx_at)
+    assert sc_test_packets(rx_ev).is_empty()
+    let .Some(sack_at) = b.rx.delayed_sack else { assert false; return }
+    assert sack_at == rx_at + SC_DELAYED_SACK_NS
+    // Sender must not fire T3 before the delayed SACK arrives (plus 5 ms jitter).
+    let ack_arrive = sack_at + one_way + 5000000
+    assert sc_on_timer(mut a, ack_arrive).is_empty()
+    let sack = sc_test_packet(sc_on_timer(mut b, sack_at))
+    let _ = sc_on_packet(mut a, sack, ack_arrive)
+    assert a.tx.buffered == 0 && a.tx.timeouts == 0
+    assert a.tx.cc.cwnd == cwnd_before && a.tx.cc.ssthresh == ssthresh_before
+}}

@@ -36,7 +36,9 @@ pub fn sc_sample(mut c: ScCong, elapsed_ns: u64) {
         c.rttvar = (3 * c.rttvar + delta) / 4
         c.srtt = (7 * c.srtt + sample) / 8
     }
-    let estimate = c.srtt + std.num.max(1000000u64, 4 * c.rttvar)
+    // Keep RTO above SRTT + delayed-SACK delay even when SRTT > rto_min and RTTVAR collapses.
+    let min_slack = SC_DELAYED_SACK_NS + SC_DELAYED_SACK_NS / 2
+    let estimate = c.srtt + std.num.max(min_slack, 4 * c.rttvar)
     c.rto = std.num.min(c.rto_max, std.num.max(c.rto_min, estimate))
 }
 
