@@ -2,6 +2,24 @@
 /// `opencode-pair-token/1`.
 namespace p2p_pair
 
+priv fn mvt_hex(s: str) -> Vec<u8> fails { PairErr } {
+    let out = std.bytes.Bytes.new()
+    try {
+        let _ = out.push_hex_decoded(s)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidFrame
+    }
+    out.into_vec()
+}
+
+priv fn mvt_hex32(s: str) -> [u8; 32] fails { PairErr } {
+    let v = mvt_hex(s)?
+    if v.len() != 32 { fail .InvalidFrame }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, v.view_of())
+    out
+}
+
 priv fn mtt_hex16(s: str) -> [u8; 16] fails { PairErr } {
     let v: Vec<u8> = mvt_hex(s)?
     if v.len() != 16 { fail .InvalidFrame }

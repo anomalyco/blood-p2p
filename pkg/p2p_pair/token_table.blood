@@ -1,7 +1,7 @@
 /// Bounded, generation-stamped in-memory table of pending host-side `opencode-pair-token/1` tokens.
 ///
-/// Indexes pending entries by `lookup_hash` (never storing the raw token). Unlike 4-word SPAKE2,
-/// a 128-bit token cannot be guessed, so a slot is only claimed/consumed AFTER `AES-128-GCM`
+/// Indexes pending entries by `lookup_hash` (never storing the raw token). Because a 128-bit
+/// token cannot be guessed, a slot is only claimed/consumed AFTER `AES-128-GCM`
 /// decryption, `EnrollReq` decoding, strict `joiner_sig` verification, and X25519 peer-key check
 /// all succeed (anti-griefing). Once claimed, replays fail with `PairErr.AlreadyClaimed`.
 namespace p2p_pair

@@ -1,22 +1,10 @@
-/// Binary wire framing and MAC'd enrollment codecs for `opencode-pair/1`.
+/// Unframed `EnrollReq` and `EnrollResp` binary body codecs for `opencode-pair-token/1`.
 ///
-/// Every frame begins with `version (1B = 0x01) || msg_type (1B)`:
-/// - `0x01` `JoinerHello`   (98 B): `lookup_pub(32) || nonce_a(32) || pA(32)`
-/// - `0x02` `HostHello`     (66 B): `nonce_b(32) || pB(32)`
-/// - `0x03` `JoinerConfirm` (34 B): `confirm_joiner(32)`
-/// - `0x04` `HostConfirm`   (34 B): `confirm_host(32)`
-/// - `0x05` `EnrollReq`     (var):  `ed25519_pub(32) || u16_str(role) || u16_str(name) || u16_str(platform) || mac(32)`
-/// - `0x06` `EnrollResp`    (var):  `server_pub(32) || u16_str(device_id) || u16_str(assigned_name) || u16_be(n) || u16_str(url)*n || [u16_str(server_name) || [u16_bytes(ext)]] || mac(32)`
+/// - `EnrollReq`:  `ed25519_pub(32) || u16_str(role) || u16_str(name) || u16_str(platform)`
+/// - `EnrollResp`: `server_pub(32) || u16_str(device_id) || u16_str(assigned_name) || u16_be(n) || u16_str(url)*n || [u16_str(server_name) || [u16_bytes(ext)]]`
 ///
-/// For `EnrollReq` and `EnrollResp`, `mac = HMAC-SHA256(subkey, version || msg_type || body)`.
+/// `u16_str(s)` is `u16_be(len) || utf8(s)` with strict RFC 3629 UTF-8 validation.
 namespace p2p_pair
-
-pub const MP_MSG_JOINER_HELLO: u8 = 0x01
-pub const MP_MSG_HOST_HELLO: u8 = 0x02
-pub const MP_MSG_JOINER_CONFIRM: u8 = 0x03
-pub const MP_MSG_HOST_CONFIRM: u8 = 0x04
-pub const MP_MSG_ENROLL_REQ: u8 = 0x05
-pub const MP_MSG_ENROLL_RESP: u8 = 0x06
 
 pub const MP_MAX_ROLE_LEN: u64 = 64
 pub const MP_MAX_NAME_LEN: u64 = 128
@@ -33,21 +21,6 @@ pub const MP_MIN_ENROLL_RESP_BODY_LEN: u64 = 32 + 6 + 1
 pub const MP_MAX_ENROLL_RESP_BODY_LEN: u64 = 32 + 6 + MP_MAX_DEVICE_ID_LEN + MP_MAX_NAME_LEN
     + MP_MAX_RELAY_URLS * (2 + MP_MAX_RELAY_URL_LEN)
     + (2 + MP_MAX_SERVER_NAME_LEN) + (2 + MP_MAX_EXT_LEN)
-
-/// Decoded `JoinerHello` frame (`0x01`).
-@derive(Eq)
-pub struct JoinerHello {
-    pub lookup_pub: [u8; 32]
-    pub nonce_a: [u8; 32]
-    pub pa: [u8; 32]
-}
-
-/// Decoded `HostHello` frame (`0x02`).
-@derive(Copy, Eq)
-pub struct HostHello {
-    pub nonce_b: [u8; 32]
-    pub pb: [u8; 32]
-}
 
 /// Joiner's enrollment payload (`role` is an open string, e.g. `"worker"` or `"client"`).
 @derive(Eq)
@@ -128,73 +101,6 @@ priv fn mp_read_u16_str(src: [u8], mut pos: u64, min_len: u64, max_len: u64) -> 
     std.text.from_utf8_lossy(tmp.into_vec())
 }
 
-/// Peeks the `msg_type` byte of a version-1 frame without decoding the body.
-pub fn mp_frame_type(frame: [u8]) -> u8 fails { PairErr } {
-    if frame.len() < 2 || frame[0] != MP_WIRE_VERSION { fail .InvalidFrame }
-    frame[1]
-}
-
-/// Encodes a `JoinerHello` frame (98 bytes).
-pub fn mp_encode_joiner_hello(lookup_pub: [u8; 32], nonce_a: [u8; 32], pa: [u8; 32]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(98)
-    out.push_byte(MP_WIRE_VERSION)
-    out.push_byte(MP_MSG_JOINER_HELLO)
-    out.push_bytes(lookup_pub)
-    out.push_bytes(nonce_a)
-    out.push_bytes(pa)
-    out.into_vec()
-}
-
-/// Decodes a `JoinerHello` frame (98 bytes).
-pub fn mp_decode_joiner_hello(frame: [u8]) -> JoinerHello fails { PairErr } {
-    if frame.len() != 98 || frame[0] != MP_WIRE_VERSION || frame[1] != MP_MSG_JOINER_HELLO {
-        fail .InvalidFrame
-    }
-    JoinerHello {
-        lookup_pub: mp_copy32(frame, 2)?,
-        nonce_a: mp_copy32(frame, 34)?,
-        pa: mp_copy32(frame, 66)?,
-    }
-}
-
-/// Encodes a `HostHello` frame (66 bytes).
-pub fn mp_encode_host_hello(nonce_b: [u8; 32], pb: [u8; 32]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(66)
-    out.push_byte(MP_WIRE_VERSION)
-    out.push_byte(MP_MSG_HOST_HELLO)
-    out.push_bytes(nonce_b)
-    out.push_bytes(pb)
-    out.into_vec()
-}
-
-/// Decodes a `HostHello` frame (66 bytes).
-pub fn mp_decode_host_hello(frame: [u8]) -> HostHello fails { PairErr } {
-    if frame.len() != 66 || frame[0] != MP_WIRE_VERSION || frame[1] != MP_MSG_HOST_HELLO {
-        fail .InvalidFrame
-    }
-    HostHello {
-        nonce_b: mp_copy32(frame, 2)?,
-        pb: mp_copy32(frame, 34)?,
-    }
-}
-
-/// Encodes a `JoinerConfirm` (`0x03`) or `HostConfirm` (`0x04`) frame (34 bytes).
-pub fn mp_encode_confirm(msg_type: u8, tag: [u8; 32]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(34)
-    out.push_byte(MP_WIRE_VERSION)
-    out.push_byte(msg_type)
-    out.push_bytes(tag)
-    out.into_vec()
-}
-
-/// Decodes a `JoinerConfirm` or `HostConfirm` frame expecting `want_type`.
-pub fn mp_decode_confirm(frame: [u8], want_type: u8) -> [u8; 32] fails { PairErr } {
-    if frame.len() != 34 || frame[0] != MP_WIRE_VERSION || frame[1] != want_type {
-        fail .InvalidFrame
-    }
-    mp_copy32(frame, 2)?
-}
-
 /// Encodes the unframed `EnrollReq` body: `ed25519_pub(32) || u16_str(role) || u16_str(name) || u16_str(platform)`.
 pub fn mp_encode_enroll_req_body(req: EnrollReq) -> Vec<u8> fails { PairErr } {
     let cap: u64 = 32 + 6 + req.role.len() + req.name.len() + req.platform.len()
@@ -217,32 +123,6 @@ pub fn mp_decode_enroll_req_body(body: [u8]) -> EnrollReq fails { PairErr } {
     let platform: str = mp_read_u16_str(body, mut pos, 0, MP_MAX_PLATFORM_LEN)?
     if pos != body.len() { fail .InvalidFrame }
     EnrollReq { ed25519_pub, role, name, platform }
-}
-
-/// Encodes and HMAC-SHA256-authenticates an `EnrollReq` frame.
-pub fn mp_encode_enroll_req(req: EnrollReq, mac_key: [u8; 32]) -> Vec<u8> needs { crypto.Crypto } fails { PairErr } {
-    let body: Vec<u8> = mp_encode_enroll_req_body(req)?
-    let out = std.bytes.Bytes.with_capacity(2 + body.len() + 32)
-    out.push_byte(MP_WIRE_VERSION)
-    out.push_byte(MP_MSG_ENROLL_REQ)
-    out.push_bytes(body.view_of())
-    let mac: [u8; 32] = mp_hmac_sha256(mac_key, out.view_of())?
-    defer std.mem.volatile_zero(mut mac)
-    out.push_bytes(mac)
-    out.into_vec()
-}
-
-/// Verifies the HMAC-SHA256 (in constant time, before parsing fields) and decodes an `EnrollReq`.
-pub fn mp_decode_enroll_req(frame: [u8], mac_key: [u8; 32]) -> EnrollReq needs { crypto.Crypto } fails { PairErr } {
-    // Minimum: hdr(2) + pub(32) + 3*u16(6) + role(1) + mac(32) = 73 bytes.
-    if frame.len() < 73 || frame[0] != MP_WIRE_VERSION || frame[1] != MP_MSG_ENROLL_REQ {
-        fail .InvalidFrame
-    }
-    let body_end: u64 = frame.len() - 32
-    let want_mac: [u8; 32] = mp_hmac_sha256(mac_key, frame[0..body_end])?
-    defer std.mem.volatile_zero(mut want_mac)
-    if !mp_ct_eq(frame[body_end..frame.len()], want_mac) { fail .BadMac }
-    mp_decode_enroll_req_body(frame[2..body_end])?
 }
 
 /// Encodes the unframed `EnrollResp` body (omitting optional trailing `server_name`/`ext` when empty).
@@ -311,30 +191,4 @@ pub fn mp_decode_enroll_resp_body(body: [u8]) -> EnrollResp fails { PairErr } {
     }
     if pos != body.len() { fail .InvalidFrame }
     EnrollResp { server_pub, device_id, assigned_name, relay_urls, server_name, ext }
-}
-
-/// Encodes and HMAC-SHA256-authenticates an `EnrollResp` frame.
-pub fn mp_encode_enroll_resp(resp: EnrollResp, mac_key: [u8; 32]) -> Vec<u8> needs { crypto.Crypto } fails { PairErr } {
-    let body: Vec<u8> = mp_encode_enroll_resp_body(resp)?
-    let out = std.bytes.Bytes.with_capacity(2 + body.len() + 32)
-    out.push_byte(MP_WIRE_VERSION)
-    out.push_byte(MP_MSG_ENROLL_RESP)
-    out.push_bytes(body.view_of())
-    let mac: [u8; 32] = mp_hmac_sha256(mac_key, out.view_of())?
-    defer std.mem.volatile_zero(mut mac)
-    out.push_bytes(mac)
-    out.into_vec()
-}
-
-/// Verifies the HMAC-SHA256 (in constant time, before parsing fields) and decodes an `EnrollResp`.
-pub fn mp_decode_enroll_resp(frame: [u8], mac_key: [u8; 32]) -> EnrollResp needs { crypto.Crypto } fails { PairErr } {
-    // Minimum: hdr(2) + pub(32) + 3*u16(6) + device_id(1) + mac(32) = 73 bytes.
-    if frame.len() < 73 || frame[0] != MP_WIRE_VERSION || frame[1] != MP_MSG_ENROLL_RESP {
-        fail .InvalidFrame
-    }
-    let body_end: u64 = frame.len() - 32
-    let want_mac: [u8; 32] = mp_hmac_sha256(mac_key, frame[0..body_end])?
-    defer std.mem.volatile_zero(mut want_mac)
-    if !mp_ct_eq(frame[body_end..frame.len()], want_mac) { fail .BadMac }
-    mp_decode_enroll_resp_body(frame[2..body_end])?
 }

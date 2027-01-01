@@ -21,7 +21,7 @@ test "authenticated protocol binding succeeds on match and fails closed on misma
 
     // 2. Mismatched protocol over relay -> IdentityMismatch on both sides.
     let ca2 = mn_test_config(true); ca2.protocol = "opencode-http/1"
-    let cb2 = mn_test_config(false); cb2.protocol = "opencode-pair/1"
+    let cb2 = mn_test_config(false); cb2.protocol = "opencode-pair-token/1"
     let p2 = mn_pair(ca2, cb2)
     defer mn_test_wipe(mut p2)
     mft_connect_relay(mut p2)

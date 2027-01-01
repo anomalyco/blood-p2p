@@ -48,7 +48,7 @@ const REPOSITORY = {
   url: "git+https://github.com/anomalyco/blood-p2p.git",
 }
 
-const ENTRYPOINTS = ["index", "signal", "bun", "ffi", "pair", "pair-token", "stun", "browser", "testing"] as const
+const ENTRYPOINTS = ["index", "signal", "bun", "ffi", "pair-token", "stun", "browser", "testing"] as const
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
 
 function usage(): never {
