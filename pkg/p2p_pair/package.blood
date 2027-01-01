@@ -1,6 +1,7 @@
 /// `p2p_pair`: pure sans-I/O four-word BIP-39 pairing, RFC 9106 Argon2id lookup key derivation,
 /// RFC 9382 SPAKE2 over edwards25519, single-guess claim-before-answer state machine, and
-/// MAC-authenticated device enrollment (`opencode-pair/1`).
+/// MAC-authenticated device enrollment (`opencode-pair/1`), plus full-strength 128-bit token
+/// pairing (`opencode-pair-token/1`) using HKDF-SHA256, X25519, AES-128-GCM, and Ed25519.
 /// Zero caps, zero test_caps, zero unsafe, zero FFI (depends only on pure `crypto`).
 Package {
     name: "p2p_pair"

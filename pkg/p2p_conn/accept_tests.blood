@@ -43,9 +43,10 @@ test "AcceptPool enforces unknown PolicyDenied, per-protocol isolation, source c
     assert !mn_accept_release(mut pool, t2) && !mn_accept_release(mut pool, t3)
     assert !mn_accept_release(mut pool, t4) && !mn_accept_release(mut pool, t5)
 
-    // Defaults cover all 4 OpenCode protocols.
+    // Defaults cover all 5 OpenCode protocols.
     let def = mn_accept_new(mn_accept_opencode_defaults())
     assert mn_accept_allows(def, "opencode-pair/1")
+    assert mn_accept_allows(def, "opencode-pair-token/1")
     assert mn_accept_allows(def, "opencode-link/1")
     assert mn_accept_allows(def, "opencode-http/1")
     assert mn_accept_allows(def, "opencode-peer/1")

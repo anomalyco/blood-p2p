@@ -17,6 +17,9 @@ import {
   slicePtr,
   type BloodP2pSymbols,
 } from "./ffi.ts"
+import type { EnrollReq, EnrollResp } from "./types.ts"
+
+export type { EnrollReq, EnrollResp }
 
 const enc = new TextEncoder()
 const dec = new TextDecoder()
@@ -118,24 +121,6 @@ export interface LookupKey {
   /** 32-byte domain-separated SHA-256 hash of `publicKey`. */
   readonly keyHash: Uint8Array
   wipe(): void
-}
-
-export interface EnrollReq {
-  readonly ed25519Pub: Uint8Array
-  readonly role: string
-  readonly name: string
-  readonly platform: string
-}
-
-export interface EnrollResp {
-  readonly serverPub: Uint8Array
-  readonly deviceId: string
-  readonly assignedName: string
-  readonly relayUrls: readonly string[]
-  /** Optional human-readable server/host name (UTF-8, `<= 128` bytes, MAC-authenticated). */
-  readonly serverName?: string
-  /** Optional trailing versioned extension bytes (`<= 1024` bytes, MAC-authenticated). */
-  readonly ext?: Uint8Array
 }
 
 export interface JoinerStartOptions {

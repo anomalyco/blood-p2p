@@ -5,6 +5,7 @@ Minimal, zero-dependency TypeScript SDK for `blood-p2p` (ABI `1.2.0`, `0x0001020
 - `@anomaly/p2p` / `@anomaly/p2p/signal` — shared WebSocket signaling + binary `relay_data` client (`0x01 || peer_key[32] || payload[..<=65536]`) with WebCrypto Ed25519 challenge auth (`blood-p2p.v1.sig-auth || nonce[32]`), `pair_publish` / `pair_lookup` rendezvous (`blood-p2p.v1.pair-pub`, WebCrypto Ed25519 signing and verification), keepalive pings, and equal-jittered exponential backoff. Runs in Bun, Node, and modern browsers (no `bun:ffi` or `node:*` imports).
 - `@anomaly/p2p/ffi` + `@anomaly/p2p/bun` — native Bun endpoint over `libblood_p2p.{so,dylib,dll}` via `bun:ffi`, using reused caller-owned scratch buffers for `bp_conn_send_batch` and `bp_conn_poll_batch`, IPv4 + optional IPv6 `Bun.udpSocket` (with `from`-address steering), trickle ICE, local ICE restart (`ep.onNetworkChange()` / `conn.restartIce()` / `NeedIceRestart`), native `expectedPeerKey` pinning and `ConnConfig` TLV knobs, `conn.stats()` (`bp_conn_stats`) and `conn.pathInfo()` / `conn.describe()` (`bp_conn_describe`), a single timer driven by `bp_conn_next_deadline_ns`, and RFC 5389 STUN `srflx` discovery (`@anomaly/p2p/stun`) with `related` `raddr`/`rport`.
 - `@anomaly/p2p/pair` — thin typed Bun-FFI wrapper over `p2p_pair` (`opencode-pair/1`): `encodePairCode`, `parsePairCode`, `hashPairCode`, `lookupBuckets`, `deriveLookupKey` (RFC 9106 Argon2id), `PairJoiner`, and `PairTable` (generation-stamped handles, single-guess SPAKE2, MAC-authenticated `EnrollReq`/`EnrollResp`, secret zeroization on `free()` / `wipe()`).
+- `@anomaly/p2p/pair-token` — pure WebCrypto 128-bit token pairing (`opencode-pair-token/1`, zero `bun:ffi` / `node:*` / WASM, works in browsers and Bun): `generatePairToken`, `encodePairToken`, `parsePairToken`, `deriveTokenLookupKey`, `TokenPairJoiner`, `TokenPairTable`, and `TokenPairError`.
 - `@anomaly/p2p/browser` — thin `RTCPeerConnection` wrapper (DataChannel `"p2p"`, default `stun:p2p.anoma.ly:3478`, optional TURN `iceServers`, 1:1 message framing up to `min(MAX_RAW_FRAME_BYTES, pc.sctp.maxMessageSize)` on direct / `MAX_RELAY_DATA_BYTES` on relay fallback, `protocol` + signaling `reject`, trickle ICE, ICE restart, optional raw binary WS `relayFallback`).
 - `@anomaly/p2p/testing` — local in-process `startMockRelay(options?)` / `MockRelay` matching `pkg/p2p_relay/signal.blood` (including `offer.protocol`, `reject`, binary `relay_data`, `pair_publish`/`pair_lookup`, and an optional `onForward` rewrite/drop hook) for deterministic Bun tests.
 
@@ -83,6 +84,27 @@ await hostEp.signal.pairPublish({ lookupKey: lk.seed, seq: 1, status: "open", tt
 
 const found = await joinerEp.signal.pairLookup(lk.publicKey) // verifies Ed25519 sig under lookup_pub
 // Then dial found.peerKeyHex and exchange PairJoiner / PairTable frames over a PeerStream.
+lk.wipe()
+```
+
+## Token pairing (`opencode-pair-token/1`)
+
+Use `opencode-pair/1` (`@anomaly/p2p/pair`, Bun FFI) for human-typed 4-word codes (Argon2id + SPAKE2), and `opencode-pair-token/1` (`@anomaly/p2p/pair-token`, pure WebCrypto) for copy/paste or link-based 22-char 128-bit tokens in browsers and Bun (HKDF-SHA256 + X25519 + AES-128-GCM + Ed25519, 1-RTT, zero relay changes, safe over unauthenticated transports):
+
+```ts
+import { generatePairToken, deriveTokenLookupKey, TokenPairTable, TokenPairJoiner } from "@anomaly/p2p/pair-token"
+
+const token = generatePairToken()
+const table = new TokenPairTable()
+const { keys } = await table.insert(token)
+await hostEp.signal.pairPublish({ lookupKey: keys.lookupIdentity, seq: 1, status: "open", ttlSecs: 300 })
+keys.wipe()
+
+const lk = await deriveTokenLookupKey(`https://opencode.ai/pair#${token}`)
+const found = await joinerEp.signal.pairLookup(lk.lookupPub)
+const { joiner, request } = await TokenPairJoiner.start({ token: lk, joinerKey, req })
+// Send `request` to found.peerKeyHex; host runs table.claim(request) -> table.respond(id, serverKey, resp).
+const enrolled = await joiner.finish(response)
 lk.wipe()
 ```
 
