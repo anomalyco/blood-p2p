@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import {
@@ -168,6 +168,65 @@ describe("opencode-pair-token/1 (pure WebCrypto)", () => {
     expect(keys.lookupSeed.every((b) => b === 0)).toBe(true)
     expect(keys.psk.every((b) => b === 0)).toBe(true)
     table.wipe()
+  })
+
+  test("wipe revokes retained and pending signers and prevents key reuse", async () => {
+    const s = vectors.session
+    const table = new TokenPairTable()
+    const keys = await deriveTokenLookupKey(s.token)
+    const sign = keys.lookupIdentity.sign
+    const data = new Uint8Array(1)
+    const pending = sign(data)
+    const insert = table.insert(keys)
+    keys.wipe()
+    keys.wipe()
+    await Promise.all([expectCode(pending, "bad_state"), expectCode(insert, "bad_state")])
+    await expectCode(sign(data), "bad_state")
+    await expectCode(table.insert({ ...keys }), "invalid_params")
+    keys.psk.fill(1)
+    await expectCode(table.insert(keys), "bad_state")
+    await expectCode(TokenPairJoiner.start({
+      token: keys,
+      joinerKey: fromHex(s.joiner_sk_hex),
+      req: { ed25519Pub: fromHex(s.joiner_pub_hex), role: "client", name: "", platform: "" },
+    }), "bad_state")
+    expect(table.activeCount()).toBe(0)
+  })
+
+  test("expiry during verification or signing prevents committing the result", async () => {
+    const s = vectors.session
+    const table = new TokenPairTable()
+    const request = fromHex(s.token_req_hex)
+    const server = await identityFromSeed(fromHex(s.server_sk_hex))
+    let now = 100
+    const clock = spyOn(Date, "now").mockImplementation(() => now)
+    try {
+      const first = await table.insert(s.token, { ttlMs: 10 })
+      first.keys.wipe()
+      const claim = table.claim(request)
+      now += 10
+      await expectCode(claim, "expired")
+      expect(table.state(first.id)).toBe("expired")
+
+      const second = await table.insert(s.token, { ttlMs: 10, nowMs: 500 })
+      second.keys.wipe()
+      await table.claim(request, 500)
+      const signer = {
+        ...server,
+        sign(data: Uint8Array) {
+          now += 10
+          return server.sign(data)
+        },
+      }
+      await expectCode(table.respond(second.id, signer, {
+        serverPub: server.publicKey, deviceId: "d", assignedName: "", relayUrls: [],
+      }, { nowMs: 500 }), "expired")
+      expect(table.state(second.id)).toBe("expired")
+      expect(table.activeCount()).toBe(0)
+    } finally {
+      clock.mockRestore()
+      table.wipe()
+    }
   })
 
   test("anti-griefing, tampered frames, bad sigs, low-order X25519, expiry, concurrency", async () => {

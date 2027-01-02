@@ -123,7 +123,7 @@ export interface TokenLookupKey {
   readonly lookupHash: Uint8Array
   /** Independent secret 32-byte PSK used to authenticate/encrypt `opencode-pair-token/1`. */
   readonly psk: Uint8Array
-  /** Zeroes `lookupSeed` and `psk` in place. */
+  /** Permanently revokes this key and its signing wrapper, zeroing `lookupSeed` and `psk` in place. */
   wipe(): void
 }
 
@@ -462,11 +462,17 @@ function isTokenLookupKey(v: string | Uint8Array | TokenLookupKey): v is TokenLo
   return typeof v === "object" && !(v instanceof Uint8Array)
 }
 
+const revoked = new WeakSet<TokenLookupKey>()
+
+function requireLiveKeys(keys: TokenLookupKey): void {
+  if (revoked.has(keys)) throw new TokenPairError("bad_state", "lookup key was wiped")
+  if (keys.lookupHash.byteLength !== 32 || keys.psk.byteLength !== 32 || ctEq(keys.psk, ZERO_32)) {
+    throw new TokenPairError("invalid_params", "invalid TokenLookupKey")
+  }
+}
+
 async function resolveKeys(token: string | Uint8Array | TokenLookupKey): Promise<{ keys: TokenLookupKey; owned: boolean }> {
   if (isTokenLookupKey(token)) {
-    if (token.lookupHash.byteLength !== 32 || token.psk.byteLength !== 32) {
-      throw new TokenPairError("invalid_params", "invalid TokenLookupKey")
-    }
     return { keys: token, owned: false }
   }
   return { keys: await deriveTokenLookupKey(token), owned: true }
@@ -501,24 +507,39 @@ export async function deriveTokenLookupKey(token: string | Uint8Array): Promise<
   try {
     prk = await hmacSha256(SALT_BYTES, raw)
     lookupSeed = await hkdfExpand32(prk, LOOKUP_INFO_BYTES)
-    const lookupIdentity = await identityFromSeed(lookupSeed)
-    const lookupPub = lookupIdentity.publicKey.slice()
+    let signer: Identity | undefined = await identityFromSeed(lookupSeed)
+    const lookupPub = signer.publicKey.slice()
     const lookupHash = await sha256(concatBytes(LOOKUP_HASH_DOMAIN_BYTES, new Uint8Array([0]), lookupPub))
     const psk = await hkdfExpand32(prk, PSK_INFO_BYTES)
     const seedRef = lookupSeed
     lookupSeed = undefined
-    return {
+    const keys: TokenLookupKey = {
       lookupSeed: seedRef,
-      lookupIdentity,
+      lookupIdentity: {
+        publicKey: signer.publicKey,
+        id: signer.id,
+        async sign(data) {
+          if (!signer) throw new TokenPairError("bad_state", "lookup key was wiped")
+          const sig = await signer.sign(data)
+          if (!signer) {
+            sig.fill(0)
+            throw new TokenPairError("bad_state", "lookup key was wiped during signing")
+          }
+          return sig
+        },
+      },
       lookupPub,
       lookupPubHex: toHex(lookupPub),
       lookupHash,
       psk,
       wipe() {
+        signer = undefined
+        revoked.add(keys)
         seedRef.fill(0)
         psk.fill(0)
       },
     }
+    return keys
   } finally {
     if (owned) raw.fill(0)
     prk?.fill(0)
@@ -737,12 +758,15 @@ export class TokenPairJoiner {
       throw new TokenPairError("identity_mismatch", "req.ed25519Pub does not match joinerKey")
     }
     const { keys, owned } = await resolveKeys(options.token)
-    const nonceJ = checkNonce32(options.nonceJ)
+    let nonceJ: Uint8Array | undefined
     let kReq: Uint8Array | undefined
     let body: Uint8Array | undefined
     let pt: Uint8Array | undefined
     try {
+      requireLiveKeys(keys)
+      nonceJ = checkNonce32(options.nonceJ)
       const eph = await x25519KeyPair(options.ephJSeed)
+      requireLiveKeys(keys)
       const reqAad = new Uint8Array(REQ_AAD_LEN)
       reqAad[0] = WIRE_VERSION
       reqAad[1] = MSG_REQ
@@ -758,11 +782,12 @@ export class TokenPairJoiner {
 
       pt = concatBytes(body, sig)
       const ct = await aes128GcmSeal(kReq, reqAad, pt)
+      requireLiveKeys(keys)
       const request = concatBytes(reqAad, ct)
-      const joiner = new TokenPairJoiner(keys.psk.slice(), eph.privateKey, request.slice())
+      const joiner = new TokenPairJoiner(new Uint8Array(keys.psk), eph.privateKey, request.slice())
       return { joiner, request }
     } finally {
-      nonceJ.fill(0)
+      nonceJ?.fill(0)
       kReq?.fill(0)
       body?.fill(0)
       pt?.fill(0)
@@ -843,6 +868,29 @@ function wipeSlot(s: TokenSlot): void {
   s.reqFrame = new Uint8Array(0)
 }
 
+function checkTime(nowMs: number): number {
+  if (!Number.isFinite(nowMs) || nowMs < 0) {
+    throw new TokenPairError("invalid_params", "nowMs must be a non-negative finite number")
+  }
+  return nowMs
+}
+
+// An explicit timestamp sets the time origin; crypto still consumes the remaining TTL.
+function operationClock(nowMs?: number): () => number {
+  if (nowMs === undefined) return () => checkTime(Date.now())
+  const start = Date.now()
+  const origin = checkTime(nowMs)
+  return () => origin + Math.max(0, Date.now() - start)
+}
+
+function checkExpiry(slot: TokenSlot, nowMs: number): void {
+  if (slot.state === "expired" || nowMs >= slot.expiresMs) {
+    wipeSlot(slot)
+    slot.state = "expired"
+    throw new TokenPairError("expired", "pairing token expired")
+  }
+}
+
 function isTerminal(st: TokenHostState): boolean {
   return st === "completed" || st === "expired"
 }
@@ -874,6 +922,7 @@ export class TokenPairTable {
   }
 
   prune(nowMs = Date.now()): number {
+    checkTime(nowMs)
     let freed = 0
     for (const s of this.#slots) {
       if (s.occupied && (isTerminal(s.state) || nowMs >= s.expiresMs)) {
@@ -903,14 +952,16 @@ export class TokenPairTable {
     token: string | Uint8Array | TokenLookupKey,
     options?: TokenTableInsertOptions,
   ): Promise<{ id: TokenPairId; keys: TokenLookupKey }> {
-    const { keys, owned } = await resolveKeys(token)
-    const nowMs = options?.nowMs ?? Date.now()
+    const timestamp = options?.nowMs
+    if (timestamp !== undefined) checkTime(timestamp)
     const rawTtl = options?.ttlMs ?? TOKEN_PAIR_DEFAULT_TTL_MS
     const ttlMs = rawTtl === 0 ? TOKEN_PAIR_DEFAULT_TTL_MS : rawTtl
     if (!Number.isFinite(ttlMs) || ttlMs < 0) {
-      if (owned) keys.wipe()
       throw new TokenPairError("invalid_params", "ttlMs must be a non-negative finite number")
     }
+    const { keys, owned } = await resolveKeys(token)
+    requireLiveKeys(keys)
+    const nowMs = timestamp ?? Date.now()
     this.prune(nowMs)
     for (const s of this.#slots) {
       if (s.occupied && ctEq(s.lookupHash, keys.lookupHash)) {
@@ -928,8 +979,8 @@ export class TokenPairTable {
       occupied: true,
       gen,
       state: "pending",
-      lookupHash: keys.lookupHash.slice(),
-      psk: keys.psk.slice(),
+      lookupHash: new Uint8Array(keys.lookupHash),
+      psk: new Uint8Array(keys.psk),
       ephJ: new Uint8Array(32),
       reqFrame: new Uint8Array(0),
       expiresMs,
@@ -949,7 +1000,8 @@ export class TokenPairTable {
    * Verifies a `TokenReq` and claims the matching pending token only after decrypt + sig succeed.
    * Failed attempts do NOT burn the pending token. Replays fail with `already_claimed`.
    */
-  async claim(reqBytes: Uint8Array, nowMs = Date.now()): Promise<{ id: TokenPairId; req: EnrollReq }> {
+  async claim(reqBytes: Uint8Array, nowMs?: number): Promise<{ id: TokenPairId; req: EnrollReq }> {
+    const now = operationClock(nowMs)
     const lookupHash = peekReqLookupHash(reqBytes)
     let foundIdx = -1
     for (let i = 0; i < this.#slots.length; i++) {
@@ -959,17 +1011,12 @@ export class TokenPairTable {
     if (foundIdx < 0) throw new TokenPairError("not_found", "unknown lookup_hash")
     const slot = this.#slots[foundIdx]!
     const gen = slot.gen
-    if (nowMs >= slot.expiresMs) {
-      wipeSlot(slot)
-      slot.state = "expired"
-      throw new TokenPairError("expired", "pairing token expired")
-    }
+    checkExpiry(slot, now())
     if (slot.state === "claimed" || slot.state === "completed") {
       throw new TokenPairError("already_claimed", "pairing token already claimed")
     }
-    if (slot.state === "expired") throw new TokenPairError("expired", "pairing token expired")
 
-    const reqCopy = reqBytes.slice()
+    const reqCopy = new Uint8Array(reqBytes)
     const reqAad = reqCopy.subarray(0, REQ_AAD_LEN)
     const reqCt = reqCopy.subarray(REQ_AAD_LEN)
     const nonceJ = reqAad.subarray(34, 66)
@@ -998,11 +1045,7 @@ export class TokenPairTable {
       if (!cur || !cur.occupied || cur.gen !== gen) {
         throw new TokenPairError("not_found", "pairing token removed during verification")
       }
-      if (nowMs >= cur.expiresMs) {
-        wipeSlot(cur)
-        cur.state = "expired"
-        throw new TokenPairError("expired", "pairing token expired")
-      }
+      checkExpiry(cur, now())
       if (cur.state !== "pending") {
         throw new TokenPairError("already_claimed", "pairing token already claimed")
       }
@@ -1026,12 +1069,8 @@ export class TokenPairTable {
   ): Promise<Uint8Array> {
     const slot = this.#validSlot(id)
     if (!slot) throw new TokenPairError("not_found", "unknown or stale TokenPairId")
-    const nowMs = options?.nowMs ?? Date.now()
-    if (nowMs >= slot.expiresMs) {
-      wipeSlot(slot)
-      slot.state = "expired"
-      throw new TokenPairError("expired", "pairing token expired")
-    }
+    const now = operationClock(options?.nowMs)
+    checkExpiry(slot, now())
     if (slot.state !== "claimed") {
       throw new TokenPairError("bad_state", `cannot respond in state ${slot.state}`)
     }
@@ -1067,9 +1106,10 @@ export class TokenPairTable {
       const ct = await aes128GcmSeal(kResp, respAad, pt)
 
       const cur = this.#validSlot(id)
-      if (!cur || cur.state !== "claimed") {
+      if (cur !== slot || cur.state !== "claimed") {
         throw new TokenPairError("bad_state", "slot changed while building TokenResp")
       }
+      checkExpiry(cur, now())
       wipeSlot(cur)
       cur.state = "completed"
       return concatBytes(respAad, ct)
