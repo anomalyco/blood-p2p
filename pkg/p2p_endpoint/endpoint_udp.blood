@@ -1,21 +1,46 @@
 /// UDP/STUN/TURN packet routing, action dispatch, and timer processing.
 namespace p2p_endpoint
 
+@derive(Copy, Eq)
+priv enum MeUdpPath { Drop, Direct, Turn }
+
+priv fn me_udp_path(d: UdpDemux, tm: TurnMux, bound: Option<p2p_core.SocketAddr>, mapped: Option<p2p_core.SocketAddr>, from: Option<p2p_core.SocketAddr>, now_ns: u64) -> MeUdpPath {
+    let .Some(src) = from else { return .Drop }
+    if me_relay_source(d, src) is .Some(id) {
+        if tm.relayed == from && me_turn_live_id(tm, now_ns) == .Some(id) { return .Turn }
+        return .Drop
+    }
+    if tm.relayed == from { return .Drop }
+    if bound is .Some(local) && (src == local || (local.ip.is_v4() && mapped == from)) { return .Direct }
+    .Drop
+}
+
+priv fn me_udp_bound(ep: Endpoint, v6: bool) -> Option<p2p_core.SocketAddr> {
+    if v6 {
+        if ep.udp6 is .Some(sock) { return .Some(sock.local) }
+    } else if ep.udp4 is .Some(sock) { return .Some(sock.local) }
+    .None
+}
+
+priv fn me_udp_action_path(ep: Endpoint, from: Option<p2p_core.SocketAddr>, to: p2p_core.SocketAddr, now_ns: u64) -> MeUdpPath {
+    me_udp_path(ep.demux, ep.turn, me_udp_bound(ep, to.ip.is_v6()), me_stun_srflx(ep.stun), from, now_ns)
+}
 /// Builds the current local candidate list for registered sockets and discovery state.
 pub fn me_current_candidates(ep: Endpoint, gen: u32) -> Vec<p2p_ice.Candidate> {
     let iv4: Vec<p2p_core.IpAddr> = []
     let iv6: Vec<p2p_core.IpAddr> = []
-    let port4: u16 = if ep.udp4 is .Some(_) {
-        for x in ep.ifaces_v4 { iv4.push(x) }
+    let port4: u16 = if ep.udp4 is .Some(sock) {
+        iv4.push(sock.local.ip)
         ep.udp4_port
     } else { 0u16 }
-    let port6: u16 = if ep.udp6 is .Some(_) {
-        for x in ep.ifaces_v6 { iv6.push(x) }
+    let port6: u16 = if ep.udp6 is .Some(sock) {
+        iv6.push(sock.local.ip)
         ep.udp6_port
     } else { 0u16 }
-    let srflx: Option<p2p_core.SocketAddr> = if ep.udp4 is .Some(_) { me_stun_srflx(ep.stun) } else { .None }
+    let srflx: Option<p2p_core.SocketAddr> = if ep.udp4 is .Some(_) && me_stun_srflx(ep.stun) is .Some(addr) && me_relay_source(ep.demux, addr) is .None { .Some(addr) } else { .None }
     let turn_addr: Option<p2p_core.SocketAddr> = if ep.udp4 is .Some(_) { me_turn_relayed(ep.turn) } else { .None }
-    me_build_local_candidates(iv4.view_of(), port4, ep.primary_v4, srflx, turn_addr, iv6.view_of(), port6, gen)
+    let primary = if ep.udp4 is .Some(sock) { sock.local.ip } else { ep.primary_v4 }
+    me_build_local_candidates(iv4.view_of(), port4, primary, srflx, turn_addr, iv6.view_of(), port6, gen)
 }
 
 /// Adds all current local candidates to a connection for the given ICE generation.
@@ -92,16 +117,13 @@ pub fn me_send_candidate_line(mut ep: Endpoint, to: [u8; 32], line: str, now_ns:
 
 /// Returns true if addr is already one of our local host interface sockets.
 pub fn me_addr_is_local(ep: Endpoint, addr: p2p_core.SocketAddr) -> bool {
-    if addr.port != ep.udp4_port { return false }
-    for ip in ep.ifaces_v4 {
-        if ip == addr.ip { return true }
-    }
-    false
+    me_udp_bound(ep, false) == .Some(addr)
 }
 
 /// Adds a discovered server-reflexive candidate to every live connection and tricks it out.
 pub fn me_trickle_srflx(mut ep: Endpoint, addr: p2p_core.SocketAddr, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
-    let base = p2p_core.SocketAddr { ip: ep.primary_v4, port: ep.udp4_port }
+    let .Some(base) = me_udp_bound(ep, false) else { return }
+    if me_relay_source(ep.demux, addr) is .Some(_) { return }
     let ids = me_store_collect_ids(ep.store)
     for cid in ids {
         let taken = me_store_take(mut ep.store, cid)
@@ -122,7 +144,7 @@ priv fn p2p_conn_gen_placeholder(entry: ConnEntry) -> u32 {
 
 /// Adds an allocated TURN relay candidate to every live connection and tricks it out.
 pub fn me_trickle_turn(mut ep: Endpoint, relayed: p2p_core.SocketAddr, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
-    let base = p2p_core.SocketAddr { ip: ep.primary_v4, port: ep.udp4_port }
+    let .Some(base) = me_udp_bound(ep, false) else { return }
     let ids = me_store_collect_ids(ep.store)
     for cid in ids {
         let taken = me_store_take(mut ep.store, cid)
@@ -143,23 +165,31 @@ pub fn me_handle_turn_outs(mut ep: Endpoint, move outs: Vec<p2p_stun.TurnOut>, n
         let o = std.mem.replace(mut item, p2p_stun.TurnOut.Closed)
         match move o {
             .Send { to, data } => {
-                let buf = data
-                let _ = me_udp_send_ep(mut ep, false, to, buf.view_of())
+                // Do not buffer TURN frames in the untagged UDP socket queue:
+                // a later allocation may reuse the same server and channels.
+                if !me_turn_can_send(ep.turn, to, now_ns) { continue }
+                if ep.udp4 is .Some(sock) && sock.fd is .Some(fd) {
+                    let _ = std.sys.Net.send_to(fd, me_to_sys_addr(to), data) catch { std.sys.IoError { .. } => 0u64 }
+                }
             }
-            .Allocated { relayed, .. } => {
+            .Allocated { id, relayed, .. } => {
+                if me_turn_live_id(ep.turn, now_ns) != .Some(id) || ep.turn.relayed != .Some(relayed) { continue }
+                if me_addr_is_local(ep, relayed) || me_stun_srflx(ep.stun) == .Some(relayed) ||
+                    !me_register_relay(mut ep.demux, relayed, id, ep.store.live_count > 0) {
+                    me_turn_wipe(mut ep.turn)
+                    continue
+                }
                 me_push_event(mut ep, EndpointEvent.TurnAllocated { addr: relayed })
                 if ep.udp4 is .Some(_) {
                     me_trickle_turn(mut ep, relayed, now_ns)
                 }
             }
             .PeerData { peer, data } => {
-                let relayed = me_turn_relayed(ep.turn)
+                let .Some(use_local) = me_turn_relayed(ep.turn) else { continue }
+                if me_udp_action_path(ep, .Some(use_local), peer, now_ns) != .Turn { continue }
                 let lookup = me_demux_lookup_turn(ep.demux, peer, data.view_of())
-                let local: p2p_core.SocketAddr = if relayed is .Some(ra) { ra } else {
-                    p2p_core.SocketAddr { ip: ep.primary_v4, port: ep.udp4_port }
-                }
                 if lookup is .Some((cid, l)) {
-                    let use_local = if l is .Some(la) { la } else { local }
+                    if l is .Some(la) && la != use_local { continue }
                     let _ = me_deliver_udp(mut ep, cid, use_local, peer, data.view_of(), now_ns)
                 }
             }
@@ -182,7 +212,7 @@ pub fn me_deliver_udp(mut ep: Endpoint, cid: p2p_core.ConnId, local: p2p_core.So
     me_entry_sample(mut entry_mut)
     me_dispatch(mut ep, mut entry_mut, move actions, now_ns)
     if !entry_mut.closed {
-        me_note_selected_route(mut ep, entry_mut.id, entry_mut.conn)
+        me_note_selected_route(mut ep, entry_mut.id, entry_mut.conn, now_ns)
         me_store_restore(mut ep.store, move entry_mut)
     }
     true
@@ -194,18 +224,9 @@ pub fn me_skip_loopback_source(bind_v4: p2p_core.IpAddr, bind_v6: p2p_core.IpAdd
     if from.ip.is_v6() { bind_v6.is_unspecified() } else { bind_v4.is_unspecified() }
 }
 
-/// Computes the local socket address for an inbound datagram on the given family socket.
-priv fn me_local_for(ep: Endpoint, is_v6: bool, remote: p2p_core.SocketAddr) -> p2p_core.SocketAddr {
-    if is_v6 {
-        p2p_core.SocketAddr { ip: me_match_local_v6(ep.ifaces_v6.view_of(), remote.ip), port: ep.udp6_port }
-    } else {
-        p2p_core.SocketAddr { ip: me_match_local_v4(ep.ifaces_v4.view_of(), ep.primary_v4, remote.ip), port: ep.udp4_port }
-    }
-}
-
 /// Routes one inbound UDP datagram through STUN, TURN, or exact demux lookup.
 pub fn me_on_udp_packet(mut ep: Endpoint, is_v6: bool, remote: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
-    if raw.len() == 0 { return false }
+    if raw.len() == 0 || remote.ip.is_v6() != is_v6 { return false }
     let outcome = me_stun_on_packet(mut ep.stun, remote, raw, now_ns)
     if outcome is .Discovered { addr, changed, rtt_ms } {
         let _ = rtt_ms
@@ -224,7 +245,9 @@ pub fn me_on_udp_packet(mut ep: Endpoint, is_v6: bool, remote: p2p_core.SocketAd
     }
     let lookup = me_demux_lookup(ep.demux, remote, raw)
     if lookup is .Some((cid, l)) {
-        let local = if l is .Some(la) { la } else { me_local_for(ep, is_v6, remote) }
+        let .Some(bound) = me_udp_bound(ep, is_v6) else { return false }
+        let local = l ?? bound
+        if me_udp_action_path(ep, .Some(local), remote, now_ns) != .Direct { return false }
         // Routes come from validated pairs and authenticated outbound responses. Unknown
         // STUN/DTLS packets are dropped so one request cannot fan out across connections.
         let _ = me_deliver_udp(mut ep, cid, local, remote, raw, now_ns)
@@ -233,11 +256,13 @@ pub fn me_on_udp_packet(mut ep: Endpoint, is_v6: bool, remote: p2p_core.SocketAd
     false
 }
 
-priv fn me_note_selected_route(mut ep: Endpoint, cid: p2p_core.ConnId, c: p2p_conn.P2pConn) {
+priv fn me_note_selected_route(mut ep: Endpoint, cid: p2p_core.ConnId, c: p2p_conn.P2pConn, now_ns: u64) {
     let la = p2p_conn.mn_selected_local_addr(c)
     let ra = p2p_conn.mn_selected_remote_addr(c)
     if la is .Some(l) && ra is .Some(r) {
-        let via_turn = me_turn_relayed(ep.turn) == .Some(l)
+        let path = me_udp_action_path(ep, la, r, now_ns)
+        if path == .Drop { return }
+        let via_turn = path == .Turn
         me_demux_note_selected(mut ep.demux, cid, l, r, via_turn)
     }
 }
@@ -268,12 +293,13 @@ pub fn me_dispatch(mut ep: Endpoint, mut entry: ConnEntry, move actions: Vec<p2p
         match move a {
             .SendUdp { from, to, bytes } => {
                 let buf = bytes
-                let ta_opt = me_turn_relayed(ep.turn)
-                if ta_opt is .Some(ta) && from == .Some(ta) {
+                let path = me_udp_action_path(ep, from, to, now_ns)
+                if path == .Drop { continue }
+                if path == .Turn {
                     let outs = me_turn_send_to_peer(mut ep.turn, to, buf.view_of(), now_ns)
-                    if !outs.is_empty() {
+                    if me_turn_outs_have_send(outs.view_of()) {
                         entry.udp_packets_tx = p2p_core.mc_sat_add(entry.udp_packets_tx, 1)
-                        me_demux_note_outbound_turn(mut ep.demux, entry.id, .Some(ta), to, buf.view_of())
+                        me_demux_note_outbound_turn(mut ep.demux, entry.id, from, to, buf.view_of())
                         me_handle_turn_outs(mut ep, move outs, now_ns)
                     }
                 } else {
@@ -317,25 +343,31 @@ pub fn me_dispatch(mut ep: Endpoint, mut entry: ConnEntry, move actions: Vec<p2p
             }
         }
     }
-    if !entry.closed { me_note_selected_route(mut ep, entry.id, entry.conn) }
+    if !entry.closed { me_note_selected_route(mut ep, entry.id, entry.conn, now_ns) }
 }
 
 priv fn me_dispatch_event(mut ep: Endpoint, mut entry: ConnEntry, move ev: p2p_conn.ConnEvent, now_ns: u64) -> Vec<p2p_conn.P2pAction> needs { crypto.Crypto } {
     let extra: Vec<p2p_conn.P2pAction> = []
     match move ev {
         .Connected { mode, peer_key } => {
-            if !entry.raw_datachannel {
-                let mismatch = match entry.dial_pin {
-                    .RemoteKey => peer_key is .Some(pk) && !p2p_core.mc_ct_eq(pk, entry.remote_key)
-                    .Key { key } => peer_key is .Some(pk) && !p2p_core.mc_ct_eq(pk, key)
-                    .None => false
+            if entry.accept_deadline is .Some(end) && now_ns >= end {
+                return p2p_conn.mn_abort(mut entry.conn, .Transient)
+            }
+            if entry.expected_peer_key is .Some(expected) {
+                if !(peer_key is .Some(pk) && p2p_core.mc_ct_eq(pk, expected)) {
+                    return p2p_conn.mn_abort(mut entry.conn, .IdentityMismatch)
                 }
-                if mismatch { return p2p_conn.mn_abort(mut entry.conn, .IdentityMismatch) }
             }
             me_entry_release_token(mut ep, mut entry)
             entry.connected = true
             entry.path_mode = mode
             entry.path_phase = .Connected
+            if entry.announce_on_connect {
+                entry.announce_on_connect = false
+                let conn = me_entry_handle(entry)
+                ep.incoming_conns.push_back(conn)
+                me_push_event(mut ep, EndpointEvent.IncomingConn { conn, protocol: entry.protocol.clone() })
+            }
             me_push_event(mut ep, EndpointEvent.Connected { conn: me_entry_handle(entry), mode })
         }
         .PathChanged { mode, rtt_ms } => {
@@ -447,7 +479,11 @@ pub fn me_run_timers(mut ep: Endpoint, now_ns: u64) -> bool needs { std.sys.Net,
         let taken = me_store_take(mut ep.store, cid)
         let .Some(entry_mut) = taken else { continue }
         me_entry_sample(mut entry_mut)
-        let actions = p2p_conn.mn_on_timer(mut entry_mut.conn, now_ns)
+        let actions = if entry_mut.accept_deadline is .Some(end) && now_ns >= end {
+            p2p_conn.mn_abort(mut entry_mut.conn, .Transient)
+        } else {
+            p2p_conn.mn_on_timer(mut entry_mut.conn, now_ns)
+        }
         me_entry_sample(mut entry_mut)
         if !actions.is_empty() { did = true }
         me_dispatch(mut ep, mut entry_mut, move actions, now_ns)
@@ -460,10 +496,13 @@ pub fn me_next_deadline_ns(ep: Endpoint) -> Option<u64> {
     let next = me_earlier(me_sig_next_deadline_ns(ep.sig), me_stun_next_deadline_ns(ep.stun))
     next = me_earlier(next, me_turn_next_deadline_ns(ep.turn))
     for slot in ep.store.slots {
-        if slot is .Some(e) { next = me_earlier(next, p2p_conn.mn_next_deadline_ns(e.conn)) }
+        if slot is .Some(e) {
+            next = me_earlier(next, e.accept_deadline)
+            next = me_earlier(next, p2p_conn.mn_next_deadline_ns(e.conn))
+        }
     }
     for pa in ep.pending_auth {
-        next = me_earlier(next, .Some(p2p_core.mc_sat_add(pa.created_ns, ME_PENDING_AUTH_TTL_MS.saturating_mul(1_000_000u64))))
+        next = me_earlier(next, .Some(pa.expires_ns))
     }
     for pp in ep.pending_pair {
         if pp.deadline_ns is .Some(d) { next = me_earlier(next, .Some(d)) }
@@ -529,13 +568,13 @@ pub fn me_max_frame_bytes(ep: Endpoint, raw_datachannel: bool) -> u64 {
 /// Returns the current IPv4 local interface addresses.
 pub fn me_local_addrs_v4(ep: Endpoint) -> Vec<p2p_core.IpAddr> {
     let out: Vec<p2p_core.IpAddr> = []
-    for ip in ep.ifaces_v4 { out.push(ip) }
+    if ep.udp4 is .Some(sock) { out.push(sock.local.ip) }
     out
 }
 /// Returns the current IPv6 local interface addresses.
 pub fn me_local_addrs_v6(ep: Endpoint) -> Vec<p2p_core.IpAddr> {
     let out: Vec<p2p_core.IpAddr> = []
-    for ip in ep.ifaces_v6 { out.push(ip) }
+    if ep.udp6 is .Some(sock) { out.push(sock.local.ip) }
     out
 }
 /// Returns the number of live connections.

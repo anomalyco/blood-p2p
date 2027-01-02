@@ -92,9 +92,18 @@ priv fn me_relay_ready_all(mut ep: Endpoint, ready: bool, now_ns: u64) needs { s
 priv fn me_start_responder(
     mut ep: Endpoint, from: [u8; 32], sdp: str, protocol: str, accept_token: u64,
     raw_dc: bool, pin: PeerPin, dial_opts: Option<ConnOptions>, rx_high: u64, manual_credit: bool,
-    now_ns: u64,
+    announce_on_connect: bool, now_ns: u64,
 ) -> Result<Option<p2p_core.ConnId>, RespFail>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let deadline: Option<u64> = .None
+    if accept_token != 0 {
+        if ep.accept_pool is .Some(pool) { deadline = p2p_conn.mn_accept_deadline(pool, accept_token) }
+        if !(deadline is .Some(end) && std.sys.Clock.now() < end) {
+            me_release_accept_token_raw(mut ep, accept_token)
+            me_send_reject(mut ep, from, .Transient, protocol, now_ns)
+            return .Ok(.None)
+        }
+    }
     let reserved = me_store_reserve_id(mut ep.store)
     let (idx, id) = match reserved {
         .Ok(pair) => pair
@@ -116,6 +125,8 @@ priv fn me_start_responder(
             return .Err(.Invalid)
         }
     }
+    entry0.announce_on_connect = announce_on_connect
+    entry0.accept_deadline = deadline
     me_store_insert(mut ep.store, idx, id, move entry0)
     let taken = me_store_take(mut ep.store, id)
     let .Some(entry_mut) = taken else {
@@ -183,15 +194,11 @@ priv fn me_finish_inbound_offer(
         return .Ok(.None)
     }
     let started = me_start_responder(
-        mut ep, from, sdp, protocol, accept_token, raw_dc, pin, dial_opts, rx_high, manual_credit, now_ns,
+        mut ep, from, sdp, protocol, accept_token, raw_dc, pin, dial_opts, rx_high, manual_credit, emit_incoming, now_ns,
     )
     match move started {
         .Ok(.Some(id)) => {
             let info = Conn { id, remote_key: from, is_initiator: false, raw_datachannel: raw_dc }
-            if emit_incoming {
-                ep.incoming_conns.push_back(info)
-                me_push_event(mut ep, EndpointEvent.IncomingConn { conn: info, protocol: protocol.clone() })
-            }
             .Ok(.Some(info))
         }
         .Ok(.None) => .Ok(.None)
@@ -216,7 +223,8 @@ pub fn me_incoming_remove(mut ep: Endpoint, cid: p2p_core.ConnId) {
     ep.incoming_conns = nq
 }
 
-/// Authorizes or rejects a pending manual-authorization inbound offer.
+/// Authorizes or rejects a pending inbound offer. The returned handle is provisional
+/// until Connected; raw mode always requires separate application authentication.
 pub fn me_authorize_offer(mut ep: Endpoint, token: u64, reject_reason: Option<p2p_conn.CloseReason>) -> Result<Option<Conn>, EndpointErr>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto } {
     let idx: Option<u64> = .None
@@ -226,6 +234,12 @@ pub fn me_authorize_offer(mut ep: Endpoint, token: u64, reject_reason: Option<p2
     let .Some(i) = idx else { return .Ok(.None) }
     let pa = ep.pending_auth.remove(i) catch { std.NotFound => return .Ok(.None) }
     let now = std.sys.Clock.now()
+    // The application may approve without pumping the endpoint after a long pause.
+    if now >= pa.expires_ns {
+        me_release_accept_token_raw(mut ep, pa.accept_token)
+        me_send_reject(mut ep, pa.peer_key, .Transient, pa.protocol, now)
+        return .Ok(.None)
+    }
     if reject_reason is .Some(reason) {
         me_release_accept_token_raw(mut ep, pa.accept_token)
         me_send_reject(mut ep, pa.peer_key, reason, pa.protocol, now)
@@ -273,7 +287,7 @@ priv fn me_handle_offer_existing(
                 p2p_conn.mn_wipe(mut entry_mut.conn)
             }
             let started = me_start_responder(
-                mut ep, from, sdp, protocol, 0u64, old_raw, old_pin, old_opts, old_rx, old_manual, now_ns,
+                mut ep, from, sdp, protocol, 0u64, old_raw, old_pin, old_opts, old_rx, old_manual, false, now_ns,
             )
             match started {
                 .Ok(.Some(new_id)) => me_store_push_glare(mut ep.store, old_id, new_id)
@@ -312,6 +326,10 @@ priv fn me_handle_sig_offer(mut ep: Endpoint, from: [u8; 32], sdp: str, protocol
         me_handle_offer_existing(mut ep, cid, from, sdp, protocol, now_ns)
         return
     }
+    if !ep.listen {
+        me_send_reject(mut ep, from, .PolicyDenied, protocol, now_ns)
+        return
+    }
     if me_auth_has_peer(ep.pending_auth.view_of(), from) {
         me_send_reject(mut ep, from, .Busy, protocol, now_ns)
         return
@@ -342,7 +360,7 @@ priv fn me_handle_sig_offer(mut ep: Endpoint, from: [u8; 32], sdp: str, protocol
         let tok = me_alloc_auth_token(mut ep)
         ep.pending_auth.push(PendingAuth {
             token: tok, peer_key: from, sdp: sdp.clone(), protocol: protocol.clone(),
-            accept_token, created_ns: now_ns,
+            accept_token, expires_ns: p2p_core.mc_sat_add(now_ns, ep.auth_ttl_ns),
         })
         me_push_event(mut ep, EndpointEvent.IncomingOffer { token: tok, peer_key: from, protocol: protocol.clone() })
         return

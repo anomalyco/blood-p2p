@@ -407,7 +407,7 @@ test "TurnClient end-to-end FSM 401 perm send channel 438 refresh and close" {
     assert breq.method == StunMethod.ChannelBind
     let err438 = ms_make_error_resp(StunMethod.ChannelBind, breq.tx_id, 438, "Stale Nonce")
     err438.attrs.push(StunAttr.Nonce { value: "nonce-2" })
-    let err438_raw = ms_encode(err438)
+    let err438_raw = ms_encode_signed(err438, .Some(key), true)
     let ob2 = turn_on_packet(mut c, err438_raw, t_alloc + 50)
     let bpkt2 = mst_expect_send(ob2)
     let breq2 = ms_decode(bpkt2)?
@@ -590,14 +590,14 @@ test "TurnClient auth retry cap permission refresh and saturating deadlines" {
         let p = mst_expect_send(mut_out)
         let req = ms_decode(p)?
         let nonce_s: str = if i == 0 { "n1" } else { "n2" }
-        let e401 = ms_encode(StunMsg {
+        let e401 = ms_encode_signed(StunMsg {
             class: StunClass.Error, method: StunMethod.Allocate, tx_id: req.tx_id,
             attrs: [
                 StunAttr.ErrorCode { code: 401, reason: "Unauthorized" },
                 StunAttr.Realm { value: "r" },
                 StunAttr.Nonce { value: nonce_s },
             ],
-        })
+        }, .Some(ms_long_term_key("u", "r", "wrong")), true)
         mut_out = turn_on_packet(mut c_bad, e401, 10)
         if i == 0 { assert c_bad.state == TurnState.Allocating && mut_out.len() == 1 && (mut_out[0] is TurnOut.Send { .. }) }
     }
@@ -737,7 +737,7 @@ test "TurnClient 401 realm change and 438 close retries and exhaustion" {
     let creq1 = ms_decode(mst_expect_send(ocl))?
     let e438 = ms_make_error_resp(StunMethod.Refresh, creq1.tx_id, 438, "Stale Nonce")
     e438.attrs.push(StunAttr.Nonce { value: "n-fresh" })
-    let ocl2 = turn_on_packet(mut c, ms_encode(e438), 20)
+    let ocl2 = turn_on_packet(mut c, ms_encode_signed(e438, .Some(key), true), 20)
     assert c.state == TurnState.Closing && turn_has_secret(c)
     let creq2 = ms_decode(mst_expect_send(ocl2))?
     assert creq2.method == StunMethod.Refresh && ms_find_lifetime(creq2) == .Some(0)
@@ -749,13 +749,13 @@ test "TurnClient 401 realm change and 438 close retries and exhaustion" {
     let ocl3 = turn_on_packet(mut c, cok, 30)
     assert c.state == TurnState.Closed && !turn_has_secret(c) && ocl3.len() == 1 && ocl3[0] == TurnOut.Closed
 
-    let (c2, _k2) = mst_alloc_client(0x52, 600, 0)
+    let (c2, k2) = mst_alloc_client(0x52, 600, 0)
     let out2 = turn_close(mut c2, 10)
     for i in 0u64..4 {
         let rq = ms_decode(mst_expect_send(out2))?
         let e = ms_make_error_resp(StunMethod.Refresh, rq.tx_id, 438, "Stale Nonce")
         e.attrs.push(StunAttr.Nonce { value: if i == 0 { "s1" } else if i == 1 { "s2" } else { "s3" } })
-        out2 = turn_on_packet(mut c2, ms_encode(e), 20 + i)
+        out2 = turn_on_packet(mut c2, ms_encode_signed(e, .Some(k2), true), 20 + i)
         if i < 3 { assert c2.state == TurnState.Closing && turn_has_secret(c2) && (out2[0] is TurnOut.Send { .. }) }
     }
     assert c2.state == TurnState.Failed && !turn_has_secret(c2)
@@ -770,14 +770,14 @@ test "TurnClient 401 realm change and 438 close retries and exhaustion" {
     let cur = r0.tx_id
     let last_out: Vec<TurnOut> = []
     for i in 0u64..4 {
-        let e = ms_encode(StunMsg {
+        let e = ms_encode_signed(StunMsg {
             class: StunClass.Error, method: StunMethod.Allocate, tx_id: cur,
             attrs: [
                 StunAttr.ErrorCode { code: 401, reason: "Unauthorized" },
                 StunAttr.Realm { value: realms[i].clone() },
                 StunAttr.Nonce { value: "nn" },
             ],
-        })
+        }, .Some(ms_long_term_key("u", realms[i.saturating_sub(1)], "pw")), true)
         last_out = turn_on_packet(mut c3, e, i + 1)
         if i < 3 {
             let rn = ms_decode(mst_expect_send(last_out))?
@@ -871,8 +871,30 @@ test "TurnClient unknown comprehension-required attrs and method mismatch" {
     let preq2 = ms_decode(mst_expect_send(turn_ensure_permission(mut c, peer, 30)))?
     let bad_err = ms_make_error_resp(StunMethod.CreatePermission, preq2.tx_id, 500, "Err")
     bad_err.attrs.push(StunAttr.Raw { kind: 0x0078, value: [] })
-    let obade = turn_on_packet(mut c, ms_encode(bad_err), 31)
+    let obade = turn_on_packet(mut c, ms_encode_signed(bad_err, .Some(key), true), 31)
     assert obade.len() == 1 && obade[0] == TurnOut.Failed { err: p2p_core.P2pErr.UnknownAttr }
     assert c.perms.len() == 0 && c.pending.len() == 0
     turn_wipe(mut c)
+}
+
+test "TurnClient authenticated errors must verify before consuming a transaction" {
+    let (c, key) = mst_alloc_client(0x74, 600, 0)
+    defer turn_wipe(mut c)
+    defer p2p_core.mc_wipe(mut key)
+    let peer = mst_v4(192, 0, 2, 3, 6000)
+    let req = ms_decode(mst_expect_send(turn_ensure_permission(mut c, peer, 1)))?
+    for code in [401u16, 403u16, 438u16] {
+        let e = ms_make_error_resp(req.method, req.tx_id, code, "error")
+        e.attrs.push(StunAttr.Nonce { value: "untrusted" })
+        e.attrs.push(StunAttr.Realm { value: "other" })
+        assert turn_on_packet(mut c, ms_encode(e), 2).is_empty()
+        assert turn_on_packet(mut c, ms_encode_signed(e, .Some([1u8; 16]), true), 3).is_empty()
+        assert turn_permission_pending(c, peer.ip)
+    }
+    let ok = StunMsg { class: StunClass.Success, method: req.method, tx_id: req.tx_id, attrs: [] }
+    let resp = ms_encode_signed(ok, .Some(key), true)
+    assert turn_on_packet(mut c, resp, 4).len() == 1
+    assert turn_has_permission(c, peer.ip, 4)
+    let expiry = c.alloc_expires_ns
+    assert turn_send_to_peer(mut c, peer, [1u8], expiry).is_empty()
 }

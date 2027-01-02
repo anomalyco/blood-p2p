@@ -142,6 +142,8 @@ priv fn pp_build_config(c: CommonArgs) -> Result<p2p_endpoint.EndpointConfig, st
         .None => p2p_endpoint.me_rand_bytes_32() catch { e => return .Err("random source failed: $e") }
     }
     let cfg = p2p_endpoint.me_config(seed); p2p_core.mc_wipe(mut seed); cfg.relay_urls = pp_clone_strs(c.relay_urls); cfg.stun = c.stun.clone()
+    cfg.allow_loopback = c.bind.ip.is_loopback()
+    cfg.allow_lan = c.bind.ip.is_private()
     if c.turn is .Some(t) {
         cfg.turn = .Some(p2p_endpoint.TurnConfig { server: t.server.clone(), username: t.username.clone(), password: t.password.clone() })
     } else { cfg.turn = .None }
@@ -379,6 +381,7 @@ priv fn pp_listen_loop(mut ep: p2p_endpoint.Endpoint, a: ListenArgs) -> u8 needs
 }
 priv fn pp_listen_cmd(a: ListenArgs) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto } {
     let cfg = match pp_build_config(a.common) { .Ok(c) => c, .Err(msg) => { pp_emit_error(msg); return 1 } }
+    cfg.listen = true
     if !a.common.protocol.is_empty() {
         cfg.accept_pool = .Some(p2p_conn.AcceptConfig {
             budgets: [p2p_conn.ProtoBudget { protocol: a.common.protocol.clone(), max_pending: 256 }],

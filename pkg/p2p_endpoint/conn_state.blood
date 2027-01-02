@@ -53,6 +53,8 @@ pub struct ConnEntry {
     rx_bytes_total: u64
     rx_msgs_total: u64
     accept_token: u64
+    accept_deadline: Option<u64>
+    announce_on_connect: bool
     expected_peer_key: Option<[u8; 32]>
     dial_pin: PeerPin
     dial_opts: Option<ConnOptions>
@@ -105,7 +107,7 @@ pub struct PendingAuth {
     sdp: str
     protocol: str
     accept_token: u64
-    created_ns: u64
+    expires_ns: u64
 }
 
 /// Pairing request kind.

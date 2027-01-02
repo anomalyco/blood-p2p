@@ -126,6 +126,11 @@ pub struct EndpointConfig {
     raw_datachannel: bool
     conn: ConnOptions
     rx_high_water_bytes: u64
+    /// Opt in to unsolicited inbound offers. Existing dials still allow simultaneous open.
+    listen: bool
+    /// Permit signaled private-network and loopback destinations independently.
+    allow_lan: bool
+    allow_loopback: bool
     accept_pool: Option<p2p_conn.AcceptConfig>
     authorize: Option<fn([u8; 32], str) -> Option<p2p_conn.CloseReason>>
     manual_authorize: bool
@@ -153,6 +158,9 @@ pub fn me_config(secret_key: [u8; 32]) -> EndpointConfig {
         raw_datachannel: false,
         conn: me_conn_options(),
         rx_high_water_bytes: ME_DEFAULT_RX_HIGH_WATER,
+        listen: false,
+        allow_lan: false,
+        allow_loopback: false,
         accept_pool: .None,
         authorize: .None,
         manual_authorize: false,

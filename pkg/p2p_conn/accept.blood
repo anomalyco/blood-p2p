@@ -26,7 +26,7 @@ pub enum AcceptDecision {
     Rejected { reason: CloseReason }
 }
 
-@derive(Eq)
+@derive(Copy, Eq)
 priv struct AcceptEntry {
     token: u64
     budget_idx: u64
@@ -143,8 +143,13 @@ pub fn mn_accept_admit(mut pool: AcceptPool, protocol: str, source_tag: u64, now
 }
 
 priv fn mn_accept_has_token(pool: AcceptPool, token: u64) -> bool {
-    for e in pool.entries { if e.token == token { return true } }
-    false
+    mn_accept_deadline(pool, token) is .Some(_)
+}
+
+/// The original admission deadline, including any time spent authorizing.
+pub fn mn_accept_deadline(pool: AcceptPool, token: u64) -> Option<u64> {
+    for e in pool.entries { if e.token == token { return .Some(e.expires_ns) } }
+    .None
 }
 
 /// Releases the slot previously reserved by `token`. Returns `false` if unknown or already freed.

@@ -31,6 +31,10 @@ pub struct Endpoint {
     raw_datachannel: bool
     conn_opts: ConnOptions
     rx_high_water_bytes: u64
+    listen: bool
+    allow_lan: bool
+    allow_loopback: bool
+    auth_ttl_ns: u64
     accept_pool: Option<p2p_conn.AcceptPool>
     authorize: Option<fn([u8; 32], str) -> Option<p2p_conn.CloseReason>>
     manual_authorize: bool
@@ -116,6 +120,7 @@ pub fn me_entry_release_token(mut ep: Endpoint, mut entry: ConnEntry) {
     if entry.accept_token == 0 { return }
     let tok = entry.accept_token
     entry.accept_token = 0
+    entry.accept_deadline = .None
     me_release_accept_token_raw(mut ep, tok)
 }
 
@@ -172,6 +177,8 @@ priv fn me_make_entry(
     cfg.drain_timeout_ms = co.drain_timeout_ms
     cfg.idle_timeout_ms = co.idle_timeout_ms
     cfg.require_dtls_cookie = co.require_dtls_cookie
+    cfg.allow_lan = ep.allow_lan
+    cfg.allow_loopback = ep.allow_loopback
     cfg.dtls_mtu = co.dtls_mtu
     cfg.data_channel_label = co.data_channel_label.clone()
     cfg.path = co.path
@@ -191,7 +198,8 @@ priv fn me_make_entry(
         connected: false, closed: false, close_reason: .None, close_retryable: false,
         rx_high_water, manual_rx_credit: manual_credit, max_rx_bytes: co.max_rx_bytes,
         rx_bytes_total: 0, rx_msgs_total: 0,
-        accept_token, expected_peer_key: expected, dial_pin: pin, dial_opts: stored_dial,
+        accept_token, accept_deadline: .None, announce_on_connect: false,
+        expected_peer_key: expected, dial_pin: pin, dial_opts: stored_dial,
         offer_failed: false, ignore_relay_until_answer: false, pending_remote_cands: std.VecDeque.new(), streams: [],
         udp_packets_tx: 0, udp_packets_rx: 0, relay_frames_tx: 0, relay_frames_rx: 0,
         path_mode: .None, path_phase: .Init, path_rtt_ms: 0, path_ice_gen: 0,
@@ -294,7 +302,9 @@ pub fn me_bind(cfg: EndpointConfig) -> Result<Endpoint, EndpointErr>
         turn_password = me_bytes_from_str(tc.password)
     }
     let accept_pool: Option<p2p_conn.AcceptPool> = .None
+    let auth_ttl_ns = ME_PENDING_AUTH_TTL_MS.saturating_mul(1_000_000u64)
     if cfg.accept_pool is .Some(ac) {
+        auth_ttl_ns = std.num.min(auth_ttl_ns, ac.ttl_ns)
         accept_pool = .Some(p2p_conn.mn_accept_new(ac))
     }
     let stun = me_stun_new(cfg.stun, cfg.relay_urls.view_of(), cfg.stun_timeout_ms, cfg.stun_refresh_ms)
@@ -306,7 +316,8 @@ pub fn me_bind(cfg: EndpointConfig) -> Result<Endpoint, EndpointErr>
         demux: me_demux_new(demux_seed), stun, turn, turn_enabled, turn_server, turn_username,
         turn_password, max_conns: cfg.max_conns, raw_datachannel: cfg.raw_datachannel,
         conn_opts: me_clone_conn_opts(cfg.conn), rx_high_water_bytes: cfg.rx_high_water_bytes,
-        accept_pool, authorize: cfg.authorize, manual_authorize: cfg.manual_authorize,
+        listen: cfg.listen, auth_ttl_ns, accept_pool, authorize: cfg.authorize, manual_authorize: cfg.manual_authorize,
+        allow_lan: cfg.allow_lan, allow_loopback: cfg.allow_loopback,
         store: me_store_new(cfg.max_conns, demux_seed), events: std.VecDeque.new(),
         incoming_conns: std.VecDeque.new(), pending_auth: [], next_auth_token: 1,
         pending_pair: [], pair_results: [], next_pair_token: 1, relay_swapping: false,
@@ -512,8 +523,7 @@ priv fn me_evict_pending_auth(mut ep: Endpoint, now_ns: u64) -> bool {
     let evicted = false
     let old = std.mem.take(mut ep.pending_auth)
     for pa in move old {
-        let deadline = p2p_core.mc_sat_add(pa.created_ns, ME_PENDING_AUTH_TTL_MS.saturating_mul(1_000_000u64))
-        if now_ns >= deadline {
+        if now_ns >= pa.expires_ns {
             evicted = true
             me_release_accept_token_raw(mut ep, pa.accept_token)
         } else {

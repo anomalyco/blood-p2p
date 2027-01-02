@@ -209,6 +209,7 @@ pub fn me_make_relay_candidate(relayed: p2p_core.SocketAddr, base: p2p_core.Sock
     me_make_cand("t1", p2p_ice.CandKind.Relay, relayed, .Some(base), gen)
 }
 priv struct MeTurnQueued {
+    alloc: p2p_core.AllocId
     peer: p2p_core.SocketAddr
     data: Vec<u8>
 }
@@ -258,20 +259,55 @@ priv fn me_turn_wipe_queue(mut tm: TurnMux) {
     let old: Vec<MeTurnQueued> = std.mem.take(mut tm.queued)
     for q in mut old { p2p_core.mc_wipe_vec(mut q.data) }
 }
-priv fn me_turn_queue(mut tm: TurnMux, peer: p2p_core.SocketAddr, data: [u8]) -> bool {
+// A permission denial or timeout only retires that transaction. Reconcile with
+// the client's remaining requests, including simultaneous timer expirations.
+priv fn me_turn_reconcile(mut tm: TurnMux, c: p2p_stun.TurnClient, now_ns: u64) {
+    if !p2p_stun.turn_live(c, now_ns) {
+        tm.relayed = .None
+        tm.permitted_ips = []
+        tm.pending_perm_ips = []
+        tm.pending_chan_peers = []
+        me_turn_wipe_queue(mut tm)
+        return
+    }
+    tm.permitted_ips.retain(|ip| p2p_stun.turn_has_permission(c, ip, now_ns))
+    tm.pending_perm_ips.retain(|ip| p2p_stun.turn_permission_pending(c, ip))
+    tm.pending_chan_peers.retain(|peer| p2p_stun.turn_channel_pending(c, peer))
+    let old: Vec<MeTurnQueued> = std.mem.take(mut tm.queued)
+    for q in move old {
+        if q.alloc == c.alloc_id && p2p_stun.turn_permission_pending(c, q.peer.ip) {
+            tm.queued.push(move q)
+        } else { p2p_core.mc_wipe_vec(mut q.data) }
+    }
+}
+
+/// TURN output batches are consumed synchronously. A terminal timer batch
+/// may include retransmissions built before a refresh timeout was detected.
+priv fn me_turn_can_send(tm: TurnMux, to: p2p_core.SocketAddr, now_ns: u64) -> bool {
+    if tm.server != .Some(to) { return false }
+    let .Some(c) = tm.client else { return false }
+    let state = p2p_stun.turn_state(c)
+    state == .Allocating || state == .Closing || p2p_stun.turn_live(c, now_ns)
+}
+priv fn me_turn_live_id(tm: TurnMux, now_ns: u64) -> Option<p2p_core.AllocId> {
+    if tm.client is .Some(c) && p2p_stun.turn_live(c, now_ns) && tm.relayed is .Some(addr) && c.relayed == .Some(addr) {
+        return .Some(c.alloc_id)
+    }
+    .None
+}
+priv fn me_turn_queue(mut tm: TurnMux, alloc: p2p_core.AllocId, peer: p2p_core.SocketAddr, data: [u8]) -> bool {
     if tm.queued.len() >= ME_TURN_MAX_QUEUED { return false }
     let per: u64 = 0
     for q in tm.queued { if q.peer.ip == peer.ip { per += 1 } }
     if per >= ME_TURN_MAX_QUEUED_PER_IP { return false }
     let b = std.bytes.Bytes.with_capacity(data.len())
     if !data.is_empty() { b.push_bytes(data) }
-    tm.queued.push(MeTurnQueued { peer, data: b.into_vec() })
+    tm.queued.push(MeTurnQueued { alloc, peer, data: b.into_vec() })
     true
 }
 priv fn me_turn_apply_outs(mut tm: TurnMux, mut c: p2p_stun.TurnClient, mut outs: Vec<p2p_stun.TurnOut>, now_ns: u64,) -> Vec<p2p_stun.TurnOut> {
     let res: Vec<p2p_stun.TurnOut> = []
-    let st = p2p_stun.turn_state(c)
-    if st == p2p_stun.TurnState.Failed || st == p2p_stun.TurnState.Closed { tm.relayed = .None }
+    if !p2p_stun.turn_live(c, now_ns) { me_turn_reconcile(mut tm, c, now_ns) }
     for item in mut outs {
         let o = std.mem.replace(mut item, me_turn_dummy_out())
         match move o {
@@ -281,8 +317,10 @@ priv fn me_turn_apply_outs(mut tm: TurnMux, mut c: p2p_stun.TurnClient, mut outs
                 let old: Vec<MeTurnQueued> = std.mem.take(mut tm.queued)
                 let kept: Vec<MeTurnQueued> = []
                 for q in mut old {
-                    let queued = std.mem.replace(mut q, MeTurnQueued { peer: me_zero_addr(), data: [] })
-                    if queued.peer.ip == peer_ip {
+                    let queued = std.mem.replace(mut q, MeTurnQueued { alloc: c.alloc_id, peer: me_zero_addr(), data: [] })
+                    if queued.alloc != c.alloc_id {
+                        p2p_core.mc_wipe_vec(mut queued.data)
+                    } else if queued.peer.ip == peer_ip {
                         let sent = p2p_stun.turn_send_to_peer(mut c, queued.peer, queued.data, now_ns)
                         me_turn_append(mut res, mut sent)
                         p2p_core.mc_wipe_vec(mut queued.data)
@@ -302,21 +340,10 @@ priv fn me_turn_apply_outs(mut tm: TurnMux, mut c: p2p_stun.TurnClient, mut outs
                 res.push(p2p_stun.TurnOut.ChannelBound { peer, channel })
             }
             .Failed { err } => {
-                tm.relayed = .None
-                tm.permitted_ips = []
-                tm.pending_perm_ips = []
-                tm.pending_chan_peers = []
-                me_turn_wipe_queue(mut tm)
+                me_turn_reconcile(mut tm, c, now_ns)
                 res.push(p2p_stun.TurnOut.Failed { err })
             }
-            .Closed => {
-                tm.relayed = .None
-                tm.permitted_ips = []
-                tm.pending_perm_ips = []
-                tm.pending_chan_peers = []
-                me_turn_wipe_queue(mut tm)
-                res.push(p2p_stun.TurnOut.Closed)
-            }
+            .Closed => res.push(p2p_stun.TurnOut.Closed)
             .Send { to, data } => res.push(p2p_stun.TurnOut.Send { to, data })
             .Refreshed { lifetime_s } => res.push(p2p_stun.TurnOut.Refreshed { lifetime_s })
             .PeerData { peer, data } => res.push(p2p_stun.TurnOut.PeerData { peer, data })
@@ -341,7 +368,10 @@ pub fn me_turn_start(mut tm: TurnMux, now_ns: u64) -> Vec<p2p_stun.TurnOut> need
     }
     let server = addrs[0]
     tm.server = .Some(server)
-    tm.next_gen = p2p_core.mc_sat_add(tm.next_gen, 1)
+    // A network change replaces the mux with a fresh seed, even for the same server.
+    let stamp = p2p_core.mc_sha256(tm.seed)
+    defer p2p_core.mc_wipe(mut stamp)
+    tm.next_gen = std.bytes.load_u64_be(stamp, 0) | 1u64
     let alloc_id = p2p_core.AllocId { slot: 0u32, gen: tm.next_gen }
     let sb = std.bytes.Bytes.with_capacity(40)
     defer sb.zeroize()
@@ -380,6 +410,7 @@ pub fn me_turn_on_timer(mut tm: TurnMux, now_ns: u64) -> Vec<p2p_stun.TurnOut> {
     let taken = std.mem.replace(mut tm.client, .None)
     let c = match move taken { .Some(x) => x, .None => return [] }
     let outs = p2p_stun.turn_on_timer(mut c, now_ns)
+    tm.permitted_ips.retain(|ip| p2p_stun.turn_has_permission(c, ip, now_ns))
     let res = me_turn_apply_outs(mut tm, mut c, mut outs, now_ns)
     tm.client = .Some(move c)
     res
@@ -392,14 +423,18 @@ pub fn me_turn_send_to_peer(mut tm: TurnMux, peer: p2p_core.SocketAddr, data: [u
     let taken = std.mem.replace(mut tm.client, .None)
     let c = match move taken { .Some(x) => x, .None => return [] }
     let out: Vec<p2p_stun.TurnOut> = []
-    if !p2p_stun.turn_has_permission(c, peer.ip, now_ns) {
+    if !p2p_stun.turn_live(c, now_ns) {
+        me_turn_reconcile(mut tm, c, now_ns)
+    } else if !p2p_stun.turn_has_permission(c, peer.ip, now_ns) {
         if !tm.pending_perm_ips.contains(peer.ip) {
             let req = p2p_stun.turn_ensure_permission(mut c, peer, now_ns)
             let emitted = me_turn_outs_have_send(req.view_of())
             me_turn_append(mut out, mut req)
             if emitted { tm.pending_perm_ips.push(peer.ip) }
         }
-        let _ = me_turn_queue(mut tm, peer, data)
+        if p2p_stun.turn_permission_pending(c, peer.ip) {
+            let _ = me_turn_queue(mut tm, c.alloc_id, peer, data)
+        }
     } else {
         if p2p_core.mc_demux(data) == p2p_core.DemuxKind.Dtls {
             let has_chan = p2p_stun.turn_channel_for(c, peer) is .Some(_)

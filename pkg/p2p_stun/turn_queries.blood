@@ -1,0 +1,17 @@
+/// Read-only allocation and transaction queries for multiplexed TURN adapters.
+namespace p2p_stun
+
+/// A delayed timer must not extend an allocation's usable lifetime.
+pub fn turn_live(c: TurnClient, now_ns: u64) -> bool {
+    turn_is_active(c.state) && now_ns < c.alloc_expires_ns
+}
+
+/// True while a permission request or refresh for this IP is outstanding.
+pub fn turn_permission_pending(c: TurnClient, ip: p2p_core.IpAddr) -> bool {
+    turn_has_pending(c, TurnTxKind.CreatePermission { peer_ip: ip })
+}
+
+/// True while a channel bind or refresh for this peer is outstanding.
+pub fn turn_channel_pending(c: TurnClient, peer: p2p_core.SocketAddr) -> bool {
+    turn_has_pending_chan(c, peer)
+}

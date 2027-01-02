@@ -148,6 +148,7 @@ priv fn turn_map_error(code: u16) -> p2p_core.P2pErr {
 }
 
 priv fn turn_clear_tables(mut c: TurnClient) {
+    c.relayed = .None
     c.perms = []
     c.channels = []
     c.holdoffs = []
@@ -361,7 +362,7 @@ pub fn turn_start(mut c: TurnClient, now_ns: u64) -> Vec<TurnOut> {
 /// Ensures an active TURN permission exists for `peer.ip`, sending `CreatePermission` if needed.
 pub fn turn_ensure_permission(mut c: TurnClient, peer: p2p_core.SocketAddr, now_ns: u64) -> Vec<TurnOut> {
     let out: Vec<TurnOut> = []
-    if !turn_is_active(c.state) { return out }
+    if !turn_live(c, now_ns) { return out }
     let exists: bool = false
     for p in c.perms {
         if p.ip == peer.ip {
@@ -379,7 +380,7 @@ pub fn turn_ensure_permission(mut c: TurnClient, peer: p2p_core.SocketAddr, now_
 /// Binds or refreshes a TURN channel number (`0x4000..=0x4FFF`) for `peer`.
 pub fn turn_bind_channel(mut c: TurnClient, peer: p2p_core.SocketAddr, now_ns: u64) -> Vec<TurnOut> {
     let out: Vec<TurnOut> = []
-    if !turn_is_active(c.state) { return out }
+    if !turn_live(c, now_ns) { return out }
     let _ = turn_expire_channels(mut c, now_ns)
     let existing: Option<u16> = .None
     for ch in c.channels {
@@ -412,7 +413,7 @@ pub fn turn_bind_channel(mut c: TurnClient, peer: p2p_core.SocketAddr, now_ns: u
 /// Sends `data` to `peer` via `ChannelData` when a live channel is bound, else a `Send` indication.
 pub fn turn_send_to_peer(mut c: TurnClient, peer: p2p_core.SocketAddr, data: [u8], now_ns: u64) -> Vec<TurnOut> {
     let out: Vec<TurnOut> = []
-    if !turn_is_active(c.state) { return out }
+    if !turn_live(c, now_ns) { return out }
     for ch in c.channels {
         if ch.peer == peer && ch.ready && now_ns < ch.expires_ns {
             match ms_try_encode_channel_data(ch.channel, data) {
@@ -444,8 +445,7 @@ priv fn turn_find_pending_idx(c: TurnClient, tx_id: [u8; 12]) -> Option<u64> {
 
 priv fn turn_abort_tx(mut c: TurnClient, kind: TurnTxKind) {
     match kind {
-        TurnTxKind.Allocate | TurnTxKind.Refresh => { c.state = TurnState.Failed; c.pending = []; c.holdoffs = [] }
-        TurnTxKind.Close => { c.state = TurnState.Failed; turn_clear_tables(mut c); turn_wipe_secrets(mut c) }
+        TurnTxKind.Allocate | TurnTxKind.Refresh | TurnTxKind.Close => { c.state = TurnState.Failed; turn_clear_tables(mut c); turn_wipe_secrets(mut c) }
         _ => turn_drop_unready(mut c, kind)
     }
 }
@@ -492,6 +492,7 @@ priv fn turn_handle_success(mut c: TurnClient, msg: StunMsg, kind: TurnTxKind, n
                 return
             }
             let lt: u32 = ms_find_lifetime(msg) ?? TURN_DEFAULT_LIFETIME_S
+            if lt == 0 { turn_fail_tx(mut c, kind, p2p_core.P2pErr.Expired, mut out); return }
             c.relayed = .Some(relayed)
             turn_set_alloc_deadlines(mut c, now_ns, lt)
             c.state = TurnState.Allocated
@@ -524,9 +525,10 @@ priv fn turn_handle_success(mut c: TurnClient, msg: StunMsg, kind: TurnTxKind, n
 pub fn turn_on_packet(mut c: TurnClient, raw: [u8], now_ns: u64) -> Vec<TurnOut> {
     let out: Vec<TurnOut> = []
     if turn_is_stopped(c.state) { return out }
+    if turn_is_active(c.state) && !turn_live(c, now_ns) { return out }
     let dm = p2p_core.mc_demux(raw)
     if dm == p2p_core.DemuxKind.ChannelData {
-        if !turn_is_active(c.state) { return out }
+        if !turn_live(c, now_ns) { return out }
         let cd: ChannelData = ms_decode_channel_data(raw, false) catch { err => { let _ = err; return out } }
         for ch in c.channels {
             if ch.channel == cd.channel && ch.ready && now_ns < ch.expires_ns {
@@ -548,7 +550,9 @@ pub fn turn_on_packet(mut c: TurnClient, raw: [u8], now_ns: u64) -> Vec<TurnOut>
     if msg.class != StunClass.Success && msg.class != StunClass.Error { return out }
     let .Some(idx) = turn_find_pending_idx(c, msg.tx_id) else { return out }
     if turn_tx_method(c.pending[idx].kind) != msg.method { return out }
-    if msg.class == StunClass.Success && c.has_key && !ms_verify_integrity(raw, c.key) { return out }
+    // Check both response classes before consuming the pending transaction.
+    // The first unauthenticated Allocate still accepts a 401 challenge.
+    if c.pending[idx].sent_auth && (!c.has_key || !ms_verify_integrity(raw, c.key)) { return out }
     let pend: TurnPending = c.pending.swap_remove(idx) catch { std.NotFound { .. } => return out }
     if ms_unknown_comprehension_required(msg).len() > 0 {
         turn_fail_tx(mut c, pend.kind, p2p_core.P2pErr.UnknownAttr, mut out)
@@ -601,12 +605,12 @@ priv fn turn_tick_pending(mut c: TurnClient, now_ns: u64, mut out: Vec<TurnOut>)
 pub fn turn_on_timer(mut c: TurnClient, now_ns: u64) -> Vec<TurnOut> {
     let out: Vec<TurnOut> = []
     if turn_is_stopped(c.state) { return out }
-    turn_tick_pending(mut c, now_ns, mut out)
-    if !turn_is_active(c.state) { return out }
-    if now_ns >= c.alloc_expires_ns {
+    if turn_is_active(c.state) && now_ns >= c.alloc_expires_ns {
         turn_fail_tx(mut c, TurnTxKind.Refresh, p2p_core.P2pErr.Expired, mut out)
         return out
     }
+    turn_tick_pending(mut c, now_ns, mut out)
+    if !turn_is_active(c.state) { return out }
     if c.state == TurnState.Allocated && now_ns >= c.alloc_refresh_ns && !turn_has_pending(c, TurnTxKind.Refresh) {
         if turn_enqueue(mut c, TurnTxKind.Refresh, now_ns, 0, mut out) { c.state = TurnState.Refreshing }
     }

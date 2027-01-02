@@ -41,7 +41,17 @@ priv fn me_udp_is_connreset(err: std.sys.IoError) -> bool {
     }
     false
 }
-pub fn me_udp_bind(addr: p2p_core.SocketAddr, token: u64, mut poller: std.sys.Poller,) -> Result<UdpSock, EndpointErr> needs { std.sys.Net, std.sys.Poll } {
+// Net.recv_from exposes only the peer and Net.send_to cannot select a source.
+// Bind a concrete interface so both directions agree. Net.local_addrs only
+// enumerates IPv4; a non-loopback IPv6 interface needs an explicit bind.
+priv fn me_udp_concrete(addr: p2p_core.SocketAddr) -> p2p_core.SocketAddr needs { std.sys.Net } {
+    if !addr.ip.is_unspecified() { return addr }
+    if addr.ip.is_v6() { return p2p_core.SocketAddr { ip: me_v6_loopback(), port: addr.port } }
+    let (_, primary) = me_collect_local_v4(addr.ip, .None)
+    p2p_core.SocketAddr { ip: primary, port: addr.port }
+}
+pub fn me_udp_bind(requested: p2p_core.SocketAddr, token: u64, mut poller: std.sys.Poller,) -> Result<UdpSock, EndpointErr> needs { std.sys.Net, std.sys.Poll } {
+    let addr = me_udp_concrete(requested)
     let sys_addr = me_to_sys_addr(addr)
     let fd = std.sys.Net.socket(sys_addr.family(), std.sys.SockKind.Datagram) catch { e => return .Err(me_udp_io_err(e)) }
     let err: Option<EndpointErr> = .None
@@ -269,7 +279,33 @@ priv struct MeRoute {
     from: Option<p2p_core.SocketAddr>
     selected: bool
 }
+// P2pAction.SendUdp carries an address, not a candidate kind. Never interpret
+// an old relay source as a host or mapped address, even across a mux rebuild.
+@derive(Copy)
+priv struct MeRelaySource {
+    addr: p2p_core.SocketAddr
+    alloc: p2p_core.AllocId
+}
+
+priv fn me_register_relay(mut d: UdpDemux, addr: p2p_core.SocketAddr, alloc: p2p_core.AllocId, live: bool) -> bool {
+    if !live { d.relay_sources = [] }
+    for old in d.relay_sources {
+        if old.addr == addr { return old.alloc == alloc }
+    }
+    // Never evict a marker that a live connection may still reference.
+    if d.relay_sources.len() >= 64 { return false }
+    d.relay_sources.push(MeRelaySource { addr, alloc })
+    true
+}
+
+priv fn me_relay_source(d: UdpDemux, addr: p2p_core.SocketAddr) -> Option<p2p_core.AllocId> {
+    for source in d.relay_sources {
+        if source.addr == addr { return .Some(source.alloc) }
+    }
+    .None
+}
 pub struct UdpDemux {
+    priv relay_sources: Vec<MeRelaySource>
     routes: std.SecureMap<Vec<u8>, MeRoute>
     route_keys: std.VecDeque<Vec<u8>>
     ufrags: std.SecureMap<str, p2p_core.ConnId>
@@ -279,6 +315,7 @@ pub struct UdpDemux {
 }
 pub fn me_demux_new(seed: [u8; 16]) -> UdpDemux {
     UdpDemux {
+        relay_sources: [],
         routes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)), route_keys: std.VecDeque.new(), ufrags: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)), ufrag_keys: std.VecDeque.new(), txids: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)), txid_keys: std.VecDeque.new(), }
 }
 priv fn me_addr_key(via_turn: bool, a: p2p_core.SocketAddr) -> Vec<u8> {
