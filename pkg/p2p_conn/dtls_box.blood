@@ -1,0 +1,70 @@
+/// Handle-boxed storage for `P2pConn`'s linear `dtls.Conn` via `std.hot`.
+///
+/// Keeps `P2pConn` `Discard` (preserving `mn_wipe(mut c)` and `verify.Spec.try_conform` while
+/// never cloning or silently dropping a live `dtls.Conn`). One slot is allocated in `mn_start_dtls`
+/// and freed in `mn_forget_transport` / `mn_wipe`; per-packet ops claim and put back in place.
+namespace p2p_conn
+
+priv fn mn_dtls_store(move d: dtls.Conn) -> u64 needs { dtls.Dtls } {
+    match std.hot.try_box_new_shared<dtls.Conn>(move d) {
+        .Ok(h) => h
+        .Err(unboxed) => { dtls.Dtls.close(move unboxed); 0u64 }
+    }
+}
+
+priv fn mn_dtls_close_handle(mut h: u64) needs { dtls.Dtls } {
+    let cur = h
+    h = 0u64
+    if cur == 0u64 { return }
+    if std.hot.try_box_into_inner<dtls.Conn>(cur) is .Some(d) {
+        dtls.Dtls.close(move d)
+    }
+}
+
+priv fn mn_dtls_claim(h: u64) -> Option<dtls.Conn> {
+    if h == 0u64 { return .None }
+    match std.hot.try_box_claim<dtls.Conn>(h) {
+        .Claimed { value } => .Some(move value)
+        .Busy | .Invalid => .None
+    }
+}
+
+priv fn mn_dtls_put(h: u64, move d: dtls.Conn) {
+    std.hot.box_put<dtls.Conn>(h, move d)
+}
+
+priv fn mn_dtls_drain(c: P2pConn, d: dtls.Conn, mut out: Vec<P2pAction>) needs { dtls.Dtls } {
+    while (try dtls.Dtls.poll_datagram(d)) is .Ok(.Some(bytes)) { mn_udp(c, move bytes, mut out) }
+}
+
+priv fn mn_dtls_next_timeout(h: u64) -> Option<u64> needs { dtls.Dtls } {
+    let .Some(d) = mn_dtls_claim(h) else { return .None }
+    let next = dtls.Dtls.next_timeout_ns(d)
+    mn_dtls_put(h, move d)
+    next
+}
+
+priv fn mn_dtls_state(h: u64) -> dtls.State needs { dtls.Dtls } {
+    let .Some(d) = mn_dtls_claim(h) else { return .Closed }
+    let st = dtls.Dtls.state(d)
+    mn_dtls_put(h, move d)
+    st
+}
+
+priv fn mn_dtls_send_one(c: P2pConn, h: u64, packet: [u8], now: u64, mut out: Vec<P2pAction>) -> bool needs { dtls.Dtls } {
+    let .Some(d) = mn_dtls_claim(h) else { return false }
+    let ok = (try dtls.Dtls.send(d, packet, now)) is .Ok(())
+    if ok { mn_dtls_drain(c, d, mut out) }
+    mn_dtls_put(h, move d)
+    ok
+}
+
+priv fn mn_dtls_send_many(c: P2pConn, h: u64, packets: [Vec<u8>], now: u64, mut out: Vec<P2pAction>) -> bool needs { dtls.Dtls } {
+    let .Some(d) = mn_dtls_claim(h) else { return false }
+    let ok = for pkt in packets {
+        if (try dtls.Dtls.send(d, pkt, now)) is .Err(_) { break false }
+        mn_dtls_drain(c, d, mut out)
+    } else { true }
+    mn_dtls_put(h, move d)
+    ok
+}

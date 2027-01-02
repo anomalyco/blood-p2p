@@ -91,7 +91,7 @@ priv fn me_sig_is_io_phase(sc: SignalClient) -> bool {
         || sc.phase is .Authenticating { .. } || sc.phase is .Open
 }
 
-priv fn me_sig_schedule_failover(mut sc: SignalClient, now_ns: u64) {
+priv fn me_sig_schedule_failover(mut sc: SignalClient, now_ns: u64) needs { crypto.Crypto } {
     if sc.urls.len() == 0 || sc.closed || sc.fatal || !sc.reconnect {
         sc.phase = if sc.urls.len() == 0 { .Offline } else { .Idle }
         if !sc.reconnect && sc.urls.len() > 0 && !sc.closed && !sc.fatal && sc.last_err is .None {
@@ -160,7 +160,7 @@ priv fn me_sig_ctrl_cap(sc: SignalClient) -> u64 {
     p2p_core.mc_sat_add(data_cap, ME_CTRL_TX_HEADROOM)
 }
 
-priv fn me_sig_append_frame(mut sc: SignalClient) -> bool {
+priv fn me_sig_append_frame(mut sc: SignalClient) -> bool needs { tls.Tls } {
     let needed = me_sig_wire_out_len(sc, sc.frame_tx.len())
     let pending = sc.wire_tx.len() - sc.tx_off
     if p2p_core.mc_sat_add(pending, needed) > me_sig_ctrl_cap(sc) { return false }
@@ -172,7 +172,7 @@ priv fn me_sig_append_frame(mut sc: SignalClient) -> bool {
     }
 }
 
-priv fn me_sig_queue_ws_frame(mut sc: SignalClient, opcode: u8, payload: [u8]) -> bool {
+priv fn me_sig_queue_ws_frame(mut sc: SignalClient, opcode: u8, payload: [u8]) -> bool needs { crypto.Crypto, tls.Tls } {
     sc.frame_tx.clear()
     let mask: [u8; 4] = [0u8; 4]
     sc.prng.fill(mut mask)
@@ -193,11 +193,11 @@ priv fn me_sig_phase_deadline(sc: SignalClient) -> Option<u64> {
 
 priv fn me_sig_drop(
     mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64, mut out: Vec<SigEvent>,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls, crypto.Crypto } {
     me_sig_disconnect(mut sc, mut poller, now_ns, false, 0, "", false, "", mut out)
 }
 
-priv fn me_sig_drop_deferred(mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn me_sig_drop_deferred(mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls, crypto.Crypto } {
     let evs: Vec<SigEvent> = []
     me_sig_disconnect(mut sc, mut poller, now_ns, false, 0, "", false, "", mut evs)
     me_sig_defer(mut sc, move evs)
@@ -207,7 +207,7 @@ priv fn me_sig_disconnect(
     mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64,
     send_ws_close: bool, ws_code: u16, ws_reason: str,
     clean_tls: bool, fatal_reason: str, mut out: Vec<SigEvent>,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls, crypto.Crypto } {
     if sc.phase is .Offline || sc.phase is .Idle || sc.phase is .Closed || sc.phase is .Backoff { .. } { return }
     let url = me_sig_url_clone(sc)
     let was_authed = sc.authed
@@ -232,7 +232,7 @@ priv fn me_sig_disconnect(
 
 priv fn me_sig_process_plain(
     mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64, mut out: Vec<SigEvent>,
-) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+) needs { std.sys.Net, std.sys.Poll, crypto.Crypto, tls.Tls } {
     if sc.phase is .WsUpgrading { .. } {
         if sc.plain_rx.len() > 0 {
             let view = sc.plain_rx.view_of()
@@ -302,7 +302,7 @@ priv fn me_sig_process_plain(
 
 priv fn me_sig_handle_readable(
     mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64, mut out: Vec<SigEvent>,
-) -> bool needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+) -> bool needs { std.sys.Net, std.sys.Poll, crypto.Crypto, tls.Tls } {
     let old = std.mem.take(mut sc.fd)
     let fd = match move old { .Some(f) => f, .None => return false }
     let st = if sc.is_tls { me_sig_recv_loop(fd, mut sc.wire_rx) } else { me_sig_recv_loop(fd, mut sc.plain_rx) }
@@ -375,7 +375,7 @@ pub fn me_sig_new(
 /// Starts connecting if the client is idle/offline with configured relay URLs.
 pub fn me_sig_start(
     mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64,
-) -> Vec<SigEvent> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+) -> Vec<SigEvent> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, crypto.Crypto, tls.Tls } {
     let out = me_sig_drain_pending(mut sc)
     if sc.closed || sc.fatal || sc.urls.len() == 0 { return out }
     sc.started = true
@@ -388,7 +388,7 @@ pub fn me_sig_start(
 /// Handles one poll event for the signaling socket; duplicate token events are safe.
 pub fn me_sig_on_poll(
     mut sc: SignalClient, ev: std.sys.PollEvent, mut poller: std.sys.Poller, now_ns: u64,
-) -> Vec<SigEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, crypto.Crypto } {
+) -> Vec<SigEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, crypto.Crypto, tls.Tls } {
     let out = me_sig_drain_pending(mut sc)
     if sc.closed || ev.token.raw != ME_TOK_SIGNAL { return out }
     if sc.phase is .Connecting { .. } {
@@ -419,7 +419,7 @@ pub fn me_sig_on_poll(
 /// Handles timers: connect/handshake/upgrade/auth deadlines, keepalive pings, and reconnect backoff.
 pub fn me_sig_on_timer(
     mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64,
-) -> Vec<SigEvent> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+) -> Vec<SigEvent> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, crypto.Crypto, tls.Tls } {
     let out = me_sig_drain_pending(mut sc)
     if sc.closed { return out }
     me_rb_on_timer(mut sc.rb, now_ns)
@@ -445,7 +445,7 @@ pub fn me_sig_on_timer(
 }
 
 /// Flushes pending outgoing bytes; queues disconnect events for the next event call.
-pub fn me_sig_flush(mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+pub fn me_sig_flush(mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls, crypto.Crypto } {
     if sc.closed || sc.fd is .None || !me_sig_is_io_phase(sc) { return }
     if !me_sig_flush_raw(mut sc, mut poller) { me_sig_drop_deferred(mut sc, mut poller, now_ns) }
 }
@@ -453,7 +453,7 @@ pub fn me_sig_flush(mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u6
 /// Queues and flushes one authenticated JSON signaling text frame.
 pub fn me_sig_send_json(
     mut sc: SignalClient, json: str, mut poller: std.sys.Poller, now_ns: u64,
-) -> bool needs { std.sys.Net, std.sys.Poll } {
+) -> bool needs { std.sys.Net, std.sys.Poll, crypto.Crypto, tls.Tls } {
     if !sc.authed || !(sc.phase is .Open) { return false }
     if json.len() > p2p_relay.MR_SIG_MAX_JSON_BYTES { return false }
     let payload = std.bytes.of_str(json)
@@ -465,7 +465,7 @@ pub fn me_sig_send_json(
 /// Queues a binary relay_data frame and flushes immediately, capping pending TX bytes.
 pub fn me_sig_send_relay(
     mut sc: SignalClient, dst_key: [u8; 32], payload: [u8], mut poller: std.sys.Poller, now_ns: u64,
-) -> bool needs { std.sys.Net, std.sys.Poll } {
+) -> bool needs { std.sys.Net, std.sys.Poll, crypto.Crypto, tls.Tls } {
     if !sc.authed { return false }
     if payload.len() > p2p_relay.MR_SIG_MAX_RELAY_DATA { return false }
     let body_len = p2p_core.mc_sat_add(p2p_relay.MR_SIG_BIN_HDR_BYTES, payload.len())
@@ -519,7 +519,7 @@ pub fn me_sig_next_deadline_ns(sc: SignalClient) -> Option<u64> {
 /// Replaces the relay URL list after validating all URLs and immediately reconnects.
 pub fn me_sig_update_urls(
     mut sc: SignalClient, urls: Vec<str>, mut poller: std.sys.Poller, now_ns: u64,
-) -> Result<Vec<SigEvent>, EndpointErr> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+) -> Result<Vec<SigEvent>, EndpointErr> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     let need_system = false
     for i in 0u64..urls.len() {
         match me_parse_relay_url(urls[i]) {
@@ -544,7 +544,7 @@ pub fn me_sig_update_urls(
 }
 
 /// Closes the signaling connection, releases TLS roots, and zeroizes secret state.
-pub fn me_sig_close(move sc_in: SignalClient, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+pub fn me_sig_close(move sc_in: SignalClient, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, tls.Tls, crypto.Crypto } {
     let sc = move sc_in
     if !sc.closed {
         me_sig_teardown(mut sc, mut poller, true, 1000u16, "closed", true)

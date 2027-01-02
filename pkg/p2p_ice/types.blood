@@ -492,7 +492,7 @@ priv fn mi_reset(mut a: IceAgent, clear_remote: bool, now: u64) {
     mi_transition(mut a, .Checking)
 }
 
-pub fn mi_set_remote_credentials(mut a: IceAgent, ufrag: str, pwd: str, now_ns: u64) {
+pub fn mi_set_remote_credentials(mut a: IceAgent, ufrag: str, pwd: str, now_ns: u64) needs { crypto.Crypto } {
     if a.state == IceState.Closed || !mi_ufrag(ufrag) || !mi_pwd(pwd) { return }
     if a.remote_ufrag == ufrag && p2p_core.mc_ct_eq(a.remote_pwd, pwd) { return }
     let restart = !a.remote_ufrag.is_empty()

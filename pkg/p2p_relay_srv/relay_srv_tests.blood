@@ -1,11 +1,11 @@
 /// Unit tests for `p2p_relay_srv` config parsing, HTTP/WebSocket handshake, and RFC 6455 framing.
 namespace p2p_relay_srv
 
-test "ws_accept_key matches RFC 6455 section 1.3 vector" {
+test "ws_accept_key matches RFC 6455 section 1.3 vector" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
     assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-}
+}}
 
-test "ws_parse_http_request routes /health, WebSocket upgrade on / and /ws, and 404" {
+test "ws_parse_http_request routes /health, WebSocket upgrade on / and /ws, and 404" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
     let h = ws_parse_http_request("GET /health HTTP/1.1\r\nHost: relay.dev.inferno.anoma.ly\r\n")
     assert h == .Health
 
@@ -21,7 +21,7 @@ test "ws_parse_http_request routes /health, WebSocket upgrade on / and /ws, and 
 
     let nf = ws_parse_http_request("GET /nope HTTP/1.1\r\nHost: relay.dev.inferno.anoma.ly\r\n")
     assert nf == .NotFound
-}
+}}
 
 test "ws_decode_frame unmasks client text frame and rejects unmasked frames" {
     // Masked "Hello" (mask = 0x37, 0xfa, 0x21, 0x3d) from RFC 6455 §5.7
@@ -628,7 +628,7 @@ test "conn_io sends close reason, sweeps stalled HttpHead/Closing, and drops ove
     }
 }
 
-priv fn mrst_upgrade_ws(mut ct: ConnTable, idx: u64, mut sig: p2p_relay.SigServer, now_ns: u64) -> Option<p2p_core.PeerId> needs { std.sys.Net } {
+priv fn mrst_upgrade_ws(mut ct: ConnTable, idx: u64, mut sig: p2p_relay.SigServer, now_ns: u64) -> Option<p2p_core.PeerId> needs { std.sys.Net, crypto.Crypto } {
     let .Ok((peer, _)) = p2p_relay.mr_sig_accept(mut sig, now_ns) else { return .None }
     if mrs_conn_take(mut ct, idx) is .Some(c) {
         c.phase = .WebSocket { peer }

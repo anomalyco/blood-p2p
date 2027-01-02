@@ -329,7 +329,7 @@ priv fn mrs_find_crlfcrlf(buf: [u8]) -> Option<u64> {
 priv fn mrs_handle_http_head(
     mut ct: ConnTable, idx: u64, buf: [u8], mut off: u64, mut sig: p2p_relay.SigServer,
     mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
-) -> Option<p2p_core.PeerId> needs { std.sys.Net, std.sys.Poll } {
+) -> Option<p2p_core.PeerId> needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
     let slice = buf[off..buf.len()]
     let .Some(end_pos) = mrs_find_crlfcrlf(slice) else {
         if slice.len() > MRS_MAX_HTTP_HEAD {

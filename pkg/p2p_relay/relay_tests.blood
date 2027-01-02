@@ -48,7 +48,7 @@ priv fn mrt_turn_cfg() -> TurnSrvConfig {
     }
 }
 
-priv fn mrt_turn_users() -> Vec<TurnUser> {
+priv fn mrt_turn_users() -> Vec<TurnUser> needs { crypto.Crypto } {
     [TurnUser { username: "alice", key: p2p_stun.ms_long_term_key("alice", "turn.example", "s3cr3t") }]
 }
 
@@ -119,7 +119,7 @@ priv fn mrt_raw_signed_req(
     realm: str,
     nonce: str,
     key: [u8; 16],
-) -> Vec<u8> {
+) -> Vec<u8> needs { crypto.Crypto } {
     attrs.push(p2p_stun.StunAttr.Username { value: user.clone() })
     attrs.push(p2p_stun.StunAttr.Realm { value: realm.clone() })
     attrs.push(p2p_stun.StunAttr.Nonce { value: nonce.clone() })

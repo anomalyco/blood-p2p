@@ -67,7 +67,7 @@ test "browser SDP skips TCP, mDNS and other media and inherits session attribute
 priv fn mi_a() -> p2p_core.SocketAddr { mi_addr("192.0.2.1", 55001) }
 priv fn mi_b() -> p2p_core.SocketAddr { mi_addr("192.0.2.2", 55002) }
 
-priv fn mi_peer(left: bool, role: IceRole) -> IceAgent {
+priv fn mi_peer(left: bool, role: IceRole) -> IceAgent needs { crypto.Crypto } {
     let cfg = IceConfig {
         role, local_ufrag: if left { "aaaa" } else { "bbbb" },
         local_pwd: if left { "alpha12345678901234567890" } else { "bravo12345678901234567890" },
@@ -93,7 +93,7 @@ priv fn mi_packet(events: Vec<IceOut>) -> Vec<u8> {
     []
 }
 
-priv fn mi_deliver(mut peer: IceAgent, events: Vec<IceOut>, now: u64) -> Vec<IceOut> {
+priv fn mi_deliver(mut peer: IceAgent, events: Vec<IceOut>, now: u64) -> Vec<IceOut> needs { crypto.Crypto } {
     for e in events {
         if e is .SendStun { from, to, bytes } { return mi_on_stun(mut peer, to, from, bytes, now) }
     }
@@ -107,7 +107,7 @@ priv fn mi_selected(events: Vec<IceOut>, want: p2p_core.PathMode) -> bool {
 
 /// Both sides start checks at the same instant. Deliver reply packets separately
 /// so that a regular nomination must complete one additional round trip.
-priv fn mi_round(mut a: IceAgent, mut b: IceAgent, now: u64, mode: p2p_core.PathMode) -> bool {
+priv fn mi_round(mut a: IceAgent, mut b: IceAgent, now: u64, mode: p2p_core.PathMode) -> bool needs { crypto.Crypto } {
     let ax = mi_on_timer(mut a, now)
     let bx = mi_on_timer(mut b, now)
     let br = mi_deliver(mut b, ax, now)
@@ -119,7 +119,7 @@ priv fn mi_round(mut a: IceAgent, mut b: IceAgent, now: u64, mode: p2p_core.Path
     mi_selected(ok, mode) && mi_selected(done, mode)
 }
 
-test "regular nomination needs a USE-CANDIDATE exchange and completes on both agents" {
+test "regular nomination needs a USE-CANDIDATE exchange and completes on both agents" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut a)
@@ -143,9 +143,9 @@ test "regular nomination needs a USE-CANDIDATE exchange and completes on both ag
     assert mi_selected(mi_deliver(mut a, ack, 4000000), .DirectV4)
     assert mi_state(a) == IceState.Completed && mi_state(b) == IceState.Completed
     assert a.pairs[0].rtt_ms == 2 && a.pairs[0].nominated && b.pairs[0].nominated
-}
+}}
 
-test "dual stack pairs do not cross families and IPv6 wins" {
+test "dual stack pairs do not cross families and IPv6 wins" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut a)
@@ -160,9 +160,9 @@ test "dual stack pairs do not cross families and IPv6 wins" {
     assert a.pairs.len() == 2
     assert a.pairs[0].priority > a.pairs[1].priority
     assert mi_round(mut a, mut b, 0, .DirectV6)
-}
+}}
 
-test "blocked IPv6 direct check does not stall IPv4 relay; trickled direct path upgrades" {
+test "blocked IPv6 direct check does not stall IPv4 relay; trickled direct path upgrades" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut a)
@@ -176,9 +176,9 @@ test "blocked IPv6 direct check does not stall IPv4 relay; trickled direct path 
     mi_link(mut a, mut b, mi_a(), mi_b(), .Host, 20000000)
     assert mi_round(mut a, mut b, 20000000, .DirectV4)
     assert a.pairs[1].nominated && !a.pairs[a.pairs.len() - 1].nominated
-}
+}}
 
-test "487 flips the loser, reranks and immediately retries" {
+test "487 flips the loser, reranks and immediately retries" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlling)
     defer mi_wipe(mut a)
@@ -194,9 +194,9 @@ test "487 flips the loser, reranks and immediately retries" {
     assert mi_next_deadline_ns(b) == .Some(2)
     assert mi_round(mut a, mut b, 2, .DirectV4)
     assert a.state == IceState.Completed && b.state == IceState.Completed
-}
+}}
 
-test "authenticated NAT rebinding discovers both reflexive addresses and nominates" {
+test "authenticated NAT rebinding discovers both reflexive addresses and nominates" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut a)
@@ -222,9 +222,9 @@ test "authenticated NAT rebinding discovers both reflexive addresses and nominat
     assert mi_selected(ack, .DirectV4)
     let done = mi_on_stun(mut a, mi_a(), mi_b(), mi_packet(ack), 8)
     assert mi_selected(done, .DirectV4)
-}
+}}
 
-test "wrong username, wrong MAC and corrupted fingerprint never validate or nominate" {
+test "wrong username, wrong MAC and corrupted fingerprint never validate or nominate" { provide { crypto.Unaudited } {
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut b)
     mi_add_local_candidate(mut b, mi_c(mi_b(), .Host), 0)
@@ -248,9 +248,9 @@ test "wrong username, wrong MAC and corrupted fingerprint never validate or nomi
     assert mi_on_stun(mut b, mi_b(), mi_a(), valid, 2).is_empty()
     assert b.remote_candidates.is_empty() && mi_selected_pair(b) is .None
     assert !b.budgets[0].validated && b.budgets[0].bytes_out <= 3 * b.budgets[0].bytes_in
-}
+}}
 
-test "consent probes are fresh and silence disconnects despite inbound requests" {
+test "consent probes are fresh and silence disconnects despite inbound requests" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut a)
@@ -276,9 +276,9 @@ test "consent probes are fresh and silence disconnects despite inbound requests"
     let stale = mi_on_stun(mut a, mi_a(), mi_b(), mi_packet(inbound), 36000000000)
     assert p2p_stun.ms_find_error(p2p_stun.ms_decode(mi_packet(stale))?) is .Some(e) && e.code == 403
     assert mi_next_deadline_ns(a) is .None
-}
+}}
 
-test "restart replaces transactions and credentials and selects a new signaled address" {
+test "restart replaces transactions and credentials and selects a new signaled address" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut a)
@@ -295,9 +295,9 @@ test "restart replaces transactions and credentials and selects a new signaled a
     assert mi_gen(b) == 1
     mi_link(mut a, mut b, mi_addr("2001:db8::1", 1111), mi_addr("2001:db8::2", 2222), .Host, 6000000002)
     assert mi_round(mut a, mut b, 6000000002, .DirectV6)
-}
+}}
 
-test "retries back off, stop on exhaustion and saturate near the end of time" {
+test "retries back off, stop on exhaustion and saturate near the end of time" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     mi_add_local_candidate(mut a, mi_c(mi_a(), .Host), 0)
     mi_add_remote_candidate(mut a, mi_c(mi_b(), .Host), 0)
@@ -314,9 +314,9 @@ test "retries back off, stop on exhaustion and saturate near the end of time" {
     assert mi_next_deadline_ns(a) == .Some(std.u64.MAX)
     mi_wipe(mut a)
     assert a.local_pwd.is_empty() && a.remote_pwd.is_empty() && mi_state(a) == IceState.Closed
-}
+}}
 
-test "RFC 5769 section 2.1 external ICE check with nonzero padding" {
+test "RFC 5769 section 2.1 external ICE check with nonzero padding" { provide { crypto.Unaudited } {
     let wire = "000100582112a442b7e7a701bc34d686fa87dfae"
     wire.push("802200105354554e207465737420636c69656e74")
     wire.push("002400046e0001ff80290008932ff9b151263b36")
@@ -338,9 +338,9 @@ test "RFC 5769 section 2.1 external ICE check with nonzero padding" {
     assert p2p_stun.ms_find_xor_mapped(reply) == .Some(source)
     assert reply.tx_id == p2p_stun.ms_decode(p2p_core.mc_hex_decode(wire)?)?.tx_id
     assert a.remote_candidates[0].priority == 0x6e0001ff
-}
+}}
 
-test "same foundation freezes, signed error unfreezes next pair, cap prunes stale transactions" {
+test "same foundation freezes, signed error unfreezes next pair, cap prunes stale transactions" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     defer mi_wipe(mut a)
     a.max_pairs = 2
@@ -365,9 +365,9 @@ test "same foundation freezes, signed error unfreezes next pair, cap prunes stal
     mi_set_remote_end_of_candidates(mut a, 10000001)
     mi_add_remote_candidate(mut a, mi_c(mi_addr("192.0.2.4", 2222), .Host), 10000002)
     assert a.remote_candidates.len() == 3
-}
+}}
 
-test "aggressive nomination queues a triggered check before selecting a waiting pair" {
+test "aggressive nomination queues a triggered check before selecting a waiting pair" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut a)
@@ -383,9 +383,9 @@ test "aggressive nomination queues a triggered check before selecting a waiting 
     let ack = mi_deliver(mut a, bx, 4)
     assert mi_selected(mi_deliver(mut b, ack, 5), .DirectV4)
     assert mi_state(a) == IceState.Completed && mi_state(b) == IceState.Completed
-}
+}}
 
-test "a response must match both endpoints, password, generation and transaction" {
+test "a response must match both endpoints, password, generation and transaction" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut a)
@@ -403,9 +403,9 @@ test "a response must match both endpoints, password, generation and transaction
     let _ = mi_on_timer(mut a, 5)
     assert mi_deliver(mut a, reply, 6).is_empty()
     assert mi_state(a) == IceState.Checking && a.pairs[0].state == PairState.InProgress
-}
+}}
 
-test "consent expiry renominates a fresh alternate, revocation on that path disconnects" {
+test "consent expiry renominates a fresh alternate, revocation on that path disconnects" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut a)
@@ -427,9 +427,9 @@ test "consent expiry renominates a fresh alternate, revocation on that path disc
     let lost = mi_on_stun(mut a, l, r, signed, 30000000001)
     assert lost.contains(IceOut.ConsentLost)
     assert mi_selected_pair(a) is .None && a.state == IceState.Disconnected
-}
+}}
 
-test "controlled USE-CANDIDATE on InProgress waits for verified Binding Response" {
+test "controlled USE-CANDIDATE on InProgress waits for verified Binding Response" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut a)
@@ -449,7 +449,7 @@ test "controlled USE-CANDIDATE on InProgress waits for verified Binding Response
     let done = mi_deliver(mut b, ar, 7000000)
     assert mi_selected(done, .DirectV4) && mi_state(b) == IceState.Completed
     assert b.pairs[0].state == PairState.Succeeded && b.pairs[0].last_recv_ns == 7000000
-}
+}}
 
 priv fn mi_sum_out(events: Vec<IceOut>, target: p2p_core.SocketAddr) -> u64 {
     let total: u64 = 0
@@ -461,7 +461,7 @@ priv fn mi_sum_out(events: Vec<IceOut>, target: p2p_core.SocketAddr) -> u64 {
     total
 }
 
-test "prflx peer stays within 3x anti-amplification until Binding Response validates it" {
+test "prflx peer stays within 3x anti-amplification until Binding Response validates it" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut a)
@@ -497,9 +497,9 @@ test "prflx peer stays within 3x anti-amplification until Binding Response valid
     let ar_bytes = mi_packet(ar)
     let _ = mi_on_stun(mut b, mi_b(), nat, ar_bytes, now + 2)
     assert b.budgets[0].validated
-}
+}}
 
-test "end_of_candidates with zero pairs waits grace window for prflx or fails after" {
+test "end_of_candidates with zero pairs waits grace window for prflx or fails after" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     let c = mi_peer(false, .Controlled)
@@ -533,9 +533,9 @@ test "end_of_candidates with zero pairs waits grace window for prflx or fails af
     let _ = mi_on_stun(mut b, mi_b(), nat, mi_packet(ar), 2000000005)
     let ack = mi_on_stun(mut b, mi_b(), nat, mi_packet(nom), 2000000006)
     assert mi_selected(ack, .DirectV4) && mi_state(b) == IceState.Completed
-}
+}}
 
-test "controlled failover skips un-nominated backup and selects only nominated backup" {
+test "controlled failover skips un-nominated backup and selects only nominated backup" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut a)
@@ -586,9 +586,9 @@ test "controlled failover skips un-nominated backup and selects only nominated b
     assert mi_selected_pair(b) is .Some(sp) && b.remote_candidates[sp.remote_idx.to_u64()].addr == l3
     let dup = mi_on_stun(mut b, r3, l3, nom3_raw, 30002000004)
     assert !mi_selected(dup, .Relay)
-}
+}}
 
-test "budget eviction prefers oldest validated entry and protects selected peer" {
+test "budget eviction prefers oldest validated entry and protects selected peer" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut a)
@@ -615,7 +615,7 @@ test "budget eviction prefers oldest validated entry and protects selected peer"
         if entry.remote == old_val { has_old_val = true }
     }
     assert has_selected && has_unval && !has_old_val
-}
+}}
 
 priv fn mi_sdp_invalid(raw: str) -> bool {
     let _ = mi_sdp_decode(raw) catch {
@@ -624,7 +624,7 @@ priv fn mi_sdp_invalid(raw: str) -> bool {
     false
 }
 
-test "SDP ice-char bounds, duplicate ice-options, setup_checked, clear helpers and reset" {
+test "SDP ice-char bounds, duplicate ice-options, setup_checked, clear helpers and reset" { provide { crypto.Unaudited } {
     let fp = p2p_core.mc_fingerprint_format([0x11u8; 32])
     let base = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=ice-options:trickle\r\n"
     base.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n")
@@ -677,9 +677,9 @@ test "SDP ice-char bounds, duplicate ice-options, setup_checked, clear helpers a
     mi_set_remote_credentials(mut a, "cccc", "charlie12345678901234567", 7)
     assert a.local_candidates.len() == 1 && a.local_candidates[0].kind == CandKind.Host
     assert a.remote_candidates.is_empty() && a.signaled.is_empty()
-}
+}}
 
-test "487 on currently selected pair keeps it Succeeded" {
+test "487 on currently selected pair keeps it Succeeded" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut a)
@@ -693,9 +693,9 @@ test "487 on currently selected pair keeps it Succeeded" {
     let out = mi_on_stun(mut a, mi_a(), mi_b(), raw, 1000001)
     assert out.contains(IceOut.RoleChanged { role: .Controlled })
     assert mi_selected_pair(a) is .Some(sp) && sp.state == PairState.Succeeded
-}
+}}
 
-test "mi_pair_validated accepts Succeeded non-revoked pairs only while selected" {
+test "mi_pair_validated accepts Succeeded non-revoked pairs only while selected" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut a)
@@ -716,9 +716,9 @@ test "mi_pair_validated accepts Succeeded non-revoked pairs only while selected"
     assert !mi_pair_validated(a, mi_a(), alt_r)
     a.selected = .None
     assert !mi_pair_validated(a, mi_a(), mi_b())
-}
+}}
 
-test "controlled failover disconnects once un-nominated backup consent expires" {
+test "controlled failover disconnects once un-nominated backup consent expires" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut a)
@@ -739,9 +739,9 @@ test "controlled failover disconnects once un-nominated backup consent expires" 
     let lost = mi_on_timer(mut b, 30010000002)
     assert lost.contains(IceOut.ConsentLost)
     assert mi_state(b) == IceState.Disconnected && mi_next_deadline_ns(b) is .None
-}
+}}
 
-priv fn mi_mk_nom(tag: u8, prio: u32, pwd: [u8]) -> Vec<u8> {
+priv fn mi_mk_nom(tag: u8, prio: u32, pwd: [u8]) -> Vec<u8> needs { crypto.Crypto } {
     let m = p2p_stun.ms_make_binding_req([tag; 12])
     m.attrs.push(.Username { value: "bbbb:aaaa" })
     m.attrs.push(.Priority { value: prio })
@@ -750,7 +750,7 @@ priv fn mi_mk_nom(tag: u8, prio: u32, pwd: [u8]) -> Vec<u8> {
     p2p_stun.ms_encode_signed(m, .Some(pwd), true)
 }
 
-test "controlled USE-CANDIDATE switches on equal-priority NAT rebind and ignores stale pending nom" {
+test "controlled USE-CANDIDATE switches on equal-priority NAT rebind and ignores stale pending nom" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut a)
@@ -791,9 +791,9 @@ test "controlled USE-CANDIDATE switches on equal-priority NAT rebind and ignores
     let late = mi_on_stun(mut b, mi_b(), nat3, mi_packet(ar3), 20000003)
     assert !mi_selected(late, .DirectV4)
     assert mi_selected_pair(b) is .Some(cur) && b.remote_candidates[cur.remote_idx.to_u64()].addr == nat1
-}
+}}
 
-test "all pairs failed without end_of_candidates fails after grace and revives on late trickle" {
+test "all pairs failed without end_of_candidates fails after grace and revives on late trickle" { provide { crypto.Unaudited } {
     let a = mi_peer(true, .Controlling)
     defer mi_wipe(mut a)
     mi_add_local_candidate(mut a, mi_c(mi_a(), .Host), 0)
@@ -812,4 +812,4 @@ test "all pairs failed without end_of_candidates fails after grace and revives o
     // Late trickle candidate revives Checking.
     mi_add_remote_candidate(mut a, mi_c(mi_addr("192.0.2.9", 55009), .Host), 6000000000)
     assert mi_state(a) == IceState.Checking && mi_next_deadline_ns(a) is .Some(_)
-}
+}}

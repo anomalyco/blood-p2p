@@ -27,7 +27,7 @@ priv fn mv_account(mut rt: verify.ReachTracker, f: mv_Fabric) {
     }
 }
 
-priv fn mv_cell(mut rt: verify.ReachTracker, l: MVNat, r: MVNat, expected: bool) -> bool needs { crypto.Crypto } {
+priv fn mv_cell(mut rt: verify.ReachTracker, l: MVNat, r: MVNat, expected: bool) -> bool needs { crypto.Crypto, dtls.Dtls } {
     let f = mv_fabric(l, r, 987)
     defer mv_stop(mut f)
     // UDP-blocked peers use the reliable signaling relay. The other cells wrap
@@ -71,7 +71,7 @@ priv fn mv_cell(mut rt: verify.ReachTracker, l: MVNat, r: MVNat, expected: bool)
     direct
 }
 
-priv fn mv_matrix(mut rt: verify.ReachTracker) needs { crypto.Crypto } {
+priv fn mv_matrix(mut rt: verify.ReachTracker) needs { crypto.Crypto, dtls.Dtls } {
     let kinds = [MVNat.None, MVNat.Open, MVNat.Moderate, MVNat.Strict]
     let count: u64 = 0
     for l in kinds {
@@ -87,7 +87,7 @@ priv fn mv_matrix(mut rt: verify.ReachTracker) needs { crypto.Crypto } {
     }
 }
 
-priv fn mv_degrade(mut rt: verify.ReachTracker) -> u64 needs { crypto.Crypto } {
+priv fn mv_degrade(mut rt: verify.ReachTracker) -> u64 needs { crypto.Crypto, dtls.Dtls } {
     let highest: u64 = 0
     for rung in 0u64..9 {
         let f = mv_fabric(.Moderate, .Moderate, 191 + rung)
@@ -107,7 +107,7 @@ priv fn mv_degrade(mut rt: verify.ReachTracker) -> u64 needs { crypto.Crypto } {
     highest
 }
 
-priv fn mv_replug(mut f: mv_Fabric, left: bool, generation: u32) needs { crypto.Crypto } {
+priv fn mv_replug(mut f: mv_Fabric, left: bool, generation: u32) needs { crypto.Crypto, dtls.Dtls } {
     let before = if left { p2p_conn.mn_describe(f.a) } else { p2p_conn.mn_describe(f.b) }
     let .Some(old) = before.local_addr else { assert false; return }
     mv_advertise(mut f, left, generation)
@@ -125,7 +125,7 @@ priv fn mv_replug(mut f: mv_Fabric, left: bool, generation: u32) needs { crypto.
     assert after.ice_gen > before.ice_gen && after.local_addr != before.local_addr
 }
 
-priv fn mv_evict_after_detach(mut f: mv_Fabric, gen: u32) -> bool needs { crypto.Crypto } {
+priv fn mv_evict_after_detach(mut f: mv_Fabric, gen: u32) -> bool needs { crypto.Crypto, dtls.Dtls } {
     let stale_remote = mv_cand(mv_addr(0xc00002f0, 55500 + gen.to_u16()), mv_addr(0xc00002f0, 55500 + gen.to_u16()), 0)
     let (offer, out) = p2p_conn.mn_on_network_change(mut f.a, "evict${gen}", "evictionPasswordForTest1${gen}", 70 + gen.to_u64(), f.now)
     mv_actions(mut f, true, move out)
@@ -136,13 +136,13 @@ priv fn mv_evict_after_detach(mut f: mv_Fabric, gen: u32) -> bool needs { crypto
     let eoc = p2p_conn.mn_on_remote_candidate(mut f.a, "a=end-of-candidates", f.now)
     if !eoc.is_empty() || f.a.ice.end_of_candidates { return false }
     let fresh = mv_build_cands(mut f, true, gen)
-    let _ = p2p_conn.mn_replace_local_candidates(mut f.a, fresh.clone(), f.now)
+    let _ = p2p_conn.mn_replace_local_candidates(mut f.a, fresh, f.now)
     if f.a.ice.local_candidates.len() != fresh.len() { return false }
     for i in 0u64..fresh.len() {
         if f.a.ice.local_candidates[i].addr != fresh[i].addr { return false }
     }
     let fresh_b = mv_build_cands(mut f, false, gen)
-    let _ = p2p_conn.mn_replace_local_candidates(mut f.b, fresh_b.clone(), f.now)
+    let _ = p2p_conn.mn_replace_local_candidates(mut f.b, fresh_b, f.now)
     mv_exchange(mut f, offer, true)
     for c in fresh {
         let act = p2p_conn.mn_on_remote_candidate(mut f.b, p2p_ice.mi_candidate_encode(c), f.now)
@@ -156,7 +156,7 @@ priv fn mv_evict_after_detach(mut f: mv_Fabric, gen: u32) -> bool needs { crypto
     mv_direct(f)
 }
 
-priv fn mv_switch(mut rt: verify.ReachTracker, kind: MVNat) needs { crypto.Crypto } {
+priv fn mv_switch(mut rt: verify.ReachTracker, kind: MVNat) needs { crypto.Crypto, dtls.Dtls } {
     let lan = kind == .Lan
     let f = mv_fabric(kind, kind, 554)
     defer mv_stop(mut f)
@@ -200,7 +200,7 @@ priv fn mv_switch(mut rt: verify.ReachTracker, kind: MVNat) needs { crypto.Crypt
     mv_account(mut rt, f)
 }
 
-priv fn mv_restart_relay(mut rt: verify.ReachTracker) needs { crypto.Crypto } {
+priv fn mv_restart_relay(mut rt: verify.ReachTracker) needs { crypto.Crypto, dtls.Dtls } {
     let f = mv_fabric(.Strict, .Strict, 913)
     defer mv_stop(mut f)
     f.turn = .Some(mv_turn(f.now))
@@ -230,7 +230,7 @@ priv fn mv_restart_relay(mut rt: verify.ReachTracker) needs { crypto.Crypto } {
     mv_account(mut rt, f)
 }
 
-priv fn mv_affinity(mut rt: verify.ReachTracker) needs { crypto.Crypto } {
+priv fn mv_affinity(mut rt: verify.ReachTracker) needs { crypto.Crypto, dtls.Dtls } {
     let f = mv_fabric(.Lan, .Lan, 99)
     defer mv_stop(mut f)
     mv_relay(mut f, true)
@@ -265,7 +265,7 @@ priv fn mv_affinity(mut rt: verify.ReachTracker) needs { crypto.Crypto } {
     mv_account(mut rt, f)
 }
 
-priv fn mv_drain() -> (bool, bool) needs { crypto.Crypto } {
+priv fn mv_drain() -> (bool, bool) needs { crypto.Crypto, dtls.Dtls } {
     let cfg = mv_cfg(true)
     defer p2p_core.mc_wipe(mut cfg.ed25519_seed)
     cfg.idle_timeout_ms = 0
@@ -286,7 +286,7 @@ priv fn mv_full() -> bool {
     p2p_conn.mn_car_enqueue(mut c, 1, "Y", 1) is .Err(.Full) && c.tx_bytes == 1 && p2p_conn.mn_car_next_tx_seq(c, 0) == 1
 }
 
-priv fn mv_stale() -> bool needs { crypto.Crypto } {
+priv fn mv_stale() -> bool needs { crypto.Crypto, dtls.Dtls } {
     let t = p2p_conn.mn_table_new(1)
     defer p2p_conn.mn_table_wipe(mut t)
     let .Ok(first) = p2p_conn.mn_table_insert(mut t, mv_conn(true)) else { return false }
@@ -312,7 +312,7 @@ priv fn mv_blocked(mapped: bool) -> bool needs { crypto.Crypto } {
     mv_blocked_ip(if mapped { "::ffff:127.0.0.1" } else { "127.0.0.1" }, true)
 }
 
-priv fn mv_unvalidated(mut rt: verify.ReachTracker) needs { crypto.Crypto } {
+priv fn mv_unvalidated(mut rt: verify.ReachTracker) needs { crypto.Crypto, dtls.Dtls } {
     // 1. Unsigned STUN Binding Requests from an unknown remote.
     let c = mv_conn(false)
     defer p2p_conn.mn_wipe(mut c)
@@ -358,7 +358,7 @@ priv fn mv_unvalidated(mut rt: verify.ReachTracker) needs { crypto.Crypto } {
     assert c.ice.remote_candidates.len() == 1 && c.ice.remote_candidates[0].kind == .Prflx
 }
 
-test "mv_patchbay_reachability" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
+test "mv_patchbay_reachability" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.Live } {
     let rt = mv_sites()
     mv_unvalidated(mut rt)
     mv_matrix(mut rt)
@@ -381,7 +381,7 @@ test "mv_patchbay_reachability" { provide { crypto.awslc.Sys, crypto.awslc.Live 
 
 // Verify fault mechanisms separately, including DoubleNat inner APDF, prflx grace window,
 // and the 65,497-byte migratable payload cap.
-test "mv_router_expiry_delay_and_filters" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
+test "mv_router_expiry_delay_and_filters" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.Live } {
     let tape = std.tape.fresh(910)
     let router = mv_router(.SymmetricDelta1, true)
     let inside = mv_addr(0x0a000001, 3000)
@@ -450,13 +450,13 @@ test "mv_router_expiry_delay_and_filters" { provide { crypto.awslc.Sys, crypto.a
     assert inverted
 }}
 
-priv fn mv_chaos_restart(mut f: mv_Fabric, gen: u32) needs { crypto.Crypto } {
+priv fn mv_chaos_restart(mut f: mv_Fabric, gen: u32) needs { crypto.Crypto, dtls.Dtls } {
     let (offer, out) = p2p_conn.mn_on_network_change(mut f.a, "c${gen}ufrag", "chaosRestartPassword1234${gen}", 100 + gen.to_u64(), f.now)
     if offer.is_empty() { return }
     mv_actions(mut f, true, move out)
     let ca = mv_build_cands(mut f, true, gen)
     let cb = mv_build_cands(mut f, false, gen)
-    let _ = p2p_conn.mn_replace_local_candidates(mut f.a, ca.clone(), f.now)
+    let _ = p2p_conn.mn_replace_local_candidates(mut f.a, ca, f.now)
     let _ = p2p_conn.mn_replace_local_candidates(mut f.b, cb, f.now)
     mv_exchange(mut f, offer, true)
     for c in ca {
@@ -465,7 +465,7 @@ priv fn mv_chaos_restart(mut f: mv_Fabric, gen: u32) needs { crypto.Crypto } {
     }
 }
 
-test "mv_tape_swarm_chaos" (seed: u64) { provide { crypto.awslc.Sys, crypto.awslc.Live } {
+test "mv_tape_swarm_chaos" (seed: u64) { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.Live } {
     let t = std.tape.fresh(seed)
     let f = mv_fabric(.Moderate, .Moderate, seed)
     defer mv_stop(mut f)

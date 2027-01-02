@@ -85,7 +85,7 @@ pub fn mp_token_table_insert_keys(
     psk: [u8; 32],
     ttl_ns: u64,
     now_ns: u64,
-) -> TokenPairId fails { PairErr } {
+) -> TokenPairId needs { crypto.Crypto } fails { PairErr } {
     let _ = mp_token_table_prune(mut t, now_ns)
     for i in 0u64..t.slots.len() {
         if t.slots[i].occupied && mp_ct_eq(t.slots[i].lookup_hash, lookup_hash) {

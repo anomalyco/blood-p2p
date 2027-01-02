@@ -35,7 +35,7 @@ pub fn mn_create_offer(mut c: P2pConn, now_ns: u64) -> (str, Vec<P2pAction>) {
     (sdp, out)
 }
 
-priv fn mn_remote(mut c: P2pConn, d: p2p_ice.SdpDesc, client: bool, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_remote(mut c: P2pConn, d: p2p_ice.SdpDesc, client: bool, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let gen = p2p_ice.mi_gen(c.ice)
     p2p_ice.mi_set_remote_credentials(mut c.ice, d.ufrag, d.pwd, now)
     if gen != p2p_ice.mi_gen(c.ice) {
@@ -100,7 +100,7 @@ priv fn mn_origin_stale(c: P2pConn, origin: Option<(u64, u64)>) -> bool {
     false
 }
 
-pub fn mn_on_offer(mut c: P2pConn, sdp_raw: str, now_ns: u64) -> Result<(str, Vec<P2pAction>), p2p_core.P2pErr> needs { crypto.Crypto } {
+pub fn mn_on_offer(mut c: P2pConn, sdp_raw: str, now_ns: u64) -> Result<(str, Vec<P2pAction>), p2p_core.P2pErr> needs { crypto.Crypto, dtls.Dtls } {
     if c.phase == .Closed || c.phase == .Draining { return .Err(.Closed) }
     // Glare resolution: initiator is impolite (keeps its pending offer);
     // responder is polite (yields its pending offer and answers).
@@ -120,7 +120,7 @@ pub fn mn_on_offer(mut c: P2pConn, sdp_raw: str, now_ns: u64) -> Result<(str, Ve
     .Ok((sdp, out))
 }
 
-pub fn mn_on_answer(mut c: P2pConn, sdp_raw: str, now_ns: u64) -> Result<Vec<P2pAction>, p2p_core.P2pErr> needs { crypto.Crypto } {
+pub fn mn_on_answer(mut c: P2pConn, sdp_raw: str, now_ns: u64) -> Result<Vec<P2pAction>, p2p_core.P2pErr> needs { crypto.Crypto, dtls.Dtls } {
     if c.phase == .Closed || c.phase == .Draining { return .Err(.Closed) }
     if !c.awaiting_answer { return .Err(.BadState) }
     let d = p2p_ice.mi_sdp_decode(sdp_raw) catch { e => return .Err(e) }
@@ -137,7 +137,7 @@ pub fn mn_on_answer(mut c: P2pConn, sdp_raw: str, now_ns: u64) -> Result<Vec<P2p
     .Ok(move out)
 }
 
-pub fn mn_on_remote_candidate(mut c: P2pConn, line: str, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
+pub fn mn_on_remote_candidate(mut c: P2pConn, line: str, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     if c.phase == .Closed || c.ice_paused || c.awaiting_answer { return [] }
     if line.is_empty() || line == "a=end-of-candidates" {
         p2p_ice.mi_set_remote_end_of_candidates(mut c.ice, now_ns)
@@ -149,7 +149,7 @@ pub fn mn_on_remote_candidate(mut c: P2pConn, line: str, now_ns: u64) -> Vec<P2p
     out
 }
 
-pub fn mn_replace_local_candidates(mut c: P2pConn, candidates: Vec<p2p_ice.Candidate>, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
+pub fn mn_replace_local_candidates(mut c: P2pConn, candidates: Vec<p2p_ice.Candidate>, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     if c.phase == .Closed || c.phase == .Draining { return [] }
     let out: Vec<P2pAction> = []
     if c.local_addr is .Some(_) { mn_detach(mut c, now_ns, mut out) }
@@ -170,7 +170,7 @@ priv fn mn_retired_base(c: P2pConn) -> Option<p2p_core.SocketAddr> {
     c.local_addr
 }
 
-priv fn mn_ice_restart_core(mut c: P2pConn, new_ufrag: str, new_pwd: str, new_tie: u64, now_ns: u64, fresh: bool, candidates: Vec<p2p_ice.Candidate>) -> (str, Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_ice_restart_core(mut c: P2pConn, new_ufrag: str, new_pwd: str, new_tie: u64, now_ns: u64, fresh: bool, candidates: Vec<p2p_ice.Candidate>) -> (str, Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     if c.phase == .Closed || c.phase == .Draining { return ("", []) }
     // The remote password is private to ICE. Build a fresh generation so
     // mi_wipe retires both passwords and all pending checks atomically.
@@ -209,14 +209,14 @@ priv fn mn_ice_restart_core(mut c: P2pConn, new_ufrag: str, new_pwd: str, new_ti
 
 /// Stage replacement addresses before restart, or trickle them afterwards.
 /// Never carry a retired local socket into the next generation's checklist.
-pub fn mn_on_network_change(mut c: P2pConn, new_ufrag: str, new_pwd: str, new_tie: u64, now_ns: u64) -> (str, Vec<P2pAction>) needs { crypto.Crypto } {
+pub fn mn_on_network_change(mut c: P2pConn, new_ufrag: str, new_pwd: str, new_tie: u64, now_ns: u64) -> (str, Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let none: Vec<p2p_ice.Candidate> = []
     mn_ice_restart_core(mut c, new_ufrag, new_pwd, new_tie, now_ns, false, none)
 }
 
 /// Restarts ICE with caller-supplied fresh local candidates embedded in the
 /// `ice_restart` offer, skipping peer-reflexive entries.
-pub fn mn_restart_ice_with_candidates(mut c: P2pConn, new_ufrag: str, new_pwd: str, new_tie: u64, candidates: Vec<p2p_ice.Candidate>, now_ns: u64) -> (str, Vec<P2pAction>) needs { crypto.Crypto } {
+pub fn mn_restart_ice_with_candidates(mut c: P2pConn, new_ufrag: str, new_pwd: str, new_tie: u64, candidates: Vec<p2p_ice.Candidate>, now_ns: u64) -> (str, Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     mn_ice_restart_core(mut c, new_ufrag, new_pwd, new_tie, now_ns, true, candidates)
 }
 

@@ -1,12 +1,14 @@
 /// Native C11 ABI (`cdylib` / `staticlib`) wrapping `p2p_ffi_core` with `crypto.awslc.Live`.
 Package {
     name: "p2p_ffi"
-    caps: [.Fs]
+    caps: [.Fs, .Random]
     test_caps: []
     ffi: Ffi { symbols: ["bp_*"] }
     deps: [
-        Dep { name: "crypto", source: .Blood, caps: [] }
-        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true, caps: [] }
+        Dep { name: "crypto", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/crypto" }, caps: [] }
+        Dep { name: "dtls", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/dtls" }, caps: [] }
+        Dep { name: "crypto.awslc", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/crypto/awslc" }, allow_ffi: true, caps: [.Random] }
+        Dep { name: "dtls.awslc", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/dtls/awslc" }, allow_ffi: true, caps: [.Random] }
         Dep { name: "p2p_core", caps: [.Fs] }
         Dep { name: "p2p_conn", caps: [.Fs] }
         Dep { name: "p2p_ffi_core", caps: [.Fs] }

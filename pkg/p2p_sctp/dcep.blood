@@ -131,7 +131,7 @@ pub fn sc_chunk_expire(mut rx: ScChunkReasm, now_ns: u64) {
 
 /// Exact duplicates are idempotent. Conflicting duplicates never replace data.
 /// Store pieces lazily and count only actually received chunks in rx.slots.
-pub fn sc_chunk_push(mut rx: ScChunkReasm, raw: [u8], now_ns: u64) -> Option<Vec<u8>> fails { p2p_core.P2pErr } {
+pub fn sc_chunk_push(mut rx: ScChunkReasm, raw: [u8], now_ns: u64) -> Option<Vec<u8>> needs { crypto.Crypto } fails { p2p_core.P2pErr } {
     sc_chunk_expire(mut rx, now_ns)
     if raw.len() > rx.max_chunk || raw.len() < 9 { fail .InvalidFormat }
     let r = p2p_core.mc_reader(raw)

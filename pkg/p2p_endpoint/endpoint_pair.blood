@@ -69,7 +69,7 @@ priv fn me_pair_result_drop_token(mut ep: Endpoint, token: u64) {
 priv fn me_pair_publish_enqueue(
     mut ep: Endpoint, lookup_seed: [u8; 32], seq: u64, status: PairStatus, ttl_secs: u64, sync_wait: bool,
 ) -> Result<([u8; 32], u64), EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls } {
     if ep.closed { return .Err(.Closed) }
     if me_sig_is_offline(ep.sig) { return .Err(.Offline) }
     if !me_sig_is_authed(ep.sig) { return .Err(.NotAuthed) }
@@ -92,7 +92,7 @@ priv fn me_pair_publish_enqueue(
 }
 
 priv fn me_pair_lookup_enqueue(mut ep: Endpoint, lookup_pub: [u8; 32], sync_wait: bool) -> Result<u64, EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls } {
     if ep.closed { return .Err(.Closed) }
     if me_sig_is_offline(ep.sig) { return .Err(.Offline) }
     if !me_sig_is_authed(ep.sig) { return .Err(.NotAuthed) }
@@ -115,7 +115,7 @@ priv fn me_pair_lookup_enqueue(mut ep: Endpoint, lookup_pub: [u8; 32], sync_wait
 
 /// Starts a pairing publish request, returning the derived lookup public key.
 pub fn me_pair_publish_start(mut ep: Endpoint, lookup_seed: [u8; 32], seq: u64, status: PairStatus, ttl_secs: u64) -> Result<[u8; 32], EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls } {
     let started = me_pair_publish_enqueue(mut ep, lookup_seed, seq, status, ttl_secs, false)
     match started {
         .Ok(pair) => {
@@ -128,7 +128,7 @@ pub fn me_pair_publish_start(mut ep: Endpoint, lookup_seed: [u8; 32], seq: u64, 
 
 /// Starts a pairing lookup request.
 pub fn me_pair_lookup_start(mut ep: Endpoint, lookup_pub: [u8; 32]) -> Result<(), EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls } {
     let started = me_pair_lookup_enqueue(mut ep, lookup_pub, false)
     match started {
         .Ok(_) => .Ok(())
@@ -138,7 +138,7 @@ pub fn me_pair_lookup_start(mut ep: Endpoint, lookup_pub: [u8; 32]) -> Result<()
 
 /// Publishes a signed pairing record and waits for the matching relay acknowledgement.
 pub fn me_pair_publish(mut ep: Endpoint, lookup_seed: [u8; 32], seq: u64, status: PairStatus, ttl_secs: u64, timeout_ms: u64) -> Result<PairPublished, EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let started = me_pair_publish_enqueue(mut ep, lookup_seed, seq, status, ttl_secs, true)
     let (lookup_pub, token) = match started {
         .Ok(pair) => pair
@@ -165,7 +165,7 @@ pub fn me_pair_publish(mut ep: Endpoint, lookup_seed: [u8; 32], seq: u64, status
 
 /// Looks up a pairing record, optionally verifying the host signature.
 pub fn me_pair_lookup(mut ep: Endpoint, lookup_pub: [u8; 32], verify: bool, timeout_ms: u64) -> Result<Option<PairFound>, EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let started = me_pair_lookup_enqueue(mut ep, lookup_pub, true)
     let token = match started {
         .Ok(t) => t
@@ -225,7 +225,7 @@ priv fn me_find_pending_kind(pairs: [PendingPair], kind: PairReqKind) -> Option<
 }
 
 /// Finds a pending publish entry matching both lookup key and requested sequence.
-pub fn me_find_pending_pub_seq(pairs: [PendingPair], lookup_pub: [u8; 32], seq: u64) -> Option<u64> {
+pub fn me_find_pending_pub_seq(pairs: [PendingPair], lookup_pub: [u8; 32], seq: u64) -> Option<u64> needs { crypto.Crypto } {
     for i in 0u64..pairs.len() {
         if pairs[i].kind == .Publish && pairs[i].seq == seq
             && p2p_core.mc_ct_eq(pairs[i].lookup_pub, lookup_pub) { return .Some(i) }
@@ -234,7 +234,7 @@ pub fn me_find_pending_pub_seq(pairs: [PendingPair], lookup_pub: [u8; 32], seq: 
 }
 
 /// Finds a pending lookup entry matching the lookup key.
-pub fn me_find_pending_lookup(pairs: [PendingPair], lookup_pub: [u8; 32]) -> Option<u64> {
+pub fn me_find_pending_lookup(pairs: [PendingPair], lookup_pub: [u8; 32]) -> Option<u64> needs { crypto.Crypto } {
     for i in 0u64..pairs.len() {
         if pairs[i].kind == .Lookup && p2p_core.mc_ct_eq(pairs[i].lookup_pub, lookup_pub) { return .Some(i) }
     }

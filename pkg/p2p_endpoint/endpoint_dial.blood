@@ -1,7 +1,7 @@
 /// Nonblocking wait, dial, existing-pin validation, and accept helpers.
 namespace p2p_endpoint
 
-priv fn me_pin_allows_existing(pin: PeerPin, connected: bool, peer_pk: Option<[u8; 32]>, dial_pin: PeerPin, remote_key: [u8; 32]) -> bool {
+priv fn me_pin_allows_existing(pin: PeerPin, connected: bool, peer_pk: Option<[u8; 32]>, dial_pin: PeerPin, remote_key: [u8; 32]) -> bool needs { crypto.Crypto } {
     match pin {
         .None => return true,
         .RemoteKey => {
@@ -24,7 +24,7 @@ priv fn me_pin_allows_existing(pin: PeerPin, connected: bool, peer_pk: Option<[u
     false
 }
 
-priv fn me_validate_existing(mut ep: Endpoint, cid: p2p_core.ConnId, peer_key: [u8; 32], protocol: str, raw_dc: bool, pin: PeerPin) -> Result<(), EndpointErr> {
+priv fn me_validate_existing(mut ep: Endpoint, cid: p2p_core.ConnId, peer_key: [u8; 32], protocol: str, raw_dc: bool, pin: PeerPin) -> Result<(), EndpointErr> needs { crypto.Crypto } {
     let taken = me_store_take(mut ep.store, cid)
     let .Some(entry_mut) = taken else { return .Err(.Closed) }
     let proto = entry_mut.protocol.clone()
@@ -44,7 +44,7 @@ priv fn me_validate_existing(mut ep: Endpoint, cid: p2p_core.ConnId, peer_key: [
 
 /// Waits until signaling is authenticated (or offline) and initial STUN settles, or times out.
 pub fn me_wait_ready(mut ep: Endpoint, timeout_ms: u64) -> Result<(), EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     if ep.closed { return .Err(.Closed) }
     let deadline = me_deadline_opt(timeout_ms)
     loop {
@@ -73,7 +73,7 @@ pub fn me_wait_ready(mut ep: Endpoint, timeout_ms: u64) -> Result<(), EndpointEr
 
 /// Starts dialing a peer, creating and offering a new connection or returning an existing one.
 pub fn me_dial_start(mut ep: Endpoint, peer_key: [u8; 32], opts: DialOptions) -> Result<Conn, EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     if ep.closed { return .Err(.Closed) }
     let protocol = opts.protocol.clone()
     if !protocol.is_empty() && !p2p_relay.mr_sig_valid_protocol(protocol) {
@@ -176,7 +176,7 @@ pub fn me_dial_start(mut ep: Endpoint, peer_key: [u8; 32], opts: DialOptions) ->
 
 /// Dials a peer, waits for signaling readiness if needed, and waits for the connection to connect.
 pub fn me_dial(mut ep: Endpoint, peer_key: [u8; 32], opts: DialOptions) -> Result<Conn, EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     if ep.closed { return .Err(.Closed) }
     let protocol = opts.protocol.clone()
     if !protocol.is_empty() && !p2p_relay.mr_sig_valid_protocol(protocol) {
@@ -256,7 +256,7 @@ pub fn me_try_accept(mut ep: Endpoint) -> Option<Conn> {
 
 /// Waits for the next inbound connection.
 pub fn me_accept(mut ep: Endpoint, timeout_ms: u64) -> Result<Conn, EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let deadline = me_deadline_opt(timeout_ms)
     loop {
         if me_try_accept(mut ep) is .Some(c) { return .Ok(c) }

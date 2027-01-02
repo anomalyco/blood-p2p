@@ -51,9 +51,9 @@ pub struct TokenPairId {
 @inline
 pub fn TokenPairId.is_valid(id: TokenPairId) -> bool { id.gen >= 1 }
 
-/// Constant-time byte slice equality (delegates to `std.crypto.ct_eq`).
+/// Constant-time byte slice equality via `crypto.Crypto`.
 @inline
-pub fn mp_ct_eq(a: [u8], b: [u8]) -> bool { std.crypto.ct_eq(a, b) }
+pub fn mp_ct_eq(a: [u8], b: [u8]) -> bool needs { crypto.Crypto } { crypto.ct_eq(a, b) }
 
 /// Volatile-zeroes a `Vec<u8>`'s full backing buffer and leaves it empty.
 @inline

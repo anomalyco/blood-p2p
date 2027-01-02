@@ -200,18 +200,23 @@ pub fn TokenKeys.wipe(mut k: TokenKeys) {
     std.mem.volatile_zero(mut k.psk)
 }
 
+@inline
+priv fn mp_sha256(data: [u8]) -> [u8; 32] needs { crypto.Crypto } {
+    match try crypto.digest.sha256(data) { .Ok(d) => d, .Err(_) => { assert false; [0u8; 32] } }
+}
+
 /// Computes `SHA-256("opencode-pair-token.v1.lookup-hash" || 0x00 || lookup_pub)`.
-pub fn mp_token_lookup_hash(lookup_pub: [u8; 32]) -> [u8; 32] {
+pub fn mp_token_lookup_hash(lookup_pub: [u8; 32]) -> [u8; 32] needs { crypto.Crypto } {
     let buf = std.bytes.Bytes.with_capacity(MP_TOKEN_LOOKUP_HASH_DOMAIN.len() + 33)
     buf.push_str(MP_TOKEN_LOOKUP_HASH_DOMAIN)
     buf.push_byte(0u8)
     buf.push_bytes(lookup_pub)
-    std.crypto.sha256(buf.view_of())
+    mp_sha256(buf.view_of())
 }
 
 /// Derives `TokenKeys` from raw 16-byte token entropy using RFC 5869 HKDF-SHA256.
 pub fn mp_derive_token_keys_bytes(token: [u8; 16]) -> TokenKeys needs { crypto.Crypto } fails { PairErr } {
-    let prk: [u8; 32] = mp_hmac_sha256(MP_TOKEN_SALT, token)?
+    let prk: [u8; 32] = mp_hkdf_extract(MP_TOKEN_SALT, token)?
     defer std.mem.volatile_zero(mut prk)
     let lookup_seed: [u8; 32] = mp_hkdf_expand_32(prk, MP_TOKEN_LOOKUP_INFO)?
     errdefer std.mem.volatile_zero(mut lookup_seed)
@@ -237,28 +242,23 @@ priv fn mp_is_ascii_ws(b: u8) -> bool {
 }
 
 @inline
-priv fn mp_hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { PairErr } {
-    match try crypto.hmac.sha256(key, data) {
-        .Ok(tag) => tag,
-        .Err(_) => fail .InvalidParams,
-    }
+priv fn mp_hkdf_extract(salt: [u8], ikm: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { PairErr } {
+    match try crypto.hkdf.sha256_extract(salt, ikm) { .Ok(prk) => prk, .Err(_) => fail .InvalidParams }
 }
 
-/// Runs RFC 5869 §2.3 HKDF-SHA256-Expand for a single 32-byte block (`T(1) = HMAC(PRK, info || 0x01)`).
+/// Runs RFC 5869 §2.3 HKDF-SHA256-Expand into a 32-byte output via `crypto.Crypto`.
 priv fn mp_hkdf_expand_32(prk: [u8; 32], info: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { PairErr } {
-    let buf = std.bytes.Bytes.with_capacity(info.len() + 1)
-    defer buf.zeroize()
-    buf.push_bytes(info)
-    buf.push_byte(1u8)
-    mp_hmac_sha256(prk, buf.view_of())?
+    let out: [u8; 32] = [0u8; 32]
+    errdefer std.mem.volatile_zero(mut out)
+    if (try crypto.hkdf.sha256_expand_into(prk, info, mut out)) is .Err(_) { fail .InvalidParams }
+    out
 }
 
 @inline
 priv fn mp_hkdf_expand_16(prk: [u8; 32], info: [u8]) -> [u8; 16] needs { crypto.Crypto } fails { PairErr } {
-    let full: [u8; 32] = mp_hkdf_expand_32(prk, info)?
-    defer std.mem.volatile_zero(mut full)
     let out: [u8; 16] = [0u8; 16]
-    let _ = std.slice.copy_bytes(mut out, full[0..16])
+    errdefer std.mem.volatile_zero(mut out)
+    if (try crypto.hkdf.sha256_expand_into(prk, info, mut out)) is .Err(_) { fail .InvalidParams }
     out
 }
 
@@ -272,7 +272,7 @@ priv fn mp_token_req_key(psk: [u8; 32], nonce_j: [u8; 32], eph_j: [u8; 32]) -> [
 }
 
 priv fn mp_token_resp_key(psk: [u8; 32], dh: [u8; 32], th: [u8; 32]) -> [u8; 16] needs { crypto.Crypto } fails { PairErr } {
-    let prk: [u8; 32] = mp_hmac_sha256(psk, dh)?
+    let prk: [u8; 32] = mp_hkdf_extract(psk, dh)?
     defer std.mem.volatile_zero(mut prk)
     let info = std.bytes.Bytes.with_capacity(MP_TOKEN_RESP_INFO.len() + 32)
     defer info.zeroize()
@@ -281,21 +281,21 @@ priv fn mp_token_resp_key(psk: [u8; 32], dh: [u8; 32], th: [u8; 32]) -> [u8; 16]
     mp_hkdf_expand_16(prk, info.view_of())?
 }
 
-priv fn mp_token_transcript_hash(req_frame: [u8], resp_aad: [u8]) -> [u8; 32] {
+priv fn mp_token_transcript_hash(req_frame: [u8], resp_aad: [u8]) -> [u8; 32] needs { crypto.Crypto } {
     let buf = std.bytes.Bytes.with_capacity(MP_TOKEN_TRANSCRIPT_DOMAIN.len() + 1 + req_frame.len() + resp_aad.len())
     buf.push_str(MP_TOKEN_TRANSCRIPT_DOMAIN)
     buf.push_byte(0u8)
     buf.push_bytes(req_frame)
     buf.push_bytes(resp_aad)
-    std.crypto.sha256(buf.view_of())
+    mp_sha256(buf.view_of())
 }
 
-priv fn mp_token_joiner_sig_msg(req_aad: [u8], enroll_req_bytes: [u8]) -> Vec<u8> {
+priv fn mp_token_joiner_sig_msg(req_aad: [u8], enroll_req_bytes: [u8]) -> Vec<u8> needs { crypto.Crypto } {
     let inner = std.bytes.Bytes.with_capacity(req_aad.len() + enroll_req_bytes.len())
     defer inner.zeroize()
     inner.push_bytes(req_aad)
     inner.push_bytes(enroll_req_bytes)
-    let digest: [u8; 32] = std.crypto.sha256(inner.view_of())
+    let digest: [u8; 32] = mp_sha256(inner.view_of())
     let out = std.bytes.Bytes.with_capacity(MP_TOKEN_JOINER_SIG_DOMAIN.len() + 33)
     out.push_str(MP_TOKEN_JOINER_SIG_DOMAIN)
     out.push_byte(0u8)
@@ -303,8 +303,8 @@ priv fn mp_token_joiner_sig_msg(req_aad: [u8], enroll_req_bytes: [u8]) -> Vec<u8
     out.into_vec()
 }
 
-priv fn mp_token_host_sig_msg(th: [u8; 32], enroll_resp_bytes: [u8]) -> Vec<u8> {
-    let digest: [u8; 32] = std.crypto.sha256(enroll_resp_bytes)
+priv fn mp_token_host_sig_msg(th: [u8; 32], enroll_resp_bytes: [u8]) -> Vec<u8> needs { crypto.Crypto } {
+    let digest: [u8; 32] = mp_sha256(enroll_resp_bytes)
     let out = std.bytes.Bytes.with_capacity(MP_TOKEN_HOST_SIG_DOMAIN.len() + 65)
     out.push_str(MP_TOKEN_HOST_SIG_DOMAIN)
     out.push_byte(0u8)
@@ -313,13 +313,18 @@ priv fn mp_token_host_sig_msg(th: [u8; 32], enroll_resp_bytes: [u8]) -> Vec<u8> 
     out.into_vec()
 }
 
-priv fn mp_token_x25519_shared(secret: [u8; 32], peer: [u8; 32]) -> [u8; 32] fails { PairErr } {
+@inline
+priv fn mp_token_x25519_pub(secret: [u8; 32]) -> [u8; 32] needs { crypto.Crypto } fails { PairErr } {
+    match try crypto.Crypto.x25519_public_key(secret) { .Ok(pk) => pk, .Err(_) => fail .InvalidParams }
+}
+
+priv fn mp_token_x25519_shared(secret: [u8; 32], peer: [u8; 32]) -> [u8; 32] needs { crypto.Crypto } fails { PairErr } {
     let out: [u8; 32] = [0u8; 32]
     errdefer std.mem.volatile_zero(mut out)
-    try {
-        std.crypto.x25519_shared_into(secret, peer, mut out)?
-    } catch {
-        std.crypto.X25519Error.LowOrderPoint => fail .InvalidPoint
+    match try crypto.Crypto.x25519_shared_into(secret, peer, mut out) {
+        .Ok(()) => {}
+        .Err(crypto.Error.InvalidKey) => fail .InvalidPoint
+        .Err(_) => fail .InvalidParams
     }
     let zero: [u8; 32] = [0u8; 32]
     if mp_ct_eq(out, zero) { fail .InvalidPoint }
@@ -327,7 +332,7 @@ priv fn mp_token_x25519_shared(secret: [u8; 32], peer: [u8; 32]) -> [u8; 32] fai
 }
 
 /// Checks whether `peer` is a non-low-order X25519 public key (clamped scalar is a multiple of 8).
-priv fn mp_token_x25519_check_peer(peer: [u8; 32]) fails { PairErr } {
+priv fn mp_token_x25519_check_peer(peer: [u8; 32]) needs { crypto.Crypto } fails { PairErr } {
     let probe: [u8; 32] = [0x01u8; 32]
     let shared: [u8; 32] = mp_token_x25519_shared(probe, peer)?
     std.mem.volatile_zero(mut shared)
@@ -477,7 +482,7 @@ priv fn mp_token_build_resp(
     defer std.mem.volatile_zero(mut nonce_h)
     defer std.mem.volatile_zero(mut eph_h_sk)
 
-    let eph_h: [u8; 32] = std.crypto.x25519_public(eph_h_sk)
+    let eph_h: [u8; 32] = mp_token_x25519_pub(eph_h_sk)?
     let dh: [u8; 32] = mp_token_x25519_shared(eph_h_sk, eph_j)?
     defer std.mem.volatile_zero(mut dh)
 
@@ -558,7 +563,7 @@ pub fn mp_token_joiner_start_keys(
     defer std.mem.volatile_zero(mut nonce_j)
     errdefer std.mem.volatile_zero(mut eph_j_sk)
 
-    let eph_j: [u8; 32] = std.crypto.x25519_public(eph_j_sk)
+    let eph_j: [u8; 32] = mp_token_x25519_pub(eph_j_sk)?
     let aad_buf = std.bytes.Bytes.with_capacity(MP_TOKEN_REQ_AAD_LEN)
     aad_buf.push_byte(MP_TOKEN_WIRE_VERSION)
     aad_buf.push_byte(MP_TOKEN_MSG_REQ)

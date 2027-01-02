@@ -70,7 +70,7 @@ priv fn md_deliver(mut target: DtlsSession, packets: Vec<Vec<u8>>, now: u64) -> 
     next
 }
 
-priv fn md_connected_event(events: Vec<DtlsOut>, fp: [u8; 32], suite: u16, ems: bool) {
+priv fn md_connected_event(events: Vec<DtlsOut>, fp: [u8; 32], suite: u16, ems: bool) needs { crypto.Crypto } {
     let count: u64 = 0
     for e in events {
         if e is .Connected { peer_fingerprint, cipher_suite, extended_master_secret } {
@@ -195,33 +195,33 @@ priv fn md_connect(mut p: DtlsPair, lost: u8, reorder: bool) needs { crypto.Cryp
     assert md_state(p.server) == DtlsState.Established
 }
 
-test "md_mutual cookie, EMS, X25519 and AES-GCM" { provide { crypto.Unaudited } {
+test "md_mutual cookie, EMS, X25519 and AES-GCM" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
     defer md_pair_wipe(mut p)
     md_connect(mut p, 0, false)?
     assert p.client.group == MD_X25519 && p.server.group == MD_X25519
 }}
 
-test "md_chacha P-256 mutual authentication" { provide { crypto.Unaudited } {
+test "md_chacha P-256 mutual authentication" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_CHACHA, MD_P256, true, true, true, 1200)?
     defer md_pair_wipe(mut p)
     md_connect(mut p, 0, false)?
     assert p.client.group == MD_P256 && p.server.group == MD_P256
 }}
 
-test "md_legacy no cookie, no EMS, only server authentication" { provide { crypto.Unaudited } {
+test "md_legacy no cookie, no EMS, only server authentication" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_AES, MD_X25519, false, false, false, 1200)?
     defer md_pair_wipe(mut p)
     md_connect(mut p, 0, false)?
 }}
 
-test "md_reorder small MTU duplicate and reversed fragments" { provide { crypto.Unaudited } {
+test "md_reorder small MTU duplicate and reversed fragments" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_AES, MD_P256, true, true, true, 320)?
     defer md_pair_wipe(mut p)
     md_connect(mut p, 0, true)?
 }}
 
-test "md_loss each flight including stateless challenge and final tail" { provide { crypto.Unaudited } {
+test "md_loss each flight including stateless challenge and final tail" { provide { p2p_core.McTestCrypto } {
     for i in 1u64..7 {
         let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
         defer md_pair_wipe(mut p)
@@ -234,12 +234,12 @@ priv fn md_app(mut s: DtlsSession, data: [u8]) -> Vec<u8> needs { crypto.Crypto 
     wire
 }
 
-priv fn md_assert_app(e: DtlsOut, want: [u8]) {
+priv fn md_assert_app(e: DtlsOut, want: [u8]) needs { crypto.Crypto } {
     let .AppData { bytes } = e else { assert false; return }
     assert p2p_core.mc_ct_eq(bytes, want)
 }
 
-test "md_replay bad high sequence and forged AAD, nonce, ciphertext or tag" { provide { crypto.Unaudited } {
+test "md_replay bad high sequence and forged AAD, nonce, ciphertext or tag" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
     defer md_pair_wipe(mut p)
     md_connect(mut p, 0, false)?
@@ -261,7 +261,7 @@ test "md_replay bad high sequence and forged AAD, nonce, ciphertext or tag" { pr
     assert md_send_app(mut p.server, "overflow") is .Err(.Replay)
 }}
 
-test "md_data coalesced records, bidirectional app data, close and wipe" { provide { crypto.Unaudited } {
+test "md_data coalesced records, bidirectional app data, close and wipe" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_CHACHA, MD_P256, true, true, true, 1200)?
     defer md_pair_wipe(mut p)
     md_connect(mut p, 0, false)?
@@ -293,7 +293,7 @@ test "md_data coalesced records, bidirectional app data, close and wipe" { provi
     assert md_send_app(mut p.server, "") is .Err(.BadState)
 }}
 
-test "md_pin wrong peer fingerprint aborts before Connected" { provide { crypto.Unaudited } {
+test "md_pin wrong peer fingerprint aborts before Connected" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_AES, MD_X25519, false, true, true, 1200)?
     defer md_pair_wipe(mut p)
     p.client.expected = .Some([0u8; 32])
@@ -312,7 +312,7 @@ test "md_pin wrong peer fingerprint aborts before Connected" { provide { crypto.
     assert p.server.state != DtlsState.Established
 }}
 
-test "md_truncated and invalid datagrams leave stateless server untouched" { provide { crypto.Unaudited } {
+test "md_truncated and invalid datagrams leave stateless server untouched" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
     defer md_pair_wipe(mut p)
     let _ = md_start(mut p.server, 0)
@@ -340,7 +340,7 @@ test "md_truncated and invalid datagrams leave stateless server untouched" { pro
     assert p.server.recv_number == 0 && p.server.pending.len() == 0
 }}
 
-test "md_overlaps incomplete coverage, duplicate bytes, conflicting data and bounds" {
+test "md_overlaps incomplete coverage, duplicate bytes, conflicting data and bounds" { provide { p2p_core.McTestCrypto } {
     let slots: Vec<DtlsPartial> = []
     let f = DtlsFragment { kind: 12, number: 3, size: 6, offset: 2, len: 4 }
     md_insert(mut slots, f, "cdef")?
@@ -357,9 +357,9 @@ test "md_overlaps incomplete coverage, duplicate bytes, conflicting data and bou
     let r = p2p_core.mc_reader(huge)
     let rejected = try { let _ = md_header(mut r, huge)?; false } catch { e => e == p2p_core.P2pErr.TooLarge }
     assert rejected
-}
+}}
 
-test "md_deadline expires with saturated clock and wipes signing key" { provide { crypto.Unaudited } {
+test "md_deadline expires with saturated clock and wipes signing key" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
     defer md_pair_wipe(mut p)
     let _ = md_start(mut p.client, std.u64.MAX - 10)
@@ -371,7 +371,7 @@ test "md_deadline expires with saturated clock and wipes signing key" { provide 
     assert p2p_core.mc_ct_eq(p.client.ephemeral, [0u8; 32])
 }}
 
-test "md_verify rejects invalid client CertificateVerify before CCS" { provide { crypto.Unaudited } {
+test "md_verify rejects invalid client CertificateVerify before CCS" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_AES, MD_X25519, false, true, true, 1200)?
     defer md_pair_wipe(mut p)
     let _ = md_start(mut p.server, 0)
@@ -396,7 +396,7 @@ test "md_verify rejects invalid client CertificateVerify before CCS" { provide {
     for x in p.server.master { assert x == 0 }
 }}
 
-test "md_finished rejects authenticated but incorrect verify_data" { provide { crypto.Unaudited } {
+test "md_finished rejects authenticated but incorrect verify_data" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_CHACHA, MD_X25519, false, false, true, 1200)?
     defer md_pair_wipe(mut p)
     let _ = md_start(mut p.server, 0)
@@ -416,7 +416,7 @@ test "md_finished rejects authenticated but incorrect verify_data" { provide { c
     assert p.server.state == DtlsState.Failed
 }}
 
-test "md_limits sixteen slots and final flight expiry" { provide { crypto.Unaudited } {
+test "md_limits sixteen slots and final flight expiry" { provide { p2p_core.McTestCrypto } {
     let slots: Vec<DtlsPartial> = []
     for i in 0u64..16 {
         let f = DtlsFragment { kind: 11, number: i.to_u16(), size: 5, offset: 0, len: 2 }
@@ -483,7 +483,7 @@ priv fn md_has_err(events: Vec<DtlsOut>, want: p2p_core.P2pErr) -> bool {
     false
 }
 
-test "md_fragmented_client_hello completes handshake with stateless cookie" { provide { crypto.Unaudited } {
+test "md_fragmented_client_hello completes handshake with stateless cookie" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
     defer md_pair_wipe(mut p)
     let _ = md_start(mut p.server, 0)
@@ -529,7 +529,7 @@ test "md_fragmented_client_hello completes handshake with stateless cookie" { pr
     assert md_state(p.client) == DtlsState.Established && md_state(p.server) == DtlsState.Established
 }}
 
-test "md_epoch0_hardening discards spoofed seq, malformed headers, conflicts and alerts" { provide { crypto.Unaudited } {
+test "md_epoch0_hardening discards spoofed seq, malformed headers, conflicts and alerts" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
     defer md_pair_wipe(mut p)
     let _ = md_start(mut p.server, 0)
@@ -593,7 +593,7 @@ test "md_epoch0_hardening discards spoofed seq, malformed headers, conflicts and
     assert q_resp.len() > 0 && q.server.phase == DtlsPhase.ClientCert
 }}
 
-test "md_cookie_expiry expires after 60s window" { provide { crypto.Unaudited } {
+test "md_cookie_expiry expires after 60s window" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
     defer md_pair_wipe(mut p)
     let _ = md_start(mut p.server, 0)
@@ -612,7 +612,7 @@ test "md_cookie_expiry expires after 60s window" { provide { crypto.Unaudited } 
     assert ok.len() == 1 && md_split_records(ok).len() > 1 && q.server.cookie_verified
 }}
 
-test "md_untrusted_seq on valid cookie does not poison server seq" { provide { crypto.Unaudited } {
+test "md_untrusted_seq on valid cookie does not poison server seq" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
     defer md_pair_wipe(mut p)
     let _ = md_start(mut p.server, 0)
@@ -629,7 +629,7 @@ test "md_untrusted_seq on valid cookie does not poison server seq" { provide { c
     assert md_state(p.client) == DtlsState.Established && md_state(p.server) == DtlsState.Established
 }}
 
-test "md_hvr_uses_seq_zero_after_retransmitted_client_hello" { provide { crypto.Unaudited } {
+test "md_hvr_uses_seq_zero_after_retransmitted_client_hello" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
     defer md_pair_wipe(mut p)
     let _ = md_start(mut p.server, 0)
@@ -661,7 +661,7 @@ test "md_hvr_uses_seq_zero_after_retransmitted_client_hello" { provide { crypto.
     assert md_state(p.client) == DtlsState.Established && md_state(p.server) == DtlsState.Established
 }}
 
-test "md_server_initial_timeout fires after 60s without ClientHello" { provide { crypto.Unaudited } {
+test "md_server_initial_timeout fires after 60s without ClientHello" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
     defer md_pair_wipe(mut p)
     assert md_start(mut p.server, 1000).len() == 0
@@ -674,7 +674,7 @@ test "md_server_initial_timeout fires after 60s without ClientHello" { provide {
     assert md_state(p.server) == DtlsState.Failed
 }}
 
-test "md_second_hvr accepted after spoofed HVR and capped at 4" { provide { crypto.Unaudited } {
+test "md_second_hvr accepted after spoofed HVR and capped at 4" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
     defer md_pair_wipe(mut p)
     let _ = md_start(mut p.server, 0)
@@ -707,7 +707,7 @@ test "md_second_hvr accepted after spoofed HVR and capped at 4" { provide { cryp
     assert q.client.hvr_count == 4 && md_state(q.client) == DtlsState.Handshaking
 }}
 
-test "md_require_ems rejects legacy peer and allows when disabled" { provide { crypto.Unaudited } {
+test "md_require_ems rejects legacy peer and allows when disabled" { provide { p2p_core.McTestCrypto } {
     let c_cfg = md_config(.Client, md_cert_generate([7u8; 32], [1u8; 16], 1797700000)?)
     let s_cfg = md_config(.Server, md_cert_generate([9u8; 32], [2u8; 16], 1797700000)?)
     defer p2p_core.mc_wipe_cert(mut c_cfg.cert)
@@ -749,7 +749,7 @@ test "md_require_ems rejects legacy peer and allows when disabled" { provide { c
     md_connect(mut ok_pair, 0, false)?
 }}
 
-test "md_p256_scalar_valid bounds and short finished rejection" { provide { crypto.Unaudited } {
+test "md_p256_scalar_valid bounds and short finished rejection" { provide { p2p_core.McTestCrypto } {
     let order: [u8; 32] = [
         0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
         0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -783,7 +783,7 @@ test "md_p256_scalar_valid bounds and short finished rejection" { provide { cryp
     assert ev.len() == 1 && md_has_err(ev, .BadAuth) && md_state(p.server) == DtlsState.Failed
 }}
 
-test "md_coalesce packs flight and reversed Finished/CCS finishes without retransmit" { provide { crypto.Unaudited } {
+test "md_coalesce packs flight and reversed Finished/CCS finishes without retransmit" { provide { p2p_core.McTestCrypto } {
     let p = md_pair(MD_AES, MD_X25519, false, true, true, 1200)?
     defer md_pair_wipe(mut p)
     let _ = md_start(mut p.server, 0)
@@ -805,7 +805,7 @@ test "md_coalesce packs flight and reversed Finished/CCS finishes without retran
     assert md_state(p.client) == DtlsState.Established
 }}
 
-test "md_epoch0_poison_hvr_clear_and_pending_byte_cap" { provide { crypto.Unaudited } {
+test "md_epoch0_poison_hvr_clear_and_pending_byte_cap" { provide { p2p_core.McTestCrypto } {
     // 1. Total pending reassembly payload is capped at MD_MAX_PENDING_BYTES (64 KiB),
     // and unauthenticated insertion evicts strictly later slots so recv_number is not starved.
     let slots: Vec<DtlsPartial> = []

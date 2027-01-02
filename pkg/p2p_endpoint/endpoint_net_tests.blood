@@ -706,7 +706,7 @@ priv fn ment_relay_has_conns(rl: MentRelay) -> bool {
     false
 }
 
-priv fn ment_step_one(mut rl: MentRelay, mut ep: Endpoint, rounds: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto } {
+priv fn ment_step_one(mut rl: MentRelay, mut ep: Endpoint, rounds: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     for _ in 0u64..rounds {
         ment_relay_step(mut rl)
         let _ = me_step(mut ep, 0u64)
@@ -715,7 +715,7 @@ priv fn ment_step_one(mut rl: MentRelay, mut ep: Endpoint, rounds: u64) needs { 
     }
 }
 
-priv fn ment_step_pair(mut rl: MentRelay, mut a: Endpoint, mut b: Endpoint, rounds: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto } {
+priv fn ment_step_pair(mut rl: MentRelay, mut a: Endpoint, mut b: Endpoint, rounds: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     for _ in 0u64..rounds {
         ment_relay_step(mut rl)
         let _ = me_step(mut a, 0u64)
@@ -726,7 +726,7 @@ priv fn ment_step_pair(mut rl: MentRelay, mut a: Endpoint, mut b: Endpoint, roun
     }
 }
 
-priv fn ment_wait_authed_one(mut rl: MentRelay, mut ep: Endpoint, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto } {
+priv fn ment_wait_authed_one(mut rl: MentRelay, mut ep: Endpoint, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let deadline = ment_now_ns() + timeout_ns
     while ment_now_ns() < deadline {
         if me_relay_authed(ep) { return true }
@@ -736,7 +736,7 @@ priv fn ment_wait_authed_one(mut rl: MentRelay, mut ep: Endpoint, timeout_ns: u6
     me_relay_authed(ep)
 }
 
-priv fn ment_wait_authed_pair(mut rl: MentRelay, mut a: Endpoint, mut b: Endpoint, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto } {
+priv fn ment_wait_authed_pair(mut rl: MentRelay, mut a: Endpoint, mut b: Endpoint, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let deadline = ment_now_ns() + timeout_ns
     while ment_now_ns() < deadline {
         if me_relay_authed(a) && me_relay_authed(b) { return true }
@@ -745,7 +745,7 @@ priv fn ment_wait_authed_pair(mut rl: MentRelay, mut a: Endpoint, mut b: Endpoin
     me_relay_authed(a) && me_relay_authed(b)
 }
 
-priv fn ment_wait_connected_pair(mut rl: MentRelay, mut a: Endpoint, mut b: Endpoint, ida: p2p_core.ConnId, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto } {
+priv fn ment_wait_connected_pair(mut rl: MentRelay, mut a: Endpoint, mut b: Endpoint, ida: p2p_core.ConnId, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let deadline = ment_now_ns() + timeout_ns
     while ment_now_ns() < deadline {
         if me_conn_is_connected(a, ida) { return true }
@@ -755,7 +755,7 @@ priv fn ment_wait_connected_pair(mut rl: MentRelay, mut a: Endpoint, mut b: Endp
     me_conn_is_connected(a, ida)
 }
 
-priv fn ment_wait_direct_pair(mut rl: MentRelay, mut a: Endpoint, mut b: Endpoint, ida: p2p_core.ConnId, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto } {
+priv fn ment_wait_direct_pair(mut rl: MentRelay, mut a: Endpoint, mut b: Endpoint, ida: p2p_core.ConnId, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let deadline = ment_now_ns() + timeout_ns
     while ment_now_ns() < deadline {
         if me_path_info(mut a, ida) is .Some(p) && me_is_direct(p.mode) { return true }
@@ -766,7 +766,7 @@ priv fn ment_wait_direct_pair(mut rl: MentRelay, mut a: Endpoint, mut b: Endpoin
 }
 
 priv fn ment_bind_auth(mut rl: MentRelay, cfg: EndpointConfig) -> Result<Endpoint, MentErr>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let ep = match me_bind(cfg) {
         .Ok(e) => e
         .Err(_) => return .Err(.Setup)
@@ -782,7 +782,7 @@ priv fn ment_bind_auth(mut rl: MentRelay, cfg: EndpointConfig) -> Result<Endpoin
 priv fn ment_connect_pair(
     mut rl: MentRelay, mut a: Endpoint, mut b: Endpoint, proto: str, raw_dc: bool,
 ) -> Option<(p2p_core.ConnId, p2p_core.ConnId)>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Dns, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Dns, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let opts = me_dial_options()
     opts.protocol = proto.clone()
     opts.raw_datachannel = .Some(raw_dc)
@@ -812,7 +812,7 @@ priv fn ment_send_recv_seq(
     mut rl: MentRelay, mut from_ep: Endpoint, mut to_ep: Endpoint,
     from_id: p2p_core.ConnId, to_id: p2p_core.ConnId, sid: u16, count: u64, tag: str,
 ) -> bool
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Dns, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Dns, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let sent = 0u64
     let got = 0u64
     let cur = ""
@@ -854,7 +854,7 @@ priv fn ment_send_recv_seq(
 }
 
 priv fn ment_step_three(mut rl: MentRelay, mut a: Endpoint, mut b: Endpoint, mut c: Endpoint, rounds: u64)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     for _ in 0u64..rounds {
         ment_relay_step(mut rl)
         let _ = me_step(mut a, 0u64)
@@ -1033,7 +1033,7 @@ priv fn ment_stun_step(mut s: MentStun) needs { std.sys.Net, std.sys.Clock } {
 }
 
 priv fn ment_pump_stun_pair(mut stuns: MentStun, mut rl: MentRelay, mut a: Endpoint, mut b: Endpoint, rounds: u64)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     for _ in 0u64..rounds {
         ment_stun_step(mut stuns)
         ment_step_pair(mut rl, mut a, mut b, 1u64)
@@ -1170,7 +1170,7 @@ priv struct MentTurn {
     peer_out: u64,
 }
 
-priv fn ment_turn_new() -> Result<MentTurn, MentErr> needs { std.sys.Net } {
+priv fn ment_turn_new() -> Result<MentTurn, MentErr> needs { std.sys.Net, crypto.Crypto } {
     let fl = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16)) catch {
         std.sys.IoError { .. } => return .Err(.Setup)
     }
@@ -1287,7 +1287,7 @@ priv fn ment_turn_step(mut t: MentTurn) needs { std.sys.Net, std.sys.Clock, cryp
 }
 
 priv fn ment_pump_nat(mut stuns: MentStun, mut nat: MentNat, mut rl: MentRelay, mut a: Endpoint, mut b: Endpoint, rounds: u64)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     for _ in 0u64..rounds {
         ment_stun_step(mut stuns)
         ment_nat_step(mut nat)
@@ -1296,7 +1296,7 @@ priv fn ment_pump_nat(mut stuns: MentStun, mut nat: MentNat, mut rl: MentRelay, 
 }
 
 priv fn ment_pump_turn_pair(mut turn: MentTurn, mut rl: MentRelay, mut a: Endpoint, mut b: Endpoint, rounds: u64)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     for _ in 0u64..rounds {
         ment_turn_step(mut turn)
         ment_step_pair(mut rl, mut a, mut b, 1u64)
@@ -1346,7 +1346,7 @@ priv fn ment_accept_one(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sy
 }
 
 priv fn ment_wss_conn_loop(mut ep: Endpoint, move fd: std.os.Fd, leaf_der: [u8], leaf_key: [u8; 32], seed: [u8; 32], close_reason: str) -> MentWssResult
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let key = tls.ServerKey.p256(leaf_key) catch {
         err => {
             let _ = err
@@ -1578,7 +1578,7 @@ priv fn ment_wss_conn_loop(mut ep: Endpoint, move fd: std.os.Fd, leaf_der: [u8],
 }
 
 priv fn ment_wss_auth_scenario(close_reason: str) -> MentWssResult
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 }) catch {
         std.sys.IoError { .. } => return ment_wss_fail()
     }
@@ -1639,7 +1639,7 @@ priv fn ment_wss_auth_scenario(close_reason: str) -> MentWssResult
 test "ep_net_offline_and_empty_roots" {
     provide {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
-        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, p2p_core.McTestCrypto, p2p_dtls.Unaudited, tls.Unaudited,
     } {
         let cfg = me_config([0x11; 32])
         cfg.relay_urls = []
@@ -1664,7 +1664,7 @@ test "ep_net_offline_and_empty_roots" {
 test "ep_net_multi_relay_failover_and_update" {
     provide {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
-        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, p2p_core.McTestCrypto, p2p_dtls.Unaudited, tls.Unaudited,
     } {
         let dead_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 }) catch {
             std.sys.IoError { .. } => { assert false; return }
@@ -1742,7 +1742,7 @@ test "ep_net_multi_relay_failover_and_update" {
 test "ep_net_carrier_upgrade_multistream_and_credit" {
     provide {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
-        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, p2p_core.McTestCrypto, p2p_dtls.Unaudited, tls.Unaudited,
     } {
         let rl = ment_relay_new(ment_sig_cfg(p2p_relay.MR_SIG_DEFAULT_MAX_TX_BUF))?
         defer ment_relay_close(move rl)
@@ -1881,7 +1881,7 @@ test "ep_net_carrier_upgrade_multistream_and_credit" {
 test "ep_net_shared_udp_mux_multi_peer" {
     provide {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
-        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, p2p_core.McTestCrypto, p2p_dtls.Unaudited, tls.Unaudited,
     } {
         let rl = ment_relay_new(ment_sig_cfg(p2p_relay.MR_SIG_DEFAULT_MAX_TX_BUF))?
         defer ment_relay_close(move rl)
@@ -2053,7 +2053,7 @@ test "ep_net_shared_udp_mux_multi_peer" {
 test "ep_net_raw_datachannel_framing" {
     provide {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
-        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, p2p_core.McTestCrypto, p2p_dtls.Unaudited, tls.Unaudited,
     } {
         let rl = ment_relay_new(ment_sig_cfg(p2p_relay.MR_SIG_DEFAULT_MAX_TX_BUF))?
         defer ment_relay_close(move rl)
@@ -2163,7 +2163,7 @@ test "ep_net_raw_datachannel_framing" {
 test "ep_net_relay_limits_and_backpressure" {
     provide {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
-        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, p2p_core.McTestCrypto, p2p_dtls.Unaudited, tls.Unaudited,
     } {
         let rl_small = ment_relay_new(ment_sig_cfg(131_072u64))?
         defer ment_relay_close(move rl_small)
@@ -2233,7 +2233,7 @@ test "ep_net_relay_limits_and_backpressure" {
 test "ep_net_stun_srflx_trickle_and_refresh" {
     provide {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
-        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, p2p_core.McTestCrypto, p2p_dtls.Unaudited, tls.Unaudited,
     } {
         let rl = ment_relay_new(ment_sig_cfg(p2p_relay.MR_SIG_DEFAULT_MAX_TX_BUF))?
         defer ment_relay_close(move rl)
@@ -2330,7 +2330,7 @@ test "ep_net_stun_srflx_trickle_and_refresh" {
 test "ep_net_ice_restart_while_relayed" {
     provide {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
-        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, p2p_core.McTestCrypto, p2p_dtls.Unaudited, tls.Unaudited,
     } {
         let rl = ment_relay_new(ment_sig_cfg(p2p_relay.MR_SIG_DEFAULT_MAX_TX_BUF))?
         defer ment_relay_close(move rl)
@@ -2421,7 +2421,7 @@ test "ep_net_ice_restart_while_relayed" {
 test "ep_net_nat_eim_hole_punch_and_turn" {
     provide {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
-        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, p2p_core.McTestCrypto, p2p_dtls.Unaudited, tls.Unaudited,
     } {
         let rl_nat = ment_relay_new(ment_sig_cfg(p2p_relay.MR_SIG_DEFAULT_MAX_TX_BUF))?
         defer ment_relay_close(move rl_nat)
@@ -2599,7 +2599,7 @@ test "ep_net_nat_eim_hole_punch_and_turn" {
 test "ep_net_wss_tls13_auth_and_limits" {
     provide {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
-        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, p2p_core.McTestCrypto, p2p_dtls.Unaudited, tls.Unaudited,
     } {
         let res = ment_wss_auth_scenario("")
         assert res.ok
@@ -2670,7 +2670,7 @@ test "ep_net_wss_tls13_auth_and_limits" {
 test "ep_net_glare_protocol_auth_pin_abort_pair" {
     provide {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
-        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, p2p_core.McTestCrypto, p2p_dtls.Unaudited, tls.Unaudited,
     } {
         let rl = ment_relay_new(ment_sig_cfg(p2p_relay.MR_SIG_DEFAULT_MAX_TX_BUF))?
         defer ment_relay_close(move rl)
@@ -3041,7 +3041,7 @@ test "ep_net_glare_protocol_auth_pin_abort_pair" {
 test "ep_net_ipv6_loopback" {
     provide {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
-        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, p2p_core.McTestCrypto, p2p_dtls.Unaudited, tls.Unaudited,
     } {
         let cfg = ment_cfg([0x61; 32], [], true)
         cfg.ipv6 = .Some(true)
@@ -3062,7 +3062,7 @@ test "ep_net_ipv6_loopback" {
 test "ep_net_fix_security_regressions" {
     provide {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
-        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, p2p_core.McTestCrypto, p2p_dtls.Unaudited, tls.Unaudited,
     } {
         let rl = ment_relay_new(ment_sig_cfg(p2p_relay.MR_SIG_DEFAULT_MAX_TX_BUF))?
         defer ment_relay_close(move rl)
@@ -3284,7 +3284,7 @@ test "ep_net_fix_security_regressions" {
 test "ep_net_wss_tls_close_notify_preserves_fatal" {
     provide {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
-        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, p2p_core.McTestCrypto, p2p_dtls.Unaudited, tls.Unaudited,
     } {
         let res = ment_wss_auth_scenario("duplicate_login")
         assert res.tls_est && res.http_101 && res.authed

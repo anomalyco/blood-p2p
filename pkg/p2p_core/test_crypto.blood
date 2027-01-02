@@ -1,0 +1,184 @@
+/// Test-only pure-Blood `crypto.Crypto` layer wrapping `crypto.Unaudited` and filling in NIST
+/// P-256 ECDH/ECDSA from `pkg/tls` so zero-FFI core unit tests (`test_caps: []`) and pure
+/// `verify.Sut` trait methods can execute DTLS 1.2 handshakes without `crypto.awslc`.
+///
+/// Never wire this layer in production binaries or libraries; native targets must use
+/// `crypto.awslc.Sys, crypto.awslc.Live`.
+namespace p2p_core
+
+priv fn mct_p256_scalar(scalar: [u8]) -> [u8; 32] fails { crypto.Error } {
+    if scalar.len() != 32 { fail crypto.Error.InvalidKeyLength }
+    let sk: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut sk, scalar)
+    if !tls.p256_scalar_valid(sk) {
+        std.mem.volatile_zero(mut sk)
+        fail crypto.Error.InvalidKey
+    }
+    sk
+}
+
+/// Test-only pure-Blood `crypto.Crypto` layer (`crypto.Unaudited` + `pkg/tls` P-256).
+pub layer McTestCrypto: crypto.Crypto {
+    fn ct_eq(a: [u8], b: [u8]) -> bool {
+        provide { crypto.Unaudited } { crypto.Crypto.ct_eq(a, b) }
+    }
+    fn sha256(data: [u8]) -> [u8; 32] fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.sha256(data)? }
+    }
+    fn sha384(data: [u8]) -> [u8; 48] fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.sha384(data)? }
+    }
+    fn sha512(data: [u8]) -> [u8; 64] fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.sha512(data)? }
+    }
+    fn sha1(data: [u8]) -> [u8; 20] fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.sha1(data)? }
+    }
+    fn md5(data: [u8]) -> [u8; 16] fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.md5(data)? }
+    }
+    fn hmac_sha1(key: [u8], data: [u8]) -> [u8; 20] fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.hmac_sha1(key, data)? }
+    }
+    fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.hmac_sha256(key, data)? }
+    }
+    fn hmac_sha384(key: [u8], data: [u8]) -> [u8; 48] fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.hmac_sha384(key, data)? }
+    }
+    fn hmac_sha512(key: [u8], data: [u8]) -> [u8; 64] fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.hmac_sha512(key, data)? }
+    }
+    fn hkdf_sha256_extract(salt: [u8], ikm: [u8]) -> [u8; 32] fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.hkdf_sha256_extract(salt, ikm)? }
+    }
+    fn hkdf_sha256_expand_into(prk: [u8], info: [u8], mut out: [u8]) fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.hkdf_sha256_expand_into(prk, info, mut out)? }
+    }
+    fn hkdf_sha384_extract(salt: [u8], ikm: [u8]) -> [u8; 48] fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.hkdf_sha384_extract(salt, ikm)? }
+    }
+    fn hkdf_sha384_expand_into(prk: [u8], info: [u8], mut out: [u8]) fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.hkdf_sha384_expand_into(prk, info, mut out)? }
+    }
+    fn hkdf_sha512_extract(salt: [u8], ikm: [u8]) -> [u8; 64] fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.hkdf_sha512_extract(salt, ikm)? }
+    }
+    fn hkdf_sha512_expand_into(prk: [u8], info: [u8], mut out: [u8]) fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.hkdf_sha512_expand_into(prk, info, mut out)? }
+    }
+    fn pbkdf2_sha256_into(password: [u8], salt: [u8], iterations: u32, mut out: [u8]) fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.pbkdf2_sha256_into(password, salt, iterations, mut out)? }
+    }
+    fn scrypt_into(password: [u8], salt: [u8], params: crypto.scrypt.Params, mut out: [u8]) fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.scrypt_into(password, salt, params, mut out)? }
+    }
+    fn argon2_hash_into(password: [u8], salt: [u8], params: crypto.argon2.Params, mut out: [u8]) fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.argon2_hash_into(password, salt, params, mut out)? }
+    }
+    fn ed25519_public_key(seed: [u8]) -> [u8; 32] fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.ed25519_public_key(seed)? }
+    }
+    fn ed25519_sign(seed: [u8], message: [u8]) -> [u8; 64] fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.ed25519_sign(seed, message)? }
+    }
+    fn ed25519_verify(public_key: [u8; 32], message: [u8], signature: [u8; 64]) -> bool {
+        provide { crypto.Unaudited } { crypto.Crypto.ed25519_verify(public_key, message, signature) }
+    }
+    fn x25519_public_key(scalar: [u8]) -> [u8; 32] fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.x25519_public_key(scalar)? }
+    }
+    fn x25519_shared_into(scalar: [u8], peer_public: [u8; 32], mut out: [u8]) fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.x25519_shared_into(scalar, peer_public, mut out)? }
+    }
+    fn aes_gcm_seal_into(key: [u8], nonce: [u8; 12], aad: [u8], plain: [u8], mut out: Vec<u8>) fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.aes_gcm_seal_into(key, nonce, aad, plain, mut out)? }
+    }
+    fn aes_gcm_open_into(key: [u8], nonce: [u8; 12], aad: [u8], sealed: [u8], mut out: Vec<u8>) fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.aes_gcm_open_into(key, nonce, aad, sealed, mut out)? }
+    }
+    fn chacha20_poly1305_seal_into(key: [u8], nonce: [u8; 12], aad: [u8], plain: [u8], mut out: Vec<u8>) fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.chacha20_poly1305_seal_into(key, nonce, aad, plain, mut out)? }
+    }
+    fn chacha20_poly1305_open_into(key: [u8], nonce: [u8; 12], aad: [u8], sealed: [u8], mut out: Vec<u8>) fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.chacha20_poly1305_open_into(key, nonce, aad, sealed, mut out)? }
+    }
+    fn xchacha20_poly1305_seal_into(key: [u8], nonce: [u8; 24], aad: [u8], plain: [u8], mut out: Vec<u8>) fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.xchacha20_poly1305_seal_into(key, nonce, aad, plain, mut out)? }
+    }
+    fn xchacha20_poly1305_open_into(key: [u8], nonce: [u8; 24], aad: [u8], sealed: [u8], mut out: Vec<u8>) fails { crypto.Error } {
+        provide { crypto.Unaudited } { crypto.Crypto.xchacha20_poly1305_open_into(key, nonce, aad, sealed, mut out)? }
+    }
+    fn rsa_verify(_m: [u8], _e: [u8], _p: crypto.rsa.Padding, _d: crypto.rsa.Digest, _msg: [u8], _sig: [u8]) -> bool fails { crypto.Error } {
+        fail crypto.Error.Unsupported
+    }
+    fn rsa_sign(_pk: [u8], _p: crypto.rsa.Padding, _d: crypto.rsa.Digest, _msg: [u8]) -> Vec<u8> fails { crypto.Error } {
+        fail crypto.Error.Unsupported
+    }
+    fn rsa_public_key(_pk: [u8]) -> (Vec<u8>, Vec<u8>) fails { crypto.Error } {
+        fail crypto.Error.Unsupported
+    }
+    fn p256_public_key(scalar: [u8]) -> [u8; 64] fails { crypto.Error } {
+        let sk = mct_p256_scalar(scalar)?
+        defer std.mem.volatile_zero(mut sk)
+        let buf = std.bytes.Bytes.with_capacity(65)
+        tls.p256_public(sk, mut buf)
+        if buf.len() != 65 { fail crypto.Error.Backend }
+        let out: [u8; 64] = [0u8; 64]
+        let _ = std.slice.copy_bytes(mut out, buf.view_range(1, 65))
+        out
+    }
+    fn p256_sign(scalar: [u8], message: [u8]) -> [u8; 64] fails { crypto.Error } {
+        let sk = mct_p256_scalar(scalar)?
+        defer std.mem.volatile_zero(mut sk)
+        let digest = provide { crypto.Unaudited } { crypto.Crypto.sha256(message)? }
+        let der = tls.ecdsa_p256_sign(sk, digest)
+        let .Some(rs) = mc_p256_der_to_p1363(der.view_of()) else { fail crypto.Error.Backend }
+        rs
+    }
+    fn p256_verify(public_xy: [u8; 64], message: [u8], signature: [u8; 64]) -> bool fails { crypto.Error } {
+        let pt: [u8; 65] = [0u8; 65]
+        pt[0] = 0x04u8
+        let _ = std.slice.copy_bytes(mut pt[1..65], public_xy)
+        let digest = provide { crypto.Unaudited } { crypto.Crypto.sha256(message)? }
+        let der = mc_p256_p1363_to_der(signature)
+        try {
+            tls.ecdsa_verify(tls.Curve.P256, pt, digest, der.view_of())?
+            true
+        } catch {
+            tls.BadSignature { .. } => false
+        }
+    }
+    fn p256_ecdh_into(scalar: [u8], peer_xy: [u8; 64], mut out: [u8]) fails { crypto.Error } {
+        if out.len() != 32 { fail crypto.Error.InvalidOutputLength }
+        let sk = mct_p256_scalar(scalar)?
+        defer std.mem.volatile_zero(mut sk)
+        let pt: [u8; 65] = [0u8; 65]
+        pt[0] = 0x04u8
+        let _ = std.slice.copy_bytes(mut pt[1..65], peer_xy)
+        let shared: tls.Secret32 = try {
+            tls.p256_shared(sk, pt)?
+        } catch {
+            tls.BadKeyShare { .. } => {
+                std.mem.volatile_zero(mut out)
+                fail crypto.Error.InvalidKey
+            }
+        }
+        let raw = shared.expose()
+        shared.wipe()
+        let _ = std.slice.copy_bytes(mut out, raw)
+        std.mem.volatile_zero(mut raw)
+    }
+    fn p384_public_key(_scalar: [u8]) -> [u8; 96] fails { crypto.Error } {
+        fail crypto.Error.Unsupported
+    }
+    fn p384_sign(_scalar: [u8], _message: [u8]) -> [u8; 96] fails { crypto.Error } {
+        fail crypto.Error.Unsupported
+    }
+    fn p384_verify(_public_xy: [u8; 96], _message: [u8], _signature: [u8; 96]) -> bool fails { crypto.Error } {
+        fail crypto.Error.Unsupported
+    }
+    fn p384_ecdh_into(_scalar: [u8], _peer_xy: [u8; 96], mut _out: [u8]) fails { crypto.Error } {
+        fail crypto.Error.Unsupported
+    }
+}

@@ -202,7 +202,7 @@ test "loopback UDP bind, ephemeral port, WouldBlock, send, recv, and close" {
 }
 
 test "mio_next_wait_ms clamps deadlines and mio_step_udp_batch drives loopback handshake" {
-    provide { std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, UdpBatch.Fallback, crypto.awslc.Sys, crypto.awslc.Live } {
+    provide { std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, UdpBatch.Fallback, crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.Live } {
         let lo = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [127, 0, 0, 1] }, port: 0 }
         let sa = mio_bind_udp(lo)?
         defer mio_close(move sa)

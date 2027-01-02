@@ -16,7 +16,7 @@ pub fn mn_table_new(max_conns: u64) -> ConnTable {
     ConnTable { slots: [], next_gen: 1, max_conns }
 }
 
-pub fn mn_table_insert(mut t: ConnTable, move cfg_and_conn: P2pConn) -> Result<p2p_core.ConnId, p2p_core.P2pErr> {
+pub fn mn_table_insert(mut t: ConnTable, move cfg_and_conn: P2pConn) -> Result<p2p_core.ConnId, p2p_core.P2pErr> needs { dtls.Dtls } {
     if cfg_and_conn.phase == .Closed {
         mn_wipe(mut cfg_and_conn)
         return .Err(.Closed)
@@ -56,20 +56,20 @@ pub fn mn_table_len(t: ConnTable) -> u64 {
     n
 }
 
-pub fn mn_table_remove(mut t: ConnTable, id: p2p_core.ConnId) -> bool {
+pub fn mn_table_remove(mut t: ConnTable, id: p2p_core.ConnId) -> bool needs { dtls.Dtls } {
     let .Some(i) = mn_slot(t, id) else { return false }
     mn_wipe(mut t.slots[i].conn)
     t.slots[i].conn.id.gen = 0
     true
 }
 
-pub fn mn_table_next_deadline_ns(t: ConnTable) -> Option<u64> {
+pub fn mn_table_next_deadline_ns(t: ConnTable) -> Option<u64> needs { dtls.Dtls } {
     let next: Option<u64> = .None
     for slot in t.slots { next = mn_earlier(next, mn_next_deadline_ns(slot.conn)) }
     next
 }
 
-pub fn mn_table_on_timer(mut t: ConnTable, now_ns: u64) -> Vec<(p2p_core.ConnId, P2pAction)> needs { crypto.Crypto } {
+pub fn mn_table_on_timer(mut t: ConnTable, now_ns: u64) -> Vec<(p2p_core.ConnId, P2pAction)> needs { crypto.Crypto, dtls.Dtls } {
     let out: Vec<(p2p_core.ConnId, P2pAction)> = []
     for slot in mut t.slots {
         if slot.conn.phase == .Closed { continue }
@@ -82,17 +82,17 @@ pub fn mn_table_on_timer(mut t: ConnTable, now_ns: u64) -> Vec<(p2p_core.ConnId,
     out
 }
 
-pub fn mn_table_send(mut t: ConnTable, id: p2p_core.ConnId, stream_id: u16, bytes: [u8], now_ns: u64) -> (p2p_core.SendResult, Vec<P2pAction>) needs { crypto.Crypto } {
+pub fn mn_table_send(mut t: ConnTable, id: p2p_core.ConnId, stream_id: u16, bytes: [u8], now_ns: u64) -> (p2p_core.SendResult, Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let .Some(i) = mn_slot(t, id) else { return (.Closed, []) }
     mn_send(mut t.slots[i].conn, stream_id, bytes, now_ns)
 }
 
-pub fn mn_table_on_udp(mut t: ConnTable, id: p2p_core.ConnId, local: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
+pub fn mn_table_on_udp(mut t: ConnTable, id: p2p_core.ConnId, local: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let .Some(i) = mn_slot(t, id) else { return [] }
     mn_on_udp(mut t.slots[i].conn, local, remote, raw, now_ns)
 }
 
-pub fn mn_table_on_relay(mut t: ConnTable, id: p2p_core.ConnId, raw: [u8], now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
+pub fn mn_table_on_relay(mut t: ConnTable, id: p2p_core.ConnId, raw: [u8], now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let .Some(i) = mn_slot(t, id) else { return [] }
     mn_on_relay_data(mut t.slots[i].conn, raw, now_ns)
 }
@@ -102,17 +102,17 @@ pub fn mn_table_describe(t: ConnTable, id: p2p_core.ConnId) -> Option<PathInfo> 
     .Some(mn_describe(t.slots[i].conn))
 }
 
-pub fn mn_table_close(mut t: ConnTable, id: p2p_core.ConnId, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
+pub fn mn_table_close(mut t: ConnTable, id: p2p_core.ConnId, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let .Some(i) = mn_slot(t, id) else { return [] }
     mn_close(mut t.slots[i].conn, now_ns)
 }
 
-pub fn mn_table_abort(mut t: ConnTable, id: p2p_core.ConnId, reason: CloseReason) -> Vec<P2pAction> needs { crypto.Crypto } {
+pub fn mn_table_abort(mut t: ConnTable, id: p2p_core.ConnId, reason: CloseReason) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let .Some(i) = mn_slot(t, id) else { return [] }
     mn_abort(mut t.slots[i].conn, reason)
 }
 
-pub fn mn_table_update_relay(mut t: ConnTable, id: p2p_core.ConnId, ready: bool, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
+pub fn mn_table_update_relay(mut t: ConnTable, id: p2p_core.ConnId, ready: bool, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let .Some(i) = mn_slot(t, id) else { return [] }
     mn_update_relay(mut t.slots[i].conn, ready, now_ns)
 }
@@ -122,17 +122,17 @@ pub fn mn_table_open_stream(mut t: ConnTable, id: p2p_core.ConnId) -> Result<u16
     mn_open_stream(mut t.slots[i].conn)
 }
 
-pub fn mn_table_close_stream(mut t: ConnTable, id: p2p_core.ConnId, stream_id: u16, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
+pub fn mn_table_close_stream(mut t: ConnTable, id: p2p_core.ConnId, stream_id: u16, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let .Some(i) = mn_slot(t, id) else { return [] }
     mn_close_stream(mut t.slots[i].conn, stream_id, now_ns)
 }
 
-pub fn mn_table_reset_stream(mut t: ConnTable, id: p2p_core.ConnId, stream_id: u16, code: u16, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
+pub fn mn_table_reset_stream(mut t: ConnTable, id: p2p_core.ConnId, stream_id: u16, code: u16, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let .Some(i) = mn_slot(t, id) else { return [] }
     mn_reset_stream(mut t.slots[i].conn, stream_id, code, now_ns)
 }
 
-pub fn mn_table_wipe(mut t: ConnTable) {
+pub fn mn_table_wipe(mut t: ConnTable) needs { dtls.Dtls } {
     for slot in mut t.slots { mn_wipe(mut slot.conn) }
     t.slots = []
 }
