@@ -77,7 +77,6 @@ struct ScFlight {
     gap_acked: bool
     ever_gap_acked: bool
     retransmit: bool
-    fast: bool
 }
 
 pub struct ScTx {
@@ -92,6 +91,8 @@ pub struct ScTx {
     head: u64
     unsent: u64
     gap_count: u64
+    fast: bool
+    rtx_budget: u64
     rtx_count: u64
     max_tx_bytes: u64
     buffered: u64
@@ -106,7 +107,7 @@ pub fn sc_tx(tsn: u32, mtu: u64, rwnd: u32) -> ScTx {
     ScTx {
         cc: sc_cong(mtu, rwnd), next_tsn: tsn, highest_sent: prev,
         cum_ack: prev, highest_sack_tsn: prev, peer_rwnd: rwnd.to_u64(), next_ssn: Map.new(),
-        queue: [], head: 0, unsent: 0, gap_count: 0, rtx_count: 0,
+        queue: [], head: 0, unsent: 0, gap_count: 0, rtx_count: 0, fast: false, rtx_budget: 0,
         max_tx_bytes: 4194304, buffered: 0, flight: 0, outstanding: 0,
         t3: .None, timeouts: 0,
     }
@@ -149,7 +150,7 @@ priv fn sc_enqueue(mut tx: ScTx, h: ScHeader, sid: u16, ppid: u32, data: [u8], u
         let packet = sc_encode_data(h, flags, tsn, sid, ssn, ppid, data[lo..hi])
         tx.queue.push(ScFlight {
             tsn, packet, payload: hi - lo, sent_at: 0, transmissions: 0, miss_count: 0,
-            gap_acked: false, ever_gap_acked: false, retransmit: false, fast: false,
+            gap_acked: false, ever_gap_acked: false, retransmit: false,
         })
         tx.next_tsn = tsn.wrapping_add(1)
     }
@@ -165,7 +166,6 @@ priv fn sc_send_slot(mut tx: ScTx, i: u64, now: u64, mut packets: Vec<Vec<u8>>) 
     tx.queue[i].sent_at = now
     tx.queue[i].retransmit = false
     tx.queue[i].miss_count = 0
-    tx.queue[i].fast = false
     tx.flight += tx.queue[i].packet.len()
     tx.outstanding += tx.queue[i].payload
     packets.push(tx.queue[i].packet.clone())
@@ -177,15 +177,17 @@ priv fn sc_send_slot(mut tx: ScTx, i: u64, now: u64, mut packets: Vec<Vec<u8>>) 
 priv fn sc_flush(mut tx: ScTx, now: u64) -> Vec<Vec<u8>> {
     let packets: Vec<Vec<u8>> = []
     if tx.rtx_count > 0 {
-        let len = tx.queue.len()
-        let i = tx.head
-        while i < len && tx.rtx_count > 0 {
-            if tx.queue[i].retransmit && !tx.queue[i].gap_acked
-                && (tx.queue[i].fast || tx.flight < tx.cc.cwnd) {
-                tx.rtx_count -= 1
-                sc_send_slot(mut tx, i, now, mut packets)
-            }
-            i += 1
+        // One packet may bypass cwnd on entry to fast recovery. Further
+        // retries share a Max.Burst budget across flushes until ACK progress.
+        for i in tx.head..tx.queue.len() {
+            if tx.rtx_count == 0 { break }
+            if tx.rtx_budget == 0 || (!tx.fast && tx.flight >= tx.cc.cwnd) { return packets }
+            if !tx.queue[i].retransmit || tx.queue[i].gap_acked { continue }
+            if tx.peer_rwnd == 0 && tx.outstanding != 0 && !tx.fast { return packets }
+            tx.fast = false
+            tx.rtx_budget -= 1
+            tx.rtx_count -= 1
+            sc_send_slot(mut tx, i, now, mut packets)
         }
     }
     let len = tx.queue.len()
@@ -309,6 +311,7 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
     if p2p_core.mc_seq32_lt(tx.highest_sack_tsn, tx.cum_ack) {
         tx.highest_sack_tsn = tx.cum_ack
     }
+    if advance || acked > 0 { tx.rtx_budget = 4 }
     if advance {
         sc_increase(mut tx.cc, acked, prev_flight)
         if tx.cc.recovery is .Some(end) {
@@ -327,12 +330,15 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
                 tx.flight -= tx.queue[i].packet.len()
                 tx.outstanding -= tx.queue[i].payload
                 tx.queue[i].retransmit = true
-                tx.queue[i].fast = true
                 tx.rtx_count += 1
-                if tx.cc.recovery is .None { sc_loss(mut tx.cc, true, tx.highest_sent) }
+                if tx.cc.recovery is .None {
+                    tx.fast = true
+                    sc_loss(mut tx.cc, true, tx.highest_sent)
+                }
             }
         }
     }
+    if tx.rtx_count == 0 { tx.fast = false }
     // Only cumulative progress releases retained packets, even at zero flight.
     if tx.flight == 0 { tx.cc.partial_bytes_acked = 0 }
     if tx.head == tx.unsent {
@@ -350,9 +356,10 @@ priv fn sc_timeout(mut tx: ScTx) -> bool {
     for i in tx.head..tx.unsent {
         tx.queue[i].gap_acked = false
         tx.queue[i].retransmit = true
-        tx.queue[i].fast = false
         tx.queue[i].miss_count = 0
     }
+    tx.fast = false
+    tx.rtx_budget = 1
     tx.gap_count = 0
     tx.rtx_count = tx.unsent - tx.head
     tx.flight = 0

@@ -1,0 +1,117 @@
+namespace p2p_sctp
+
+test "reused SID delivers only the new generation of ordered messages" { provide { crypto.Unaudited } {
+    let (a, b) = sc_test_pair()
+    sc_test_channel(mut a, mut b, 0)
+    let (_, data) = sc_send(mut a, 0, 53, "old", false, 20)
+    let old = data[0].clone()
+    old[23] = 2
+    sc_test_reseal(mut old)
+    let _ = sc_on_packet(mut b, old, 21)
+    assert b.rx.held_chunks == 1
+    let req = sc_close_channel(mut a, 0, 40)
+    let responses = sc_test_packets(sc_on_packet(mut b, req[0], 41))
+    let _ = sc_on_packet(mut a, responses[0], 43)
+    let ev = sc_on_packet(mut a, responses[1], 44)
+    let closed = sc_on_packet(mut b, sc_test_packet(ev), 45)
+    assert closed[0] is .ChannelClosed { stream_id: 0 }
+    let .Some((sid, packets)) = sc_open_channel(mut a, "new", "", 46) else { assert false; return }
+    let opened = sc_on_packet(mut b, packets[0], 47)
+    let (_, fresh) = sc_send(mut a, sid, 53, "fresh", false, 48)
+    let messages = sc_on_packet(mut b, fresh[0], 49)
+    assert sc_test_message(messages, 53, "fresh")
+    assert !sc_test_message(messages, 53, "old")
+    let (_, next) = sc_send(mut a, sid, 53, "next", false, 50)
+    assert sc_test_message(sc_on_packet(mut b, next[0], 51), 53, "next")
+    assert sid == 0 && opened.len() > 1
+}}
+
+test "4096 cumulatively acknowledged non-final fragments abort and release storage" { provide { crypto.Unaudited } {
+    let (a, b) = sc_test_pair()
+    let first = a.tx.next_tsn
+    for i in 0u32..4096 {
+        let flags: u8 = if i == 0 { 2 } else { 0 }
+        let pkt = sc_packet(a, .Data(ScData { flags, tsn: first.wrapping_add(i), stream_id: 0, ssn: 0, ppid: 53, payload: [1u8] }))
+        let events = sc_on_packet(mut b, pkt, 10)
+        if i < 4095 { assert b.state == .Established }
+        else { assert events.len() == 2 && events[1] is .Closed { .. } && sc_test_packet(events)[12] == 6 }
+    }
+    assert b.state == .Closed && b.rx.buffered == 0 && b.rx.parts.is_empty()
+}}
+
+test "zero window fast retransmit burst" { provide { crypto.Unaudited } {
+    let (a, b) = sc_test_pair()
+    let cum = a.tx.cum_ack
+    for i in 0u64..360 {
+        let data = sc_encode_data(sc_header(b, a.local.init_tag), 3, b.local.init_tsn.wrapping_add(i.to_u32()), (2 * i + 1).to_u16(), 0, PPID_DCEP, sc_dcep_open("other", "", 256))
+        let _ = sc_on_packet(mut a, data, 10)
+    }
+    assert a.tx.unsent == 360
+    for i in 358u64..361 {
+        let sack = sc_packet(b, .Sack(ScSack {
+            cum_tsn_ack: cum, a_rwnd: 0, gap_blocks: [(358, i.to_u16())], dup_tsns: [],
+        }))
+        let result = sc_on_packet(mut a, sack, 12 + i)
+        if i == 360 { assert result.len() == 1 && a.tx.rtx_count == 356 && a.tx.flight <= a.tx.cc.cwnd }
+    }
+    let .Some(at) = a.tx.t3 else { assert false; return }
+    assert sc_on_timer(mut a, at - 1).is_empty()
+    let retry = sc_on_timer(mut a, at)
+    assert retry.len() == 1 && a.tx.rtx_count == 359
+    let progress = sc_packet(b, .Sack(ScSack {
+        cum_tsn_ack: cum.wrapping_add(1), a_rwnd: 65536, gap_blocks: [], dup_tsns: [],
+    }))
+    assert sc_on_packet(mut a, progress, at + 1).len() == 4
+    assert sc_on_packet(mut a, progress, at + 2).is_empty()
+}}
+
+test "stream reset purges partial and held data while preserving other streams" { provide { crypto.Unaudited } {
+    let (a, b) = sc_test_pair()
+    let ready: Vec<ScData> = []
+    let first = a.tx.next_tsn
+    for i in 0u32..4 {
+        let flags: u8 = if i < 2 { 3 } else { 2 }
+        sc_receive(mut b.rx, ScData {
+            flags, tsn: first.wrapping_add(i * 2), stream_id: (i % 2).to_u16(),
+            ssn: 1, ppid: 53, payload: [1u8],
+        }, mut ready)
+    }
+    assert b.rx.buffered == 4 && b.rx.held_chunks == 2
+    for i in 0u32..2 {
+        let req = std.bytes.Bytes.new()
+        req.push_u32_be(b.peer_seq)
+        req.push_u32_be(0)
+        req.push_u32_be(b.rx.cum_tsn_ack)
+        if i == 0 { req.push_u16_be(0) }
+        assert sc_request(mut b, req.into_vec()) == 1
+        assert b.rx.seen.len() == 3
+        if i == 0 {
+            assert b.rx.buffered == 2 && b.rx.parts.len() == 1 && b.rx.parts[0].stream_id == 1
+            assert b.rx.held_chunks == 1 && b.rx.by_ssn.get(sc_key(1, 1))? == 0
+            assert b.rx.by_end.get(first.wrapping_add(2))? == 0
+        }
+    }
+    assert b.rx.buffered == 0 && b.rx.parts.is_empty() && b.rx.held_chunks == 0
+    assert b.rx.by_ssn.len() == 0 && b.rx.by_end.len() == 0
+}}
+
+test "final fragment may use the last receive slot" {
+    let rx = sc_rx(1)
+    rx.max_rx_chunks = 2
+    let ready: Vec<ScData> = []
+    sc_receive(mut rx, ScData { flags: 2, tsn: 1, stream_id: 0, ssn: 0, ppid: 53, payload: [1u8] }, mut ready)
+    sc_receive(mut rx, ScData { flags: 1, tsn: 2, stream_id: 0, ssn: 0, ppid: 53, payload: [2u8] }, mut ready)
+    assert !rx.invalid && ready.len() == 1 && rx.buffered == 0
+}
+
+test "delivered gap reports cannot free a full fragment buffer" {
+    let rx = sc_rx(1)
+    rx.max_rx_chunks = 3
+    let ready: Vec<ScData> = []
+    sc_receive(mut rx, ScData { flags: 7, tsn: 5, stream_id: 1, ssn: 0, ppid: 53, payload: [1u8] }, mut ready)
+    for i in 1u32..4 {
+        let flags: u8 = if i == 1 { 2 } else { 0 }
+        sc_receive(mut rx, ScData { flags, tsn: i, stream_id: 0, ssn: 0, ppid: 53, payload: [1u8] }, mut ready)
+    }
+    assert ready.len() == 1 && rx.invalid
+}

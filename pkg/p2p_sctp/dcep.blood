@@ -364,6 +364,7 @@ priv fn sc_request(mut a: ScAssoc, value: [u8]) -> u32 {
     if a.has_reset_seq && seq == a.peer_seq.wrapping_sub(1) { return 1 }
     if seq != a.peer_seq { return 5 }
     if !p2p_core.mc_seq32_le(std.bytes.load_u32_be(value, 8), a.rx.cum_tsn_ack) { return 6 }
+    let streams: Map<u16, bool> = Map.new()
     if value.len() == 12 {
         a.rx.expected = Map.new()
         for c in mut a.channels {
@@ -373,10 +374,13 @@ priv fn sc_request(mut a: ScAssoc, value: [u8]) -> u32 {
     } else {
         let i: u64 = 12
         while i < value.len() {
-            sc_reset_in(mut a, std.bytes.load_u16_be(value, i))
+            let sid = std.bytes.load_u16_be(value, i)
+            streams.insert(sid, true)
+            sc_reset_in(mut a, sid)
             i += 2
         }
     }
+    sc_purge(mut a.rx, streams, value.len() == 12)
     a.peer_seq = seq.wrapping_add(1)
     a.has_reset_seq = true
     1

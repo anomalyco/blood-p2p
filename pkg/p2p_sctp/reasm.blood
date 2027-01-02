@@ -100,6 +100,29 @@ priv fn sc_unhold(mut rx: ScRx, i: u64) -> Option<ScData> {
     .Some(h.data)
 }
 
+/// Keep TSN receipt history across stream resets, but discard payloads and
+/// SSN indexes. Compact once even for a request naming many streams.
+priv fn sc_purge(mut rx: ScRx, streams: Map<u16, bool>, all: bool) {
+    let keep: u64 = 0
+    for i in 0u64..rx.parts.len() {
+        if all || (streams.get(rx.parts[i].stream_id) ?? false) {
+            rx.buffered -= rx.parts[i].payload.len()
+        } else {
+            if keep != i { std.slice.swap(mut rx.parts, keep, i) }
+            keep += 1
+        }
+    }
+    rx.parts.truncate(keep)
+    let i: u64 = 0
+    while i < rx.held.len() {
+        if all || (streams.get(rx.held[i].data.stream_id) ?? false) {
+            let _ = sc_unhold(mut rx, i)
+        } else {
+            i += 1
+        }
+    }
+}
+
 priv fn sc_complete(mut rx: ScRx, move d: ScData, chunks: u64, mut ready: Vec<ScData>) {
     if (d.flags & 4) != 0 { ready.push(move d); return }
     let sid = d.stream_id
@@ -294,6 +317,16 @@ priv fn sc_receive_owned(mut rx: ScRx, move d: ScData, mut ready: Vec<ScData>, m
     }
     rx.buffered += n
     if !fast_skip { sc_deliver(mut rx, mut ready) }
+    // Check after delivery so E can use the last slot. Only undelivered
+    // gap data can be withdrawn to admit another fragment (see sc_room).
+    if sc_rwnd(rx) == 0 {
+        let count = rx.parts.len()
+        if count > 0 && p2p_core.mc_seq32_lt(rx.cum_tsn_ack, rx.parts[count - 1].tsn) { return }
+        for h in rx.held {
+            if p2p_core.mc_seq32_lt(rx.cum_tsn_ack, h.data.tsn) { return }
+        }
+        rx.invalid = true
+    }
 }
 
 pub fn sc_receive(mut rx: ScRx, d: ScData, mut ready: Vec<ScData>) {

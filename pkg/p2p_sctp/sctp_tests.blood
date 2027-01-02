@@ -695,7 +695,8 @@ test "INIT-ACK initializes ssthresh, CookieWait rejects T=1 ABORT and P3 guards"
     let (_, _) = sc_send(mut a, 0, 53, "fast", false, 12)
     a.tx.queue[2].transmissions = 1
     a.tx.queue[2].retransmit = true
-    a.tx.queue[2].fast = true
+    a.tx.fast = true
+    a.tx.rtx_budget = 4
     a.tx.rtx_count = 1
     let burst = sc_flush(mut a.tx, 13)
     assert burst.len() == 1 && p2p_core.mc_ct_eq(burst[0], a.tx.queue[2].packet)
