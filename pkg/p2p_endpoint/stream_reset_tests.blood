@@ -1,0 +1,172 @@
+/// Regression tests ensuring reset streams ignore trailing Frame and StreamHalfClosed events.
+namespace p2p_endpoint
+
+priv fn mesr_make_entry(cid: p2p_core.ConnId, raw_datachannel: bool, peer_byte: u8) -> ConnEntry {
+    let pcfg = p2p_conn.mn_config(cid, [3u8; 32], false, "abcd", "abcdefghijklmnopqrstuv", 42)
+    defer p2p_core.mc_wipe(mut pcfg.ed25519_seed)
+    let conn = p2p_conn.mn_new(pcfg, [5u8; 32], 1_700_000_000, 0)
+    ConnEntry {
+        id: cid, conn, remote_key: [peer_byte; 32], protocol: "", is_initiator: false, raw_datachannel,
+        connected: true, closed: false, close_reason: .None, close_retryable: false,
+        rx_high_water: 2048, manual_rx_credit: true, max_rx_bytes: 4096, rx_bytes_total: 0, rx_msgs_total: 0,
+        accept_token: 0, accept_deadline: .None, announce_on_connect: false,
+        expected_peer_key: .None, dial_pin: .None, dial_opts: .None,
+        offer_failed: false, ignore_relay_until_answer: false, pending_remote_cands: std.VecDeque.new(), streams: [],
+        udp_packets_tx: 0, udp_packets_rx: 0, relay_frames_tx: 0, relay_frames_rx: 0,
+        path_mode: .None, path_phase: .Connected, path_rtt_ms: 0, path_ice_gen: 0,
+        path_peer_key: .None, path_local_addr: .None, path_remote_addr: .None, path_unacked_bytes: 0,
+        native: std.Default.default(), pace: std.Default.default(),
+    }
+}
+
+test "ep_stream_overflow_ignores_trailing_frame_and_half_close" {
+    provide {
+        std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, crypto.Unaudited,
+    } {
+        let cfg = me_config([3u8; 32])
+        cfg.relay_urls = []
+        cfg.udp = false
+        cfg.stun = .Disabled
+        let .Ok(ep) = me_bind(cfg) else { assert false; return }
+        defer me_close(move ep, .None, 0u64)
+
+        let .Ok((idx, cid)) = me_store_reserve_id(mut ep.store) else { assert false; return }
+        let entry = mesr_make_entry(cid, false, 6u8)
+        let sidx = me_stream_ensure(mut entry, 1u16, true)
+        for _ in 0u64..ME_MAX_STREAM_RX_MSGS {
+            entry.streams[sidx].rx.push_back([])
+        }
+        entry.rx_msgs_total = ME_MAX_STREAM_RX_MSGS
+
+        let trailing: Vec<u8> = Vec.filled(1024, 0xabu8)
+        let oversized: Vec<u8> = Vec.filled(8192, 0xcdu8)
+        let acts: Vec<p2p_conn.P2pAction> = [
+            .Event { ev: .Frame { stream_id: 1u16, bytes: [] } },
+            .Event { ev: .Frame { stream_id: 1u16, bytes: move trailing } },
+            .Event { ev: .Frame { stream_id: 1u16, bytes: move oversized } },
+            .Event { ev: .StreamHalfClosed { stream_id: 1u16 } },
+            .Event { ev: .Frame { stream_id: 3u16, bytes: [0x42u8] } },
+        ]
+        me_dispatch(mut ep, mut entry, move acts, 10)
+
+        assert !entry.closed
+        let .Some(i1) = me_stream_find(entry, 1u16) else { assert false; return }
+        assert entry.streams[i1].reset_code == .Some(p2p_conn.MN_RST_FLOW_CONTROL)
+        assert entry.streams[i1].rx.is_empty() && entry.streams[i1].rx_bytes == 0
+        assert entry.streams[i1].local_fin && entry.streams[i1].remote_fin
+        assert entry.rx_bytes_total == 1 && entry.rx_msgs_total == 1
+
+        let saw_s1_ready = false
+        let saw_s1_half = false
+        let saw_s3_ready = false
+        while me_poll_event(mut ep) is .Some(ev) {
+            match ev {
+                .FrameReady { stream } => {
+                    if stream.id == 1u16 { saw_s1_ready = true }
+                    if stream.id == 3u16 { saw_s3_ready = true }
+                }
+                .StreamHalfClosed { stream } => {
+                    if stream.id == 1u16 { saw_s1_half = true }
+                }
+                _ => ()
+            }
+        }
+        assert !saw_s1_ready && !saw_s1_half && saw_s3_ready
+
+        me_store_insert(mut ep.store, idx, cid, move entry)
+        match me_try_recv(mut ep, cid, 1u16) {
+            .Reset { code } => assert code == p2p_conn.MN_RST_FLOW_CONTROL
+            _ => assert false
+        }
+        match me_try_recv(mut ep, cid, 3u16) {
+            .Data { bytes } => assert bytes.len() == 1 && bytes[0] == 0x42u8
+            _ => assert false
+        }
+        let .Some(after) = me_store_take(mut ep.store, cid) else { assert false; return }
+        assert after.rx_bytes_total == 0 && after.rx_msgs_total == 0
+        me_store_restore(mut ep.store, move after)
+    }
+}
+
+test "ep_stream_reset_ignores_trailing_until_reopened_and_raw" {
+    provide {
+        std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, crypto.Unaudited,
+    } {
+        let cfg = me_config([3u8; 32])
+        cfg.relay_urls = []
+        cfg.udp = false
+        cfg.stun = .Disabled
+        let .Ok(ep) = me_bind(cfg) else { assert false; return }
+        defer me_close(move ep, .None, 0u64)
+
+        let .Ok((idx, cid)) = me_store_reserve_id(mut ep.store) else { assert false; return }
+        let entry = mesr_make_entry(cid, false, 7u8)
+        let reset_acts: Vec<p2p_conn.P2pAction> = [
+            .Event { ev: .StreamReset { stream_id: 1u16, code: 7u16 } },
+            .Event { ev: .Frame { stream_id: 1u16, bytes: [1u8, 2u8, 3u8] } },
+            .Event { ev: .StreamHalfClosed { stream_id: 1u16 } },
+        ]
+        me_dispatch(mut ep, mut entry, move reset_acts, 20)
+        assert entry.streams[0].reset_code == .Some(7u16)
+        assert entry.streams[0].rx.is_empty() && entry.streams[0].rx_bytes == 0
+        assert entry.rx_bytes_total == 0 && entry.rx_msgs_total == 0
+
+        let saw_reset = false
+        let saw_spurious = false
+        while me_poll_event(mut ep) is .Some(ev) {
+            match ev {
+                .StreamReset { stream, code } => {
+                    if stream.id == 1u16 && code == 7u16 { saw_reset = true }
+                }
+                .FrameReady { .. } | .StreamHalfClosed { .. } => saw_spurious = true
+                _ => ()
+            }
+        }
+        assert saw_reset && !saw_spurious
+
+        // A fresh carrier stream incarnation reusing the ID clears reset_code via StreamOpened.
+        let reopen_acts: Vec<p2p_conn.P2pAction> = [
+            .Event { ev: .StreamOpened { stream_id: 1u16 } },
+            .Event { ev: .Frame { stream_id: 1u16, bytes: [9u8, 8u8] } },
+            .Event { ev: .StreamHalfClosed { stream_id: 1u16 } },
+        ]
+        me_dispatch(mut ep, mut entry, move reopen_acts, 30)
+        assert entry.streams[0].reset_code is .None
+        assert entry.streams[0].rx.len() == 1 && entry.streams[0].rx_bytes == 2
+        assert entry.streams[0].remote_fin
+        assert entry.rx_bytes_total == 2 && entry.rx_msgs_total == 1
+
+        let saw_open = false
+        let saw_ready = false
+        let saw_half = false
+        while me_poll_event(mut ep) is .Some(ev) {
+            match ev {
+                .StreamOpened { stream } => { if stream.id == 1u16 { saw_open = true } }
+                .FrameReady { stream } => { if stream.id == 1u16 { saw_ready = true } }
+                .StreamHalfClosed { stream } => { if stream.id == 1u16 { saw_half = true } }
+                _ => ()
+            }
+        }
+        assert saw_open && saw_ready && saw_half
+        me_store_insert(mut ep.store, idx, cid, move entry)
+
+        // Locally reset raw datachannel stream 0 also ignores trailing frames until reopened.
+        let .Ok((ridx, rcid)) = me_store_reserve_id(mut ep.store) else { assert false; return }
+        let raw_entry = mesr_make_entry(rcid, true, 8u8)
+        let _ = me_stream_ensure(mut raw_entry, 0u16, false)
+        me_store_insert(mut ep.store, ridx, rcid, move raw_entry)
+        me_reset_stream(mut ep, rcid, 0u16, 5u16)
+        let .Some(rtaken) = me_store_take(mut ep.store, rcid) else { assert false; return }
+        let raw_acts: Vec<p2p_conn.P2pAction> = [
+            .Event { ev: .Frame { stream_id: 2u16, bytes: [0x11u8, 0x22u8] } },
+            .Event { ev: .StreamHalfClosed { stream_id: 2u16 } },
+        ]
+        me_dispatch(mut ep, mut rtaken, move raw_acts, 40)
+        assert rtaken.streams[0].reset_code == .Some(5u16)
+        assert rtaken.rx_bytes_total == 0 && rtaken.rx_msgs_total == 0
+        assert me_poll_event(mut ep) is .None
+        me_store_restore(mut ep.store, move rtaken)
+    }
+}

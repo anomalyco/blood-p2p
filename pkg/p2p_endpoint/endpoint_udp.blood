@@ -50,51 +50,11 @@ pub fn me_attach_current_candidates(ep: Endpoint, mut c: p2p_conn.P2pConn, gen: 
 }
 
 /// Sends one UDP datagram on the selected family socket.
-pub fn me_udp_send_ep(mut ep: Endpoint, v6: bool, to: p2p_core.SocketAddr, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+pub fn me_udp_send_ep(mut ep: Endpoint, v6: bool, to: p2p_core.SocketAddr, bytes: [u8]) -> bool needs { std.sys.Net } {
     if v6 {
-        let taken = std.mem.take(mut ep.udp6)
-        let .Some(sock) = taken else { return false }
-        let ok = me_udp_send_or_queue(mut sock, to, bytes, mut ep.poller)
-        let old = std.mem.replace(mut ep.udp6, .Some(move sock))
-        match move old {
-            .Some(o) => me_udp_drop(move o)
-            .None => ()
-        }
-        ok
-    } else {
-        let taken = std.mem.take(mut ep.udp4)
-        let .Some(sock) = taken else { return false }
-        let ok = me_udp_send_or_queue(mut sock, to, bytes, mut ep.poller)
-        let old = std.mem.replace(mut ep.udp4, .Some(move sock))
-        match move old {
-            .Some(o) => me_udp_drop(move o)
-            .None => ()
-        }
-        ok
-    }
-}
-
-/// Flushes queued UDP datagrams on the selected family socket.
-pub fn me_udp_flush_ep(mut ep: Endpoint, v6: bool) needs { std.sys.Net, std.sys.Poll } {
-    if v6 {
-        let taken = std.mem.take(mut ep.udp6)
-        let .Some(sock) = taken else { return }
-        me_udp_flush(mut sock, mut ep.poller)
-        let old = std.mem.replace(mut ep.udp6, .Some(move sock))
-        match move old {
-            .Some(o) => me_udp_drop(move o)
-            .None => ()
-        }
-    } else {
-        let taken = std.mem.take(mut ep.udp4)
-        let .Some(sock) = taken else { return }
-        me_udp_flush(mut sock, mut ep.poller)
-        let old = std.mem.replace(mut ep.udp4, .Some(move sock))
-        match move old {
-            .Some(o) => me_udp_drop(move o)
-            .None => ()
-        }
-    }
+        if ep.udp6 is .Some(sock) { return me_udp_send(sock, to, bytes) }
+    } else if ep.udp4 is .Some(sock) { return me_udp_send(sock, to, bytes) }
+    false
 }
 
 /// Sends one signaling JSON frame if authenticated.
@@ -212,7 +172,6 @@ pub fn me_deliver_udp(mut ep: Endpoint, cid: p2p_core.ConnId, local: p2p_core.So
     me_entry_sample(mut entry_mut)
     me_dispatch(mut ep, mut entry_mut, move actions, now_ns)
     if !entry_mut.closed {
-        me_note_selected_route(mut ep, entry_mut.id, entry_mut.conn, now_ns)
         me_store_restore(mut ep.store, move entry_mut)
     }
     true
@@ -261,10 +220,12 @@ priv fn me_note_selected_route(mut ep: Endpoint, cid: p2p_core.ConnId, c: p2p_co
     let ra = p2p_conn.mn_selected_remote_addr(c)
     if la is .Some(l) && ra is .Some(r) {
         let path = me_udp_action_path(ep, la, r, now_ns)
-        if path == .Drop { return }
-        let via_turn = path == .Turn
-        me_demux_note_selected(mut ep.demux, cid, l, r, via_turn)
+        if path != .Drop {
+            me_demux_note_selected(mut ep.demux, cid, l, r, path == .Turn)
+            return
+        }
     }
+    me_demux_unselect(mut ep.demux, cid)
 }
 
 /// Queues a deferred ICE restart for a connection ID.
@@ -389,6 +350,7 @@ priv fn me_dispatch_event(mut ep: Endpoint, mut entry: ConnEntry, move ev: p2p_c
             let n = bytes.len()
             let raw_dc = entry.raw_datachannel
             let idx = me_stream_ensure(mut entry, sid, true)
+            if entry.streams[idx].reset_code is .Some(_) { return extra }
             let admit = me_rx_admit(
                 raw_dc, n, entry.streams[idx].rx_bytes, entry.streams[idx].rx.len(),
                 entry.rx_bytes_total, entry.rx_msgs_total, entry.rx_high_water, entry.max_rx_bytes,
@@ -415,6 +377,7 @@ priv fn me_dispatch_event(mut ep: Endpoint, mut entry: ConnEntry, move ev: p2p_c
         .StreamHalfClosed { stream_id } => {
             let sid: u16 = if entry.raw_datachannel { 0u16 } else { stream_id }
             let idx = me_stream_ensure(mut entry, sid, true)
+            if entry.streams[idx].reset_code is .Some(_) { return extra }
             entry.streams[idx].remote_fin = true
             me_push_event(mut ep, EndpointEvent.StreamHalfClosed { stream: Stream { conn: entry.id, id: sid } })
         }

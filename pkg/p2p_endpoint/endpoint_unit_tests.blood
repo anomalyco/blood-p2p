@@ -2004,8 +2004,11 @@ test "ep_unit_udp_demux_selected_survives_probe_flood" {
     me_demux_note_selected(mut d, a, local, peer, true)
     assert me_demux_lookup(d, peer, dtls) is .None
     assert me_demux_lookup_turn(d, peer, dtls) == .Some((a, .Some(local)))
-    me_demux_remove_conn(mut d, a)
+    me_demux_unselect(mut d, a)
     assert d.routes.len() == 0
+    me_demux_note_selected(mut d, b, local, peer, true)
+    me_demux_remove_conn(mut d, a)
+    assert me_demux_lookup_turn(d, peer, dtls) == .Some((b, .Some(local)))
 }
 
 test "ep_unit_udp_skip_loopback_source" {

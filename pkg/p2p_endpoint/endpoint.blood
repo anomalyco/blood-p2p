@@ -218,7 +218,7 @@ priv fn me_refresh_ifaces(mut ep: Endpoint) needs { std.sys.Net } {
     ep.ifaces_v6 = me_collect_local_v6(ep.bind_v6_ip, ep.preferred_v6)
 }
 
-priv fn me_kick_stun(mut ep: Endpoint, now_ns: u64, re_resolve: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+priv fn me_kick_stun(mut ep: Endpoint, now_ns: u64, re_resolve: bool) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Random } {
     if ep.udp4 is .None { return false }
     let started = me_stun_start(mut ep.stun, now_ns, re_resolve)
     if started is .Some((target, pkt)) {
@@ -370,8 +370,6 @@ pub fn me_close(move ep_in: Endpoint, reason: Option<p2p_conn.CloseReason>, ling
         let turn_outs = me_turn_close(mut ep.turn, now)
         me_handle_turn_outs(mut ep, move turn_outs, now)
         me_turn_wipe(mut ep.turn)
-        me_udp_flush_ep(mut ep, false)
-        me_udp_flush_ep(mut ep, true)
         if linger_ms > 0 {
             let deadline = me_after_ms(now, linger_ms)
             while std.sys.Clock.now() < deadline {
@@ -447,16 +445,6 @@ pub fn me_step(mut ep: Endpoint, max_wait_ms: u64) -> bool
             if !sevs.is_empty() {
                 did = true
                 me_handle_sig_events(mut ep, move sevs, now2)
-            }
-        } else if tok == ME_TOK_UDP4 {
-            if ev.writable {
-                me_udp_flush_ep(mut ep, false)
-                did = true
-            }
-        } else if tok == ME_TOK_UDP6 {
-            if ev.writable {
-                me_udp_flush_ep(mut ep, true)
-                did = true
             }
         } else if tok == ME_TOK_WAKE {
             did = true
@@ -535,7 +523,7 @@ priv fn me_evict_pending_auth(mut ep: Endpoint, now_ns: u64) -> bool {
 
 /// Runs an initial STUN probe, returning whether a probe packet was sent.
 pub fn me_probe_stun(mut ep: Endpoint, re_resolve: bool) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } {
     let now = std.sys.Clock.now()
     me_kick_stun(mut ep, now, re_resolve)
 }

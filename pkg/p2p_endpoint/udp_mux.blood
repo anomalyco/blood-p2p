@@ -1,22 +1,13 @@
 /// Single-family non-blocking UDP sockets, local interface ordering, and routing/STUN demux.
 namespace p2p_endpoint
-pub const ME_UDP_MAX_OUT_QUEUE: u64 = 1024
 pub const ME_MAX_UDP_ROUTES: u64 = 8192
 pub const ME_MAX_UDP_UFRAGS: u64 = 2048
 pub const ME_MAX_STUN_TXIDS: u64 = 2048
 priv const ME_UDP_MAX_RECV: u64 = 65535
 priv const ME_UDP_READ_TRIES: u64 = 64
-pub struct QueuedDgram {
-    to: p2p_core.SocketAddr
-    bytes: Vec<u8>
-}
 pub struct UdpSock {
     fd: Option<std.os.Fd>
     local: p2p_core.SocketAddr
-    out_q: std.VecDeque<QueuedDgram>
-    want_writable: bool
-    dropped: u64
-    token: u64
 }
 priv fn me_udp_io_err(err: std.sys.IoError) -> EndpointErr {
     match err.kind {
@@ -79,66 +70,17 @@ pub fn me_udp_bind(requested: p2p_core.SocketAddr, token: u64, mut poller: std.s
     }
     if err is .Some(e) { std.sys.Net.close_quiet(move fd); return .Err(e) }
     .Ok(UdpSock {
-        fd: .Some(move fd), local: p2p_core.SocketAddr { ip: addr.ip, port }, out_q: std.VecDeque.new(), want_writable: false, dropped: 0, token, })
+        fd: .Some(move fd), local: p2p_core.SocketAddr { ip: addr.ip, port } })
 }
-priv fn me_udp_set_writable(mut s: UdpSock, fd: std.os.Fd, need_w: bool, mut poller: std.sys.Poller,) needs { std.sys.Poll } {
-    if need_w == s.want_writable { return }
-    let interest = if need_w { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
-    let tok = std.sys.Token { raw: s.token }
-    let ok = try { std.sys.Poll.modify(mut poller, fd.borrow().raw_fd(), tok, interest)?; true } catch { std.sys.IoError { .. } => false }
-    if ok { s.want_writable = need_w }
-}
-priv fn me_udp_queue(mut s: UdpSock, to: p2p_core.SocketAddr, bytes: [u8]) -> bool {
-    let buf = std.bytes.Bytes.with_capacity(bytes.len())
-    if !bytes.is_empty() { buf.push_bytes(bytes) }
-    let owned = buf.into_vec()
-    if s.out_q.len() >= ME_UDP_MAX_OUT_QUEUE { p2p_core.mc_wipe_vec(mut owned); s.dropped = p2p_core.mc_sat_add(s.dropped, 1); return false }
-    s.out_q.push_back(QueuedDgram { to, bytes: move owned })
-    true
-}
-priv fn me_udp_send_fd(mut s: UdpSock, fd: std.os.Fd, to: p2p_core.SocketAddr, bytes: [u8], mut poller: std.sys.Poller,) -> bool needs { std.sys.Net, std.sys.Poll } {
-    if !s.out_q.is_empty() {
-        let ok = me_udp_queue(mut s, to, bytes)
-        if ok { me_udp_set_writable(mut s, fd, true, mut poller) }
-        return ok
-    }
+/// Send once. On WouldBlock, leave retransmission to the protocol so stale
+/// datagrams cannot be sent after a route change or connection close.
+pub fn me_udp_send(s: UdpSock, to: p2p_core.SocketAddr, bytes: [u8]) -> bool needs { std.sys.Net } {
     if s.local.ip.is_v6() != to.ip.is_v6() { return false }
-    let res = try {
-        let _ = std.sys.Net.send_to(fd, me_to_sys_addr(to), bytes)?
-        0u8
-    } catch {
-        std.sys.IoError { kind, .. } => if kind == .WouldBlock { 1u8 } else { 2u8 }
+    if s.fd is .Some(fd) {
+        let sent = std.sys.Net.send_to(fd, me_to_sys_addr(to), bytes) catch { std.sys.IoError { .. } => return false }
+        return sent == bytes.len()
     }
-    if res == 0 { return true }
-    if res == 2 { return false }
-    let ok = me_udp_queue(mut s, to, bytes)
-    if ok { me_udp_set_writable(mut s, fd, true, mut poller) }
-    ok
-}
-pub fn me_udp_send_or_queue(mut s: UdpSock, to: p2p_core.SocketAddr, bytes: [u8], mut poller: std.sys.Poller,) -> bool needs { std.sys.Net, std.sys.Poll } {
-    let taken = std.mem.take(mut s.fd)
-    let fd = match move taken { .Some(f) => f, .None => return false }
-    let ok = me_udp_send_fd(mut s, fd, to, bytes, mut poller)
-    if std.mem.replace(mut s.fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
-    ok
-}
-pub fn me_udp_flush(mut s: UdpSock, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
-    let taken = std.mem.take(mut s.fd)
-    let fd = match move taken { .Some(f) => f, .None => return }
-    while s.out_q.pop_front() is .Some(pkt) {
-        let res = try {
-            let _ = std.sys.Net.send_to(fd, me_to_sys_addr(pkt.to), pkt.bytes)?
-            0u8
-        } catch {
-            std.sys.IoError { kind, .. } => if kind == .WouldBlock { 1u8 } else { 2u8 }
-        }
-        if res == 0 { p2p_core.mc_wipe_vec(mut pkt.bytes); continue }
-        if res == 1 { s.out_q.push_front(move pkt); break }
-        p2p_core.mc_wipe_vec(mut pkt.bytes)
-    }
-    let need_w = !s.out_q.is_empty()
-    me_udp_set_writable(mut s, fd, need_w, mut poller)
-    if std.mem.replace(mut s.fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+    false
 }
 pub fn me_udp_recv(s: UdpSock, mut scratch: std.bytes.Bytes) -> Option<p2p_core.SocketAddr> needs { std.sys.Net } {
     if s.fd is .Some(fd) {
@@ -156,16 +98,13 @@ pub fn me_udp_recv(s: UdpSock, mut scratch: std.bytes.Bytes) -> Option<p2p_core.
     .None
 }
 pub fn me_udp_close(mut s: UdpSock, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
-    while s.out_q.pop_front() is .Some(pkt) { p2p_core.mc_wipe_vec(mut pkt.bytes) }
     if std.mem.take(mut s.fd) is .Some(fd) {
         let _ = try { std.sys.Poll.deregister(mut poller, fd.borrow().raw_fd())?; true } catch { std.sys.IoError { .. } => false }
         std.sys.Net.close_quiet(move fd)
     }
-    s.want_writable = false
 }
 pub fn me_udp_drop(move s: UdpSock) needs { std.sys.Net } {
-    let UdpSock { fd, out_q, .. } = move s
-    while out_q.pop_front() is .Some(pkt) { p2p_core.mc_wipe_vec(mut pkt.bytes) }
+    let UdpSock { fd, .. } = move s
     match move fd { .Some(f) => std.sys.Net.close_quiet(move f), .None => () }
 }
 priv fn me_addr_in(ifaces: [p2p_core.IpAddr], ip: p2p_core.IpAddr) -> bool {
@@ -307,7 +246,7 @@ priv fn me_relay_source(d: UdpDemux, addr: p2p_core.SocketAddr) -> Option<p2p_co
 pub struct UdpDemux {
     priv relay_sources: Vec<MeRelaySource>
     routes: std.SecureMap<Vec<u8>, MeRoute>
-    route_keys: std.VecDeque<Vec<u8>>
+    priv by_conn: std.SecureMap<Vec<u8>, MeRoutes>
     ufrags: std.SecureMap<str, p2p_core.ConnId>
     ufrag_keys: std.VecDeque<str>
     txids: std.SecureMap<Vec<u8>, MeRoute>
@@ -316,7 +255,7 @@ pub struct UdpDemux {
 pub fn me_demux_new(seed: [u8; 16]) -> UdpDemux {
     UdpDemux {
         relay_sources: [],
-        routes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)), route_keys: std.VecDeque.new(), ufrags: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)), ufrag_keys: std.VecDeque.new(), txids: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)), txid_keys: std.VecDeque.new(), }
+        routes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)), by_conn: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)), ufrags: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)), ufrag_keys: std.VecDeque.new(), txids: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)), txid_keys: std.VecDeque.new(), }
 }
 priv fn me_addr_key(via_turn: bool, a: p2p_core.SocketAddr) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(20)
@@ -340,13 +279,6 @@ priv fn me_txid_key(via_turn: bool, raw: [u8]) -> Vec<u8> {
     if raw.len() >= 20 { b.push_bytes(raw[8..20]) }
     b.into_vec()
 }
-priv fn me_order_remove_bytes(mut q: std.VecDeque<Vec<u8>>, key: Vec<u8>) {
-    let nq: std.VecDeque<Vec<u8>> = std.VecDeque.new()
-    while q.pop_front() is .Some(k) {
-        if k != key { nq.push_back(move k) }
-    }
-    q = nq
-}
 priv fn me_order_remove_str(mut q: std.VecDeque<str>, key: str) {
     let nq: std.VecDeque<str> = std.VecDeque.new()
     while q.pop_front() is .Some(k) {
@@ -354,45 +286,70 @@ priv fn me_order_remove_str(mut q: std.VecDeque<str>, key: str) {
     }
     q = nq
 }
-priv fn me_route_put(mut d: UdpDemux, key: Vec<u8>, route: MeRoute, replace_selected: bool) {
-    if d.routes.contains(key) {
-        if d.routes.get_cloned(key) is .Some(prev) {
-            if prev.selected && !replace_selected {
-                if prev.conn == route.conn {
-                    // Keep the validated selected local candidate; later probes from another
-                    // local address must not rewrite the selected route.
-                }
-                return
-            }
-            if prev.selected && replace_selected && prev.conn != route.conn {
-                // A newly selected pair replaces a stale selected owner for the same peer.
-            }
-        }
+// ICE can receive on alternate validated pairs and TURN can queue replies.
+// Keep hints within one ICE checklist per connection, outside its selected slot.
+priv struct MeRoutes {
+    selected: Option<Vec<u8>>
+    hints: std.VecDeque<Vec<u8>>
+}
+
+priv fn me_owner_key(conn: p2p_core.ConnId) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_u32_be(conn.slot)
+    b.push_u64_be(conn.gen)
+    b.into_vec()
+}
+
+priv fn me_forget_route(mut d: UdpDemux, conn: p2p_core.ConnId, key: Vec<u8>, selected: bool) {
+    if d.routes.get_cloned(key) is .Some(r) && r.conn == conn && r.selected == selected {
         let _ = d.routes.remove(key)
-        me_order_remove_bytes(mut d.route_keys, key)
-    } else {
-        while d.routes.len() >= ME_MAX_UDP_ROUTES {
-            let .Some(old) = d.route_keys.pop_front() else { break }
-            let _ = d.routes.remove(old)
+    }
+}
+
+priv fn me_demux_unselect(mut d: UdpDemux, conn: p2p_core.ConnId) {
+    let owner = me_owner_key(conn)
+    let .Some(paths) = d.by_conn.remove(owner) else { return }
+    if std.mem.take(mut paths.selected) is .Some(key) { me_forget_route(mut d, conn, key, true) }
+    if !paths.hints.is_empty() { d.by_conn.insert(owner.clone(), move paths) }
+}
+
+priv fn me_route_put(mut d: UdpDemux, key: Vec<u8>, route: MeRoute) {
+    if d.routes.get_cloned(key) is .Some(prev) {
+        if prev == route || (prev.selected && (!route.selected || prev.conn != route.conn)) { return }
+        if prev.conn == route.conn && prev.selected == route.selected {
+            d.routes.insert(key.clone(), route)
+            return
         }
     }
-    let order_key = key.clone()
-    d.routes.insert(key.clone(), route)
-    d.route_keys.push_back(move order_key)
+    let owner = me_owner_key(route.conn)
+    let paths = d.by_conn.remove(owner) ?? MeRoutes { selected: .None, hints: std.VecDeque.new() }
+    if route.selected {
+        if paths.selected is .Some(old) { me_forget_route(mut d, route.conn, old, true) }
+        if d.routes.len() < ME_MAX_UDP_ROUTES || d.routes.contains(key) {
+            paths.selected = .Some(key.clone())
+            d.routes.insert(key.clone(), route)
+        }
+    } else {
+        if paths.hints.len() >= 100 {
+            if paths.hints.pop_front() is .Some(old) { me_forget_route(mut d, route.conn, old, false) }
+        }
+        // Leave room for a selection for every registered ICE user.
+        if d.routes.len() < ME_MAX_UDP_ROUTES - ME_MAX_UDP_UFRAGS {
+            paths.hints.push_back(key.clone())
+            d.routes.insert(key.clone(), route)
+        }
+    }
+    d.by_conn.insert(owner.clone(), move paths)
 }
 priv fn me_txid_put(mut d: UdpDemux, key: Vec<u8>, route: MeRoute) {
-    if d.txids.contains(key) {
-        let _ = d.txids.remove(key)
-        me_order_remove_bytes(mut d.txid_keys, key)
-    } else {
+    if !d.txids.contains(key) {
         while d.txids.len() >= ME_MAX_STUN_TXIDS {
             let .Some(old) = d.txid_keys.pop_front() else { break }
             let _ = d.txids.remove(old)
         }
+        d.txid_keys.push_back(key.clone())
     }
-    let order_key = key.clone()
     d.txids.insert(key.clone(), route)
-    d.txid_keys.push_back(move order_key)
 }
 priv fn me_ufrag_put(mut d: UdpDemux, ufrag: str, conn: p2p_core.ConnId) {
     if d.ufrags.contains_str(ufrag) {
@@ -418,10 +375,10 @@ pub fn me_demux_set_ufrag(mut d: UdpDemux, old_ufrag: str, new_ufrag: str, conn:
     if !new_ufrag.is_empty() { me_ufrag_put(mut d, new_ufrag, conn) }
 }
 pub fn me_demux_note_route(mut d: UdpDemux, conn: p2p_core.ConnId, local_addr: Option<p2p_core.SocketAddr>, remote: p2p_core.SocketAddr,) {
-    me_route_put(mut d, me_addr_key(false, remote), MeRoute { conn, from: local_addr, selected: false }, false)
+    me_route_put(mut d, me_addr_key(false, remote), MeRoute { conn, from: local_addr, selected: false })
 }
 pub fn me_demux_note_selected(mut d: UdpDemux, conn: p2p_core.ConnId, local_addr: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, via_turn: bool) {
-    me_route_put(mut d, me_addr_key(via_turn, remote), MeRoute { conn, from: .Some(local_addr), selected: true }, true)
+    me_route_put(mut d, me_addr_key(via_turn, remote), MeRoute { conn, from: .Some(local_addr), selected: true })
 }
 priv fn me_demux_note_outbound_ns(mut d: UdpDemux, via_turn: bool, conn: p2p_core.ConnId, from: Option<p2p_core.SocketAddr>, to: p2p_core.SocketAddr, raw: [u8]) {
     if p2p_stun.ms_is_stun_packet(raw) && raw.len() >= 20 {
@@ -432,12 +389,9 @@ priv fn me_demux_note_outbound_ns(mut d: UdpDemux, via_turn: bool, conn: p2p_cor
             // selected pair installs a route, inbound DTLS stays unroutable.
             me_txid_put(mut d, me_txid_key(via_turn, raw), MeRoute { conn, from, selected: false })
         } else if is_response && !is_error {
-            // A Successful response required authenticated ICE MESSAGE-INTEGRITY,
-            // so the peer address is validated for this connection.
-            me_route_put(mut d, me_addr_key(via_turn, to), MeRoute { conn, from, selected: false }, false)
+            // An authenticated probe is only a hint. ICE checks the pair before DTLS.
+            me_route_put(mut d, me_addr_key(via_turn, to), MeRoute { conn, from, selected: false })
         }
-    } else if p2p_core.mc_demux(raw) == p2p_core.DemuxKind.Dtls {
-        me_route_put(mut d, me_addr_key(via_turn, to), MeRoute { conn, from, selected: false }, false)
     }
 }
 pub fn me_demux_note_outbound(mut d: UdpDemux, conn: p2p_core.ConnId, from: Option<p2p_core.SocketAddr>, to: p2p_core.SocketAddr, raw: [u8],) {
@@ -447,26 +401,23 @@ pub fn me_demux_note_outbound_turn(mut d: UdpDemux, conn: p2p_core.ConnId, from:
     me_demux_note_outbound_ns(mut d, true, conn, from, to, raw)
 }
 pub fn me_demux_remove_conn(mut d: UdpDemux, conn: p2p_core.ConnId) {
-    let rkeys = d.routes.keys()
-    for k in rkeys {
-        if d.routes.get_cloned(k) is .Some(r) && r.conn == conn {
-            let _ = d.routes.remove(k)
-            me_order_remove_bytes(mut d.route_keys, k)
-        }
+    if d.by_conn.remove(me_owner_key(conn)) is .Some(paths) {
+        if paths.selected is .Some(key) { me_forget_route(mut d, conn, key, true) }
+        while paths.hints.pop_front() is .Some(key) { me_forget_route(mut d, conn, key, false) }
     }
-    let tkeys = d.txids.keys()
-    for k in tkeys {
+    let n = d.txid_keys.len()
+    for _ in 0u64..n {
+        let .Some(k) = d.txid_keys.pop_front() else { break }
         if d.txids.get_cloned(k) is .Some(r) && r.conn == conn {
             let _ = d.txids.remove(k)
-            me_order_remove_bytes(mut d.txid_keys, k)
-        }
+        } else { d.txid_keys.push_back(move k) }
     }
-    let ukeys = d.ufrags.keys()
-    for u in ukeys {
-        if d.ufrags.get_cloned_str(u) is .Some(c) && c == conn {
+    let users = d.ufrag_keys.len()
+    for _ in 0u64..users {
+        let .Some(u) = d.ufrag_keys.pop_front() else { break }
+        if d.ufrags.get_cloned_str(u) == .Some(conn) {
             let _ = d.ufrags.remove(u)
-            me_order_remove_str(mut d.ufrag_keys, u)
-        }
+        } else { d.ufrag_keys.push_back(move u) }
     }
 }
 pub fn me_stun_username_local_ufrag(raw: [u8]) -> Option<str> {

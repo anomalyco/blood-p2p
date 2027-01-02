@@ -63,7 +63,7 @@ priv fn pp_probe_one(mut sock: p2p_endpoint.UdpSock, mut poller: std.sys.Poller,
         let now = std.sys.Clock.now()
         if now >= deadline { break }
         if sends < 5 && now >= next_send_ns {
-            let _ = p2p_endpoint.me_udp_send_or_queue(mut sock, addr, pkt, mut poller); last_send_ns = now; sends += 1; next_send_ns = p2p_core.mc_sat_add(now, 200_000_000u64)
+            let _ = p2p_endpoint.me_udp_send(sock, addr, pkt); last_send_ns = now; sends += 1; next_send_ns = p2p_core.mc_sat_add(now, 200_000_000u64)
         }
         let wait_until = if sends < 5 && next_send_ns < deadline { next_send_ns } else { deadline }; let wnow = std.sys.Clock.now()
         if wnow >= wait_until { continue }
