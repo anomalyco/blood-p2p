@@ -6,7 +6,7 @@ Package {
     name: "p2p_pair"
     caps: []
     test_caps: []
-    deps: [Dep { name: "crypto", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "a99fb80fc193c6652a80bef2328066ec4ecdc5a5", path: "pkg/crypto" }, caps: [] }]
+    deps: [Dep { name: "crypto", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "ff63008b35da78cc6c3212886e1a1e615d7b332a", path: "pkg/crypto" }, caps: [] }]
     batches: [
         Batch { name: "p2p_pair", include: ["pkg/p2p_pair/*.blood"], exclude: ["pkg/p2p_pair/*_tests.blood"] }
         Batch { name: "p2p_pair-tests", marks: [.Leaf], include: ["pkg/p2p_pair/*_tests.blood"] }

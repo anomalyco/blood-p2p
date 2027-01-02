@@ -51,7 +51,7 @@ test "AcceptPool enforces unknown PolicyDenied, per-protocol isolation, source c
     assert mn_accept_allows(def, "opencode-peer/1")
 }
 
-test "CloseReason retryable flags distinguish Revoked/PolicyDenied/WrongRole from Transient/Busy/Shutdown" { provide { p2p_core.McTestCrypto } {
+test "CloseReason retryable flags distinguish Revoked/PolicyDenied/WrongRole from Transient/Busy/Shutdown" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let seed = [1u8; 32]
     let c1 = mn_new(mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, seed, true, "ufrag111", "pwd111111111111111111111", 1), seed, 1700000000, 100)
     defer mn_wipe(mut c1)
@@ -112,7 +112,7 @@ test "CloseReason retryable flags distinguish Revoked/PolicyDenied/WrongRole fro
     assert mn_close_reason_from_code(15u8) is .None
 }}
 
-test "mn_update_relay hot-swaps relay credentials with a fresh ephemeral handshake" { provide { p2p_core.McTestCrypto } {
+test "mn_update_relay hot-swaps relay credentials with a fresh ephemeral handshake" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let sa = [11u8; 32]
     let sb = [22u8; 32]
     let ca_cfg = mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, sa, true, "ufragAAA", "pwdAAAAAAAAAAAAAAAAAAAAA", 10)

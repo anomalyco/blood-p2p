@@ -138,7 +138,7 @@ pub fn me_pair_lookup_start(mut ep: Endpoint, lookup_pub: [u8; 32]) -> Result<()
 
 /// Publishes a signed pairing record and waits for the matching relay acknowledgement.
 pub fn me_pair_publish(mut ep: Endpoint, lookup_seed: [u8; 32], seq: u64, status: PairStatus, ttl_secs: u64, timeout_ms: u64) -> Result<PairPublished, EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let started = me_pair_publish_enqueue(mut ep, lookup_seed, seq, status, ttl_secs, true)
     let (lookup_pub, token) = match started {
         .Ok(pair) => pair
@@ -165,7 +165,7 @@ pub fn me_pair_publish(mut ep: Endpoint, lookup_seed: [u8; 32], seq: u64, status
 
 /// Looks up a pairing record, optionally verifying the host signature.
 pub fn me_pair_lookup(mut ep: Endpoint, lookup_pub: [u8; 32], verify: bool, timeout_ms: u64) -> Result<Option<PairFound>, EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let started = me_pair_lookup_enqueue(mut ep, lookup_pub, true)
     let token = match started {
         .Ok(t) => t

@@ -315,7 +315,7 @@ priv fn mv_sig_new() -> p2p_relay.SigServer {
     }, [2u8; 32])
 }
 
-test "mv_negative_wire_fixtures" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
+test "mv_negative_wire_fixtures" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.Live } {
     let t = std.tape.fresh(20261219)
     let c = mv_conn(true)
     defer p2p_conn.mn_wipe(mut c)

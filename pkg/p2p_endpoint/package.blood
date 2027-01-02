@@ -3,12 +3,14 @@ Package {
     caps: [.Fs, .Random, .Clock, .Net]
     test_caps: [.Fs, .Random, .Clock, .Net]
     deps: [
-        Dep { name: "crypto", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "a99fb80fc193c6652a80bef2328066ec4ecdc5a5", path: "pkg/crypto" }, caps: [] }
+        Dep { name: "crypto", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "ff63008b35da78cc6c3212886e1a1e615d7b332a", path: "pkg/crypto" }, caps: [] }
+        Dep { name: "dtls", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "ff63008b35da78cc6c3212886e1a1e615d7b332a", path: "pkg/dtls" }, caps: [] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "p2p_core", caps: [.Fs] }
         Dep { name: "p2p_stun", caps: [.Fs] }
         Dep { name: "p2p_ice", caps: [.Fs] }
         Dep { name: "p2p_relay", caps: [.Fs] }
+        Dep { name: "p2p_dtls", caps: [.Fs] }
         Dep { name: "p2p_conn", caps: [.Fs] }
     ]
     batches: [

@@ -494,7 +494,7 @@ priv fn ctl_batch_drain_udp(
     mut rt: RelayTcp,
     mut events: Vec<p2p_conn.ConnEvent>,
     now_ns: u64,
-) -> bool needs { std.sys.Net, UdpBatch, crypto.Crypto } {
+) -> bool needs { std.sys.Net, UdpBatch, crypto.Crypto, dtls.Dtls } {
     if !UdpBatch.available() {
         let drained: u64 = 0
         while drained < MIO_MAX_DRAIN_PER_STEP {
@@ -540,7 +540,7 @@ pub fn mio_step_udp_batch(
     mut b: UdpBatchIo,
     mut out_q: UdpOutQueue,
     now_ns: u64,
-) -> Vec<p2p_conn.ConnEvent> needs { std.sys.Net, UdpBatch, crypto.Crypto } fails { p2p_core.P2pErr } {
+) -> Vec<p2p_conn.ConnEvent> needs { std.sys.Net, UdpBatch, crypto.Crypto, dtls.Dtls } fails { p2p_core.P2pErr } {
     mio_batch_flush(sock, mut b, mut out_q, false)?
     let events: Vec<p2p_conn.ConnEvent> = []
     if !UdpBatch.available() {

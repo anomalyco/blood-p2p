@@ -73,6 +73,7 @@ pub struct P2pConfig {
     drain_timeout_ms: u64
     idle_timeout_ms: u64
     raw_datachannel_mode: bool
+    /// Retained for API/ABI compatibility; `dtls.awslc` does not emit HVR cookies (ICE validates return-routability).
     require_dtls_cookie: bool
     dtls_mtu: u64
     data_channel_label: str
@@ -123,7 +124,7 @@ pub struct P2pConn {
     priv client: bool
     priv cookie: bool
     priv mtu: u64
-    priv dtls: Option<p2p_dtls.DtlsSession>
+    priv dtls: u64
     priv sctp: Option<p2p_sctp.ScAssoc>
     priv remote_port: u16
     priv remote_limit: u64
@@ -143,7 +144,10 @@ pub struct P2pConn {
     priv direct_reprobe_ms: u64
 }
 
-priv fn mn_certificate(mut rng: p2p_core.McPrng, secs: u64) -> p2p_core.McDtlsCert needs { crypto.Crypto } {
+priv fn mn_certificate(mut rng: p2p_core.McPrng, secs: u64) -> p2p_core.McDtlsCert needs { crypto.Crypto, dtls.Dtls } {
+    if secs > 9200000000u64 {
+        return p2p_core.McDtlsCert { key_p256: [0u8; 32], cert_der: [], fingerprint: [0u8; 32] }
+    }
     let key = [0u8; 32]
     let serial = [0u8; 16]
     defer p2p_core.mc_wipe(mut key)
@@ -151,11 +155,14 @@ priv fn mn_certificate(mut rng: p2p_core.McPrng, secs: u64) -> p2p_core.McDtlsCe
     for _ in 0u64..4 {
         rng.fill(mut key)
         rng.fill(mut serial)
-        let cert = p2p_dtls.md_cert_generate(key, serial, secs) catch {
-            p2p_core.P2pErr.Crypto => continue
-            e => { let _ = e; break }
+        let .Ok(sk) = (try dtls.SecretKey.from_bytes(key)) else { continue }
+        let res = try dtls.Dtls.generate_cert(sk, dtls.CertParams.webrtc(serial, secs.to_i64()))
+        sk.wipe()
+        match move res {
+            .Ok((cert_der, fingerprint)) => return p2p_core.McDtlsCert { key_p256: key, cert_der, fingerprint }
+            .Err(.InvalidKey) => continue
+            .Err(_) => break
         }
-        return cert
     }
     // No valid signing certificate: construction must fail closed.
     p2p_core.McDtlsCert { key_p256: [0u8; 32], cert_der: [], fingerprint: [0u8; 32] }
@@ -163,7 +170,7 @@ priv fn mn_certificate(mut rng: p2p_core.McPrng, secs: u64) -> p2p_core.McDtlsCe
 
 /// Supply a fresh unpredictable seed per connection. The caller retains
 /// ownership of the input seed and config, including their secret material.
-pub fn mn_new(cfg: P2pConfig, seed: [u8; 32], now_secs: u64, now_ns: u64) -> P2pConn needs { crypto.Crypto } {
+pub fn mn_new(cfg: P2pConfig, seed: [u8; 32], now_secs: u64, now_ns: u64) -> P2pConn needs { crypto.Crypto, dtls.Dtls } {
     let rng = p2p_core.mc_prng(seed)
     let cert = mn_certificate(mut rng, now_secs)
     let ice_seed = [0u8; 32]
@@ -192,7 +199,7 @@ pub fn mn_new(cfg: P2pConfig, seed: [u8; 32], now_secs: u64, now_ns: u64) -> P2p
         drain_deadline: .None, announced: false, local_pwd: std.bytes.of_str(cfg.ice_pwd),
         session_id, version: 0, remote_origin: .None, mid: "0", awaiting_answer: false, ice_paused: false,
         remote_fp: .None, client: false, cookie: cfg.require_dtls_cookie, mtu: cfg.dtls_mtu,
-        dtls: .None, sctp: .None, remote_port: p2p_sctp.SC_PORT, remote_limit: 65536,
+        dtls: 0u64, sctp: .None, remote_port: p2p_sctp.SC_PORT, remote_limit: 65536,
         local_addr: .None, remote_addr: .None, channel: .None, direct_verified: false,
         relay: mn_empty_relay(), relay_pending: .None, relay_pending_after: 0,
         stats: std.Default.default(), was_direct: false,
@@ -216,14 +223,14 @@ pub fn mn_describe(c: P2pConn) -> PathInfo {
     }
 }
 
-priv fn mn_forget_transport(mut c: P2pConn) {
+priv fn mn_forget_transport(mut c: P2pConn) needs { dtls.Dtls } {
     if std.mem.take(mut c.sctp) is .Some(s) { p2p_sctp.sc_wipe(mut s) }
-    if std.mem.take(mut c.dtls) is .Some(d) { p2p_dtls.md_wipe(mut d) }
+    mn_dtls_close_handle(mut c.dtls)
     c.channel = .None
     c.direct_verified = false
 }
 
-pub fn mn_wipe(mut c: P2pConn) {
+pub fn mn_wipe(mut c: P2pConn) needs { dtls.Dtls } {
     mn_forget_transport(mut c)
     p2p_ice.mi_wipe(mut c.ice)
     c.ice.local_candidates = []
@@ -248,7 +255,7 @@ pub fn mn_wipe(mut c: P2pConn) {
 
 priv fn mn_event(mut out: Vec<P2pAction>, move ev: ConnEvent) { out.push(.Event { ev }) }
 
-priv fn mn_finish(mut c: P2pConn, reason: CloseReason, mut out: Vec<P2pAction>) {
+priv fn mn_finish(mut c: P2pConn, reason: CloseReason, mut out: Vec<P2pAction>) needs { dtls.Dtls } {
     if c.phase == .Closed { return }
     let retryable = mn_close_reason_retryable(reason)
     mn_wipe(mut c)
@@ -259,28 +266,17 @@ priv fn mn_udp(c: P2pConn, move bytes: Vec<u8>, mut out: Vec<P2pAction>) {
     if c.remote_addr is .Some(to) { out.push(.SendUdp { from: c.local_addr, to, bytes }) }
 }
 
-priv fn mn_seal(mut c: P2pConn, packet: [u8], now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
-    if std.mem.take(mut c.dtls) is .Some(d) {
-        let sealed = p2p_dtls.md_send_app(mut d, packet)
-        c.dtls = .Some(move d)
-        match move sealed {
-            .Ok(bytes) => mn_udp(c, move bytes, mut out)
-            .Err(_) => mn_transport_failed(mut c, .DtlsFailed, now, mut out)
-        }
+priv fn mn_seal(mut c: P2pConn, packet: [u8], now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
+    if c.dtls != 0u64 && !mn_dtls_send_one(c, c.dtls, packet, now, mut out) {
+        mn_transport_failed(mut c, .DtlsFailed, now, mut out)
     }
 }
 
-priv fn mn_packets(mut c: P2pConn, packets: [Vec<u8>], now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
-    if packets.is_empty() { return }
-    let .Some(d) = std.mem.take(mut c.dtls) else { return }
-    let failed = for pkt in packets {
-        match p2p_dtls.md_send_app(mut d, pkt) {
-            .Ok(bytes) => mn_udp(c, move bytes, mut out)
-            .Err(_) => break true
-        }
-    } else { false }
-    c.dtls = .Some(move d)
-    if failed { mn_transport_failed(mut c, .DtlsFailed, now, mut out) }
+priv fn mn_packets(mut c: P2pConn, packets: [Vec<u8>], now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
+    if packets.is_empty() || c.dtls == 0u64 { return }
+    if !mn_dtls_send_many(c, c.dtls, packets, now, mut out) {
+        mn_transport_failed(mut c, .DtlsFailed, now, mut out)
+    }
 }
 
 priv fn mn_message_limit(c: P2pConn) -> u64 {
@@ -288,7 +284,7 @@ priv fn mn_message_limit(c: P2pConn) -> u64 {
     else { c.pace.limits.max_relay_data_bytes - MN_RELAY_OVERHEAD }
 }
 
-priv fn mn_start_sctp(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_start_sctp(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let seed = [0u8; 32]
     defer p2p_core.mc_wipe(mut seed)
     c.rng.fill(mut seed)
@@ -302,7 +298,7 @@ priv fn mn_start_sctp(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs {
     mn_packets(mut c, packets, now, mut out)
 }
 
-priv fn mn_sctp_out(mut c: P2pConn, move events: Vec<p2p_sctp.SctpOut>, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_sctp_out(mut c: P2pConn, move events: Vec<p2p_sctp.SctpOut>, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     for item in mut events {
         if c.phase == .Closed || c.sctp is .None { break }
         let ev = std.mem.replace(mut item, p2p_sctp.SctpOut.Connected)
@@ -354,14 +350,13 @@ priv fn mn_sctp_out(mut c: P2pConn, move events: Vec<p2p_sctp.SctpOut>, now: u64
     mn_check_drain(mut c, mut out)
 }
 
-priv fn mn_dtls_out(mut c: P2pConn, move events: Vec<p2p_dtls.DtlsOut>, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_dtls_events(mut c: P2pConn, move events: Vec<dtls.Event>, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     for item in mut events {
         if c.phase == .Closed { break }
-        let ev = std.mem.replace(mut item, p2p_dtls.DtlsOut.Closed { reason: 0 })
+        let ev = std.mem.replace(mut item, dtls.Event.PeerClosed)
         match move ev {
-            .SendDatagram { bytes } => mn_udp(c, move bytes, mut out)
-            .Connected { peer_fingerprint, .. } => {
-                if c.remote_fp != .Some(peer_fingerprint) {
+            .Connected { info } => {
+                if c.remote_fp is .None || info.peer_fingerprint != c.remote_fp {
                     mn_transport_failed(mut c, .DtlsFailed, now, mut out)
                     return
                 }
@@ -378,32 +373,33 @@ priv fn mn_dtls_out(mut c: P2pConn, move events: Vec<p2p_dtls.DtlsOut>, now: u64
                     mn_sctp_out(mut c, move actions, now, mut out)
                 }
             }
-            .Error { .. } => mn_transport_failed(mut c, .DtlsFailed, now, mut out)
-            .Closed { .. } => mn_transport_failed(mut c, .RemoteClose, now, mut out)
+            .PeerClosed => mn_transport_failed(mut c, .RemoteClose, now, mut out)
         }
     }
 }
 
-priv fn mn_start_dtls(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
-    if c.dtls is .Some(_) || c.remote_fp is .None { return }
-    let cert = p2p_core.McDtlsCert {
-        key_p256: c.cert.key_p256, cert_der: c.cert.cert_der.clone(), fingerprint: c.cert.fingerprint,
+priv fn mn_start_dtls(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
+    if c.dtls != 0u64 { return }
+    let .Some(fp) = c.remote_fp else { return }
+    let .Ok(sk) = (try dtls.SecretKey.from_bytes(c.cert.key_p256)) else {
+        mn_transport_failed(mut c, .DtlsFailed, now, mut out); return
     }
-    let cfg = p2p_dtls.md_config(if c.client { .Client } else { .Server }, move cert)
-    defer p2p_core.mc_wipe_cert(mut cfg.cert)
-    cfg.expected_fingerprint = c.remote_fp
-    cfg.require_cookie = c.cookie
-    cfg.mtu = c.mtu
-    let seed = [0u8; 32]
-    defer p2p_core.mc_wipe(mut seed)
-    c.rng.fill(mut seed)
-    let dtls = p2p_dtls.md_new(cfg, seed, now)
-    let actions = p2p_dtls.md_start(mut dtls, now)
-    c.dtls = .Some(move dtls)
-    mn_dtls_out(mut c, move actions, now, mut out)
+    let cfg = dtls.Config.new(if c.client { .Client } else { .Server }, .Fingerprint { sha256: fp })
+    cfg.mtu = std.num.max(dtls.MIN_MTU.to_u64(), std.num.min(c.mtu, dtls.MAX_MTU.to_u64())).to_u32()
+    cfg.initial_timeout_ms = 500u32
+    // Note: c.cookie is retained for config/ABI compatibility; dtls.awslc does not send HVR cookies
+    // (ICE connectivity checks validate return-routability before DTLS starts).
+    let _ = c.cookie
+    let opened = try dtls.Dtls.open(cfg, c.cert.cert_der, sk, now)
+    sk.wipe()
+    let .Ok(d) = move opened else { mn_transport_failed(mut c, .DtlsFailed, now, mut out); return }
+    mn_dtls_drain(c, d, mut out)
+    let h = mn_dtls_store(move d)
+    if h == 0u64 { mn_transport_failed(mut c, .DtlsFailed, now, mut out); return }
+    c.dtls = h
 }
 
-priv fn mn_ice_out(mut c: P2pConn, move events: Vec<p2p_ice.IceOut>, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_ice_out(mut c: P2pConn, move events: Vec<p2p_ice.IceOut>, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     for item in mut events {
         if c.phase == .Closed { break }
         let ev = std.mem.replace(mut item, p2p_ice.IceOut.ConsentLost)
@@ -426,13 +422,13 @@ priv fn mn_ice_out(mut c: P2pConn, move events: Vec<p2p_ice.IceOut>, now: u64, m
     }
 }
 
-priv fn mn_ice_timer(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_ice_timer(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     if c.ice_paused || c.phase == .Closed { return }
     let events = p2p_ice.mi_on_timer(mut c.ice, now)
     mn_ice_out(mut c, move events, now, mut out)
 }
 
-pub fn mn_on_udp(mut c: P2pConn, local: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
+pub fn mn_on_udp(mut c: P2pConn, local: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let out: Vec<P2pAction> = []
     if c.phase == .Closed || c.ice_paused { return out }
     match p2p_core.mc_demux(raw) {
@@ -447,15 +443,15 @@ pub fn mn_on_udp(mut c: P2pConn, local: p2p_core.SocketAddr, remote: p2p_core.So
         .Dtls => {
             let ok = c.remote_addr is .Some(_) && ((c.local_addr == .Some(local) && c.remote_addr == .Some(remote))
                 || p2p_ice.mi_pair_validated(c.ice, local, remote))
-            if ok && std.mem.take(mut c.dtls) is .Some(d) {
-                // peer_tag is only used for ClientHello cookie verification during the handshake.
-                let events = if d.state == .Established {
-                    p2p_dtls.md_on_datagram(mut d, "", raw, now_ns)
-                } else {
-                    p2p_dtls.md_on_datagram(mut d, "$remote", raw, now_ns)
+            let dh = c.dtls
+            if ok && mn_dtls_claim(dh) is .Some(d) {
+                let res = try dtls.Dtls.handle_datagram(d, raw, now_ns)
+                mn_dtls_drain(c, d, mut out)
+                mn_dtls_put(dh, move d)
+                match move res {
+                    .Ok(events) => mn_dtls_events(mut c, move events, now_ns, mut out)
+                    .Err(_) => mn_transport_failed(mut c, .DtlsFailed, now_ns, mut out)
                 }
-                c.dtls = .Some(move d)
-                mn_dtls_out(mut c, move events, now_ns, mut out)
             }
         }
         .ChannelData | .Unknown => ()
@@ -465,13 +461,13 @@ pub fn mn_on_udp(mut c: P2pConn, local: p2p_core.SocketAddr, remote: p2p_core.So
 
 /// The largest migratable message is 65536 bytes minus relay and carrier framing.
 /// Browser mode uses the negotiated SCTP message limit instead.
-pub fn mn_send(mut c: P2pConn, stream_id: u16, bytes: [u8], now_ns: u64) -> (p2p_core.SendResult, Vec<P2pAction>) needs { crypto.Crypto } {
+pub fn mn_send(mut c: P2pConn, stream_id: u16, bytes: [u8], now_ns: u64) -> (p2p_core.SendResult, Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let (status, out) = mn_try_send(mut c, stream_id, bytes, now_ns)
     if status == .Full { c.stats.tx_full_count = c.stats.tx_full_count.saturating_add(1) }
     (status, out)
 }
 
-priv fn mn_try_send(mut c: P2pConn, stream_id: u16, bytes: [u8], now_ns: u64) -> (p2p_core.SendResult, Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_try_send(mut c: P2pConn, stream_id: u16, bytes: [u8], now_ns: u64) -> (p2p_core.SendResult, Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     if c.phase == .Closed || c.phase == .Draining { return (.Closed, []) }
     if c.path.active == .None && !c.relay.ready { return (.WouldBlock, []) }
     let out: Vec<P2pAction> = []
@@ -506,7 +502,7 @@ priv fn mn_try_send(mut c: P2pConn, stream_id: u16, bytes: [u8], now_ns: u64) ->
     }
 }
 
-pub fn mn_abort(mut c: P2pConn, reason: CloseReason) -> Vec<P2pAction> needs { crypto.Crypto } {
+pub fn mn_abort(mut c: P2pConn, reason: CloseReason) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let out: Vec<P2pAction> = []
     if c.phase == .Closed { return out }
     mn_emit_abort(mut c, reason, mut out)
@@ -514,7 +510,7 @@ pub fn mn_abort(mut c: P2pConn, reason: CloseReason) -> Vec<P2pAction> needs { c
     out
 }
 
-pub fn mn_close(mut c: P2pConn, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
+pub fn mn_close(mut c: P2pConn, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let out: Vec<P2pAction> = []
     if c.phase == .Closed || c.phase == .Draining { return out }
     c.phase = .Draining
@@ -540,7 +536,7 @@ pub fn mn_close(mut c: P2pConn, now_ns: u64) -> Vec<P2pAction> needs { crypto.Cr
     out
 }
 
-pub fn mn_on_timer(mut c: P2pConn, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
+pub fn mn_on_timer(mut c: P2pConn, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let out: Vec<P2pAction> = []
     if c.phase == .Closed { return out }
     if c.drain_deadline is .Some(end) {
@@ -553,10 +549,12 @@ pub fn mn_on_timer(mut c: P2pConn, now_ns: u64) -> Vec<P2pAction> needs { crypto
     if c.phase == .Closed { return out }
     if !c.raw { mn_pace_tick_timers(mut c.pace, now_ns) }
     mn_relay_timer(mut c.relay, now_ns, mut out)
-    if c.remote_addr is .Some(_) && std.mem.take(mut c.dtls) is .Some(d) {
-        let events = p2p_dtls.md_on_timer(mut d, now_ns)
-        c.dtls = .Some(move d)
-        mn_dtls_out(mut c, move events, now_ns, mut out)
+    let dh = c.dtls
+    if c.remote_addr is .Some(_) && mn_dtls_claim(dh) is .Some(d) {
+        let res = try dtls.Dtls.handle_timeout(d, now_ns)
+        mn_dtls_drain(c, d, mut out)
+        mn_dtls_put(dh, move d)
+        if res is .Err(_) { mn_transport_failed(mut c, .DtlsFailed, now_ns, mut out) }
     }
     if c.remote_addr is .Some(_) && std.mem.take(mut c.sctp) is .Some(s) {
         let events = p2p_sctp.sc_on_timer(mut s, now_ns)
@@ -583,12 +581,12 @@ priv fn mn_sctp_tx_busy(c: P2pConn) -> bool {
     c.path.via_channel && c.sctp is .Some(s) && !s.tx.queue.is_empty()
 }
 
-pub fn mn_next_deadline_ns(c: P2pConn) -> Option<u64> {
+pub fn mn_next_deadline_ns(c: P2pConn) -> Option<u64> needs { dtls.Dtls } {
     if c.phase == .Closed { return .None }
     let next = mn_earlier(c.drain_deadline, mn_path_deadline(c.path))
     if !c.ice_paused { next = mn_earlier(next, p2p_ice.mi_next_deadline_ns(c.ice)) }
     if c.remote_addr is .Some(_) {
-        if c.dtls is .Some(d) { next = mn_earlier(next, p2p_dtls.md_next_deadline_ns(d)) }
+        if c.dtls != 0u64 { next = mn_earlier(next, mn_dtls_next_timeout(c.dtls)) }
         if c.sctp is .Some(s) { next = mn_earlier(next, p2p_sctp.sc_next_deadline_ns(s)) }
     }
     if !mn_sctp_tx_busy(c) { next = mn_earlier(next, c.carrier.next_rtx_ns) }

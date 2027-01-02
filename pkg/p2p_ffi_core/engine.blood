@@ -124,7 +124,7 @@ priv fn bp_emit_or_cache_sdp(
     rc
 }
 
-priv fn bp_slot_wipe(mut slot: BmConnSlot) {
+priv fn bp_slot_wipe(mut slot: BmConnSlot) needs { dtls.Dtls } {
     slot.handle = 0u64
     if std.mem.take(mut slot.conn) is .Some(c) {
         p2p_conn.mn_wipe(mut c)
@@ -146,19 +146,19 @@ pub fn bp_engine_new_impl(max_conns: u32) -> u64 {
     }
 }
 
-pub fn bp_engine_free_impl(engine: u64) -> i32 {
+pub fn bp_engine_free_impl(engine: u64) -> i32 needs { dtls.Dtls } {
     let .Some(eng) = std.hot.try_box_into_inner<BmEngine>(engine) else { return BP_ERR_INVALID }
     for slot in mut eng.slots { bp_slot_wipe(mut slot) }
     eng.slots = []
     BP_OK
 }
 
-pub fn bp_conn_new_impl(engine: u64, is_initiator: u32, raw_dc: u32, seed: [u8], now_secs: u64, now_ns: u64) -> u64 needs { crypto.Crypto } {
+pub fn bp_conn_new_impl(engine: u64, is_initiator: u32, raw_dc: u32, seed: [u8], now_secs: u64, now_ns: u64) -> u64 needs { crypto.Crypto, dtls.Dtls } {
     let empty: [u8; 0] = []
     bp_conn_new_ex_impl(engine, is_initiator, raw_dc, seed, empty, empty, now_secs, now_ns)
 }
 
-pub fn bp_conn_free_impl(engine: u64, conn: u64) -> i32 {
+pub fn bp_conn_free_impl(engine: u64, conn: u64) -> i32 needs { dtls.Dtls } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -207,7 +207,7 @@ pub fn bp_conn_create_offer_impl(engine: u64, conn: u64, now_ns: u64, mut out: [
     bp_emit_or_cache_sdp(mut eng.slots[idx], .Offer, zero_hash, sdp, mut out)
 }
 
-pub fn bp_conn_on_offer_impl(engine: u64, conn: u64, sdp: [u8], now_ns: u64, mut out: [u8]) -> i32 needs { crypto.Crypto } {
+pub fn bp_conn_on_offer_impl(engine: u64, conn: u64, sdp: [u8], now_ns: u64, mut out: [u8]) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     let sdp_str = std.bytes.to_str(sdp) catch { std.Malformed { .. } => return BP_ERR_INVALID_FORMAT }
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
@@ -243,7 +243,7 @@ pub fn bp_conn_on_offer_impl(engine: u64, conn: u64, sdp: [u8], now_ns: u64, mut
     }
 }
 
-pub fn bp_conn_on_answer_impl(engine: u64, conn: u64, sdp: [u8], now_ns: u64) -> i32 needs { crypto.Crypto } {
+pub fn bp_conn_on_answer_impl(engine: u64, conn: u64, sdp: [u8], now_ns: u64) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     let sdp_str = std.bytes.to_str(sdp) catch { std.Malformed { .. } => return BP_ERR_INVALID_FORMAT }
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
@@ -267,7 +267,7 @@ pub fn bp_conn_on_answer_impl(engine: u64, conn: u64, sdp: [u8], now_ns: u64) ->
     }
 }
 
-pub fn bp_conn_set_relay_ready_impl(engine: u64, conn: u64, ready: u32, now_ns: u64) -> i32 needs { crypto.Crypto } {
+pub fn bp_conn_set_relay_ready_impl(engine: u64, conn: u64, ready: u32, now_ns: u64) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -282,7 +282,7 @@ pub fn bp_conn_set_relay_ready_impl(engine: u64, conn: u64, ready: u32, now_ns: 
     BP_OK
 }
 
-pub fn bp_conn_update_relay_impl(engine: u64, conn: u64, ready: u32, now_ns: u64) -> i32 needs { crypto.Crypto } {
+pub fn bp_conn_update_relay_impl(engine: u64, conn: u64, ready: u32, now_ns: u64) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -301,7 +301,7 @@ pub fn bp_conn_update_relay_impl(engine: u64, conn: u64, ready: u32, now_ns: u64
 pub fn bp_conn_on_udp_v4_impl(
     engine: u64, conn: u64, local_ip: u32, local_port: u16,
     remote_ip: u32, remote_port: u16, data: [u8], now_ns: u64,
-) -> i32 needs { crypto.Crypto } {
+) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -318,7 +318,7 @@ pub fn bp_conn_on_udp_v4_impl(
     BP_OK
 }
 
-pub fn bp_conn_on_relay_impl(engine: u64, conn: u64, data: [u8], now_ns: u64) -> i32 needs { crypto.Crypto } {
+pub fn bp_conn_on_relay_impl(engine: u64, conn: u64, data: [u8], now_ns: u64) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -333,7 +333,7 @@ pub fn bp_conn_on_relay_impl(engine: u64, conn: u64, data: [u8], now_ns: u64) ->
     BP_OK
 }
 
-pub fn bp_conn_send_impl(engine: u64, conn: u64, stream_id: u16, data: [u8], now_ns: u64) -> i32 needs { crypto.Crypto } {
+pub fn bp_conn_send_impl(engine: u64, conn: u64, stream_id: u16, data: [u8], now_ns: u64) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -351,7 +351,7 @@ pub fn bp_conn_send_impl(engine: u64, conn: u64, stream_id: u16, data: [u8], now
 /// Sends `[stream_id: u16_le][len: u32_le][payload]*` in one call.
 /// Returns the count of frames accepted (`0` if the first frame hits `Full`), stopping
 /// cleanly on the first non-`Sent` outcome so the caller can retry the tail.
-pub fn bp_conn_send_batch_impl(engine: u64, conn: u64, batch: [u8], now_ns: u64) -> i32 needs { crypto.Crypto } {
+pub fn bp_conn_send_batch_impl(engine: u64, conn: u64, batch: [u8], now_ns: u64) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     if !bp_validate_send_batch(batch) { return BP_ERR_INVALID_FORMAT }
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
@@ -432,7 +432,7 @@ pub fn bp_conn_poll_batch_impl(engine: u64, conn: u64, mut out: [u8]) -> i32 {
     bp_drain_queue(mut eng.slots[idx].queue, mut out)
 }
 
-pub fn bp_conn_on_timer_impl(engine: u64, conn: u64, now_ns: u64) -> i32 needs { crypto.Crypto } {
+pub fn bp_conn_on_timer_impl(engine: u64, conn: u64, now_ns: u64) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -447,7 +447,7 @@ pub fn bp_conn_on_timer_impl(engine: u64, conn: u64, now_ns: u64) -> i32 needs {
     BP_OK
 }
 
-pub fn bp_conn_next_deadline_ns_impl(engine: u64, conn: u64) -> u64 {
+pub fn bp_conn_next_deadline_ns_impl(engine: u64, conn: u64) -> u64 needs { dtls.Dtls } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy | .Invalid => return BP_NO_DEADLINE
@@ -463,7 +463,7 @@ pub fn bp_conn_next_deadline_ns_impl(engine: u64, conn: u64) -> u64 {
     }
 }
 
-pub fn bp_conn_close_impl(engine: u64, conn: u64, now_ns: u64) -> i32 needs { crypto.Crypto } {
+pub fn bp_conn_close_impl(engine: u64, conn: u64, now_ns: u64) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -479,7 +479,7 @@ pub fn bp_conn_close_impl(engine: u64, conn: u64, now_ns: u64) -> i32 needs { cr
     BP_OK
 }
 
-pub fn bp_conn_abort_impl(engine: u64, conn: u64, reason_code: u8) -> i32 needs { crypto.Crypto } {
+pub fn bp_conn_abort_impl(engine: u64, conn: u64, reason_code: u8) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     let .Some(reason) = bp_close_reason_from_code(reason_code) else { return BP_ERR_INVALID }
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
@@ -517,7 +517,7 @@ pub fn bp_conn_open_stream_impl(engine: u64, conn: u64) -> i32 {
     }
 }
 
-pub fn bp_conn_close_stream_impl(engine: u64, conn: u64, stream_id: u16, now_ns: u64) -> i32 needs { crypto.Crypto } {
+pub fn bp_conn_close_stream_impl(engine: u64, conn: u64, stream_id: u16, now_ns: u64) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -532,7 +532,7 @@ pub fn bp_conn_close_stream_impl(engine: u64, conn: u64, stream_id: u16, now_ns:
     BP_OK
 }
 
-pub fn bp_conn_reset_stream_impl(engine: u64, conn: u64, stream_id: u16, code: u16, now_ns: u64) -> i32 needs { crypto.Crypto } {
+pub fn bp_conn_reset_stream_impl(engine: u64, conn: u64, stream_id: u16, code: u16, now_ns: u64) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY

@@ -254,7 +254,7 @@ priv fn ctl_handle_cmd(
     mut poller: std.sys.Poller,
     mut st: CtlState,
     now_ns: u64,
-) needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, UdpBatch, crypto.Crypto } {
+) needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, UdpBatch, crypto.Crypto, dtls.Dtls } {
     let t = line.trim_view()
     if t.is_empty() { return }
     if t.starts_with("CAND ") {
@@ -389,7 +389,7 @@ priv fn ctl_drop_sock_opt(move s: Option<UdpSocket>) needs { std.sys.Net } {
     match move s { .Some(sock) => mio_close(move sock), .None => () }
 }
 
-priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, StdinProbe, UdpBatch, crypto.Crypto } fails { p2p_core.P2pErr } {
+priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, StdinProbe, UdpBatch, crypto.Crypto, dtls.Dtls } fails { p2p_core.P2pErr } {
     let poller = std.sys.Poll.open() catch { e => fail mio_map_io_err(e) }
     defer mio_close_poller(mut poller)
 
@@ -649,7 +649,7 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
 }
 
 /// Entry point for `p2p-peer control ...` (scriptable live peer).
-pub fn ctl_entry(raw_args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, StdinProbe, UdpBatch, crypto.Crypto } {
+pub fn ctl_entry(raw_args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, StdinProbe, UdpBatch, crypto.Crypto, dtls.Dtls } {
     let args = ctl_parse_args(raw_args) catch {
         e => { std.sys.Stdio.eprintln("[p2p-ctl] bad args: $e"); return 2 }
     }

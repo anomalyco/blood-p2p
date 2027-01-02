@@ -43,8 +43,8 @@ verification / host adapters (8 packages):
 | `p2p_pair` | Core | 22-char 128-bit token pairing, HKDF-SHA256, ephemeral X25519 + PSK AES-128-GCM, strict Ed25519 PoP, single-use `TokenTable` (`opencode-pair-token/1`) |
 | `p2p_verify` | Verify | BFS model checking, Tarjan liveness, real-code conformance, deterministic NAT/WAN simulator, fuzzing, and 33-mutant `break_gate` |
 | `p2p_io` | Host | Single-poll OS IPv4/IPv6 UDP, clock, and random adapter; builds the `p2p-peer` CLI (`control`, `doctor`, SDP interop) |
-| `p2p_endpoint` | Host | Reusable pure-Blood `Endpoint` runtime library (zero FFI, no `entry`, `needs { crypto.Crypto, tls.Tls }`): shared IPv4/IPv6 UDP mux, STUN `srflx` + trickle ICE + refresh, optional TURN, `ws://`/`wss://` signaling, negotiated relay limits + `relay_bp`, carrier & `raw_datachannel` modes |
-| `p2p_probe` | Host | Standalone `p2p-probe` CLI (`listen`, `dial`, `keygen`, `stun`) wrapping `p2p_endpoint` with `crypto.awslc.Live` and `tls.awslc.Live` |
+| `p2p_endpoint` | Host | Reusable pure-Blood `Endpoint` runtime library (zero FFI, no `entry`, `needs { crypto.Crypto, dtls.Dtls, tls.Tls }`): shared IPv4/IPv6 UDP mux, STUN `srflx` + trickle ICE + refresh, optional TURN, `ws://`/`wss://` signaling, negotiated relay limits + `relay_bp`, carrier & `raw_datachannel` modes |
+| `p2p_probe` | Host | Standalone `p2p-probe` CLI (`listen`, `dial`, `keygen`, `stun`) wrapping `p2p_endpoint` with `crypto.awslc.Live`, `dtls.awslc.Live`, and `tls.awslc.Live` |
 | `p2p_ffi_core` | Host | Shared, backend-agnostic handle registry and batched wire codec (zero FFI, `needs { crypto.Crypto }`) |
 | `p2p_ffi` | Host | Native batched C ABI (42 `bp_*` exports, ABI `2.1.0`, `--rt-prefix`, `cdylib`/`staticlib`) backed by `crypto.awslc.Live` |
 | `p2p_ffi_wasm` | Host | 0-import `wasm32-unknown-unknown` cdylib (42 `bp_*` exports, ABI `2.1.0`) backed by `crypto.Unaudited` |
@@ -58,8 +58,8 @@ packages carry `caps: [.Fs]` solely because Blood `v0.0.30`'s `pkg/tls` widens `
 from `.Fs` (zero `Fs`/`TlsRoots` calls exist in core).
 
 **Crypto and TLS backend split (`crypto.Crypto`, `tls.Tls`):** Core packages stay zero-FFI by
-declaring `needs { crypto.Crypto }` (from `pkg/crypto`, `caps: []`, pinned to `a99fb80fc1`
-post-`#15139`) for all cryptographic primitives: `AES-128-GCM`, `ChaCha20-Poly1305`, `X25519`,
+declaring `needs { crypto.Crypto }` (from `pkg/crypto`, `caps: []`, pinned to `ff63008b35`
+post-`#15139`/`#15150`) for all cryptographic primitives: `AES-128-GCM`, `ChaCha20-Poly1305`, `X25519`,
 NIST `P-256` ECDH and ECDSA-SHA256 (with strict DER <-> IEEE P1363 conversion), `Ed25519`,
 `HKDF-SHA256` (including `p2p_pair` and `McPrng`'s fast-key-erasure ratchet), `HMAC-SHA256`
 (including TLS 1.2 PRF-SHA256), `HMAC-SHA1`, `SHA-256`, `SHA-1`, `MD5` (TURN RFC 8656), and
@@ -77,8 +77,17 @@ WebCrypto instead). Pure core unit tests and pure `verify.Sut` impls in `p2p_ver
 DTLS/P-256 is exercised). Because AWS-LC's `ED25519_verify` performs cofactorless
 `S*B - k*A == R` without rejecting small-order/identity public keys, `mc_ed25519_verify` keeps a
 strict pre-check rejecting `y >= p`, `-0`, all 8 small-order torsion points (on both `A` and `R`),
-and `S >= L`. The `p2p_dtls` protocol state machine and `pkg/p2p_core/cert.blood`
-(`tls.cert_ca_p256`, `tls.Cert.parse`) remain pure Blood until Phase 2 (`dtls.awslc`); only
+and `S >= L`. `p2p_conn` calls `dtls.Dtls` (from `pkg/dtls`, `caps: []`) for ephemeral self-signed P-256
+leaf certificate generation (`generate_cert`) and DTLS 1.2 sessions, holding the linear `dtls.Conn`
+in a `std.hot` slot (`pkg/p2p_conn/dtls_box.blood`) so `P2pConn` remains `Discard` (preserving
+`mn_wipe(mut c)` and `verify.Spec.try_conform`). `p2p_io`, `p2p_probe`, and `p2p_verify` wire
+`dtls.awslc.Sys` + `dtls.awslc.Live`; `p2p_ffi` keeps one `dtls.awslc.Store` per engine in
+`std.hot` and borrows it with `dtls.awslc.WithStore` across `@export` calls. AWS-LC `v5.19.0-1`
+does not export `DTLSv1_listen` or cookie callbacks, so `dtls.awslc` does not send
+`HelloVerifyRequest` cookies (ICE connectivity checks validate return-routability before DTLS
+starts); `require_dtls_cookie` is retained for ABI/CLI compatibility. `pkg/p2p_dtls` (exposed as
+`p2p_dtls.Unaudited` / `p2p_dtls.WithStore`) and `pkg/p2p_core/cert.blood` stay off the native
+runtime path and serve only zero-FFI tests, pure `verify.Sut` impls, and `p2p_ffi_wasm`. Only
 `std.crypto.Wipe`, `std.crypto.SipKey`, and streaming `std.crypto.Sha256` (for `p2p_probe`
 benchmark receipts) remain on `std.crypto`. Every handle is generation-stamped (`ConnId`, `PeerId`,
 `StreamId`, `AllocId`, `TokenPairId`), every deadline saturates at `u64::MAX`, queues are bounded with

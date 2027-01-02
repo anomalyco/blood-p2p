@@ -226,7 +226,7 @@ priv fn mv_check_path_jump(thresh_ms: u64, mut t: std.Tape) -> verify.Check {
     verify.Check.Pass
 }
 
-priv fn mv_check_ice_unverified_select(allow_unverified: bool, mut t: std.Tape) -> verify.Check needs { crypto.Crypto } {
+priv fn mv_check_ice_unverified_select(allow_unverified: bool, mut t: std.Tape) -> verify.Check needs { crypto.Crypto, dtls.Dtls } {
     let c = mv_conn(false)
     defer p2p_conn.mn_wipe(mut c)
     let local = mv_addr(0xc0000201, 4001)
@@ -247,7 +247,7 @@ priv fn mv_check_ice_unverified_select(allow_unverified: bool, mut t: std.Tape) 
     verify.Check.Pass
 }
 
-priv fn mv_check_relay_tamper(skip_aead: bool, mut t: std.Tape) -> verify.Check needs { crypto.Crypto } {
+priv fn mv_check_relay_tamper(skip_aead: bool, mut t: std.Tape) -> verify.Check needs { crypto.Crypto, dtls.Dtls } {
     let a = mv_conn(true)
     let b = mv_conn(false)
     defer p2p_conn.mn_wipe(mut a)
@@ -273,7 +273,7 @@ priv fn mv_signed_with_sw(salt: u64) -> Vec<u8> needs { crypto.Crypto } {
     p2p_stun.ms_encode_signed(msg, .Some("integrity"), true)
 }
 
-priv fn mv_wire_mutants(mut checks: Vec<verify.BreakVerdict>) needs { crypto.Crypto } {
+priv fn mv_wire_mutants(mut checks: Vec<verify.BreakVerdict>) needs { crypto.Crypto, dtls.Dtls } {
     // 1. DTLS require_ems: true vs false.
     let ems_ok = verify.simulate("ems_clean", mv_sim_opts(4), |mut t, mut _rt| mv_check_ems(true, mut t))
     mv_assert_clean(ems_ok)
@@ -399,7 +399,7 @@ priv fn mv_diff_mutants(mut checks: Vec<verify.BreakVerdict>) needs { crypto.Cry
     checks.push(mv_breaks_id("sctp_crc_skip", "compare", "diff.diverge", crc_v))
 }
 
-test "mv_mutation_gate" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
+test "mv_mutation_gate" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.Live } {
     let checks: Vec<verify.BreakVerdict> = []
     mv_formal_mutants(mut checks)
     mv_wire_mutants(mut checks)

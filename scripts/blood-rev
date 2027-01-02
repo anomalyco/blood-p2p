@@ -1,10 +1,10 @@
 BLOOD_REPO=anomalyco/blood
 BLOOD_TAG=v0.0.30
 BLOOD_REV=c28f09053cb2fdabfd3bd6ee6aa8222ad3614309
-BLOOD_CRYPTO_REV=a99fb80fc193c6652a80bef2328066ec4ecdc5a5
+BLOOD_CRYPTO_REV=ff63008b35da78cc6c3212886e1a1e615d7b332a
 
 # Official SHA-256 digests from anomalyco/blood release v0.0.30 (SHA256SUMS.txt).
-# crypto and crypto.awslc are pinned to BLOOD_CRYPTO_REV (post-#15139, 41 ops);
+# crypto, crypto.awslc, dtls, and dtls.awslc are pinned to BLOOD_CRYPTO_REV (post-#15139/#15150);
 # tls, tls.awslc, and verify are pinned to BLOOD_TAG (v0.0.30) in package.lock.
 TOOLCHAIN_LINUX_X86_64_SHA256=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
 TOOLCHAIN_LINUX_ARM64_SHA256=db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387

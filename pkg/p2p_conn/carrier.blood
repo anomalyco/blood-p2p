@@ -565,7 +565,7 @@ priv fn mn_phys_stream(c: P2pConn, s: p2p_sctp.ScAssoc, ctrl: u16, data: [u8]) -
     (phys, false)
 }
 
-priv fn mn_write_channel(mut c: P2pConn, data: [u8], now: u64, mut out: Vec<P2pAction>) -> p2p_core.SendResult needs { crypto.Crypto } {
+priv fn mn_write_channel(mut c: P2pConn, data: [u8], now: u64, mut out: Vec<P2pAction>) -> p2p_core.SendResult needs { crypto.Crypto, dtls.Dtls } {
     let .Some(sid) = c.channel else { return .WouldBlock }
     if c.remote_addr is .None { return .WouldBlock }
     if c.remote_limit > 0 && data.len() > c.remote_limit { return .Full }
@@ -577,7 +577,7 @@ priv fn mn_write_channel(mut c: P2pConn, data: [u8], now: u64, mut out: Vec<P2pA
     result
 }
 
-priv fn mn_write(mut c: P2pConn, channel: bool, move bytes: Vec<u8>, now: u64, mut out: Vec<P2pAction>) -> p2p_core.SendResult needs { crypto.Crypto } {
+priv fn mn_write(mut c: P2pConn, channel: bool, move bytes: Vec<u8>, now: u64, mut out: Vec<P2pAction>) -> p2p_core.SendResult needs { crypto.Crypto, dtls.Dtls } {
     defer p2p_core.mc_wipe_vec(mut bytes)
     let status = if channel { mn_write_channel(mut c, bytes, now, mut out) }
         else { mn_relay_write(mut c, bytes, mut out) }
@@ -593,7 +593,7 @@ priv fn mn_write(mut c: P2pConn, channel: bool, move bytes: Vec<u8>, now: u64, m
     status
 }
 
-priv fn mn_replay(mut c: P2pConn, move frames: Vec<Vec<u8>>, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_replay(mut c: P2pConn, move frames: Vec<Vec<u8>>, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let via = c.path.via_channel
     let blocked = false
     for frame in mut frames {
@@ -605,7 +605,7 @@ priv fn mn_replay(mut c: P2pConn, move frames: Vec<Vec<u8>>, now: u64, mut out: 
     }
 }
 
-priv fn mn_receive(mut c: P2pConn, channel: bool, raw: [u8], now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_receive(mut c: P2pConn, channel: bool, raw: [u8], now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     if !mn_car_valid(raw) { return }
     let verified = if channel { c.direct_verified } else { c.relay_verified }
     if raw[2] == 6 && !channel { return }
@@ -665,7 +665,7 @@ priv fn mn_receive(mut c: P2pConn, channel: bool, raw: [u8], now: u64, mut out: 
     mn_check_drain(mut c, mut out)
 }
 
-priv fn mn_check_drain(mut c: P2pConn, mut out: Vec<P2pAction>) {
+priv fn mn_check_drain(mut c: P2pConn, mut out: Vec<P2pAction>) needs { dtls.Dtls } {
     if c.phase != .Draining { return }
     if c.raw {
         if c.sctp is .Some(s) && p2p_sctp.sc_state(s) != .Closed { return }

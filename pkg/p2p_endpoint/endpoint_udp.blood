@@ -138,7 +138,7 @@ pub fn me_trickle_turn(mut ep: Endpoint, relayed: p2p_core.SocketAddr, now_ns: u
 }
 
 /// Dispatches TURN outputs, sending datagrams and handling allocation and peer data events.
-pub fn me_handle_turn_outs(mut ep: Endpoint, move outs: Vec<p2p_stun.TurnOut>, now_ns: u64) needs { std.sys.Net, std.sys.Poll, crypto.Crypto, tls.Tls } {
+pub fn me_handle_turn_outs(mut ep: Endpoint, move outs: Vec<p2p_stun.TurnOut>, now_ns: u64) needs { std.sys.Net, std.sys.Poll, crypto.Crypto, tls.Tls, dtls.Dtls } {
     for item in mut outs {
         let o = std.mem.replace(mut item, p2p_stun.TurnOut.Closed)
         match move o {
@@ -173,7 +173,7 @@ pub fn me_handle_turn_outs(mut ep: Endpoint, move outs: Vec<p2p_stun.TurnOut>, n
 }
 
 /// Delivers one datagram to a specific connection after taking its entry.
-pub fn me_deliver_udp(mut ep: Endpoint, cid: p2p_core.ConnId, local: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, crypto.Crypto, tls.Tls } {
+pub fn me_deliver_udp(mut ep: Endpoint, cid: p2p_core.ConnId, local: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let taken = me_store_take(mut ep.store, cid)
     let .Some(entry_mut) = taken else { return false }
     entry_mut.udp_packets_rx = p2p_core.mc_sat_add(entry_mut.udp_packets_rx, 1)
@@ -204,7 +204,7 @@ priv fn me_local_for(ep: Endpoint, is_v6: bool, remote: p2p_core.SocketAddr) -> 
 }
 
 /// Routes one inbound UDP datagram through STUN, TURN, or exact demux lookup.
-pub fn me_on_udp_packet(mut ep: Endpoint, is_v6: bool, remote: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, crypto.Crypto, tls.Tls } {
+pub fn me_on_udp_packet(mut ep: Endpoint, is_v6: bool, remote: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, crypto.Crypto, tls.Tls, dtls.Dtls } {
     if raw.len() == 0 { return false }
     let outcome = me_stun_on_packet(mut ep.stun, remote, raw, now_ns)
     if outcome is .Discovered { addr, changed, rtt_ms } {
@@ -251,7 +251,7 @@ pub fn me_queue_restart(mut ep: Endpoint, cid: p2p_core.ConnId) {
 }
 
 /// Processes all deferred ICE restarts after an action batch completes.
-pub fn me_process_restarts(mut ep: Endpoint, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls } {
+pub fn me_process_restarts(mut ep: Endpoint, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let _ = now_ns
     while ep.restarts.pop_front() is .Some(cid) {
         let _ = me_restart_ice(mut ep, cid)
@@ -259,7 +259,7 @@ pub fn me_process_restarts(mut ep: Endpoint, now_ns: u64) needs { std.sys.Net, s
 }
 
 /// Dispatches one action batch; mutates the entry and finalizes it on close.
-pub fn me_dispatch(mut ep: Endpoint, mut entry: ConnEntry, move actions: Vec<p2p_conn.P2pAction>, now_ns: u64) needs { std.sys.Net, std.sys.Poll, crypto.Crypto, tls.Tls } {
+pub fn me_dispatch(mut ep: Endpoint, mut entry: ConnEntry, move actions: Vec<p2p_conn.P2pAction>, now_ns: u64) needs { std.sys.Net, std.sys.Poll, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let acts = actions
     let i: u64 = 0
     while i < acts.len() {
@@ -320,7 +320,7 @@ pub fn me_dispatch(mut ep: Endpoint, mut entry: ConnEntry, move actions: Vec<p2p
     if !entry.closed { me_note_selected_route(mut ep, entry.id, entry.conn) }
 }
 
-priv fn me_dispatch_event(mut ep: Endpoint, mut entry: ConnEntry, move ev: p2p_conn.ConnEvent, now_ns: u64) -> Vec<p2p_conn.P2pAction> needs { crypto.Crypto } {
+priv fn me_dispatch_event(mut ep: Endpoint, mut entry: ConnEntry, move ev: p2p_conn.ConnEvent, now_ns: u64) -> Vec<p2p_conn.P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let extra: Vec<p2p_conn.P2pAction> = []
     match move ev {
         .Connected { mode, peer_key } => {
@@ -425,7 +425,7 @@ priv fn me_dispatch_event(mut ep: Endpoint, mut entry: ConnEntry, move ev: p2p_c
 }
 
 /// Runs all transport timers for one reactor step.
-pub fn me_run_timers(mut ep: Endpoint, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls } {
+pub fn me_run_timers(mut ep: Endpoint, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let did = false
     let sig_evs = me_sig_on_timer(mut ep.sig, mut ep.poller, now_ns)
     if !sig_evs.is_empty() { did = true }
@@ -456,7 +456,7 @@ pub fn me_run_timers(mut ep: Endpoint, now_ns: u64) -> bool needs { std.sys.Net,
     did
 }
 /// Earliest deadline among signaling, STUN, TURN, connections, pending auth, and pair requests.
-pub fn me_next_deadline_ns(ep: Endpoint) -> Option<u64> {
+pub fn me_next_deadline_ns(ep: Endpoint) -> Option<u64> needs { dtls.Dtls } {
     let next = me_earlier(me_sig_next_deadline_ns(ep.sig), me_stun_next_deadline_ns(ep.stun))
     next = me_earlier(next, me_turn_next_deadline_ns(ep.turn))
     for slot in ep.store.slots {

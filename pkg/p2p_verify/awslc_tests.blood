@@ -424,3 +424,121 @@ test "awslc: tls.awslc TLS 1.3 client/server handshake and record round-trip" {
         assert p2p_core.mc_ct_eq(plain.view_of(), "ping-tls13")
     }
 }
+
+test "awslc: dtls.awslc generate_cert, Store/WithStore cross-scope handshake, and pin mismatch" {
+    let store = dtls.awslc.Store.new()
+    defer { provide { dtls.awslc.Sys } { dtls.awslc.Store.close(move store) } }
+    let ck_raw: [u8; 32] = [0x31u8; 32]
+    let sk_raw: [u8; 32] = [0x42u8; 32]
+    defer p2p_core.mc_wipe(mut ck_raw)
+    defer p2p_core.mc_wipe(mut sk_raw)
+    let s1: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let s2: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+
+    // Scope 1: generate certs and open client + server in one provide scope.
+    let (c_der, c_fp, s_der, s_fp, c_conn, s_conn) = provide { dtls.awslc.Sys, dtls.awslc.WithStore(store) } {
+        let ck = dtls.SecretKey.from_bytes(ck_raw)?
+        let cr = try dtls.Dtls.generate_cert(ck, dtls.CertParams.webrtc(s1, 1_800_000_000i64))
+        ck.wipe()
+        let (cd, cf) = cr?
+        let sk = dtls.SecretKey.from_bytes(sk_raw)?
+        let sr = try dtls.Dtls.generate_cert(sk, dtls.CertParams.webrtc(s2, 1_800_000_000i64))
+        sk.wipe()
+        let (sd, sf) = sr?
+
+        let ck2 = dtls.SecretKey.from_bytes(ck_raw)?
+        let co = try dtls.Dtls.open(dtls.Config.client(sf), cd, ck2, 100u64)
+        ck2.wipe()
+        let cc = co?
+        let sk2 = match try dtls.SecretKey.from_bytes(sk_raw) {
+            .Ok(k) => k
+            .Err(e) => { dtls.Dtls.close(move cc); fail e }
+        }
+        let so = try dtls.Dtls.open(dtls.Config.server(cf), sd, sk2, 100u64)
+        sk2.wipe()
+        let sc = match move so {
+            .Ok(s) => s
+            .Err(e) => { dtls.Dtls.close(move cc); fail e }
+        }
+        (cd, cf, sd, sf, move cc, move sc)
+    }
+
+    // Scope 2: complete handshake, exchange app data, and close_notify across a fresh provide scope.
+    let ok = provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.WithStore(store) } {
+        let c_up = false
+        let s_up = false
+        let good = true
+        for step in 0u64..16 {
+            let now = 200u64 + step
+            let c_pkts = match try dtls.Dtls.drain_datagrams(c_conn) { .Ok(v) => v, .Err(_) => { good = false; [] } }
+            for pkt in c_pkts {
+                match try dtls.Dtls.handle_datagram(s_conn, pkt, now) {
+                    .Ok(evs) => { for ev in evs { if ev is .Connected { .. } { s_up = true } } }
+                    .Err(_) => { good = false }
+                }
+            }
+            let s_pkts = match try dtls.Dtls.drain_datagrams(s_conn) { .Ok(v) => v, .Err(_) => { good = false; [] } }
+            for pkt in s_pkts {
+                match try dtls.Dtls.handle_datagram(c_conn, pkt, now) {
+                    .Ok(evs) => { for ev in evs { if ev is .Connected { .. } { c_up = true } } }
+                    .Err(_) => { good = false }
+                }
+            }
+            if !good || (c_up && s_up) { break }
+        }
+        let got_app = false
+        if good && c_up && s_up {
+            if (try dtls.Dtls.send(c_conn, "ping-dtls-awslc", 300u64)) is .Err(_) { good = false }
+            let pkts = match try dtls.Dtls.drain_datagrams(c_conn) { .Ok(v) => v, .Err(_) => { good = false; [] } }
+            for pkt in pkts {
+                if (try dtls.Dtls.handle_datagram(s_conn, pkt, 301u64)) is .Ok(evs) {
+                    for ev in evs {
+                        if ev is .AppData { bytes } && p2p_core.mc_ct_eq(bytes, "ping-dtls-awslc") { got_app = true }
+                    }
+                }
+            }
+        }
+        let cn = dtls.Dtls.close_notify(move c_conn, 400u64)
+        let saw_close = false
+        for pkt in cn {
+            if (try dtls.Dtls.handle_datagram(s_conn, pkt, 401u64)) is .Ok(evs) {
+                for ev in evs { if ev is .PeerClosed { saw_close = true } }
+            }
+        }
+        dtls.Dtls.close(move s_conn)
+
+        // Wrong peer fingerprint must fail closed before Connected.
+        let bad_fp = s_fp
+        bad_fp[0] = bad_fp[0] ^ 0xffu8
+        let rejected = false
+        if (try dtls.SecretKey.from_bytes(ck_raw)) is .Ok(ck3) {
+            let co2 = try dtls.Dtls.open(dtls.Config.client(bad_fp), c_der, ck3, 500u64)
+            ck3.wipe()
+            if move co2 is .Ok(bc) {
+                if (try dtls.SecretKey.from_bytes(sk_raw)) is .Ok(sk3) {
+                    let so2 = try dtls.Dtls.open(dtls.Config.server(c_fp), s_der, sk3, 500u64)
+                    sk3.wipe()
+                    if move so2 is .Ok(bs) {
+                        for step in 0u64..12 {
+                            let now = 510u64 + step
+                            if (try dtls.Dtls.drain_datagrams(bc)) is .Ok(ps) {
+                                for p in ps { let _ = try dtls.Dtls.handle_datagram(bs, p, now) }
+                            }
+                            if (try dtls.Dtls.drain_datagrams(bs)) is .Ok(ps) {
+                                for p in ps {
+                                    if (try dtls.Dtls.handle_datagram(bc, p, now)) is .Err(_) { rejected = true }
+                                }
+                            }
+                            if rejected { break }
+                        }
+                        if dtls.Dtls.state(bc) == .Connected { rejected = false }
+                        dtls.Dtls.close(move bs)
+                    }
+                }
+                dtls.Dtls.close(move bc)
+            }
+        }
+        good && c_up && s_up && got_app && saw_close && rejected
+    }
+    assert ok
+}

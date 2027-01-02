@@ -88,7 +88,7 @@ priv fn mn_car_encode_abort(reason: CloseReason) -> Vec<u8> {
 /// Encodes a single unordered unfragmented SCTP DATA chunk (U|B|E = 7) directly
 /// at `next_tsn` (always a message boundary) so a full `cwnd`, `peer_rwnd`, or
 /// queued bulk backlog cannot strand `ABORT` right before `mn_finish` wipes SCTP.
-priv fn mn_emit_abort_direct(mut c: P2pConn, frame: [u8], mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_emit_abort_direct(mut c: P2pConn, frame: [u8], mut out: Vec<P2pAction>) needs { dtls.Dtls } {
     if !c.direct_verified { return }
     let .Some(ctrl) = c.channel else { return }
     if c.remote_addr is .None { return }
@@ -115,15 +115,11 @@ priv fn mn_emit_abort_direct(mut c: P2pConn, frame: [u8], mut out: Vec<P2pAction
     }
     c.sctp = .Some(move s)
     let .Some(raw_pkt) = move pkt else { return }
-    let .Some(d) = std.mem.take(mut c.dtls) else { return }
-    if p2p_dtls.md_send_app(mut d, raw_pkt) is .Ok(bytes) {
-        mn_udp(c, move bytes, mut out)
-    }
-    c.dtls = .Some(move d)
+    if c.dtls != 0u64 { let _ = mn_dtls_send_one(c, c.dtls, raw_pkt, 0u64, mut out) }
 }
 
 /// Emits carrier `ABORT` (kind 9) on both the verified direct and verified relay paths.
-priv fn mn_emit_abort(mut c: P2pConn, reason: CloseReason, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_emit_abort(mut c: P2pConn, reason: CloseReason, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     if c.raw { return }
     let frame = mn_car_encode_abort(reason)
     mn_emit_abort_direct(mut c, frame, mut out)
@@ -144,7 +140,7 @@ priv fn mn_direct_id_msg(role: u8, fp_local: [u8; 32], fp_remote: [u8; 32], prot
     msg
 }
 
-priv fn mn_prove(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_prove(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let .Some(remote) = c.remote_fp else { return }
     let role: u8 = if c.initiator { 0 } else { 1 }
     let sig: [u8; 64] = if c.protocol.is_empty() {
@@ -196,7 +192,7 @@ priv fn mn_fc_rx_overrun(cs: CarrierState, idx: u64, size: u64) -> bool {
     size > p2p_core.mc_sat_sub(st.rx_max_data, used)
 }
 
-priv fn mn_fc_reset_overrun(mut c: P2pConn, sid: u16, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_fc_reset_overrun(mut c: P2pConn, sid: u16, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let announced = mn_st_find(c.carrier, sid) is .Some(i) && c.carrier.streams[i].rx_announced
     let acts = mn_reset_stream(mut c, sid, MN_RST_FLOW_CONTROL, now)
     for a in mut acts {
@@ -299,7 +295,7 @@ priv fn mn_fc_sync_rtx(mut cs: CarrierState, now: u64) {
 
 /// Attempts to send the per-stream `WINDOW_UPDATE` on `streams[i]`. Clears
 /// `rx_win_pending` and marks `rx_win_sent` only after `mn_write` returns `.Sent`.
-priv fn mn_fc_send_stream_update(mut c: P2pConn, i: u64, now: u64, mut out: Vec<P2pAction>) -> bool needs { crypto.Crypto } {
+priv fn mn_fc_send_stream_update(mut c: P2pConn, i: u64, now: u64, mut out: Vec<P2pAction>) -> bool needs { crypto.Crypto, dtls.Dtls } {
     if i >= c.carrier.streams.len() { return false }
     if c.carrier.streams[i].remote_fin || c.carrier.streams[i].remote_reset {
         c.carrier.streams[i].rx_win_pending = false
@@ -322,7 +318,7 @@ priv fn mn_fc_send_stream_update(mut c: P2pConn, i: u64, now: u64, mut out: Vec<
     status == .Sent
 }
 
-priv fn mn_fc_try_init_update(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) -> bool needs { crypto.Crypto } {
+priv fn mn_fc_try_init_update(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) -> bool needs { crypto.Crypto, dtls.Dtls } {
     c.carrier.init_win_pending = true
     if c.phase == .Closed || c.raw || c.path.active == .None {
         mn_fc_sync_rtx(mut c.carrier, now)
@@ -336,7 +332,7 @@ priv fn mn_fc_try_init_update(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>)
 }
 
 /// Re-sends pending `WINDOW_UPDATE` frames once a path/TX slot is available.
-priv fn mn_fc_flush_pending(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_fc_flush_pending(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     if c.phase == .Closed || c.raw || c.path.active == .None || !mn_fc_has_pending(c.carrier) { return }
     if c.carrier.init_win_pending {
         let _ = mn_fc_try_init_update(mut c, now, mut out)
@@ -351,7 +347,7 @@ priv fn mn_fc_flush_pending(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) n
     mn_fc_sync_rtx(mut c.carrier, now)
 }
 
-priv fn mn_fc_retry_pending(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_fc_retry_pending(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     if c.phase == .Closed || c.raw {
         c.carrier.next_fc_rtx_ns = .None
         c.carrier.fc_rtx_ms = 0
@@ -389,7 +385,7 @@ priv fn mn_fc_on_delivered(mut cs: CarrierState, sid: u16, delivered_bytes: u64)
 }
 
 /// Collects idempotent `WINDOW_UPDATE` frames to send on path activation / switch.
-priv fn mn_fc_emit_on_switch(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_fc_emit_on_switch(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     if !c.carrier.manual_rx_credit && !c.carrier.peer_wants_fc { return }
     if c.carrier.manual_rx_credit {
         let _ = mn_fc_try_init_update(mut c, now, mut out)
@@ -407,7 +403,7 @@ priv fn mn_fc_emit_on_switch(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) 
 
 /// Re-emits idempotent `WINDOW_UPDATE` frames on relay probes because the relay
 /// may drop binary `relay_data` frames without notifying the sender.
-priv fn mn_fc_reemit_relay(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_fc_reemit_relay(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     if c.raw || c.path.active != .Relay || c.path.via_channel { return }
     if !c.carrier.manual_rx_credit && !c.carrier.peer_wants_fc { return }
     if c.carrier.manual_rx_credit {
@@ -427,7 +423,7 @@ priv fn mn_fc_reemit_relay(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) ne
 /// Reports `bytes` of application-consumed RX payload on `stream_id` (used with
 /// `P2pConfig.manual_rx_credit = true`), emitting a `WINDOW_UPDATE` when the
 /// replenishment threshold is reached.
-pub fn mn_stream_rx_consumed(mut c: P2pConn, stream_id: u16, bytes: u64, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
+pub fn mn_stream_rx_consumed(mut c: P2pConn, stream_id: u16, bytes: u64, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let out: Vec<P2pAction> = []
     if c.phase == .Closed || c.raw || bytes == 0 || !c.carrier.manual_rx_credit { return out }
     let .Some(i) = mn_st_find(c.carrier, stream_id) else { return out }

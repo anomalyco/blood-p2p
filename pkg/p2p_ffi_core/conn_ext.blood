@@ -109,7 +109,7 @@ pub fn bp_conn_new_ex_impl(
     cfg_tlv: [u8],
     now_secs: u64,
     now_ns: u64,
-) -> u64 needs { crypto.Crypto } {
+) -> u64 needs { crypto.Crypto, dtls.Dtls } {
     let slen = seed.len()
     if slen != 32u64 && slen != 64u64 { return 0u64 }
     let pin: Option<[u8; 32]> = if expected_peer_key.is_empty() {
@@ -256,7 +256,7 @@ pub fn bp_conn_replace_local_candidates_impl(
     conn: u64,
     cands: [u8],
     now_ns: u64,
-) -> i32 needs { crypto.Crypto } {
+) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     let parsed: Vec<(p2p_ice.CandKind, p2p_core.SocketAddr, Option<p2p_core.SocketAddr>)> = []
     let pos: u64 = 0u64
     let n = cands.len()
@@ -308,7 +308,7 @@ pub fn bp_conn_on_remote_candidate_impl(
     conn: u64,
     cand: [u8],
     now_ns: u64,
-) -> i32 needs { crypto.Crypto } {
+) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     let line = std.bytes.to_str(cand) catch { std.Malformed { .. } => return BP_ERR_INVALID_FORMAT }
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
@@ -346,7 +346,7 @@ pub fn bp_conn_on_network_change_impl(
     new_tie: u64,
     now_ns: u64,
     mut out: [u8],
-) -> i32 needs { crypto.Crypto } {
+) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     let ufrag = std.bytes.to_str(new_ufrag) catch { std.Malformed { .. } => return BP_ERR_INVALID_FORMAT }
     let pwd = std.bytes.to_str(new_pwd) catch { std.Malformed { .. } => return BP_ERR_INVALID_FORMAT }
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
@@ -391,7 +391,7 @@ pub fn bp_conn_on_udp_v6_impl(
     remote_port: u16,
     data: [u8],
     now_ns: u64,
-) -> i32 needs { crypto.Crypto } {
+) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     if local_ip.len() != 16u64 || remote_ip.len() != 16u64 { return BP_ERR_INVALID }
     let lo: [u8; 16] = [0u8; 16]
     let ro: [u8; 16] = [0u8; 16]
@@ -496,7 +496,7 @@ pub fn bp_conn_stream_rx_consumed_impl(
     stream_id: u16,
     bytes: u64,
     now_ns: u64,
-) -> i32 needs { crypto.Crypto } {
+) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -520,7 +520,7 @@ pub fn bp_conn_set_relay_limits_impl(
     rate_per_sec: u32,
     rate_burst: u32,
     now_ns: u64,
-) -> i32 needs { crypto.Crypto } {
+) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     if max_relay_data_bytes < p2p_relay.MR_SIG_MIN_RELAY_DATA || max_relay_data_bytes > p2p_relay.MR_SIG_MAX_RELAY_DATA {
         return BP_ERR_INVALID
     }
@@ -552,7 +552,7 @@ pub fn bp_conn_on_relay_bp_impl(
     flags: u8,
     avail_bytes: u32,
     now_ns: u64,
-) -> i32 needs { crypto.Crypto } {
+) -> i32 needs { crypto.Crypto, dtls.Dtls } {
     if !p2p_relay.mr_sig_bp_flags_valid(flags) { return BP_ERR_INVALID }
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value

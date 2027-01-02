@@ -1,0 +1,438 @@
+/// Pure-Blood, unaudited `dtls.Dtls` adapter wrapping `p2p_dtls.DtlsSession` for zero-FFI core
+/// unit tests, deterministic `verify.Sut` conformance tests, and freestanding `p2p_ffi_wasm`.
+///
+/// Native production targets must wire `dtls.awslc.Sys` + `dtls.awslc.Live` (or `WithStore`).
+namespace p2p_dtls
+
+priv enum MdSlot {
+    Live {
+        sess: DtlsSession
+        tx: std.VecDeque<Vec<u8>>
+        info: Option<dtls.SessionInfo>
+        failed: bool
+        closed: bool
+    }
+    Leased
+    Closing
+}
+
+priv struct MdTable {
+    map: std.SlotMap<MdSlot>
+    counter: u64
+}
+
+/// Externally owned, thread-safe connection table for `p2p_dtls.WithStore` (mirrors
+/// `dtls.awslc.Store` for cross-`provide` lifetimes such as `verify.Sut` and `p2p_ffi_wasm`).
+pub struct Store {
+    priv issuer: dtls.Conn.Issuer
+    priv table: std.sync.Shared<std.sync.Mutex<MdTable>>
+}
+
+/// Allocates an empty `Store` with a fresh non-zero `dtls.Conn.Issuer`.
+pub fn Store.new() -> Store {
+    Store {
+        issuer: dtls.Conn.Issuer.next(),
+        table: std.sync.Shared.new_mutex<MdTable>(MdTable {
+            map: std.SlotMap.new<MdSlot>(),
+            counter: 0u64,
+        }),
+    }
+}
+
+priv fn mdl_dispose(move slot: MdSlot) {
+    match move slot {
+        .Live { sess, tx, .. } => {
+            md_wipe(mut sess)
+            while tx.pop_front() is .Some(pkt) {
+                p2p_core.mc_wipe_vec(mut pkt)
+            }
+        }
+        .Leased | .Closing => ()
+    }
+}
+
+/// Consumes `store`, wiping every remaining pure-Blood DTLS session.
+pub fn Store.close(move store: Store) {
+    let Store { issuer: _, table } = move store
+    let drained = std.sync.Shared.with_mutex<MdTable, std.SlotMap<MdSlot>>(table) { mut t =>
+        std.mem.replace<std.SlotMap<MdSlot>>(mut t.map, std.SlotMap.new<MdSlot>())
+    }
+    std.sync.Shared.release_mutex<MdTable>(move table)
+    for slot in move drained.into_values() {
+        mdl_dispose(move slot)
+    }
+}
+
+@inline
+priv fn mdl_mint(issuer: dtls.Conn.Issuer, key: std.SlotMap.Key<MdSlot>) -> dtls.Conn {
+    let raw = key.raw()
+    dtls.Conn.mint(issuer, (raw & 0xffff_ffff).to_u32(), (raw >> 32).to_u32())
+}
+
+@inline
+priv fn mdl_key(slot: u32, gen: u32) -> Option<std.SlotMap.Key<MdSlot>> {
+    std.SlotMap.Key.from_raw<MdSlot>((gen.to_u64() << 32) | slot.to_u64())
+}
+
+priv fn mdl_claim(store: Store, c: dtls.Conn) -> (std.SlotMap.Key<MdSlot>, MdSlot) fails { dtls.Error } {
+    let .Some((slot, gen)) = c.parts(store.issuer) else { fail .InvalidHandle }
+    let .Some(key) = mdl_key(slot, gen) else { fail .InvalidHandle }
+    let (code, taken) = std.sync.Shared.with_mutex<MdTable, (u8, MdSlot)>(store.table) { mut t =>
+        let out: MdSlot = .Leased
+        let st: u8 = 0u8
+        match (try t.map.update(key) { mut entry =>
+            if entry is .Live { .. } {
+                std.mem.swap<MdSlot>(mut entry, mut out)
+                st = 1u8
+            } else {
+                st = 2u8
+            }
+        }) {
+            .Ok(()) | .Err(std.NotFound {}) => ()
+        }
+        (st, move out)
+    }
+    if code == 1u8 { return (key, move taken) }
+    mdl_dispose(move taken)
+    if code == 2u8 { fail .Busy }
+    fail .InvalidHandle
+}
+
+priv fn mdl_put(store: Store, key: std.SlotMap.Key<MdSlot>, move slot: MdSlot) {
+    let (leftover, removed) = std.sync.Shared.with_mutex<MdTable, (MdSlot, Option<MdSlot>)>(store.table) { mut t =>
+        let incoming: MdSlot = move slot
+        let remove_now = false
+        match (try t.map.update(key) { mut entry =>
+            if entry is .Leased {
+                std.mem.swap<MdSlot>(mut entry, mut incoming)
+            } else if entry is .Closing {
+                remove_now = true
+            }
+        }) {
+            .Ok(()) | .Err(std.NotFound {}) => ()
+        }
+        let gone: Option<MdSlot> = if remove_now { t.map.remove(key) } else { .None }
+        (move incoming, move gone)
+    }
+    mdl_dispose(move leftover)
+    if move removed is .Some(old) { mdl_dispose(move old) }
+}
+
+priv fn mdl_gen_cert(key: dtls.SecretKey, params: dtls.CertParams) -> (Vec<u8>, [u8; 32]) needs { crypto.Crypto } fails { dtls.Error } {
+    dtls.CertParams.validate(params)?
+    let raw = key.expose_bytes()
+    if raw.len() != 32 { fail .InvalidKey }
+    let sk: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut sk)
+    let _ = std.slice.copy_bytes(mut sk, raw)
+    let now_secs: u64 = if params.not_before_secs < 0 { 0u64 } else { params.not_before_secs.to_u64().saturating_add(3600u64) }
+    let cert = md_cert_generate(sk, params.serial, now_secs) catch {
+        p2p_core.P2pErr.InvalidFormat => fail .InvalidConfig
+        _ => fail .InvalidKey
+    }
+    let der = cert.cert_der.clone()
+    let fp = cert.fingerprint
+    p2p_core.mc_wipe_cert(mut cert)
+    (der, fp)
+}
+
+priv fn mdl_open(store: Store, config: dtls.Config, cert_der: [u8], key: dtls.SecretKey, now_ns: u64) -> dtls.Conn needs { crypto.Crypto } fails { dtls.Error } {
+    dtls.Config.validate(config)?
+    if cert_der.is_empty() && config.role is .Server { fail .InvalidCert }
+    if config.peer_auth is .DeferredFingerprint { fail .Unsupported }
+    let raw = key.expose_bytes()
+    if raw.len() != 32 { fail .InvalidKey }
+    let sk: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut sk)
+    let _ = std.slice.copy_bytes(mut sk, raw)
+
+    let der = std.bytes.Bytes.with_capacity(cert_der.len())
+    der.push_bytes(cert_der)
+    let der_vec = der.into_vec()
+    let fp = p2p_core.mc_cert_fingerprint(der_vec.view_of())
+    let cert = p2p_core.McDtlsCert { key_p256: sk, cert_der: der_vec, fingerprint: fp }
+    let role: DtlsRole = match config.role { .Client => .Client, .Server => .Server }
+    let cfg = md_config(role, move cert)
+    defer p2p_core.mc_wipe_cert(mut cfg.cert)
+    match config.peer_auth {
+        .Fingerprint { sha256 } => { cfg.expected_fingerprint = .Some(sha256); cfg.require_client_cert = true }
+        .NoClientCert => { cfg.expected_fingerprint = .None; cfg.require_client_cert = false }
+        .DeferredFingerprint => fail .Unsupported
+    }
+    cfg.mtu = config.mtu.to_u64()
+    cfg.require_ems = config.require_ems
+    cfg.require_cookie = true
+    if config.cipher_suites.len() == 1 { cfg.cipher_suite = config.cipher_suites[0].code() }
+    if config.groups.len() == 1 { cfg.group = config.groups[0].code() }
+
+    let seq = std.sync.Shared.with_mutex<MdTable, u64>(store.table) { mut t =>
+        let cur = t.counter
+        t.counter = cur.wrapping_add(1u64)
+        cur
+    }
+    let sb = std.bytes.Bytes.with_capacity(64)
+    defer sb.zeroize()
+    sb.push_str("p2p-dtls-unaudited-v1")
+    sb.push_bytes(sk)
+    sb.push_u64_be(seq)
+    sb.push_u64_be(now_ns)
+    sb.push_byte(if config.role is .Client { 1u8 } else { 2u8 })
+    let seed = p2p_core.mc_sha256(sb.view_of())
+    defer std.mem.volatile_zero(mut seed)
+
+    let sess = md_new(cfg, seed, now_ns)
+    let outs = md_start(mut sess, now_ns)
+    let tx: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    for item in mut outs {
+        let ev = std.mem.replace(mut item, DtlsOut.Closed { reason: 0 })
+        if move ev is .SendDatagram { bytes } { tx.push_back(move bytes) }
+    }
+    let slot = MdSlot.Live { sess: move sess, tx: move tx, info: .None, failed: false, closed: false }
+    let k = std.sync.Shared.with_mutex<MdTable, std.SlotMap.Key<MdSlot>>(store.table) { mut t =>
+        t.map.insert(move slot)
+    }
+    mdl_mint(store.issuer, k)
+}
+
+priv fn mdl_handle_datagram(store: Store, c: dtls.Conn, datagram: [u8], now_ns: u64) -> Vec<dtls.Event> needs { crypto.Crypto } fails { dtls.Error } {
+    if datagram.len() > dtls.MAX_DATAGRAM { fail .DatagramTooLarge }
+    let (key, slot) = mdl_claim(store, c)?
+    let .Live { sess, tx, info, failed, closed } = move slot else { fail .InvalidHandle }
+    if failed || closed {
+        mdl_put(store, key, .Live { sess: move sess, tx: move tx, info, failed, closed })
+        fail .Closed
+    }
+    let outs = md_on_datagram(mut sess, "peer", datagram, now_ns)
+    let events: Vec<dtls.Event> = []
+    let err_out: Option<dtls.Error> = .None
+    for item in mut outs {
+        let ev = std.mem.replace(mut item, DtlsOut.Closed { reason: 0 })
+        match move ev {
+            .SendDatagram { bytes } => tx.push_back(move bytes)
+            .Connected { peer_fingerprint, cipher_suite, extended_master_secret } => {
+                let cs: dtls.CipherSuite = match dtls.CipherSuite.from_code(cipher_suite) {
+                    .Some(v) => v
+                    .None => dtls.CipherSuite.EcdheEcdsaAes128GcmSha256
+                }
+                let grp: dtls.Group = match dtls.Group.from_code(sess.group) {
+                    .Some(v) => v
+                    .None => dtls.Group.X25519
+                }
+                let si = dtls.SessionInfo {
+                    peer_fingerprint: .Some(peer_fingerprint),
+                    cipher_suite: cs,
+                    group: grp,
+                    extended_master_secret,
+                    srtp_profile: .None,
+                }
+                info = .Some(si)
+                events.push(.Connected { info: si })
+            }
+            .AppData { bytes } => events.push(.AppData { bytes })
+            .Closed { .. } => { closed = true; events.push(.PeerClosed) }
+            .Error { err } => {
+                failed = true
+                err_out = .Some(if err == .BadAuth { .FingerprintMismatch } else { .HandshakeFailed })
+            }
+        }
+    }
+    mdl_put(store, key, .Live { sess: move sess, tx: move tx, info, failed, closed })
+    if err_out is .Some(e) { fail e }
+    events
+}
+
+priv fn mdl_send(store: Store, c: dtls.Conn, plaintext: [u8]) needs { crypto.Crypto } fails { dtls.Error } {
+    if plaintext.len() > dtls.MAX_PLAINTEXT { fail .DatagramTooLarge }
+    let (key, slot) = mdl_claim(store, c)?
+    let .Live { sess, tx, info, failed, closed } = move slot else { fail .InvalidHandle }
+    let err_out: Option<dtls.Error> = if failed || closed || sess.state == .Closed || sess.state == .Failed {
+        .Some(.Closed)
+    } else if sess.state != .Established {
+        .Some(.WrongState)
+    } else if plaintext.is_empty() {
+        .None
+    } else {
+        match md_send_app(mut sess, plaintext) {
+            .Ok(bytes) => { tx.push_back(move bytes); .None }
+            .Err(_) => .Some(.Closed)
+        }
+    }
+    mdl_put(store, key, .Live { sess: move sess, tx: move tx, info, failed, closed })
+    if err_out is .Some(e) { fail e }
+}
+
+priv fn mdl_poll(store: Store, c: dtls.Conn) -> Option<Vec<u8>> fails { dtls.Error } {
+    let (key, slot) = mdl_claim(store, c)?
+    let .Live { sess, tx, info, failed, closed } = move slot else { fail .InvalidHandle }
+    let pkt = tx.pop_front()
+    mdl_put(store, key, .Live { sess: move sess, tx: move tx, info, failed, closed })
+    pkt
+}
+
+priv fn mdl_next_timeout(store: Store, c: dtls.Conn) -> Option<u64> {
+    let .Some((slot, gen)) = c.parts(store.issuer) else { return .None }
+    let .Some(key) = mdl_key(slot, gen) else { return .None }
+    std.sync.Shared.with_mutex<MdTable, Option<u64>>(store.table) { mut t =>
+        let ans: Option<u64> = .None
+        match (try t.map.update(key) { entry =>
+            if entry is .Live { sess, failed, closed, .. } && !failed && !closed {
+                ans = md_next_deadline_ns(sess)
+            }
+        }) {
+            .Ok(()) | .Err(std.NotFound {}) => ()
+        }
+        ans
+    }
+}
+
+priv fn mdl_handle_timeout(store: Store, c: dtls.Conn, now_ns: u64) -> bool needs { crypto.Crypto } fails { dtls.Error } {
+    let (key, slot) = mdl_claim(store, c)?
+    let .Live { sess, tx, info, failed, closed } = move slot else { fail .InvalidHandle }
+    if failed || closed {
+        mdl_put(store, key, .Live { sess: move sess, tx: move tx, info, failed, closed })
+        fail .Closed
+    }
+    let outs = md_on_timer(mut sess, now_ns)
+    let fired = false
+    let timed_out = false
+    for item in mut outs {
+        let ev = std.mem.replace(mut item, DtlsOut.Closed { reason: 0 })
+        match move ev {
+            .SendDatagram { bytes } => { tx.push_back(move bytes); fired = true }
+            .Error { .. } => { failed = true; timed_out = true }
+            .Closed { .. } => { closed = true }
+            .Connected { .. } | .AppData { .. } => ()
+        }
+    }
+    mdl_put(store, key, .Live { sess: move sess, tx: move tx, info, failed, closed })
+    if timed_out { fail .Timeout }
+    fired
+}
+
+priv fn mdl_state(store: Store, c: dtls.Conn) -> dtls.State {
+    let .Some((slot, gen)) = c.parts(store.issuer) else { return .Closed }
+    let .Some(key) = mdl_key(slot, gen) else { return .Closed }
+    std.sync.Shared.with_mutex<MdTable, dtls.State>(store.table) { mut t =>
+        let ans: dtls.State = .Closed
+        match (try t.map.update(key) { entry =>
+            if entry is .Live { sess, failed, closed, .. } {
+                ans = if failed { .Failed }
+                    else if closed { .Closed }
+                    else {
+                        match md_state(sess) {
+                            .New | .Handshaking => .Handshaking
+                            .Established => .Connected
+                            .Closed => .Closed
+                            .Failed => .Failed
+                        }
+                    }
+            }
+        }) {
+            .Ok(()) | .Err(std.NotFound {}) => ()
+        }
+        ans
+    }
+}
+
+priv fn mdl_session_info(store: Store, c: dtls.Conn) -> dtls.SessionInfo fails { dtls.Error } {
+    let .Some((slot, gen)) = c.parts(store.issuer) else { fail .InvalidHandle }
+    let .Some(key) = mdl_key(slot, gen) else { fail .InvalidHandle }
+    let res = std.sync.Shared.with_mutex<MdTable, Result<dtls.SessionInfo, dtls.Error>>(store.table) { mut t =>
+        let ans: Result<dtls.SessionInfo, dtls.Error> = .Err(.InvalidHandle)
+        match (try t.map.update(key) { entry =>
+            match entry {
+                .Live { info, failed, closed, .. } => {
+                    ans = if failed || closed { .Err(.Closed) }
+                        else { match info { .Some(si) => .Ok(si), .None => .Err(.WrongState) } }
+                }
+                .Leased | .Closing => { ans = .Err(.Busy) }
+            }
+        }) {
+            .Ok(()) | .Err(std.NotFound {}) => ()
+        }
+        ans
+    }
+    res?
+}
+
+priv fn mdl_take_for_close(store: Store, move c: dtls.Conn) -> Option<MdSlot> {
+    let (slot, gen) = match dtls.Conn.into_parts(move c, store.issuer) {
+        .Ok(parts) => parts
+        .Err(foreign) => { dtls.Conn.abandon(move foreign); return .None }
+    }
+    let .Some(key) = mdl_key(slot, gen) else { return .None }
+    std.sync.Shared.with_mutex<MdTable, Option<MdSlot>>(store.table) { mut t =>
+        let remove_now = false
+        match (try t.map.update(key) { mut entry =>
+            if entry is .Leased {
+                let _ = std.mem.replace(mut entry, .Closing)
+            } else if entry is .Live { .. } {
+                remove_now = true
+            }
+        }) {
+            .Ok(()) | .Err(std.NotFound {}) => ()
+        }
+        if remove_now { t.map.remove(key) } else { .None }
+    }
+}
+
+priv fn mdl_close_notify(store: Store, move c: dtls.Conn) -> Vec<Vec<u8>> needs { crypto.Crypto } {
+    let .Some(slot) = mdl_take_for_close(store, move c) else { return [] }
+    let .Live { sess, tx, failed, closed, .. } = move slot else { return [] }
+    let out: Vec<Vec<u8>> = []
+    if !failed && !closed && md_state(sess) == .Established {
+        while tx.pop_front() is .Some(pkt) { out.push(move pkt) }
+        let outs = md_close(mut sess)
+        for item in mut outs {
+            let ev = std.mem.replace(mut item, DtlsOut.Closed { reason: 0 })
+            if move ev is .SendDatagram { bytes } { out.push(move bytes) }
+        }
+    } else {
+        while tx.pop_front() is .Some(pkt) { p2p_core.mc_wipe_vec(mut pkt) }
+    }
+    md_wipe(mut sess)
+    out
+}
+
+priv fn mdl_close(store: Store, move c: dtls.Conn) {
+    if mdl_take_for_close(store, move c) is .Some(slot) { mdl_dispose(move slot) }
+}
+
+/// Scoped, pure-Blood, unaudited `dtls.Dtls` layer for deterministic zero-FFI tests.
+pub layer Unaudited: dtls.Dtls needs { crypto.Crypto } {
+    let store: Store = Store.new()
+    defer Store.close(move store)
+
+    fn generate_cert(key: dtls.SecretKey, params: dtls.CertParams) -> (Vec<u8>, [u8; 32]) fails { dtls.Error } { mdl_gen_cert(key, params)? }
+    fn generate_identity(_params: dtls.CertParams) -> dtls.Identity fails { dtls.Error } { fail .Unsupported }
+    fn open(config: dtls.Config, cert_der: [u8], key: dtls.SecretKey, now_ns: u64) -> dtls.Conn fails { dtls.Error } { mdl_open(store, config, cert_der, key, now_ns)? }
+    fn set_expected_fingerprint(_c: dtls.Conn, _sha256: [u8; 32], _now_ns: u64) -> Option<dtls.SessionInfo> fails { dtls.Error } { fail .Unsupported }
+    fn handle_datagram(c: dtls.Conn, datagram: [u8], now_ns: u64) -> Vec<dtls.Event> fails { dtls.Error } { mdl_handle_datagram(store, c, datagram, now_ns)? }
+    fn send(c: dtls.Conn, plaintext: [u8], _now_ns: u64) fails { dtls.Error } { mdl_send(store, c, plaintext)? }
+    fn poll_datagram(c: dtls.Conn) -> Option<Vec<u8>> fails { dtls.Error } { mdl_poll(store, c)? }
+    fn next_timeout_ns(c: dtls.Conn) -> Option<u64> { mdl_next_timeout(store, c) }
+    fn handle_timeout(c: dtls.Conn, now_ns: u64) -> bool fails { dtls.Error } { mdl_handle_timeout(store, c, now_ns)? }
+    fn state(c: dtls.Conn) -> dtls.State { mdl_state(store, c) }
+    fn session_info(c: dtls.Conn) -> dtls.SessionInfo fails { dtls.Error } { mdl_session_info(store, c)? }
+    fn export_keying_material(_c: dtls.Conn, _label: str, _context: [u8], _use_context: bool, mut _out: [u8]) fails { dtls.Error } { fail .Unsupported }
+    fn close_notify(move c: dtls.Conn, _now_ns: u64) -> Vec<Vec<u8>> { mdl_close_notify(store, move c) }
+    fn close(move c: dtls.Conn) { mdl_close(store, move c) }
+}
+
+/// Borrows an externally owned `p2p_dtls.Store` as `dtls.Dtls` without closing it on `provide` exit.
+pub layer WithStore(store: Store): dtls.Dtls needs { crypto.Crypto } {
+    fn generate_cert(key: dtls.SecretKey, params: dtls.CertParams) -> (Vec<u8>, [u8; 32]) fails { dtls.Error } { mdl_gen_cert(key, params)? }
+    fn generate_identity(_params: dtls.CertParams) -> dtls.Identity fails { dtls.Error } { fail .Unsupported }
+    fn open(config: dtls.Config, cert_der: [u8], key: dtls.SecretKey, now_ns: u64) -> dtls.Conn fails { dtls.Error } { mdl_open(store, config, cert_der, key, now_ns)? }
+    fn set_expected_fingerprint(_c: dtls.Conn, _sha256: [u8; 32], _now_ns: u64) -> Option<dtls.SessionInfo> fails { dtls.Error } { fail .Unsupported }
+    fn handle_datagram(c: dtls.Conn, datagram: [u8], now_ns: u64) -> Vec<dtls.Event> fails { dtls.Error } { mdl_handle_datagram(store, c, datagram, now_ns)? }
+    fn send(c: dtls.Conn, plaintext: [u8], _now_ns: u64) fails { dtls.Error } { mdl_send(store, c, plaintext)? }
+    fn poll_datagram(c: dtls.Conn) -> Option<Vec<u8>> fails { dtls.Error } { mdl_poll(store, c)? }
+    fn next_timeout_ns(c: dtls.Conn) -> Option<u64> { mdl_next_timeout(store, c) }
+    fn handle_timeout(c: dtls.Conn, now_ns: u64) -> bool fails { dtls.Error } { mdl_handle_timeout(store, c, now_ns)? }
+    fn state(c: dtls.Conn) -> dtls.State { mdl_state(store, c) }
+    fn session_info(c: dtls.Conn) -> dtls.SessionInfo fails { dtls.Error } { mdl_session_info(store, c)? }
+    fn export_keying_material(_c: dtls.Conn, _label: str, _context: [u8], _use_context: bool, mut _out: [u8]) fails { dtls.Error } { fail .Unsupported }
+    fn close_notify(move c: dtls.Conn, _now_ns: u64) -> Vec<Vec<u8>> { mdl_close_notify(store, move c) }
+    fn close(move c: dtls.Conn) { mdl_close(store, move c) }
+}

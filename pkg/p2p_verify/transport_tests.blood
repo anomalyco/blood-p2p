@@ -18,7 +18,7 @@ priv fn mv_cfg(left: bool) -> p2p_conn.P2pConfig needs { crypto.Crypto } {
     cfg
 }
 
-priv fn mv_conn(left: bool) -> p2p_conn.P2pConn needs { crypto.Crypto } {
+priv fn mv_conn(left: bool) -> p2p_conn.P2pConn needs { crypto.Crypto, dtls.Dtls } {
     let cfg = mv_cfg(left)
     defer p2p_core.mc_wipe(mut cfg.ed25519_seed)
     p2p_conn.mn_new(cfg, if left { [7u8; 32] } else { [13u8; 32] }, 1797700000, 1)
@@ -33,7 +33,7 @@ priv fn mv_relay_wire(actions: Vec<p2p_conn.P2pAction>, tag: u8) -> Option<Vec<u
     .None
 }
 
-priv fn mv_relay_pair_up(mut a: p2p_conn.P2pConn, mut b: p2p_conn.P2pConn, now: u64) -> Vec<p2p_conn.P2pAction> needs { crypto.Crypto } {
+priv fn mv_relay_pair_up(mut a: p2p_conn.P2pConn, mut b: p2p_conn.P2pConn, now: u64) -> Vec<p2p_conn.P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let qa: Vec<Vec<u8>> = []
     let qb: Vec<Vec<u8>> = []
     let extra: Vec<p2p_conn.P2pAction> = []
@@ -211,7 +211,7 @@ priv fn mv_ice_packet(events: Vec<p2p_ice.IceOut>) -> Vec<u8> {
     []
 }
 
-priv fn mv_conflict() -> bool needs { crypto.Crypto } {
+priv fn mv_conflict() -> bool needs { crypto.Crypto, dtls.Dtls } {
     let a = mv_conn(true)
     let b = mv_conn(false)
     defer p2p_conn.mn_wipe(mut a)
