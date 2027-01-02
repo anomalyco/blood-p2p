@@ -81,10 +81,21 @@ const RESOLVED: Promise<void> = Promise.resolve()
 const LOOPBACK_BE = 0x7f00_0001
 const LOOPBACK_V6 = new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
 const EMPTY = new Uint8Array(0)
-const MAX_UDP_RETRY_QUEUE = 256
+const MAX_ICE_TRANSACTIONS = 4096
+const MAX_ICE_REQUESTS_PER_SECOND = 1024
 const MAX_AUTH_IN_FLIGHT = 256
 const DEFAULT_RX_HIGH_WATER_BYTES = 2 * 1024 * 1024
 const textEncoder = new TextEncoder()
+
+// Application observers must not interrupt event delivery or endpoint teardown.
+function notify(callback: () => unknown, failed: () => void = () => {}): void {
+  try {
+    const result = callback()
+    if (result instanceof Promise) void result.catch(failed)
+  } catch {
+    failed()
+  }
+}
 
 type UdpSock = Bun.udp.Socket<"buffer">
 
@@ -111,6 +122,8 @@ interface StreamTxQueue {
 }
 
 interface ConnPolicy {
+  readonly maxRxBytes: number
+  readonly maxWriteBytes: number
   readonly rawDc: boolean
   readonly pin: Uint8Array
   readonly tlv: Uint8Array
@@ -132,10 +145,43 @@ interface ConnectWaiter {
   reject: (err: Error) => void
 }
 
-interface QueuedUdp {
-  readonly data: Uint8Array
-  readonly port: number
-  readonly addr: string
+type UdpKey = number | string
+
+interface IceTransaction {
+  readonly conn: PeerConn
+  readonly expires: bigint
+}
+
+// Only demultiplex here. Native ICE verifies the full username, integrity and fingerprint.
+// Return null if MESSAGE-INTEGRITY is absent, or "" for a signed response without USERNAME.
+function iceUsername(buf: Uint8Array): string | null {
+  let user = ""
+  for (let i = 20; i + 4 <= buf.length;) {
+    const type = buf[i]! * 256 + buf[i + 1]!
+    const len = buf[i + 2]! * 256 + buf[i + 3]!
+    i += 4
+    if (i + len > buf.length) return null
+    if (type === 6) {
+      if (user || len > 513) return null
+      const name = String.fromCharCode(...buf.subarray(i, i + len))
+      const colon = name.indexOf(":")
+      if (colon <= 0 || colon === len - 1) return null
+      user = name.slice(0, colon)
+    }
+    if (type === 8 && len === 20) return user
+    i += (len + 3) & ~3
+  }
+  return null
+}
+
+function iceTxKey(key: UdpKey, buf: Uint8Array): string {
+  return `${key}/${toHex(buf.subarray(8, 20))}`
+}
+
+function rememberIce<K>(map: Map<K, IceTransaction>, key: K, tx: IceTransaction): void {
+  map.delete(key)
+  if (map.size >= MAX_ICE_TRANSACTIONS) map.delete(map.keys().next().value!)
+  map.set(key, tx)
 }
 
 export interface BindOptions {
@@ -172,7 +218,7 @@ export interface BindOptions {
   readonly listen?: boolean
   /** Default `raw_datachannel_mode` for inbound connections (default `false`). */
   readonly rawDataChannel?: boolean
-  /** Default `P2pConfig` knobs applied to new connections via `bp_conn_new_ex`. */
+  /** Default `P2pConfig` knobs. `protocol` defaults outbound dials only; inbound uses the offer claim. */
   readonly connConfig?: ConnConfig
   /**
    * Per-stream RX flow-control window in bytes for carrier-mode connections (default 2 MiB).
@@ -380,12 +426,20 @@ function formatCandidateLine(seq: number, c: LocalCandidate): string {
   return `candidate:r${seq} 1 udp ${prio} ${ip} ${c.port} typ ${typ}`
 }
 
+// Byte credit alone cannot bound the cost of empty or tiny messages.
+const MAX_STREAM_RX_FRAMES = 1024
+const MAX_CONN_RX_FRAMES = 4096
+const MAX_PENDING_WRITES = 16384
+const MAX_PENDING_BYTES = 32 * 1024 * 1024
+
 /** One bidirectional, message-framed stream inside a `PeerConn`. */
 export class PeerStream implements StreamLike {
   readonly id: number
   readonly conn: PeerConn
   /** @internal */
-  readonly _rx = new AsyncQueue<Uint8Array>()
+  _rx = new AsyncQueue<Uint8Array>()
+  private rxFrames = 0
+  private failure?: Error
   private localClosed = false
   private _rxBytes = 0
   private _pendingCredit = 0
@@ -403,12 +457,14 @@ export class PeerStream implements StreamLike {
 
   /** Sends one framed message, awaiting TX window credit only when backpressured. */
   write(bytes: Uint8Array): Promise<void> {
+    if (this.failure) return Promise.reject(this.failure)
     if (this.localClosed) return Promise.reject(new ConnClosedError(CloseReason.LocalClose, false))
     return this.conn._writeStream(this.id, bytes)
   }
 
   /** Sends multiple framed messages in batched `bp_conn_send_batch` calls with backpressure. */
   writeMany(chunks: readonly Uint8Array[]): Promise<void> {
+    if (this.failure) return Promise.reject(this.failure)
     if (this.localClosed) return Promise.reject(new ConnClosedError(CloseReason.LocalClose, false))
     return this.conn._writeStreamMany(this.id, chunks)
   }
@@ -421,6 +477,7 @@ export class PeerStream implements StreamLike {
       return Promise.resolve(immediate)
     }
     return this._rx.shift().then((chunk) => {
+      if (this.failure) throw this.failure
       if (chunk !== null) this._onConsumed(chunk.byteLength)
       return chunk
     })
@@ -435,6 +492,7 @@ export class PeerStream implements StreamLike {
 
   /** Abruptly resets this stream in both directions. */
   reset(code = 0): void {
+    if (this.failure) return
     this.localClosed = true
     this._closeRx(new StreamResetError(this.id, code))
     this.conn._resetStream(this.id, code)
@@ -454,20 +512,36 @@ export class PeerStream implements StreamLike {
   }
 
   /** @internal */
-  _pushRx(chunk: Uint8Array): void {
-    if (this._rx.push(chunk)) this._rxBytes += chunk.byteLength
+  _pushRx(chunk: Uint8Array): boolean {
+    if (this.rxFrames >= MAX_STREAM_RX_FRAMES || chunk.byteLength > this.conn._rxHighWaterBytes - this._rxBytes) {
+      return false
+    }
+    // Copy only after admission: the poll scratch buffer is reused.
+    this._rx.push(new Uint8Array(chunk))
+    this.rxFrames++
+    this._rxBytes += chunk.byteLength
+    return true
   }
 
   /** @internal */
-  _closeRx(err?: unknown): void {
+  _closeRx(err?: Error): void {
+    if (this.failure) return
     if (err !== undefined) {
+      this.failure = err
+      this.localClosed = true
+      this.conn._releaseRx(this.rxFrames, this._rxBytes)
+      this.rxFrames = 0
       this._rxBytes = 0
       this._pendingCredit = 0
+      // AsyncQueue.close is idempotent. Supersede a drainable FIN with a terminal error.
+      if (this._rx.isClosed) this._rx = new AsyncQueue<Uint8Array>()
     }
     this._rx.close(err)
   }
 
   private _onConsumed(n: number): void {
+    this.rxFrames--
+    this.conn._releaseRx(1, n)
     if (n <= 0) return
     this._rxBytes = this._rxBytes > n ? this._rxBytes - n : 0
     if (this.conn.rawDataChannel || this.conn.closed) return
@@ -518,6 +592,10 @@ export class PeerConn {
   private readonly pathListeners = new Set<(mode: PathMode, rttMs: number) => void>()
   private readonly closeListeners = new Set<(reason: CloseReasonCode, retryable: boolean) => void>()
   private readonly txQueues = new Map<number, StreamTxQueue>()
+  private unreadFrames = 0
+  private unreadBytes = 0
+  private pendingWrites = 0
+  private pendingBytes = 0
   private _mode: PathMode = "none"
   private _rttMs = 0
   private _closed = false
@@ -547,7 +625,7 @@ export class PeerConn {
     this.isInitiator = isInitiator
     this.rawDataChannel = _policy.rawDc
     this.protocol = _policy.protocol
-    this._rxHighWaterBytes = _policy.rxHighWater
+    this._rxHighWaterBytes = Math.min(_policy.rxHighWater || _policy.maxRxBytes, _policy.maxRxBytes)
   }
 
   /** Verified Ed25519 identity, absent before carrier proof and always absent in raw mode. */
@@ -573,9 +651,9 @@ export class PeerConn {
 
   /** Maximum single-frame payload for the active transport and negotiated relay limits. */
   get maxFrameBytes(): number {
-    if (this.rawDataChannel) return MAX_RAW_FRAME_BYTES
+    if (this.rawDataChannel) return Math.min(MAX_RAW_FRAME_BYTES, this._policy.maxWriteBytes)
     const relayMax = this.ep.relayLimits?.maxRelayDataBytes ?? MAX_RELAY_DATA_BYTES
-    return Math.min(MAX_FRAME_BYTES, relayMax - 39)
+    return Math.min(MAX_FRAME_BYTES, relayMax - 39, this._policy.maxWriteBytes)
   }
 
   get rttMs(): number {
@@ -703,7 +781,7 @@ export class PeerConn {
   /** Subscribes to connection close. Returns an unsubscribe function. */
   onClose(listener: (reason: CloseReasonCode, retryable: boolean) => void): () => void {
     if (this._closed) {
-      listener(this._closeReason, this._closeRetryable)
+      notify(() => listener(this._closeReason, this._closeRetryable))
       return () => {}
     }
     this.closeListeners.add(listener)
@@ -823,8 +901,11 @@ export class PeerConn {
         waiter.timer = setTimeout(() => {
           const target = waiter.target
           const idx = target._connectWaiters.indexOf(waiter)
-          if (idx >= 0) target._connectWaiters.splice(idx, 1)
-          void target.abort(CloseReason.Transient)
+          if (idx < 0) return
+          target._connectWaiters.splice(idx, 1)
+          if (!target._connectWaiters.length && target._acceptDeadline === undefined) {
+            void target.abort(CloseReason.Transient)
+          }
           reject(new Error(`connect to ${target.remoteId} timed out after ${timeoutMs}ms`))
         }, timeoutMs)
       }
@@ -866,7 +947,7 @@ export class PeerConn {
 
   /** @internal */
   _writeStream(streamId: number, bytes: Uint8Array): Promise<void> {
-    this.checkFrameSize(bytes.byteLength)
+    if (bytes.byteLength > this.maxFrameBytes) return Promise.reject(this.frameSizeError(bytes.byteLength))
     if (this._closed || this._handle === 0n) {
       return Promise.reject(new ConnClosedError(this._closeReason, this._closeRetryable))
     }
@@ -899,7 +980,9 @@ export class PeerConn {
       this.ep._pollAndSchedule(this)
     }
     return new Promise<void>((resolve, reject) => {
-      this.getTxQueue(streamId).items.push({ data: bytes, resolve, reject })
+      if (this._closed) throw new ConnClosedError(this._closeReason, this._closeRetryable)
+      this.checkPendingWrites(1, bytes.byteLength)
+      this.enqueueWrite(this.getTxQueue(streamId), bytes, resolve, reject)
     })
   }
 
@@ -909,7 +992,17 @@ export class PeerConn {
     if (this._closed || this._handle === 0n) {
       return Promise.reject(new ConnClosedError(this._closeReason, this._closeRetryable))
     }
-    for (const c of chunks) this.checkFrameSize(c.byteLength)
+    // Check room for the worst case before sending any prefix of the batch.
+    let total = 0
+    for (const c of chunks) {
+      if (c.byteLength > this.maxFrameBytes) return Promise.reject(this.frameSizeError(c.byteLength))
+      total += c.byteLength
+    }
+    try {
+      this.checkPendingWrites(chunks.length, total)
+    } catch (err) {
+      return Promise.reject(err)
+    }
     let idx = 0
     const existing = this.txQueues.get(streamId)
     if (!existing || existing.head === existing.items.length) {
@@ -956,18 +1049,37 @@ export class PeerConn {
       if (idx === chunks.length) return RESOLVED
     }
     return new Promise<void>((resolve, reject) => {
+      if (this._closed) throw new ConnClosedError(this._closeReason, this._closeRetryable)
       const q = this.getTxQueue(streamId)
       const noop = () => {}
       for (let i = idx; i < chunks.length; i++) {
         const c = chunks[i]!
         this.checkFrameSize(c.byteLength)
         const isLast = i === chunks.length - 1
-        q.items.push({
-          data: c,
-          resolve: isLast ? resolve : noop,
-          reject,
-        })
+        this.enqueueWrite(q, c, isLast ? resolve : noop, reject)
       }
+    })
+  }
+
+  private checkPendingWrites(count: number, bytes: number): void {
+    if (count > MAX_PENDING_WRITES - this.pendingWrites || bytes > MAX_PENDING_BYTES - this.pendingBytes) {
+      throw new RangeError("pending write queue limit exceeded")
+    }
+  }
+
+  private enqueueWrite(q: StreamTxQueue, bytes: Uint8Array, resolve: () => void, reject: (err: unknown) => void): void {
+    // A small view must not pin a large (or resizable) backing buffer during backpressure.
+    const data = new Uint8Array(bytes)
+    this.pendingWrites++
+    this.pendingBytes += data.byteLength
+    const release = () => {
+      this.pendingWrites--
+      this.pendingBytes -= data.byteLength
+    }
+    q.items.push({
+      data,
+      resolve: () => { release(); resolve() },
+      reject: (err) => { release(); reject(err) },
     })
   }
 
@@ -1096,7 +1208,7 @@ export class PeerConn {
 
   /** @internal */
   _resetStream(streamId: number, code: number): void {
-    this.failStreamTxQueue(streamId, new StreamResetError(streamId, code))
+    this._onStreamReset(streamId, code)
     if (this._closed || this._handle === 0n) return
     this.ep._lib.bp_conn_reset_stream(this.ep._engine, this._handle, streamId, code, nowNs())
     this.ep._pollAndSchedule(this)
@@ -1122,7 +1234,7 @@ export class PeerConn {
     if (this.pathListeners.size > 0) {
       const rtt = this._rttMs
       deferred.push(() => {
-        for (const fn of this.pathListeners) fn(mode, rtt)
+        for (const fn of this.pathListeners) notify(() => fn(mode, rtt))
       })
     }
     return true
@@ -1134,7 +1246,7 @@ export class PeerConn {
     this._rttMs = rttMs
     if (this.pathListeners.size > 0) {
       deferred.push(() => {
-        for (const fn of this.pathListeners) fn(mode, rttMs)
+        for (const fn of this.pathListeners) notify(() => fn(mode, rttMs))
       })
     }
   }
@@ -1151,11 +1263,24 @@ export class PeerConn {
   }
 
   /** @internal */
-  _onFrame(streamId: number, data: Uint8Array): void {
+  _onFrame(streamId: number, data: Uint8Array): boolean {
+    if (this.unreadFrames >= MAX_CONN_RX_FRAMES || data.byteLength > this._policy.maxRxBytes - this.unreadBytes) {
+      return false
+    }
+    const stream = this._ensureStream(streamId)
+    if (stream._rx.isClosed) return true
+    if (!stream._pushRx(data)) return false
+    this.unreadFrames++
+    this.unreadBytes += data.byteLength
     this._bytesRx += data.byteLength
     this._framesRx++
-    // Copy out of the shared poll scratch buffer before the next bp_conn_poll_batch call.
-    this._ensureStream(streamId)._pushRx(data.slice())
+    return true
+  }
+
+  /** @internal */
+  _releaseRx(frames: number, bytes: number): void {
+    this.unreadFrames -= frames
+    this.unreadBytes -= bytes
   }
 
   /** @internal */
@@ -1168,7 +1293,10 @@ export class PeerConn {
     const err = new StreamResetError(streamId, code)
     this.failStreamTxQueue(streamId, err)
     const s = this.streams.get(streamId)
-    if (s) s._closeRx(err)
+    if (!s) return
+    this.streams.delete(streamId)
+    this.incomingStreams.remove(s)
+    s._closeRx(err)
   }
 
   /** @internal */
@@ -1198,11 +1326,12 @@ export class PeerConn {
     this.incomingStreams.close()
     const clean = reason === CloseReason.LocalClose || reason === CloseReason.RemoteClose
     for (const s of this.streams.values()) s._closeRx(clean ? undefined : err)
+    this.streams.clear()
     if (this.closeListeners.size > 0) {
       const fns = [...this.closeListeners]
       this.closeListeners.clear()
       deferred.push(() => {
-        for (const fn of fns) fn(reason, retryable)
+        for (const fn of fns) notify(() => fn(reason, retryable))
       })
     }
     this.ep._removeConn(this)
@@ -1233,8 +1362,11 @@ export class PeerConn {
   }
 
   private checkFrameSize(len: number): void {
-    const max = this.maxFrameBytes
-    if (len > max) throw new RangeError(`frame of ${len} bytes exceeds max ${max}`)
+    if (len > this.maxFrameBytes) throw this.frameSizeError(len)
+  }
+
+  private frameSizeError(len: number): RangeError {
+    return new RangeError(`frame of ${len} bytes exceeds max ${this.maxFrameBytes}`)
   }
 }
 
@@ -1298,9 +1430,13 @@ export class PeerEndpoint {
   private closing = false
 
   private readonly conns = new Map<string, PeerConn>()
-  private readonly udpRoutes = new Map<number, PeerConn>()
-  private readonly udp6Routes = new Map<string, PeerConn>()
-  private readonly udpRetry: QueuedUdp[] = []
+  private readonly udpRoutes = new Map<UdpKey, PeerConn>()
+  private readonly udpByConn = new Map<PeerConn, UdpKey>()
+  private readonly iceUsers = new Map<string, PeerConn>()
+  private readonly iceChecks = new Map<string, IceTransaction>()
+  private readonly iceHandshakes = new Map<UdpKey, IceTransaction>()
+  private iceWindowEnd = 0n
+  private iceRequests = 0
   private readonly udpBatch: Array<Uint8Array | number | string> = []
   private readonly incoming = new AsyncQueue<PeerConn>()
 
@@ -1313,7 +1449,7 @@ export class PeerEndpoint {
       const sock = (fromIpBe !== null ? this.udpV4ByAddr.get(fromIpBe * 65536 + fromPort) : undefined) ?? this.udp
       if (!sock) return
       const conn = this.activeConn!
-      if (this.conns.size > 1) this.udpRoutes.set(ipBe * 65536 + port, conn)
+      if (!this.trackUdp(conn, ipBe * 65536 + port, data)) return
       if (sock === this.udp) {
         this.udpBatch.push(data, port, formatIpv4Be(ipBe))
       } else {
@@ -1327,7 +1463,7 @@ export class PeerEndpoint {
       if (!sock) return
       const conn = this.activeConn!
       const dst = formatIpv6(ip)
-      if (this.conns.size > 1) this.udp6Routes.set(`${dst}:${port}`, conn)
+      if (!this.trackUdp(conn, `${dst}:${port}`, data)) return
       try { sock.send(data, port, dst) } catch { /* best-effort UDP */ }
       conn._udpPacketsTx++
     },
@@ -1339,6 +1475,14 @@ export class PeerEndpoint {
     onSendSignal: (kind, value) => {
       if (this.activeAbort !== undefined) return
       const conn = this.activeConn!
+      if (kind === "offer" || kind === "answer" || kind === "ice_restart") {
+        const user = /^a=ice-ufrag:([^\r\n]+)/m.exec(value)?.[1]
+        if (user && this.iceUsers.get(user) !== conn) {
+          // The answer can follow checks for the new pair in the same poll.
+          if (kind === "ice_restart") this.forgetUdp(conn)
+          this.iceUsers.set(user, conn)
+        }
+      }
       if (kind === "offer") {
         this.signal.sendSignal(
           conn.protocol !== undefined
@@ -1366,15 +1510,20 @@ export class PeerEndpoint {
       if (!inbound) return
       this.deferred.push(() => {
         if (this.closed || this.closing || conn.closed) return
-        if (this.onConnection) this.onConnection(conn)
-        else if (this.incoming.length >= this.maxIncoming || !this.incoming.push(conn)) conn._abortNow(CloseReason.Busy, false)
+        if (this.onConnection) {
+          notify(() => this.onConnection?.(conn), () => conn._abortNow(CloseReason.Aborted, false))
+        } else if (this.incoming.length >= this.maxIncoming || !this.incoming.push(conn)) {
+          conn._abortNow(CloseReason.Busy, false)
+        }
       })
     },
     onPathChanged: (mode, rttMs) => {
       if (this.activeAbort === undefined) this.activeConn!._onPathChanged(mode, rttMs, this.deferred)
     },
     onFrame: (streamId, data) => {
-      if (this.activeAbort === undefined) this.activeConn!._onFrame(streamId, data)
+      if (this.activeAbort === undefined && !this.activeConn!._onFrame(streamId, data)) {
+        this.activeAbort = CloseReason.Aborted
+      }
     },
     onStreamOpened: (streamId) => {
       if (this.activeAbort === undefined) this.activeConn!._ensureStream(streamId)
@@ -1389,7 +1538,7 @@ export class PeerEndpoint {
       if (this.activeAbort === undefined) this.activeConn!._onHalfClosed()
     },
     onClosed: (reason, retryable) => {
-      this.activeConn!._onClosed(reason, retryable, this.deferred)
+      this.activeConn!._onClosed(this.activeAbort ?? reason, this.activeAbort === undefined && retryable, this.deferred)
     },
     onNeedIceRestart: () => {
       if (this.activeAbort !== undefined) return
@@ -1476,7 +1625,14 @@ export class PeerEndpoint {
   }
 
   /** @internal */
-  static async _bind(options: BindOptions): Promise<PeerEndpoint> {
+  static async _bind(input: BindOptions): Promise<PeerEndpoint> {
+    // The native pool and JS authorization deadline must use the same snapshot across awaits.
+    const { acceptPool: pool, connConfig, ...rest } = input
+    const options: BindOptions = {
+      ...rest,
+      acceptPool: typeof pool === "object" ? { ...pool } : pool,
+      connConfig: { ...connConfig },
+    }
     if (options.secretKey.byteLength !== 32) {
       throw new RangeError("secretKey must be a 32-byte Ed25519 seed")
     }
@@ -1524,9 +1680,6 @@ export class PeerEndpoint {
           socket: {
             data(_sock, buf, port, addr) {
               ep?.handleUdp(buf, port, addr)
-            },
-            drain() {
-              ep?.flushUdpRetry()
             },
           },
         })
@@ -1746,7 +1899,6 @@ export class PeerEndpoint {
         if (conn.closed || conn._handle === 0n) continue
         conn._abortNow(reason, true)
       }
-      this.flushUdpRetry()
       if (lingerMs > 0) await sleepMs(lingerMs)
     }
     this.closed = true
@@ -1760,10 +1912,12 @@ export class PeerEndpoint {
     }
     this.conns.clear()
     this.udpRoutes.clear()
-    this.udp6Routes.clear()
+    this.udpByConn.clear()
+    this.iceUsers.clear()
+    this.iceChecks.clear()
+    this.iceHandshakes.clear()
     this.udpV4ByAddr.clear()
     this.udpV6ByAddr.clear()
-    this.udpRetry.length = 0
     this.incoming.close()
     this.signal.close()
     this.udp?.close()
@@ -1874,7 +2028,8 @@ export class PeerEndpoint {
     const merged: ConnConfig = {
       ...this.defaultConnConfig,
       ...connConfig,
-      ...(protocol !== undefined ? { protocol } : {}),
+      // An absent inbound claim must also clear any default in the authenticated transcript.
+      protocol,
       ...(!rawDc
         ? {
             maxStreamRxBytes: rxHighWater,
@@ -1882,7 +2037,15 @@ export class PeerEndpoint {
           }
         : {}),
     }
-    return { rawDc, pin: expectedPeerKey, tlv: encodeConnConfig(merged), rxHighWater, protocol }
+    const maxRxBytes = merged.maxRxBytes ?? 8 * 1024 * 1024
+    const maxTxBytes = merged.maxTxBytes ?? 8 * 1024 * 1024
+    // Match the native fallback window until the FFI exposes negotiated peer credit.
+    const maxWriteBytes = rawDc ? maxTxBytes : Math.min(
+      maxTxBytes,
+      merged.maxStreamTxBytes || maxTxBytes,
+      merged.manualRxCredit ? Math.min(rxHighWater || maxRxBytes, maxRxBytes) : Infinity,
+    )
+    return { rawDc, pin: expectedPeerKey, tlv: encodeConnConfig(merged), rxHighWater, protocol, maxRxBytes, maxWriteBytes }
   }
 
   private createConn(remoteKey: Uint8Array, remoteId: string, isInitiator: boolean, policy: ConnPolicy): PeerConn {
@@ -2293,7 +2456,7 @@ export class PeerEndpoint {
   }
 
   private handleSignalError(err: SignalError): void {
-    this.onSignalError?.(err)
+    if (this.onSignalError) notify(() => this.onSignalError?.(err))
     if (this.closed || err.code !== "rate_limited") return
     const now = nowNs()
     for (const conn of [...this.conns.values()]) {
@@ -2327,6 +2490,65 @@ export class PeerEndpoint {
     return this.primaryIpBe
   }
 
+  private forgetUdp(conn: PeerConn): void {
+    const key = this.udpByConn.get(conn)
+    if (key !== undefined) this.udpRoutes.delete(key)
+    this.udpByConn.delete(conn)
+    for (const [user, owner] of this.iceUsers) if (owner === conn) this.iceUsers.delete(user)
+    for (const [id, tx] of this.iceChecks) if (tx.conn === conn) this.iceChecks.delete(id)
+    for (const [addr, tx] of this.iceHandshakes) if (tx.conn === conn) this.iceHandshakes.delete(addr)
+  }
+
+  private trackUdp(conn: PeerConn, key: UdpKey, data: Uint8Array): boolean {
+    if (data[0] === 0 && data[1] === 1) {
+      rememberIce(this.iceChecks, iceTxKey(key, data), { conn, expires: nowNs() + 30_000_000_000n })
+    } else if (data[0] === 1 && data[1] === 17) {
+      // Native ICE's unsigned 401 is unnecessary for short-term credentials.
+      if (iceUsername(data) === null) return false
+    } else if (data[0]! >= 20 && data[0]! <= 63 && !conn.closed) {
+      // Only native DTLS output proves ICE selected this pair. One route per live peer.
+      const owner = this.udpRoutes.get(key)
+      if (owner && owner !== conn) return false
+      if (!owner) {
+        const previous = this.udpByConn.get(conn)
+        if (previous !== undefined) this.udpRoutes.delete(previous)
+        this.udpByConn.set(conn, key)
+        this.udpRoutes.set(key, conn)
+      }
+    }
+    return true
+  }
+
+  private udpPeer(buf: Uint8Array, key: UdpKey, now: bigint): PeerConn | undefined {
+    if (buf[0]! >= 20 && buf[0]! <= 63) {
+      const routed = this.udpRoutes.get(key)
+      if (routed || buf[0] !== 22) return routed
+      // A DTLS server receives ClientHello before emitting any DTLS. Dispatch only
+      // after a matching ICE response; native still checks selection and consent.
+      const hint = this.iceHandshakes.get(key)
+      return hint && hint.expires > now ? hint.conn : undefined
+    }
+    if (buf.length < 20 || buf[2]! * 256 + buf[3]! !== buf.length - 20 ||
+        buf[4] !== 0x21 || buf[5] !== 0x12 || buf[6] !== 0xa4 || buf[7] !== 0x42) return
+    if (buf[0] === 0 && buf[1] === 1) {
+      const user = iceUsername(buf)
+      const conn = user && this.iceUsers.get(user)
+      if (!conn) return
+      if (now >= this.iceWindowEnd) {
+        this.iceWindowEnd = now + 1_000_000_000n
+        this.iceRequests = 0
+      }
+      if (this.iceRequests >= MAX_ICE_REQUESTS_PER_SECOND) return
+      this.iceRequests++
+      return conn
+    }
+    if (buf[0] !== 1 || (buf[1] !== 1 && buf[1] !== 17)) return
+    const tx = this.iceChecks.get(iceTxKey(key, buf))
+    if (!tx || tx.expires <= now) return
+    if (buf[1] === 1) rememberIce(this.iceHandshakes, key, tx)
+    return tx.conn
+  }
+
   private handleUdp(buf: Uint8Array, remotePort: number, remoteAddr: string): void {
     if (this.closed || buf.byteLength === 0) return
     if (this.stunTxId !== null && buf[0]! <= 3) {
@@ -2347,37 +2569,13 @@ export class PeerEndpoint {
     const dataPtr = slicePtr(buf)
     const dataLen = BigInt(buf.byteLength)
 
-    if (this.conns.size === 1) {
-      const conn = this.conns.values().next().value!
-      if (conn.closed) return
-      conn._udpPacketsRx++
-      this._lib.bp_conn_on_udp_v4(
-        this._engine, conn._handle, localIpBe, this.udpPort, remoteIpBe, remotePort, dataPtr, dataLen, now,
-      )
-      this._pollAndSchedule(conn, true)
-      return
-    }
-
-    const routeKey = remoteIpBe * 65536 + remotePort
-    const routed = this.udpRoutes.get(routeKey)
-    if (routed && !routed.closed) {
-      routed._udpPacketsRx++
-      this._lib.bp_conn_on_udp_v4(
-        this._engine, routed._handle, localIpBe, this.udpPort, remoteIpBe, remotePort, dataPtr, dataLen, now,
-      )
-      this._pollAndSchedule(routed, true)
-      return
-    }
-    // Unrouted STUN binding check (e.g. peer-reflexive NAT mapping): fan out to live connections.
-    if (buf[0]! <= 3) {
-      for (const conn of [...this.conns.values()]) {
-        if (conn.closed) continue
-        this._lib.bp_conn_on_udp_v4(
-          this._engine, conn._handle, localIpBe, this.udpPort, remoteIpBe, remotePort, dataPtr, dataLen, now,
-        )
-        this._pollAndSchedule(conn, true)
-      }
-    }
+    const conn = this.udpPeer(buf, remoteIpBe * 65536 + remotePort, now)
+    if (!conn || conn.closed) return
+    conn._udpPacketsRx++
+    this._lib.bp_conn_on_udp_v4(
+      this._engine, conn._handle, localIpBe, this.udpPort, remoteIpBe, remotePort, dataPtr, dataLen, now,
+    )
+    this._pollAndSchedule(conn, true)
   }
 
   private matchLocalIpV6(remote: Uint8Array): Uint8Array {
@@ -2402,35 +2600,13 @@ export class PeerEndpoint {
     const dataPtr = slicePtr(buf)
     const dataLen = BigInt(buf.byteLength)
 
-    if (this.conns.size === 1) {
-      const conn = this.conns.values().next().value!
-      if (conn.closed) return
-      conn._udpPacketsRx++
-      this._lib.bp_conn_on_udp_v6(
-        this._engine, conn._handle, localPtr, 16n, this.udpPortV6, remotePtr, 16n, remotePort, dataPtr, dataLen, now,
-      )
-      this._pollAndSchedule(conn, true)
-      return
-    }
-
-    const routed = this.udp6Routes.get(`${formatIpv6(remoteIp)}:${remotePort}`)
-    if (routed && !routed.closed) {
-      routed._udpPacketsRx++
-      this._lib.bp_conn_on_udp_v6(
-        this._engine, routed._handle, localPtr, 16n, this.udpPortV6, remotePtr, 16n, remotePort, dataPtr, dataLen, now,
-      )
-      this._pollAndSchedule(routed, true)
-      return
-    }
-    if (buf[0]! <= 3) {
-      for (const conn of [...this.conns.values()]) {
-        if (conn.closed) continue
-        this._lib.bp_conn_on_udp_v6(
-          this._engine, conn._handle, localPtr, 16n, this.udpPortV6, remotePtr, 16n, remotePort, dataPtr, dataLen, now,
-        )
-        this._pollAndSchedule(conn, true)
-      }
-    }
+    const conn = this.udpPeer(buf, `${formatIpv6(remoteIp)}:${remotePort}`, now)
+    if (!conn || conn.closed) return
+    conn._udpPacketsRx++
+    this._lib.bp_conn_on_udp_v6(
+      this._engine, conn._handle, localPtr, 16n, this.udpPortV6, remotePtr, 16n, remotePort, dataPtr, dataLen, now,
+    )
+    this._pollAndSchedule(conn, true)
   }
 
   /** @internal */
@@ -2491,51 +2667,13 @@ export class PeerEndpoint {
   private flushUdpBatch(batch: Array<Uint8Array | number | string>): void {
     const udp = this.udp
     if (!udp) return
-    const count = batch.length / 3
-    if (this.udpRetry.length === 0) {
-      const sent =
-        count === 1
-          ? udp.send(batch[0] as Uint8Array, batch[1] as number, batch[2] as string)
-            ? 1
-            : 0
-          : udp.sendMany(batch)
-      if (sent === count) {
-        batch.length = 0
-        return
-      }
-      for (let i = sent; i < count && this.udpRetry.length < MAX_UDP_RETRY_QUEUE; i++) {
-        const b = i * 3
-        this.udpRetry.push({
-          data: (batch[b] as Uint8Array).slice(),
-          port: batch[b + 1] as number,
-          addr: batch[b + 2] as string,
-        })
-      }
-    } else {
-      for (let i = 0; i < count && this.udpRetry.length < MAX_UDP_RETRY_QUEUE; i++) {
-        const b = i * 3
-        this.udpRetry.push({
-          data: (batch[b] as Uint8Array).slice(),
-          port: batch[b + 1] as number,
-          addr: batch[b + 2] as string,
-        })
-      }
-      this.flushUdpRetry()
-    }
+    // Treat backpressure as packet loss. Only native retransmission can recheck
+    // the ICE generation, selected pair and consent at the time of the send.
+    try {
+      if (batch.length === 3) udp.send(batch[0] as Uint8Array, batch[1] as number, batch[2] as string)
+      else udp.sendMany(batch)
+    } catch { /* best-effort UDP */ }
     batch.length = 0
-  }
-
-  private flushUdpRetry(): void {
-    const udp = this.udp
-    if (!udp || this.udpRetry.length === 0) return
-    let i = 0
-    while (i < this.udpRetry.length) {
-      const q = this.udpRetry[i]!
-      if (!udp.send(q.data, q.port, q.addr)) break
-      i++
-    }
-    if (i === this.udpRetry.length) this.udpRetry.length = 0
-    else if (i > 0) this.udpRetry.splice(0, i)
   }
 
   private scheduleTimer(): void {
@@ -2609,12 +2747,7 @@ export class PeerEndpoint {
       conn._handle = 0n
     }
     if (this.conns.get(conn.remoteId) === conn) this.conns.delete(conn.remoteId)
-    for (const [k, v] of this.udpRoutes) {
-      if (v === conn) this.udpRoutes.delete(k)
-    }
-    for (const [k, v] of this.udp6Routes) {
-      if (v === conn) this.udp6Routes.delete(k)
-    }
+    this.forgetUdp(conn)
   }
 }
 
