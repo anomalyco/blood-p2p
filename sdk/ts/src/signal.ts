@@ -988,9 +988,8 @@ export class SignalClient {
           this.fatal = true
           this.disconnect(new SignalRequestError(code, message), code, { code, message })
           return
-        } else if (this.settlePairError(code, message)) {
-          if (code !== "rate_limited") return
         }
+        if (this.settlePairError(code, message)) return
         this.onError?.({ code, message })
         return
       }
@@ -1032,8 +1031,13 @@ export class SignalClient {
       return false
     }
     if (code === "invalid_message" || code === "rate_limited") {
-      const entry = this.takePair(0)
-      entry.reject(new SignalRequestError(code, message))
+      // v1 generic errors have no request ID and may belong to unrelated traffic.
+      // Retire the socket so a late reply cannot be assigned to another request.
+      this.disconnect(
+        new SignalRequestError(code, message),
+        code,
+        code === "rate_limited" ? { code, message } : undefined,
+      )
       return true
     }
     return false

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
-import { SignalClient, encodeRelayFrame, type SignalClientOptions } from "../src/signal.ts"
+import { SignalClient, SignalRequestError, encodeRelayFrame, type SignalClientOptions } from "../src/signal.ts"
 
 const identity = {
   publicKey: new Uint8Array(32),
@@ -134,6 +134,54 @@ test("a timeout retires uncorrelated replies and rejects siblings", async () => 
   })
   expect((await lookup)?.lookupPubHex).toBe(other)
 })
+
+for (const code of ["rate_limited", "invalid_message"] as const) {
+  test(`ambiguous ${code} retires the socket and rejects all pending pair requests`, async () => {
+    const errors: Array<{ code: string; message: string }> = []
+    const { client, first, second } = setup({ onError: (err) => errors.push(err) })
+    first.auth()
+    const late = first.onmessage!
+    const a = client.pairLookup(identity.id, { timeoutMs: 0 })
+    const b = client.pairLookup(other, { timeoutMs: 0 })
+    first.emit({ type: "error", code, message: "ambiguous" })
+    for (const result of await Promise.allSettled([a, b])) {
+      expect(result.status).toBe("rejected")
+      if (result.status === "rejected") {
+        expect(result.reason).toBeInstanceOf(SignalRequestError)
+        expect(result.reason.code).toBe(code)
+      }
+    }
+    expect(first.reason).toBe(code)
+    expect(client.authed).toBe(false)
+    expect(errors).toEqual(code === "rate_limited" ? [{ code, message: "ambiguous" }] : [])
+
+    // Ordered late replies from the retired socket must not satisfy a retry on the new socket.
+    const next = await second
+    next.auth()
+    const retry = client.pairLookup(other, { verify: false })
+    late({ data: JSON.stringify(miss) })
+    late({
+      data: JSON.stringify({
+        type: "pair_found", lookup_pub_hex: other, peer_key_hex: identity.id,
+        status: "closed", seq: 1, sig_hex: "00".repeat(64),
+      }),
+    })
+    next.emit({
+      type: "pair_found", lookup_pub_hex: other, peer_key_hex: identity.id,
+      status: "open", seq: 2, sig_hex: "00".repeat(64),
+    })
+    const found = await retry
+    expect(found?.status).toBe("open")
+    expect(found?.seq).toBe(2)
+
+    // Without pending pair requests, the same generic error leaves the socket open.
+    errors.length = 0
+    next.emit({ type: "error", code, message: "idle" })
+    expect(client.authed).toBe(true)
+    expect(next.reason).toBeUndefined()
+    expect(errors).toEqual([{ code, message: "idle" }])
+  })
+}
 
 test("all writes respect the byte cap and repeated attempts cannot defer stall timeout", async () => {
   const { client, first } = setup({ reconnect: false, writeTimeoutMs: 25, keepaliveMs: 2 })
