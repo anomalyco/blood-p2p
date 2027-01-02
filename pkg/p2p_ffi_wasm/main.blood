@@ -2,8 +2,14 @@
 ///
 /// Every `[u8]` slice crosses as `(const uint8_t *ptr, size_t len)` and every
 /// `mut [u8]` slice crosses as `(uint8_t *ptr, size_t len)`. `(NULL, 0)` is
-/// permitted for empty inputs or sizing probes; `(NULL, n > 0)` is rejected at
-/// the generated wrapper boundary before entering Blood.
+/// permitted for empty inputs or sizing probes. The host must check integer widths
+/// before JS-to-Wasm coercion and pass live, in-bounds allocations with disjoint
+/// mutable ranges. `(NULL, n > 0)` traps before Blood runs; out-of-bounds access
+/// may also trap. Discard the instance and all handles after any escaping trap.
+///
+/// Wasm passes u8/u16 scalars as i32. Receive the full word here so the generated
+/// wrapper cannot truncate invalid values before validation. The core checks
+/// protocol-specific constraints after the width checks.
 namespace p2p_ffi_wasm
 
 /// Placeholder root for `blood build p2p_ffi_wasm.main --cdylib`.
@@ -51,19 +57,21 @@ pub fn bp_conn_free(engine: u64, conn: u64) -> i32 { p2p_ffi_core.bp_conn_free_i
 /// `kind`: `0=Host, 1=Srflx, 2=Prflx, 3=Relay`).
 @export("bp_conn_add_candidate")
 pub fn bp_conn_add_candidate(
-    engine: u64, conn: u64, ip_v4_be: u32, port: u16, kind: u8, now_ns: u64,
+    engine: u64, conn: u64, ip_v4_be: u32, port: u32, kind: u32, now_ns: u64,
 ) -> i32 {
-    p2p_ffi_core.bp_conn_add_candidate_impl(engine, conn, ip_v4_be, port, kind, now_ns)
+    if port > 65535u32 || kind > 255u32 { return p2p_ffi_core.BP_ERR_INVALID }
+    p2p_ffi_core.bp_conn_add_candidate_impl(engine, conn, ip_v4_be, port.to_u16(), kind.to_u8(), now_ns)
 }
 
 /// Adds a local IPv4 (4-byte `ip`) or IPv6 (16-byte `ip`) UDP ICE candidate with an
 /// optional `related` base address (`rel_ip` empty + `rel_port == 0` when absent).
 @export("bp_conn_add_candidate_ex")
 pub fn bp_conn_add_candidate_ex(
-    engine: u64, conn: u64, ip: [u8], port: u16, kind: u8,
-    rel_ip: [u8], rel_port: u16, now_ns: u64,
+    engine: u64, conn: u64, ip: [u8], port: u32, kind: u32,
+    rel_ip: [u8], rel_port: u32, now_ns: u64,
 ) -> i32 {
-    p2p_ffi_core.bp_conn_add_candidate_ex_impl(engine, conn, ip, port, kind, rel_ip, rel_port, now_ns)
+    if port > 65535u32 || kind > 255u32 || rel_port > 65535u32 { return p2p_ffi_core.BP_ERR_INVALID }
+    p2p_ffi_core.bp_conn_add_candidate_ex_impl(engine, conn, ip, port.to_u16(), kind.to_u8(), rel_ip, rel_port.to_u16(), now_ns)
 }
 
 /// Replaces all local ICE candidates from packed `[kind: u8][addr: sockaddr][related: opt_sockaddr]*`
@@ -127,20 +135,22 @@ pub fn bp_conn_update_relay(engine: u64, conn: u64, ready: u32, now_ns: u64) -> 
 /// Delivers an inbound IPv4 UDP datagram and queues any resulting actions.
 @export("bp_conn_on_udp_v4")
 pub fn bp_conn_on_udp_v4(
-    engine: u64, conn: u64, local_ip: u32, local_port: u16,
-    remote_ip: u32, remote_port: u16, data: [u8], now_ns: u64,
+    engine: u64, conn: u64, local_ip: u32, local_port: u32,
+    remote_ip: u32, remote_port: u32, data: [u8], now_ns: u64,
 ) -> i32 {
-    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_on_udp_v4_impl(engine, conn, local_ip, local_port, remote_ip, remote_port, data, now_ns) }
+    if local_port > 65535u32 || remote_port > 65535u32 { return p2p_ffi_core.BP_ERR_INVALID }
+    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_on_udp_v4_impl(engine, conn, local_ip, local_port.to_u16(), remote_ip, remote_port.to_u16(), data, now_ns) }
 }
 
 /// Delivers an inbound IPv6 UDP datagram (`local_ip` and `remote_ip` must be 16 bytes)
 /// and queues any resulting actions.
 @export("bp_conn_on_udp_v6")
 pub fn bp_conn_on_udp_v6(
-    engine: u64, conn: u64, local_ip: [u8], local_port: u16,
-    remote_ip: [u8], remote_port: u16, data: [u8], now_ns: u64,
+    engine: u64, conn: u64, local_ip: [u8], local_port: u32,
+    remote_ip: [u8], remote_port: u32, data: [u8], now_ns: u64,
 ) -> i32 {
-    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_on_udp_v6_impl(engine, conn, local_ip, local_port, remote_ip, remote_port, data, now_ns) }
+    if local_port > 65535u32 || remote_port > 65535u32 { return p2p_ffi_core.BP_ERR_INVALID }
+    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_on_udp_v6_impl(engine, conn, local_ip, local_port.to_u16(), remote_ip, remote_port.to_u16(), data, now_ns) }
 }
 
 /// Delivers inbound decoded relay payload bytes and queues any resulting actions.
@@ -158,21 +168,24 @@ pub fn bp_conn_open_stream(engine: u64, conn: u64) -> i32 {
 
 /// Half-closes the local send side of `stream_id`, fencing earlier DATA on that stream.
 @export("bp_conn_close_stream")
-pub fn bp_conn_close_stream(engine: u64, conn: u64, stream_id: u16, now_ns: u64) -> i32 {
-    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_close_stream_impl(engine, conn, stream_id, now_ns) }
+pub fn bp_conn_close_stream(engine: u64, conn: u64, stream_id: u32, now_ns: u64) -> i32 {
+    if stream_id > 65535u32 { return p2p_ffi_core.BP_ERR_INVALID }
+    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_close_stream_impl(engine, conn, stream_id.to_u16(), now_ns) }
 }
 
 /// Abruptly resets `stream_id` in both directions with `code`, releasing buffered credit.
 @export("bp_conn_reset_stream")
-pub fn bp_conn_reset_stream(engine: u64, conn: u64, stream_id: u16, code: u16, now_ns: u64) -> i32 {
-    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_reset_stream_impl(engine, conn, stream_id, code, now_ns) }
+pub fn bp_conn_reset_stream(engine: u64, conn: u64, stream_id: u32, code: u32, now_ns: u64) -> i32 {
+    if stream_id > 65535u32 || code > 65535u32 { return p2p_ffi_core.BP_ERR_INVALID }
+    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_reset_stream_impl(engine, conn, stream_id.to_u16(), code.to_u16(), now_ns) }
 }
 
 /// Reports `bytes` of application-consumed RX payload on `stream_id` (for connections
 /// created with `BP_CFG_MANUAL_RX_CREDIT = 1`), queueing a `WINDOW_UPDATE` when due.
 @export("bp_conn_stream_rx_consumed")
-pub fn bp_conn_stream_rx_consumed(engine: u64, conn: u64, stream_id: u16, bytes: u64, now_ns: u64) -> i32 {
-    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_stream_rx_consumed_impl(engine, conn, stream_id, bytes, now_ns) }
+pub fn bp_conn_stream_rx_consumed(engine: u64, conn: u64, stream_id: u32, bytes: u64, now_ns: u64) -> i32 {
+    if stream_id > 65535u32 { return p2p_ffi_core.BP_ERR_INVALID }
+    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_stream_rx_consumed_impl(engine, conn, stream_id.to_u16(), bytes, now_ns) }
 }
 
 
@@ -189,8 +202,9 @@ pub fn bp_conn_set_relay_limits(
 /// Delivers a decoded `relay_bp` backpressure notification (`flags` non-zero subset of `0x07`,
 /// never both PAUSE and RESUME) and queues any resulting actions.
 @export("bp_conn_on_relay_bp")
-pub fn bp_conn_on_relay_bp(engine: u64, conn: u64, flags: u8, avail_bytes: u32, now_ns: u64) -> i32 {
-    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_on_relay_bp_impl(engine, conn, flags, avail_bytes, now_ns) }
+pub fn bp_conn_on_relay_bp(engine: u64, conn: u64, flags: u32, avail_bytes: u32, now_ns: u64) -> i32 {
+    if flags > 255u32 { return p2p_ffi_core.BP_ERR_INVALID }
+    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_on_relay_bp_impl(engine, conn, flags.to_u8(), avail_bytes, now_ns) }
 }
 
 /// Notifies `conn` that the relay rate-limited its signaling/relay traffic.
@@ -203,8 +217,9 @@ pub fn bp_conn_on_relay_rate_limited(engine: u64, conn: u64, now_ns: u64) -> i32
 /// `-5` (`WouldBlock`), `-6` (`Closed`), `-8` (`InvalidFormat`, e.g. oversized frame),
 /// or another negative error code.
 @export("bp_conn_send")
-pub fn bp_conn_send(engine: u64, conn: u64, stream_id: u16, data: [u8], now_ns: u64) -> i32 {
-    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_send_impl(engine, conn, stream_id, data, now_ns) }
+pub fn bp_conn_send(engine: u64, conn: u64, stream_id: u32, data: [u8], now_ns: u64) -> i32 {
+    if stream_id > 65535u32 { return p2p_ffi_core.BP_ERR_INVALID }
+    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_send_impl(engine, conn, stream_id.to_u16(), data, now_ns) }
 }
 
 /// Sends concatenated `[stream_id: u16_le][len: u32_le][payload]` records in one call.
@@ -245,8 +260,9 @@ pub fn bp_conn_close(engine: u64, conn: u64, now_ns: u64) -> i32 {
 /// verified direct/relay paths and emitting `Closed` with `reason_code`
 /// (`0..=14`; `9=Revoked`, `10=PolicyDenied`, `11=Transient`, `12=WrongRole`, `13=Busy`, `14=Shutdown`).
 @export("bp_conn_abort")
-pub fn bp_conn_abort(engine: u64, conn: u64, reason_code: u8) -> i32 {
-    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_abort_impl(engine, conn, reason_code) }
+pub fn bp_conn_abort(engine: u64, conn: u64, reason_code: u32) -> i32 {
+    if reason_code > 255u32 { return p2p_ffi_core.BP_ERR_INVALID }
+    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_abort_impl(engine, conn, reason_code.to_u8()) }
 }
 
 /// Returns connection phase (`0=Init, 1=Connecting, 2=RelayOnly, 3=Connected, 4=Draining,

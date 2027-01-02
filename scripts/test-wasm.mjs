@@ -29,6 +29,34 @@ function open(engine, value) {
 }
 const a = open(first, 1)
 const b = open(second, 2)
+
+// All narrow scalars arrive as i32. Reject high bits even when the low
+// bits alone would select a valid port, stream, flag or close reason.
+const ip = 0x7f000001
+for (const [port, kind] of [[0, 0], [65537, 0], [-1, 0], [1, 4], [1, 256]]) {
+  assert.equal(api.bp_conn_add_candidate(first, a, ip, port, kind, 1n), -1)
+  assert.equal(api.bp_conn_add_candidate_ex(first, a, ptr, 4, port, kind, 0, 0, 0, 1n), -1)
+}
+assert.equal(api.bp_conn_add_candidate_ex(first, a, ptr, 4, 1, 1, ptr + 4, 4, 65537, 1n), -1)
+for (const [local, remote] of [[65537, 1], [1, 65537]]) {
+  assert.equal(api.bp_conn_on_udp_v4(first, a, ip, local, ip, remote, ptr, 1, 1n), -1)
+  assert.equal(api.bp_conn_on_udp_v6(first, a, ptr, 16, local, ptr + 16, 16, remote, ptr + 32, 1, 1n), -1)
+}
+assert.equal(api.bp_conn_on_relay_bp(first, a, 257, 0, 1n), -1)
+assert.equal(api.bp_conn_close_stream(first, a, 65536, 1n), -1)
+assert.equal(api.bp_conn_reset_stream(first, a, 65536, 0, 1n), -1)
+assert.equal(api.bp_conn_reset_stream(first, a, 0, 65536, 1n), -1)
+assert.equal(api.bp_conn_stream_rx_consumed(first, a, 65536, 1n, 1n), -1)
+assert.equal(api.bp_conn_send(first, a, 65536, ptr, 1, 1n), -1)
+assert.equal(api.bp_conn_abort(first, a, 15), -1)
+assert.equal(api.bp_conn_abort(first, a, 256), -1)
+assert.equal(api.bp_conn_phase(first, a), 0)
+assert.equal(api.bp_conn_poll_batch(first, a, ptr, 64), 0)
+assert.equal(api.bp_conn_stats(first, a, 0, 0), -2)
+assert.equal(api.bp_conn_add_candidate(first, a, ip, 65535, 0, 1n), 0)
+assert.equal(api.bp_conn_abort(first, a, 14), 0)
+assert.equal(api.bp_conn_phase(first, a), 5)
+
 assert.ok(api.bp_conn_free(second, a) < 0, "foreign connection accepted")
 assert.equal(api.bp_conn_free(second, b), 0)
 assert.equal(api.bp_conn_free(first, a), 0)
