@@ -514,10 +514,11 @@ priv fn me_handle_sig_relay_bp(mut ep: Endpoint, bp: p2p_relay.RelayBp, now_ns: 
 
 
 
-priv fn me_handle_sig_event(mut ep: Endpoint, move ev: SigEvent, now_ns: u64)
+priv fn me_handle_sig_event(mut ep: Endpoint, move ev: SigEvent, authenticated: bool, now_ns: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto } {
     match move ev {
         .Authed { url, limits } => {
+            me_fail_pending_pair(mut ep, "disconnected", "signal session changed")
             me_push_event(mut ep, EndpointEvent.RelayState { authed: true, url: url.clone(), limits: .Some(limits) })
             let swap = ep.relay_swapping
             if swap { ep.relay_swapping = false }
@@ -554,9 +555,9 @@ priv fn me_handle_sig_event(mut ep: Endpoint, move ev: SigEvent, now_ns: u64)
             me_handle_sig_relay_bp(mut ep, bp, now_ns)
         }
         .PairPublished { record } => {
-            me_push_event(mut ep, EndpointEvent.PairPublished { record })
             let idx = me_find_pending_pub_seq(ep.pending_pair.view_of(), record.lookup_pub, record.seq)
             if idx is .Some(i) {
+                me_push_event(mut ep, EndpointEvent.PairPublished { record })
                 let pp = ep.pending_pair.remove(i) catch { std.NotFound => return }
                 if pp.sync_wait {
                     me_push_pair_result(mut ep, PairResult {
@@ -568,10 +569,10 @@ priv fn me_handle_sig_event(mut ep: Endpoint, move ev: SigEvent, now_ns: u64)
             }
         }
         .PairFound { record } => {
-            let ev_rec = me_pair_found_clone(record)
-            me_push_event(mut ep, EndpointEvent.PairFound { lookup_pub: record.lookup_pub, record: .Some(ev_rec) })
             let idx = me_find_pending_lookup(ep.pending_pair.view_of(), record.lookup_pub)
             if idx is .Some(i) {
+                let ev_rec = me_pair_found_clone(record)
+                me_push_event(mut ep, EndpointEvent.PairFound { lookup_pub: record.lookup_pub, record: .Some(ev_rec) })
                 let pp = ep.pending_pair.remove(i) catch { std.NotFound => return }
                 if pp.sync_wait {
                     me_push_pair_result(mut ep, PairResult {
@@ -583,8 +584,7 @@ priv fn me_handle_sig_event(mut ep: Endpoint, move ev: SigEvent, now_ns: u64)
             }
         }
         .Error { code, message, fatal } => {
-            let _ = fatal
-            if code == "rate_limited" {
+            if !fatal && authenticated && me_sig_is_authed(ep.sig) && code == "rate_limited" {
                 me_sig_on_rate_limited(mut ep.sig, now_ns)
                 let ids = me_store_collect_ids(ep.store)
                 for cid in ids {
@@ -599,7 +599,16 @@ priv fn me_handle_sig_event(mut ep: Endpoint, move ev: SigEvent, now_ns: u64)
                     me_store_restore(mut ep.store, move entry_mut)
                 }
             }
-            if me_settle_pair_error(mut ep, code, message) { return }
+            if !fatal && authenticated && me_sig_is_authed(ep.sig) {
+                if me_settle_pair_error(mut ep, code, message) { return }
+                // Generic errors can belong to unrelated traffic. Retire the
+                // session before allowing a retry that could inherit a late miss.
+                if !ep.pending_pair.is_empty() && (code == "invalid_message" || code == "rate_limited") {
+                    me_fail_pending_pair(mut ep, code, message)
+                    me_sig_drop_deferred(mut ep.sig, mut ep.poller, now_ns)
+                    return
+                }
+            }
             me_push_event(mut ep, EndpointEvent.SignalError { err: SignalError { code: code.clone(), message: message.clone() } })
         }
     }
@@ -608,5 +617,31 @@ priv fn me_handle_sig_event(mut ep: Endpoint, move ev: SigEvent, now_ns: u64)
 /// Processes a batch of signaling events in order.
 pub fn me_handle_sig_events(mut ep: Endpoint, move evs: Vec<SigEvent>, now_ns: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto } {
-    for ev in move evs { me_handle_sig_event(mut ep, ev, now_ns) }
+    // The timer path calls this even for empty batches. Expiry wins ties.
+    me_pair_expire(mut ep, now_ns)
+    // SignalClient has already parsed the entire batch. Its final auth flag
+    // alone cannot distinguish traffic preceding an Authed in this batch.
+    let authenticated = me_sig_is_authed(ep.sig)
+    for ev in evs {
+        if ev is .Authed { .. } { authenticated = false; break }
+    }
+    let stopped = false
+    for ev in move evs {
+        if ev is .Disconnected { .. } {
+            authenticated = false
+        } else if stopped {
+            continue
+        } else if ev is .Error { fatal, .. } {
+            if fatal {
+                stopped = true
+                me_fail_pending_pair(mut ep, "disconnected", "fatal signal error")
+                me_sig_drop_deferred(mut ep.sig, mut ep.poller, now_ns)
+            }
+        } else if ev is .Authed { .. } {
+            authenticated = me_sig_is_authed(ep.sig)
+        } else if !authenticated || !me_sig_is_authed(ep.sig) {
+            continue
+        }
+        me_handle_sig_event(mut ep, ev, authenticated, now_ns)
+    }
 }

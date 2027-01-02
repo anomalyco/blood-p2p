@@ -24,7 +24,7 @@ priv enum SigPhase {
     Connecting { deadline_ns: u64 }
     TlsHandshaking { deadline_ns: u64 }
     WsUpgrading { deadline_ns: u64 }
-    Authenticating { deadline_ns: u64 }
+    Authenticating { deadline_ns: u64, replied: bool }
     Open
     Closed
 }
@@ -186,7 +186,7 @@ priv fn me_sig_phase_deadline(sc: SignalClient) -> Option<u64> {
         .Connecting { deadline_ns } => .Some(deadline_ns)
         .TlsHandshaking { deadline_ns } => .Some(deadline_ns)
         .WsUpgrading { deadline_ns } => .Some(deadline_ns)
-        .Authenticating { deadline_ns } => .Some(deadline_ns)
+        .Authenticating { deadline_ns, .. } => .Some(deadline_ns)
         _ => .None
     }
 }
@@ -241,7 +241,7 @@ priv fn me_sig_process_plain(
                 .Ok { consumed } => {
                     sc.plain_rx.consume(consumed)
                     sc.ws_expected_accept = ""
-                    sc.phase = .Authenticating { deadline_ns: me_after_ms(now_ns, ME_AUTH_TIMEOUT_MS) }
+                    sc.phase = .Authenticating { deadline_ns: me_after_ms(now_ns, ME_AUTH_TIMEOUT_MS), replied: false }
                 }
                 .Rejected { status, reason } => { let _ = status; let _ = reason; me_sig_drop(mut sc, mut poller, now_ns, mut out); return }
                 .ProtocolError => { me_sig_drop(mut sc, mut poller, now_ns, mut out); return }
@@ -262,17 +262,23 @@ priv fn me_sig_process_plain(
                 me_sig_disconnect(mut sc, mut poller, now_ns, true, reply_code, "", true, fatal_reason, mut out)
                 return
             }
-            .Binary { data } => { match me_sig_parse_binary(data) { .Some(ev) => out.push(ev), .None => () } }
+            .Binary { data } => {
+                if !sc.authed { continue }
+                match me_sig_parse_binary(data) { .Some(ev) => out.push(ev), .None => () }
+            }
             .Text { text } => {
-                let cur = me_sig_url_clone(sc)
-                let action = me_sig_parse_text(text, sc.seed, sc.pub_key, cur, sc.authed)
+                let challenge = sc.phase is .Authenticating { replied: false, .. }
+                let action = me_sig_parse_session(text, sc.seed, sc.pub_key, sc.authed, challenge)
                 match action {
                     .None => ()
                     .SendAuth { json } => {
+                        let .Authenticating { deadline_ns, replied: false } = sc.phase else { continue }
                         let jb = std.bytes.of_str(json)
                         if !me_sig_queue_ws_frame(mut sc, ME_WS_OP_TEXT, jb.view_of()) { me_sig_drop(mut sc, mut poller, now_ns, mut out); return }
+                        sc.phase = .Authenticating { deadline_ns, replied: true }
                     }
                     .Authed { limits } => {
+                        if !(sc.phase is .Authenticating { replied: true, .. }) { continue }
                         sc.authed = true; sc.attempt = 0; sc.last_err = .None; sc.limits = .Some(limits); sc.rb = me_rb_new()
                         me_rb_configure(mut sc.rb, limits.rate_per_sec, limits.rate_burst, now_ns)
                         sc.phase = .Open

@@ -1,0 +1,133 @@
+namespace p2p_endpoint
+
+test "native signaling requires one challenge response per socket before accepting authed" {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+    } {
+        let cfg = me_config([0x11; 32])
+        cfg.relay_urls = []
+        cfg.stun = .Disabled
+        cfg.udp = false
+        let .Ok(ep) = me_bind(cfg) else { assert false; return }
+        defer me_close(move ep, .None, 0u64)
+        ep.sig.phase = .Authenticating { deadline_ns: 100, replied: false }
+        let ok = meut_authed_json(.Some(65536), .Some(458752), .Some(60u32), .Some(120u32))
+        let ack = meut_ws_frame(true, 1, std.bytes.of_str(ok))
+        let out: Vec<SigEvent> = []
+        ep.sig.plain_rx.push_bytes(ack)
+        me_sig_process_plain(mut ep.sig, mut ep.poller, 1, mut out)
+        assert !ep.sig.authed && out.is_empty()
+        let msg = p2p_relay.mr_sig_msg("challenge")
+        msg.nonce_hex = .Some(meut_hex32([3u8; 32]))
+        let challenge = meut_ws_frame(true, 1, std.bytes.of_str(std.json.encode(msg)))
+        ep.sig.plain_rx.push_bytes(challenge)
+        me_sig_process_plain(mut ep.sig, mut ep.poller, 2, mut out)
+        let queued = ep.sig.wire_tx.len()
+        assert queued > 0 && !ep.sig.authed
+        ep.sig.plain_rx.push_bytes(challenge)
+        ep.sig.plain_rx.push_bytes(ack)
+        ep.sig.plain_rx.push_bytes(ack)
+        me_sig_process_plain(mut ep.sig, mut ep.poller, 3, mut out)
+        assert ep.sig.wire_tx.len() == queued && ep.sig.authed
+        assert out.len() == 1 && out[0] is .Authed { .. }
+    }
+}
+
+test "ep_pair_lifecycle_expiry_and_session_boundaries" {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+    } {
+        let cfg = me_config([0x11; 32])
+        cfg.relay_urls = []
+        cfg.stun = .Disabled
+        cfg.udp = false
+        let .Ok(ep) = me_bind(cfg) else { assert false; return }
+        defer me_close(move ep, .None, 0u64)
+        ep.sig.urls = ["ws://relay.invalid"]
+        ep.sig.reconnect = false
+        ep.sig.keepalive_ms = 0
+        ep.sig.phase = .Open
+        ep.sig.authed = true
+        let key = [0x22u8; 32]
+        ep.pending_pair.push(PendingPair {
+            kind: .Publish, lookup_pub: key, seq: 9, token: 3, sync_wait: false,
+            deadline_ns: .Some(std.u64.MAX),
+        })
+        assert me_pair_lookup_start(mut ep, key) is .Err(.Full)
+        assert me_pair_publish_start(mut ep, key, 10, .Open, 60) is .Err(.Full)
+        assert ep.pending_pair.len() == 1
+        assert me_settle_pair_error(mut ep, "stale_seq", "publish rejected")
+        let .Some(.SignalError { err: rejected }) = me_poll_event(mut ep) else { assert false; return }
+        assert rejected.code == "stale_seq" && rejected.message.contains("pair_publish")
+        assert ep.pending_pair.is_empty()
+        ep.pending_pair.push(PendingPair {
+            kind: .Lookup, lookup_pub: key, seq: 0, token: 1, sync_wait: false, deadline_ns: .Some(100),
+        })
+        assert me_pair_admit(mut ep, 99) is .Err(.Full)
+        assert me_next_deadline_ns(ep) is .Some(100)
+        me_handle_sig_events(mut ep, [], 100)
+        assert ep.pending_pair.is_empty() && !ep.sig.authed
+        assert me_pair_lookup_start(mut ep, [0x33; 32]) is .Err(.NotAuthed)
+        let .Some(.SignalError { err }) = me_poll_event(mut ep) else { assert false; return }
+        assert err.code == "pair_timeout" && err.message.contains(me_key_hex(key))
+        assert !me_settle_pair_error(mut ep, "not_found", "late miss")
+        assert ep.pair_results.is_empty()
+        let events = me_sig_drain_pending(mut ep.sig)
+        me_handle_sig_events(mut ep, move events, 101)
+        ep.sig.phase = .Open
+        ep.sig.authed = true
+        ep.pending_pair.push(PendingPair {
+            kind: .Lookup, lookup_pub: key, seq: 0, token: 2, sync_wait: true, deadline_ns: .Some(110),
+        })
+        me_handle_sig_events(mut ep, [SigEvent.Error { code: "not_found", message: "late", fatal: false }], 110)
+        assert !ep.sig.authed && ep.pending_pair.is_empty()
+        assert ep.pair_results.len() == 1 && ep.pair_results[0].is_err
+        assert ep.pair_results[0].token == 2 && ep.pair_results[0].err_code == "pair_timeout"
+    }
+}
+
+test "ep_pair_lifecycle_batch_auth_and_fatal" {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+    } {
+        let cfg = me_config([0x11; 32])
+        cfg.relay_urls = []
+        cfg.stun = .Disabled
+        cfg.udp = false
+        let .Ok(ep) = me_bind(cfg) else { assert false; return }
+        defer me_close(move ep, .None, 0u64)
+        ep.sig.phase = .Open
+        ep.sig.authed = true
+        let key = [0x33u8; 32]
+        ep.pending_pair.push(PendingPair {
+            kind: .Lookup, lookup_pub: key, seq: 0, token: 1, sync_wait: true, deadline_ns: .Some(100),
+        })
+        let limits = p2p_relay.RelayLimits {
+            max_relay_data_bytes: 1024, max_tx_buf_bytes: 2048, rate_per_sec: 1, rate_burst: 1,
+        }
+        me_handle_sig_events(mut ep, [
+            SigEvent.Error { code: "rate_limited", message: "", fatal: false },
+            SigEvent.Authed { url: "ws://relay.invalid", limits },
+            SigEvent.Error { code: "not_found", message: "", fatal: false },
+        ], 1)
+        assert ep.sig.rb.pause_until_ns is .None && ep.sig.authed
+        assert ep.pending_pair.is_empty() && ep.pair_results.len() == 1
+        assert ep.pair_results[0].err_code == "disconnected"
+        ep.pending_pair.push(PendingPair {
+            kind: .Publish, lookup_pub: key, seq: 5, token: 2, sync_wait: true, deadline_ns: .Some(100),
+        })
+        me_handle_sig_events(mut ep, [
+            SigEvent.Error { code: "auth_failed", message: "", fatal: true },
+            SigEvent.PairPublished { record: PairPublished { lookup_pub: key, seq: 5, status: .Open, ttl_secs: 60 } },
+        ], 2)
+        assert !ep.sig.authed && ep.pending_pair.is_empty()
+        assert ep.pair_results.len() == 2 && ep.pair_results[1].is_err
+        while me_poll_event(mut ep) is .Some(ev) {
+            assert !(ev is .PairPublished { .. })
+            assert !(ev is .PairFound { .. })
+        }
+    }
+}

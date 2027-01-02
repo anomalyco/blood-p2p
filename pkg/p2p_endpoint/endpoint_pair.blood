@@ -38,85 +38,64 @@ priv fn me_pair_result_take_token(mut ep: Endpoint, token: u64) -> Option<PairRe
     .Some(res)
 }
 
-priv fn me_pair_pending_drop_token(mut ep: Endpoint, token: u64) {
-    let idx: Option<u64> = .None
-    for i in 0u64..ep.pending_pair.len() {
-        if ep.pending_pair[i].token == token {
-            idx = .Some(i)
-            break
-        }
-    }
-    if idx is .Some(i) {
-        let _removed = ep.pending_pair.remove(i) catch { std.NotFound => return }
-        let _ = _removed
+// Relay errors carry no request ID. Keep one request in flight and retire
+// the socket whenever its reply could still arrive after local settlement.
+priv fn me_pair_expire(mut ep: Endpoint, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    if ep.pending_pair.is_empty() { return }
+    if ep.pending_pair[0].deadline_ns is .Some(d) && now_ns >= d {
+        me_fail_pending_pair(mut ep, "pair_timeout", "pairing request timed out")
+        if me_sig_is_authed(ep.sig) { me_sig_drop_deferred(mut ep.sig, mut ep.poller, now_ns) }
     }
 }
 
-priv fn me_pair_result_drop_token(mut ep: Endpoint, token: u64) {
-    let idx: Option<u64> = .None
-    for i in 0u64..ep.pair_results.len() {
-        if ep.pair_results[i].token == token {
-            idx = .Some(i)
-            break
-        }
-    }
-    if idx is .Some(i) {
-        let _removed = ep.pair_results.remove(i) catch { std.NotFound => return }
-        let _ = _removed
-    }
-}
-
-priv fn me_pair_publish_enqueue(
-    mut ep: Endpoint, lookup_seed: [u8; 32], seq: u64, status: PairStatus, ttl_secs: u64, sync_wait: bool,
-) -> Result<([u8; 32], u64), EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+priv fn me_pair_admit(mut ep: Endpoint, now_ns: u64) -> Result<(), EndpointErr>
+    needs { std.sys.Net, std.sys.Poll } {
     if ep.closed { return .Err(.Closed) }
+    me_pair_expire(mut ep, now_ns)
     if me_sig_is_offline(ep.sig) { return .Err(.Offline) }
     if !me_sig_is_authed(ep.sig) { return .Err(.NotAuthed) }
-    let now = std.sys.Clock.now()
-    let built = me_sig_build_pair_publish(lookup_seed, ep.pub_key, seq, status, ttl_secs)
-    let (lookup_pub, json) = built
-    let token = me_pair_alloc_token(mut ep)
-    ep.pending_pair.push(PendingPair {
-        kind: .Publish, lookup_pub, seq, deadline_ns: .None, token, sync_wait,
-    })
-    if !me_send_json_ep(mut ep, json, now) {
-        let n = ep.pending_pair.len()
-        if n > 0 {
-            let _removed = ep.pending_pair.remove(n - 1u64) catch { std.NotFound => return .Err(.NotAuthed) }
-            let _ = _removed
-        }
-        return .Err(.NotAuthed)
-    }
-    .Ok((lookup_pub, token))
+    if !ep.pending_pair.is_empty() { return .Err(.Full) }
+    .Ok(())
 }
 
-priv fn me_pair_lookup_enqueue(mut ep: Endpoint, lookup_pub: [u8; 32], sync_wait: bool) -> Result<u64, EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if ep.closed { return .Err(.Closed) }
-    if me_sig_is_offline(ep.sig) { return .Err(.Offline) }
-    if !me_sig_is_authed(ep.sig) { return .Err(.NotAuthed) }
-    let now = std.sys.Clock.now()
-    let json = me_sig_build_pair_lookup(lookup_pub)
+priv fn me_pair_send(
+    mut ep: Endpoint, kind: PairReqKind, lookup_pub: [u8; 32], seq: u64, json: str,
+    sync_wait: bool, deadline_ns: Option<u64>, now_ns: u64,
+) -> Result<u64, EndpointErr> needs { std.sys.Net, std.sys.Poll } {
+    if !me_send_json_ep(mut ep, json, now_ns) { return .Err(.NotAuthed) }
     let token = me_pair_alloc_token(mut ep)
     ep.pending_pair.push(PendingPair {
-        kind: .Lookup, lookup_pub, seq: 0u64, deadline_ns: .None, token, sync_wait,
+        kind, lookup_pub, seq, token, sync_wait,
+        deadline_ns: if sync_wait { deadline_ns } else { .Some(me_after_ms(now_ns, 15_000)) },
     })
-    if !me_send_json_ep(mut ep, json, now) {
-        let n = ep.pending_pair.len()
-        if n > 0 {
-            let _removed = ep.pending_pair.remove(n - 1u64) catch { std.NotFound => return .Err(.NotAuthed) }
-            let _ = _removed
-        }
-        return .Err(.NotAuthed)
-    }
     .Ok(token)
 }
 
+priv fn me_pair_publish_enqueue(
+    mut ep: Endpoint, lookup_seed: [u8; 32], seq: u64, status: PairStatus, ttl_secs: u64,
+    sync_wait: bool, deadline_ns: Option<u64>,
+) -> Result<([u8; 32], u64), EndpointErr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    let now = std.sys.Clock.now()
+    me_pair_admit(mut ep, now)?
+    let (lookup_pub, json) = me_sig_build_pair_publish(lookup_seed, ep.pub_key, seq, status, ttl_secs)
+    let token = me_pair_send(mut ep, .Publish, lookup_pub, seq, json, sync_wait, deadline_ns, now)?
+    .Ok((lookup_pub, token))
+}
+
+priv fn me_pair_lookup_enqueue(mut ep: Endpoint, lookup_pub: [u8; 32], sync_wait: bool, deadline_ns: Option<u64>) -> Result<u64, EndpointErr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    me_pair_admit(mut ep, now)?
+    let json = me_sig_build_pair_lookup(lookup_pub)
+    me_pair_send(mut ep, .Lookup, lookup_pub, 0, json, sync_wait, deadline_ns, now)
+}
+
+/// Returns Full while another pair operation is pending. Expires after 15 seconds.
 /// Starts a pairing publish request, returning the derived lookup public key.
 pub fn me_pair_publish_start(mut ep: Endpoint, lookup_seed: [u8; 32], seq: u64, status: PairStatus, ttl_secs: u64) -> Result<[u8; 32], EndpointErr>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
-    let started = me_pair_publish_enqueue(mut ep, lookup_seed, seq, status, ttl_secs, false)
+    let started = me_pair_publish_enqueue(mut ep, lookup_seed, seq, status, ttl_secs, false, .None)
     match started {
         .Ok(pair) => {
             let (lookup_pub, _token) = pair
@@ -126,10 +105,11 @@ pub fn me_pair_publish_start(mut ep: Endpoint, lookup_seed: [u8; 32], seq: u64, 
     }
 }
 
+/// Returns Full while another pair operation is pending. Expires after 15 seconds.
 /// Starts a pairing lookup request.
 pub fn me_pair_lookup_start(mut ep: Endpoint, lookup_pub: [u8; 32]) -> Result<(), EndpointErr>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let started = me_pair_lookup_enqueue(mut ep, lookup_pub, false)
+    let started = me_pair_lookup_enqueue(mut ep, lookup_pub, false, .None)
     match started {
         .Ok(_) => .Ok(())
         .Err(e) => .Err(e)
@@ -139,26 +119,22 @@ pub fn me_pair_lookup_start(mut ep: Endpoint, lookup_pub: [u8; 32]) -> Result<()
 /// Publishes a signed pairing record and waits for the matching relay acknowledgement.
 pub fn me_pair_publish(mut ep: Endpoint, lookup_seed: [u8; 32], seq: u64, status: PairStatus, ttl_secs: u64, timeout_ms: u64) -> Result<PairPublished, EndpointErr>
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
-    let started = me_pair_publish_enqueue(mut ep, lookup_seed, seq, status, ttl_secs, true)
-    let (lookup_pub, token) = match started {
+    let deadline = me_deadline_opt(timeout_ms)
+    let started = me_pair_publish_enqueue(mut ep, lookup_seed, seq, status, ttl_secs, true, deadline)
+    let (_, token) = match started {
         .Ok(pair) => pair
         .Err(e) => return .Err(e)
     }
-    let _ = lookup_pub
-    let deadline = me_deadline_opt(timeout_ms)
     loop {
         let got = me_pair_result_take_token(mut ep, token)
         if got is .Some(res) {
+            if res.is_err && res.err_code == "pair_timeout" { return .Err(.TimedOut) }
             if res.is_err { return .Err(.Signal { code: res.err_code.clone(), message: res.err_message.clone() }) }
             if res.record_pub is .Some(rec) { return .Ok(rec) }
             return .Err(.Signal { code: "invalid_message", message: "missing pair_published record" })
         }
         let now = std.sys.Clock.now()
-        if deadline is .Some(d) && now >= d {
-            me_pair_pending_drop_token(mut ep, token)
-            me_pair_result_drop_token(mut ep, token)
-            return .Err(.TimedOut)
-        }
+        if deadline is .Some(d) && now >= d { me_pair_expire(mut ep, now); continue }
         let _ = me_step(mut ep, me_wait_ms_for(deadline, now))
     }
 }
@@ -166,15 +142,16 @@ pub fn me_pair_publish(mut ep: Endpoint, lookup_seed: [u8; 32], seq: u64, status
 /// Looks up a pairing record, optionally verifying the host signature.
 pub fn me_pair_lookup(mut ep: Endpoint, lookup_pub: [u8; 32], verify: bool, timeout_ms: u64) -> Result<Option<PairFound>, EndpointErr>
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
-    let started = me_pair_lookup_enqueue(mut ep, lookup_pub, true)
+    let deadline = me_deadline_opt(timeout_ms)
+    let started = me_pair_lookup_enqueue(mut ep, lookup_pub, true, deadline)
     let token = match started {
         .Ok(t) => t
         .Err(e) => return .Err(e)
     }
-    let deadline = me_deadline_opt(timeout_ms)
     loop {
         let got = me_pair_result_take_token(mut ep, token)
         if got is .Some(res) {
+            if res.is_err && res.err_code == "pair_timeout" { return .Err(.TimedOut) }
             if res.is_err { return .Err(.Signal { code: res.err_code.clone(), message: res.err_message.clone() }) }
             if res.record_found is .Some(rec) {
                 if verify && !me_pair_verify_found(rec) {
@@ -185,11 +162,7 @@ pub fn me_pair_lookup(mut ep: Endpoint, lookup_pub: [u8; 32], verify: bool, time
             return .Ok(.None)
         }
         let now = std.sys.Clock.now()
-        if deadline is .Some(d) && now >= d {
-            me_pair_pending_drop_token(mut ep, token)
-            me_pair_result_drop_token(mut ep, token)
-            return .Err(.TimedOut)
-        }
+        if deadline is .Some(d) && now >= d { me_pair_expire(mut ep, now); continue }
         let _ = me_step(mut ep, me_wait_ms_for(deadline, now))
     }
 }
@@ -203,7 +176,7 @@ pub fn me_push_pair_result(mut ep: Endpoint, move res: PairResult) {
     ep.pair_results.push(res)
 }
 
-/// Fails all pending pairing requests, delivering only to synchronous waiters.
+/// Fails all pending pairing requests, reporting async failures by operation and lookup key.
 pub fn me_fail_pending_pair(mut ep: Endpoint, code: str, message: str) {
     let old = std.mem.take(mut ep.pending_pair)
     for pp in move old {
@@ -213,6 +186,12 @@ pub fn me_fail_pending_pair(mut ep: Endpoint, code: str, message: str) {
                 record_pub: .None, record_found: .None,
                 is_err: true, err_code: code.clone(), err_message: message.clone(),
             })
+        } else {
+            let key = me_key_hex(pp.lookup_pub)
+            let op = if pp.kind == .Lookup { "pair_lookup" } else { "pair_publish" }
+            me_push_event(mut ep, EndpointEvent.SignalError { err: SignalError {
+                code: code.clone(), message: "${op} ${key}: ${message}",
+            } })
         }
     }
 }
@@ -241,7 +220,7 @@ pub fn me_find_pending_lookup(pairs: [PendingPair], lookup_pub: [u8; 32]) -> Opt
     .None
 }
 
-/// Settles a generic signaling error against the oldest matching pending request.
+/// Settles errors specific to the outstanding pairing operation.
 pub fn me_settle_pair_error(mut ep: Endpoint, code: str, message: str) -> bool {
     if ep.pending_pair.len() == 0 { return false }
     if code == "not_found" {
@@ -261,29 +240,8 @@ pub fn me_settle_pair_error(mut ep: Endpoint, code: str, message: str) -> bool {
         return false
     }
     if code == "peer_mismatch" || code == "invalid_signature" || code == "stale_seq" || code == "table_full" || code == "quota_exceeded" {
-        let idx = me_find_pending_kind(ep.pending_pair.view_of(), .Publish)
-        if idx is .Some(i) {
-            let pp = ep.pending_pair.remove(i) catch { std.NotFound => return false }
-            if pp.sync_wait {
-                me_push_pair_result(mut ep, PairResult {
-                    kind: .Publish, lookup_pub: pp.lookup_pub, token: pp.token,
-                    record_pub: .None, record_found: .None,
-                    is_err: true, err_code: code.clone(), err_message: message.clone(),
-                })
-            }
-            return true
-        }
-        return false
-    }
-    if code == "invalid_message" || code == "rate_limited" {
-        let pp = ep.pending_pair.remove(0) catch { std.NotFound => return false }
-        if pp.sync_wait {
-            me_push_pair_result(mut ep, PairResult {
-                kind: pp.kind, lookup_pub: pp.lookup_pub, token: pp.token,
-                record_pub: .None, record_found: .None,
-                is_err: true, err_code: code.clone(), err_message: message.clone(),
-            })
-        }
+        if ep.pending_pair[0].kind != .Publish { return false }
+        me_fail_pending_pair(mut ep, code, message)
         return true
     }
     false

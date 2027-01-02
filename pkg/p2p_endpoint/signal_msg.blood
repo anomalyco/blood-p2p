@@ -148,12 +148,18 @@ pub fn me_pair_verify_found(rec: PairFound) -> bool needs { crypto.Crypto } {
 pub fn me_sig_parse_text(
     text: str, seed: [u8; 32], pub_key: [u8; 32], _url: str, authed: bool,
 ) -> SigTextAction needs { crypto.Crypto } {
+    me_sig_parse_session(text, seed, pub_key, authed, !authed)
+}
+
+priv fn me_sig_parse_session(
+    text: str, seed: [u8; 32], pub_key: [u8; 32], authed: bool, challenge: bool,
+) -> SigTextAction needs { crypto.Crypto } {
     if text.len() > p2p_relay.MR_SIG_MAX_JSON_BYTES { return .None }
     let msg: p2p_relay.SigMsg = std.json.decode<p2p_relay.SigMsg>(text) catch {
         std.json.Bad { .. } => return .None
     }
     if msg.kind == "challenge" {
-        if authed { return .None }
+        if !challenge { return .None }
         let .Some(nonce_hex) = msg.nonce_hex else { return .None }
         if nonce_hex.len() != 64 { return .None }
         let raw = p2p_core.mc_hex_decode(nonce_hex) catch { err => { let _ = err; return .None } }
