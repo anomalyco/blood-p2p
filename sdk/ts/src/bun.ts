@@ -576,6 +576,10 @@ export class PeerConn {
   /** @internal */
   _udpPacketsRx = 0
   /** @internal */
+  _iceWindowEnd = 0n
+  /** @internal */
+  _iceRequests = 0
+  /** @internal */
   _relayFramesTx = 0
   /** @internal */
   _relayFramesRx = 0
@@ -1310,8 +1314,6 @@ export class PeerEndpoint {
   private readonly iceUsers = new Map<string, PeerConn>()
   private readonly iceChecks = new Map<string, IceTransaction>()
   private readonly iceHandshakes = new Map<UdpKey, IceTransaction>()
-  private iceWindowEnd = 0n
-  private iceRequests = 0
   private readonly udpBatch: Array<Uint8Array | number | string> = []
   private readonly incoming = new AsyncQueue<PeerConn>()
 
@@ -2404,12 +2406,13 @@ export class PeerEndpoint {
       const user = iceUsername(buf)
       const conn = user && this.iceUsers.get(user)
       if (!conn) return
-      if (now >= this.iceWindowEnd) {
-        this.iceWindowEnd = now + 1_000_000_000n
-        this.iceRequests = 0
+      // Charge the username's owner across all source tuples and address families.
+      if (now >= conn._iceWindowEnd) {
+        conn._iceWindowEnd = now + 1_000_000_000n
+        conn._iceRequests = 0
       }
-      if (this.iceRequests >= MAX_ICE_REQUESTS_PER_SECOND) return
-      this.iceRequests++
+      if (conn._iceRequests >= MAX_ICE_REQUESTS_PER_SECOND) return
+      conn._iceRequests++
       return conn
     }
     if (buf[0] !== 1 || (buf[1] !== 1 && buf[1] !== 17)) return

@@ -44,7 +44,20 @@ async function loopback(run: (a: PeerEndpoint, b: PeerEndpoint, ca: PeerConn, ud
   }
 }
 
-test("unmatched STUN cannot fan out or install routes; a candidate cannot steal a direct tuple", async () => {
+function iceRequest(udp: UdpInternals, owner: PeerConn): Uint8Array {
+  const user = [...udp.iceUsers].find(([, conn]) => conn === owner)![0]
+  const name = new TextEncoder().encode(`${user}:fake`)
+  const mi = 24 + ((name.length + 3) & ~3)
+  const req = new Uint8Array(mi + 24)
+  req.set(buildStunBindingRequest(new Uint8Array(12)).subarray(0, 20))
+  req[3] = req.length - 20
+  req.set([0, 6, 0, name.length], 20)
+  req.set(name, 24)
+  req.set([0, 8, 0, 20], mi)
+  return req
+}
+
+test("STUN dispatch isolates peer budgets and prevents fan-out and direct tuple theft", async () => {
   await loopback(async (a, b, ca, udp, relayUrl) => {
     const c = await bind({
       relayUrl, secretKey: new Uint8Array(32).fill(3), udp: false, stunAddr: false,
@@ -66,15 +79,7 @@ test("unmatched STUN cannot fan out or install routes; a candidate cannot steal 
       expect(cc.stats().udpPacketsRx).toBe(rx)
 
       // A matching local username with bogus integrity reaches only its owner.
-      const user = [...udp.iceUsers].find(([, conn]) => conn === cc)![0]
-      const name = new TextEncoder().encode(`${user}:fake`)
-      const mi = 24 + ((name.length + 3) & ~3)
-      const req = new Uint8Array(mi + 24)
-      req.set(bare.subarray(0, 20))
-      req[3] = req.length - 20
-      req.set([0, 6, 0, name.length], 20)
-      req.set(name, 24)
-      req.set([0, 8, 0, 20], mi)
+      const req = iceRequest(udp, cc)
       const tx = cc.stats().udpPacketsTx
       udp.handleUdp(req, b.udpPort, "127.0.0.1")
       expect(cc.stats().udpPacketsRx).toBe(rx + 1)
@@ -85,6 +90,8 @@ test("unmatched STUN cannot fan out or install routes; a candidate cannot steal 
       for (let i = 0; i < 1024; i++) if (udp.udpPeer(req, i, now) === cc) dispatched++
       expect(dispatched).toBe(1024)
       expect(udp.udpPeer(req, "::1:9999", now)).toBeUndefined()
+      expect(udp.udpPeer(iceRequest(udp, ca), key, now) === ca).toBe(true)
+      expect(udp.udpPeer(req, key, now)).toBeUndefined()
       expect(udp.udpPeer(req, "::1:9999", now + 1_000_000_000n) === cc).toBe(true)
     } finally {
       await c.close()
