@@ -497,6 +497,29 @@ export class PeerStream implements StreamLike {
   }
 }
 
+function checkRc(lib: BloodP2pSymbols, fnName: string, rc: number): number {
+  if (rc === 0) assertNoTrap(lib, fnName)
+  return rc
+}
+
+/** Extracts a `sess-id|fingerprint` key identifying one remote SDP session, or `null` if incomplete. */
+function sdpSessionKey(sdp: string): string | null {
+  let sessId: string | null = null
+  let fp: string | null = null
+  for (const raw of sdp.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (sessId === null && line.startsWith("o=")) {
+      const parts = line.slice(2).trim().split(/\s+/)
+      if (parts.length >= 3 && /^\d+$/.test(parts[1]!)) sessId = parts[1]!
+    } else if (fp === null && line.startsWith("a=fingerprint:")) {
+      const val = line.slice("a=fingerprint:".length).trim().toLowerCase()
+      if (val.length > 0) fp = val
+    }
+    if (sessId !== null && fp !== null) return `${sessId}|${fp}`
+  }
+  return null
+}
+
 /** One authenticated P2P connection (relay-first, upgrading to direct UDP). */
 export class PeerConn {
   readonly remoteId: string
@@ -521,6 +544,8 @@ export class PeerConn {
   _relayFramesRx = 0
   /** @internal */
   _ignoreRelayUntilAnswer = false
+  /** @internal */
+  _remoteSessionKey: string | null = null
   /** @internal */
   _dialPin: Uint8Array = EMPTY
   /** @internal */
@@ -604,7 +629,7 @@ export class PeerConn {
 
   get phase(): ConnPhase {
     if (this._closed || this._handle === 0n) return "closed"
-    const code = this.ep._lib.bp_conn_phase(this.ep._engine, this._handle)
+    const code = checkRc(this.ep._lib, "bp_conn_phase", this.ep._lib.bp_conn_phase(this.ep._engine, this._handle))
     return CONN_PHASES[code] ?? "closed"
   }
 
@@ -613,7 +638,11 @@ export class PeerConn {
     if (this._closed || this._handle === 0n) {
       throw new ConnClosedError(this._closeReason, this._closeRetryable)
     }
-    const sid = this.ep._lib.bp_conn_open_stream(this.ep._engine, this._handle)
+    const sid = checkRc(
+      this.ep._lib,
+      "bp_conn_open_stream",
+      this.ep._lib.bp_conn_open_stream(this.ep._engine, this._handle),
+    )
     if (sid < 0) {
       if (sid === BP_ERR_CLOSED) throw new ConnClosedError(this._closeReason, this._closeRetryable)
       throw new Error(`bp_conn_open_stream failed (${sid})`)
@@ -637,13 +666,17 @@ export class PeerConn {
     if (this._closed || this._handle === 0n) {
       throw new ConnClosedError(this._closeReason, this._closeRetryable)
     }
-    const rc = this.ep._lib.bp_conn_send(
-      this.ep._engine,
-      this._handle,
-      streamId,
-      slicePtr(bytes),
-      BigInt(bytes.byteLength),
-      nowNs(),
+    const rc = checkRc(
+      this.ep._lib,
+      "bp_conn_send",
+      this.ep._lib.bp_conn_send(
+        this.ep._engine,
+        this._handle,
+        streamId,
+        slicePtr(bytes),
+        BigInt(bytes.byteLength),
+        nowNs(),
+      ),
     )
     this.ep._pollAndSchedule(this)
     if (rc === BP_OK) {
@@ -679,12 +712,16 @@ export class PeerConn {
         if (!writer.push(f.streamId, f.data)) break
         idx++
       }
-      const rc = this.ep._lib.bp_conn_send_batch(
-        this.ep._engine,
-        this._handle,
-        writer.bufPtr,
-        BigInt(writer.byteLength),
-        now,
+      const rc = checkRc(
+        this.ep._lib,
+        "bp_conn_send_batch",
+        this.ep._lib.bp_conn_send_batch(
+          this.ep._engine,
+          this._handle,
+          writer.bufPtr,
+          BigInt(writer.byteLength),
+          now,
+        ),
       )
       if (rc < 0) {
         if (rc === BP_ERR_WOULD_BLOCK || rc === BP_ERR_FULL) break
@@ -801,7 +838,7 @@ export class PeerConn {
   /** Begins graceful close/drain. */
   close(): void {
     if (this._closed || this._handle === 0n) return
-    this.ep._lib.bp_conn_close(this.ep._engine, this._handle, nowNs())
+    checkRc(this.ep._lib, "bp_conn_close", this.ep._lib.bp_conn_close(this.ep._engine, this._handle, nowNs()))
     this.ep._pollAndSchedule(this)
   }
 
@@ -820,7 +857,7 @@ export class PeerConn {
     if (sendRejectIfPreHandshake && !this._connected) {
       this.ep._sendReject(this.remoteId, reason, this.protocol)
     }
-    this.ep._lib.bp_conn_abort(this.ep._engine, this._handle, reason)
+    checkRc(this.ep._lib, "bp_conn_abort", this.ep._lib.bp_conn_abort(this.ep._engine, this._handle, reason))
     this.ep._pollAndSchedule(this)
     return true
   }
@@ -884,13 +921,17 @@ export class PeerConn {
     }
     const existing = this.txQueues.get(streamId)
     if (!existing || existing.head === existing.items.length) {
-      const rc = this.ep._lib.bp_conn_send(
-        this.ep._engine,
-        this._handle,
-        streamId,
-        slicePtr(bytes),
-        BigInt(bytes.byteLength),
-        nowNs(),
+      const rc = checkRc(
+        this.ep._lib,
+        "bp_conn_send",
+        this.ep._lib.bp_conn_send(
+          this.ep._engine,
+          this._handle,
+          streamId,
+          slicePtr(bytes),
+          BigInt(bytes.byteLength),
+          nowNs(),
+        ),
       )
       if (rc === BP_OK) {
         this._bytesTx += bytes.byteLength
@@ -936,12 +977,16 @@ export class PeerConn {
           if (!writer.push(streamId, c)) break
           idx++
         }
-        const rc = this.ep._lib.bp_conn_send_batch(
-          this.ep._engine,
-          this._handle,
-          writer.bufPtr,
-          BigInt(writer.byteLength),
-          now,
+        const rc = checkRc(
+          this.ep._lib,
+          "bp_conn_send_batch",
+          this.ep._lib.bp_conn_send_batch(
+            this.ep._engine,
+            this._handle,
+            writer.bufPtr,
+            BigInt(writer.byteLength),
+            now,
+          ),
         )
         if (rc < 0) {
           if (rc === BP_ERR_FULL || rc === BP_ERR_WOULD_BLOCK) {
@@ -999,13 +1044,17 @@ export class PeerConn {
         // TX window never triggers a wasted 512 KiB memcpy into the batch scratch buffer.
         if (!streamSent || head.data.byteLength >= 16 * 1024 || q.items.length - q.head === 1) {
           touchedNative = true
-          const rc = this.ep._lib.bp_conn_send(
-            this.ep._engine,
-            this._handle,
-            streamId,
-            slicePtr(head.data),
-            BigInt(head.data.byteLength),
-            now,
+          const rc = checkRc(
+            this.ep._lib,
+            "bp_conn_send",
+            this.ep._lib.bp_conn_send(
+              this.ep._engine,
+              this._handle,
+              streamId,
+              slicePtr(head.data),
+              BigInt(head.data.byteLength),
+              now,
+            ),
           )
           if (rc === BP_OK) {
             q.items[q.head++] = undefined as unknown as PendingTx
@@ -1040,12 +1089,16 @@ export class PeerConn {
           end++
         }
         touchedNative = true
-        const rc = this.ep._lib.bp_conn_send_batch(
-          this.ep._engine,
-          this._handle,
-          writer.bufPtr,
-          BigInt(writer.byteLength),
-          now,
+        const rc = checkRc(
+          this.ep._lib,
+          "bp_conn_send_batch",
+          this.ep._lib.bp_conn_send_batch(
+            this.ep._engine,
+            this._handle,
+            writer.bufPtr,
+            BigInt(writer.byteLength),
+            now,
+          ),
         )
         if (rc <= 0) {
           if (rc === BP_ERR_CLOSED) {
@@ -1079,7 +1132,7 @@ export class PeerConn {
         const sendFin = q.finPending
         this.txQueues.delete(streamId)
         if (sendFin && !this._closed && this._handle !== 0n) {
-          this.ep._lib.bp_conn_close_stream(this.ep._engine, this._handle, streamId, now)
+          checkRc(this.ep._lib, "bp_conn_close_stream", this.ep._lib.bp_conn_close_stream(this.ep._engine, this._handle, streamId, now))
           sentAny = true
         }
       } else if (q.head > 512 && q.head * 2 >= q.items.length) {
@@ -1093,7 +1146,7 @@ export class PeerConn {
   /** @internal */
   _streamRxConsumed(streamId: number, bytes: number): void {
     if (this._closed || this._handle === 0n || bytes <= 0) return
-    this.ep._lib.bp_conn_stream_rx_consumed(this.ep._engine, this._handle, streamId, BigInt(bytes), nowNs())
+    checkRc(this.ep._lib, "bp_conn_stream_rx_consumed", this.ep._lib.bp_conn_stream_rx_consumed(this.ep._engine, this._handle, streamId, BigInt(bytes), nowNs()))
     this.ep._pollAndSchedule(this)
   }
 
@@ -1109,7 +1162,7 @@ export class PeerConn {
       q.finPending = true
       return
     }
-    this.ep._lib.bp_conn_close_stream(this.ep._engine, this._handle, streamId, nowNs())
+    checkRc(this.ep._lib, "bp_conn_close_stream", this.ep._lib.bp_conn_close_stream(this.ep._engine, this._handle, streamId, nowNs()))
     this.ep._pollAndSchedule(this)
   }
 
@@ -1123,7 +1176,7 @@ export class PeerConn {
     }
     this.failStreamTxQueue(streamId, new StreamResetError(streamId, code))
     if (this._closed || this._handle === 0n) return
-    this.ep._lib.bp_conn_reset_stream(this.ep._engine, this._handle, streamId, code, nowNs())
+    checkRc(this.ep._lib, "bp_conn_reset_stream", this.ep._lib.bp_conn_reset_stream(this.ep._engine, this._handle, streamId, code, nowNs()))
     this.ep._pollAndSchedule(this)
   }
 
@@ -1689,7 +1742,7 @@ export class PeerEndpoint {
     }
     if (!rawDc && this.signal.authed) {
       this.applyRelayLimits(conn, now)
-      this._lib.bp_conn_set_relay_ready(this._engine, conn._handle, 1, now)
+      checkRc(this._lib, "bp_conn_set_relay_ready", this._lib.bp_conn_set_relay_ready(this._engine, conn._handle, 1, now))
     }
     this._pollAndSchedule(conn)
     return await conn._waitConnected(timeoutMs)
@@ -1718,7 +1771,7 @@ export class PeerEndpoint {
       const now = nowNs()
       for (const conn of [...this.conns.values()]) {
         if (conn.closed || conn.rawDataChannel || conn._handle === 0n) continue
-        this._lib.bp_conn_update_relay(this._engine, conn._handle, 0, now)
+        checkRc(this._lib, "bp_conn_update_relay", this._lib.bp_conn_update_relay(this._engine, conn._handle, 0, now))
         this._pollAndSchedule(conn)
       }
       if (urls.length === 0) return
@@ -1728,7 +1781,7 @@ export class PeerEndpoint {
       for (const conn of [...this.conns.values()]) {
         if (conn.closed || conn.rawDataChannel || conn._handle === 0n) continue
         this.applyRelayLimits(conn, readyNow)
-        this._lib.bp_conn_update_relay(this._engine, conn._handle, 1, readyNow)
+        checkRc(this._lib, "bp_conn_update_relay", this._lib.bp_conn_update_relay(this._engine, conn._handle, 1, readyNow))
         this._pollAndSchedule(conn, true)
       }
     } finally {
@@ -1846,6 +1899,7 @@ export class PeerEndpoint {
           this.sdpBuf = new Uint8Array(this.sdpBuf.byteLength * 2)
           continue
         }
+        if (rc === 0) assertNoTrap(this._lib, "bp_conn_on_network_change")
         ok = rc > 0
         break
       }
@@ -1856,8 +1910,12 @@ export class PeerEndpoint {
     if (!ok) return false
     const fresh = this.buildLocalCandidates()
     const packed = encodeCandidateList(fresh)
-    this._lib.bp_conn_replace_local_candidates(
-      this._engine, conn._handle, slicePtr(packed), BigInt(packed.byteLength), now,
+    checkRc(
+      this._lib,
+      "bp_conn_replace_local_candidates",
+      this._lib.bp_conn_replace_local_candidates(
+        this._engine, conn._handle, slicePtr(packed), BigInt(packed.byteLength), now,
+      ),
     )
     this._pollAndSchedule(conn)
     for (let i = 0; i < fresh.length; i++) {
@@ -1872,7 +1930,7 @@ export class PeerEndpoint {
   /** @internal */
   _readNativeStats(handle: bigint): NativeConnStats | null {
     if (this.closed || handle === 0n) return null
-    const rc = this._lib.bp_conn_stats(this._engine, handle, slicePtr(this.statsBuf), BigInt(BP_STATS_LEN))
+    const rc = checkRc(this._lib, "bp_conn_stats", this._lib.bp_conn_stats(this._engine, handle, slicePtr(this.statsBuf), BigInt(BP_STATS_LEN)))
     if (rc !== BP_STATS_LEN) return null
     return decodeConnStats(this.statsBuf, this.statsView)
   }
@@ -1880,7 +1938,7 @@ export class PeerEndpoint {
   /** @internal */
   _readPathInfo(handle: bigint): PathInfo | null {
     if (this.closed || handle === 0n) return null
-    const rc = this._lib.bp_conn_describe(this._engine, handle, slicePtr(this.descBuf), BigInt(BP_DESCRIBE_MAX_LEN))
+    const rc = checkRc(this._lib, "bp_conn_describe", this._lib.bp_conn_describe(this._engine, handle, slicePtr(this.descBuf), BigInt(BP_DESCRIBE_MAX_LEN)))
     if (rc < 29) return null
     return decodePathInfo(this.descBuf, this.descView, rc)
   }
@@ -1972,11 +2030,15 @@ export class PeerEndpoint {
     for (const c of this.buildLocalCandidates()) {
       const relIp = c.relatedIp ?? EMPTY
       const relPort = c.relatedPort ?? 0
-      this._lib.bp_conn_add_candidate_ex(
-        this._engine, handle,
-        slicePtr(c.ip), BigInt(c.ip.byteLength), c.port, c.kind,
-        slicePtr(relIp), BigInt(relIp.byteLength), relPort,
-        now,
+      checkRc(
+        this._lib,
+        "bp_conn_add_candidate_ex",
+        this._lib.bp_conn_add_candidate_ex(
+          this._engine, handle,
+          slicePtr(c.ip), BigInt(c.ip.byteLength), c.port, c.kind,
+          slicePtr(relIp), BigInt(relIp.byteLength), relPort,
+          now,
+        ),
       )
     }
   }
@@ -1994,6 +2056,7 @@ export class PeerEndpoint {
         this.sdpBuf = new Uint8Array(this.sdpBuf.byteLength * 2)
         continue
       }
+      if (rc === 0) assertNoTrap(this._lib, "bp_conn_create_offer")
       if (rc < 0) throw new Error(`bp_conn_create_offer failed (${rc})`)
       return
     }
@@ -2015,6 +2078,7 @@ export class PeerEndpoint {
         this.sdpBuf = new Uint8Array(this.sdpBuf.byteLength * 2)
         continue
       }
+      if (rc === 0) assertNoTrap(this._lib, "bp_conn_on_offer")
       return rc >= 0
     }
   }
@@ -2030,7 +2094,7 @@ export class PeerEndpoint {
 
   private releaseAcceptToken(token: bigint): void {
     if (token !== 0n && this.acceptPool !== 0n && !this.closed) {
-      this._lib.bp_accept_release(this.acceptPool, token)
+      checkRc(this._lib, "bp_accept_release", this._lib.bp_accept_release(this.acceptPool, token))
     }
   }
 
@@ -2079,9 +2143,10 @@ export class PeerEndpoint {
       conn._abortNow(CloseReason.Aborted, true)
       return
     }
+    conn._remoteSessionKey = sdpSessionKey(sdp)
     if (!conn.rawDataChannel && this.signal.authed) {
       this.applyRelayLimits(conn, now)
-      this._lib.bp_conn_set_relay_ready(this._engine, conn._handle, 1, now)
+      checkRc(this._lib, "bp_conn_set_relay_ready", this._lib.bp_conn_set_relay_ready(this._engine, conn._handle, 1, now))
     }
     this._pollAndSchedule(conn)
     if (!conn.closed) {
@@ -2188,9 +2253,10 @@ export class PeerEndpoint {
       next._abortNow(CloseReason.Aborted, true)
       return
     }
+    next._remoteSessionKey = sdpSessionKey(sdp)
     if (!next.rawDataChannel && this.signal.authed) {
       this.applyRelayLimits(next, now)
-      this._lib.bp_conn_set_relay_ready(this._engine, next._handle, 1, now)
+      checkRc(this._lib, "bp_conn_set_relay_ready", this._lib.bp_conn_set_relay_ready(this._engine, next._handle, 1, now))
     }
     this._pollAndSchedule(next)
     if (!next.closed && waiters.length === 0) {
@@ -2241,7 +2307,22 @@ export class PeerEndpoint {
           return
         }
       }
+      if (msg.type === "offer") {
+        const nextKey = sdpSessionKey(msg.sdp)
+        if (nextKey !== null && nextKey !== conn._remoteSessionKey) {
+          // Fresh offer from a restarted peer (new SDP o= session ID or DTLS fingerprint):
+          // retire the stale connection locally without sending reject/abort so the new
+          // session gets a fresh P2pConn instead of dropping seq=0 frames as duplicates.
+          conn._onClosed(CloseReason.RemoteClose, isRetryableCloseReason(CloseReason.RemoteClose), this.deferred)
+          this.runDeferred()
+          if (this.closed || this.closing) return
+          this.handleNewOffer(msg.from, msg.sdp, msg.protocol, now)
+          return
+        }
+      }
       if (!this.callOnOffer(conn._handle, msg.sdp, now)) return
+      const key = sdpSessionKey(msg.sdp)
+      if (key !== null) conn._remoteSessionKey = key
       this._pollAndSchedule(conn)
       return
     }
@@ -2250,7 +2331,15 @@ export class PeerEndpoint {
       if (!conn || conn.closed) return
       conn._ignoreRelayUntilAnswer = false
       const sdpBytes = textEncoder.encode(msg.sdp)
-      this._lib.bp_conn_on_answer(this._engine, conn._handle, slicePtr(sdpBytes), BigInt(sdpBytes.byteLength), now)
+      const rc = checkRc(
+        this._lib,
+        "bp_conn_on_answer",
+        this._lib.bp_conn_on_answer(this._engine, conn._handle, slicePtr(sdpBytes), BigInt(sdpBytes.byteLength), now),
+      )
+      if (rc >= 0) {
+        const key = sdpSessionKey(msg.sdp)
+        if (key !== null) conn._remoteSessionKey = key
+      }
       this._pollAndSchedule(conn)
       return
     }
@@ -2258,8 +2347,12 @@ export class PeerEndpoint {
       const conn = this.conns.get(msg.from)
       if (!conn || conn.closed) return
       const candBytes = textEncoder.encode(msg.candidate)
-      this._lib.bp_conn_on_remote_candidate(
-        this._engine, conn._handle, slicePtr(candBytes), BigInt(candBytes.byteLength), now,
+      checkRc(
+        this._lib,
+        "bp_conn_on_remote_candidate",
+        this._lib.bp_conn_on_remote_candidate(
+          this._engine, conn._handle, slicePtr(candBytes), BigInt(candBytes.byteLength), now,
+        ),
       )
       this._pollAndSchedule(conn)
     }
@@ -2270,21 +2363,29 @@ export class PeerEndpoint {
     const conn = this.conns.get(toHex(fromKey))
     if (!conn || conn.closed || conn._ignoreRelayUntilAnswer) return
     conn._relayFramesRx++
-    this._lib.bp_conn_on_relay(this._engine, conn._handle, slicePtr(payload), BigInt(payload.byteLength), nowNs())
+    checkRc(
+      this._lib,
+      "bp_conn_on_relay",
+      this._lib.bp_conn_on_relay(this._engine, conn._handle, slicePtr(payload), BigInt(payload.byteLength), nowNs()),
+    )
     this._pollAndSchedule(conn, true)
   }
 
   private applyRelayLimits(conn: PeerConn, now: bigint): void {
     const lim = this.signal.limits
     if (!lim || conn.rawDataChannel || conn._handle === 0n) return
-    this._lib.bp_conn_set_relay_limits(
-      this._engine,
-      conn._handle,
-      BigInt(lim.maxRelayDataBytes),
-      BigInt(lim.maxTxBufBytes),
-      lim.ratePerSec,
-      lim.rateBurst,
-      now,
+    checkRc(
+      this._lib,
+      "bp_conn_set_relay_limits",
+      this._lib.bp_conn_set_relay_limits(
+        this._engine,
+        conn._handle,
+        BigInt(lim.maxRelayDataBytes),
+        BigInt(lim.maxTxBufBytes),
+        lim.ratePerSec,
+        lim.rateBurst,
+        now,
+      ),
     )
   }
 
@@ -2292,7 +2393,11 @@ export class PeerEndpoint {
     if (this.closed) return
     const conn = this.conns.get(toHex(bp.peerId))
     if (!conn || conn.closed || conn.rawDataChannel || conn._handle === 0n) return
-    this._lib.bp_conn_on_relay_bp(this._engine, conn._handle, bp.flags, bp.availBytes, nowNs())
+    checkRc(
+      this._lib,
+      "bp_conn_on_relay_bp",
+      this._lib.bp_conn_on_relay_bp(this._engine, conn._handle, bp.flags, bp.availBytes, nowNs()),
+    )
     this._pollAndSchedule(conn, true)
     if ((bp.flags & RELAY_BP_FLAG_RESUME) !== 0 && !conn.closed) this._pollAndSchedule(conn, true)
   }
@@ -2303,7 +2408,7 @@ export class PeerEndpoint {
     const now = nowNs()
     for (const conn of [...this.conns.values()]) {
       if (conn.closed || conn.rawDataChannel || conn._handle === 0n) continue
-      this._lib.bp_conn_on_relay_rate_limited(this._engine, conn._handle, now)
+      checkRc(this._lib, "bp_conn_on_relay_rate_limited", this._lib.bp_conn_on_relay_rate_limited(this._engine, conn._handle, now))
       this._pollAndSchedule(conn)
     }
     this.scheduleTimer()
@@ -2315,7 +2420,7 @@ export class PeerEndpoint {
     for (const conn of [...this.conns.values()]) {
       if (conn.closed || conn.rawDataChannel || conn._handle === 0n) continue
       if (authed) this.applyRelayLimits(conn, now)
-      this._lib.bp_conn_set_relay_ready(this._engine, conn._handle, authed ? 1 : 0, now)
+      checkRc(this._lib, "bp_conn_set_relay_ready", this._lib.bp_conn_set_relay_ready(this._engine, conn._handle, authed ? 1 : 0, now))
       this._pollAndSchedule(conn, authed)
     }
   }
@@ -2356,9 +2461,9 @@ export class PeerEndpoint {
       const conn = this.conns.values().next().value!
       if (conn.closed) return
       conn._udpPacketsRx++
-      this._lib.bp_conn_on_udp_v4(
+      checkRc(this._lib, "bp_conn_on_udp_v4", this._lib.bp_conn_on_udp_v4(
         this._engine, conn._handle, localIpBe, this.udpPort, remoteIpBe, remotePort, dataPtr, dataLen, now,
-      )
+      ))
       this._pollAndSchedule(conn, true)
       return
     }
@@ -2367,9 +2472,9 @@ export class PeerEndpoint {
     const routed = this.udpRoutes.get(routeKey)
     if (routed && !routed.closed) {
       routed._udpPacketsRx++
-      this._lib.bp_conn_on_udp_v4(
+      checkRc(this._lib, "bp_conn_on_udp_v4", this._lib.bp_conn_on_udp_v4(
         this._engine, routed._handle, localIpBe, this.udpPort, remoteIpBe, remotePort, dataPtr, dataLen, now,
-      )
+      ))
       this._pollAndSchedule(routed, true)
       return
     }
@@ -2377,9 +2482,9 @@ export class PeerEndpoint {
     if (buf[0]! <= 3) {
       for (const conn of [...this.conns.values()]) {
         if (conn.closed) continue
-        this._lib.bp_conn_on_udp_v4(
+        checkRc(this._lib, "bp_conn_on_udp_v4", this._lib.bp_conn_on_udp_v4(
           this._engine, conn._handle, localIpBe, this.udpPort, remoteIpBe, remotePort, dataPtr, dataLen, now,
-        )
+        ))
         this._pollAndSchedule(conn, true)
       }
     }
@@ -2411,9 +2516,9 @@ export class PeerEndpoint {
       const conn = this.conns.values().next().value!
       if (conn.closed) return
       conn._udpPacketsRx++
-      this._lib.bp_conn_on_udp_v6(
+      checkRc(this._lib, "bp_conn_on_udp_v6", this._lib.bp_conn_on_udp_v6(
         this._engine, conn._handle, localPtr, 16n, this.udpPortV6, remotePtr, 16n, remotePort, dataPtr, dataLen, now,
-      )
+      ))
       this._pollAndSchedule(conn, true)
       return
     }
@@ -2421,18 +2526,18 @@ export class PeerEndpoint {
     const routed = this.udp6Routes.get(`${formatIpv6(remoteIp)}:${remotePort}`)
     if (routed && !routed.closed) {
       routed._udpPacketsRx++
-      this._lib.bp_conn_on_udp_v6(
+      checkRc(this._lib, "bp_conn_on_udp_v6", this._lib.bp_conn_on_udp_v6(
         this._engine, routed._handle, localPtr, 16n, this.udpPortV6, remotePtr, 16n, remotePort, dataPtr, dataLen, now,
-      )
+      ))
       this._pollAndSchedule(routed, true)
       return
     }
     if (buf[0]! <= 3) {
       for (const conn of [...this.conns.values()]) {
         if (conn.closed) continue
-        this._lib.bp_conn_on_udp_v6(
+        checkRc(this._lib, "bp_conn_on_udp_v6", this._lib.bp_conn_on_udp_v6(
           this._engine, conn._handle, localPtr, 16n, this.udpPortV6, remotePtr, 16n, remotePort, dataPtr, dataLen, now,
-        )
+        ))
         this._pollAndSchedule(conn, true)
       }
     }
@@ -2473,7 +2578,10 @@ export class PeerEndpoint {
           this.pollBuf.bufPtr,
           BigInt(this.pollBuf.buf.byteLength),
         )
-        if (n === 0) break
+        if (n === 0) {
+          assertNoTrap(this._lib, "bp_conn_poll_batch")
+          break
+        }
         if (n === BP_ERR_BUF_TOO_SMALL) {
           this.pollBuf.grow()
           continue
@@ -2483,7 +2591,7 @@ export class PeerEndpoint {
         decodePollBatch(this.pollBuf.buf, this.pollBuf.view, n, this.visitor)
         if (udpBatch.length > 0) this.flushUdpBatch(udpBatch)
         if (this.activeMismatch && !conn.closed && conn._handle !== 0n) {
-          this._lib.bp_conn_abort(this._engine, conn._handle, CloseReason.IdentityMismatch)
+          checkRc(this._lib, "bp_conn_abort", this._lib.bp_conn_abort(this._engine, conn._handle, CloseReason.IdentityMismatch))
           this.activeMismatch = false
         }
       }
@@ -2556,6 +2664,7 @@ export class PeerEndpoint {
     for (const conn of this.conns.values()) {
       if (conn.closed || conn._handle === 0n) continue
       const dl = this._lib.bp_conn_next_deadline_ns(this._engine, conn._handle)
+      if (dl === 0n) assertNoTrap(this._lib, "bp_conn_next_deadline_ns")
       if (dl < minNs) minNs = dl
     }
     if (minNs === BP_NO_DEADLINE) {
@@ -2590,8 +2699,9 @@ export class PeerEndpoint {
       for (const conn of [...this.conns.values()]) {
         if (conn.closed || conn._handle === 0n) continue
         const dl = this._lib.bp_conn_next_deadline_ns(this._engine, conn._handle)
+        if (dl === 0n) assertNoTrap(this._lib, "bp_conn_next_deadline_ns")
         if (dl <= now) {
-          this._lib.bp_conn_on_timer(this._engine, conn._handle, now)
+          checkRc(this._lib, "bp_conn_on_timer", this._lib.bp_conn_on_timer(this._engine, conn._handle, now))
           this.drainConn(conn)
         }
         if (!conn.closed && conn._flushTx()) {
@@ -2609,7 +2719,7 @@ export class PeerEndpoint {
   _removeConn(conn: PeerConn): void {
     this._releaseConnAcceptToken(conn)
     if (conn._handle !== 0n) {
-      if (!this.closed) this._lib.bp_conn_free(this._engine, conn._handle)
+      if (!this.closed) checkRc(this._lib, "bp_conn_free", this._lib.bp_conn_free(this._engine, conn._handle))
       conn._handle = 0n
     }
     if (this.conns.get(conn.remoteId) === conn) this.conns.delete(conn.remoteId)

@@ -43,7 +43,9 @@ priv fn ep_finalize_closed(mut ep: EndpointCore, mut entry: EpConnEntry, reason:
     entry.accept_token = 0u64
     ep_demux_remove_conn(mut ep.demux, entry.id)
     ep.live_conns = p2p_core.mc_sat_sub(ep.live_conns, 1u64)
+    entry.pending_ice_restart = false
     entry.pending_remote_cands = std.VecDeque.new()
+    entry.pending_remote_cand_bytes = 0u64
     entry.streams = []
     let rcode = bp_close_reason_code(reason)
     if entry.pair_op_id != 0u64 {
@@ -213,8 +215,12 @@ priv fn ep_dispatch(
                 if kind == "offer" {
                     let json = ep_sig_build_offer(entry.peer_id, sdp_or_cand, entry.protocol)
                     if ep_send_ws_text(mut ep, json, now_ns) { entry.offer_sent = true }
-                } else if kind == "answer" || kind == "ice_restart" {
+                } else if kind == "answer" {
                     let _ = ep_send_ws_text(mut ep, ep_sig_build_sdp(kind, entry.peer_id, sdp_or_cand), now_ns)
+                } else if kind == "ice_restart" {
+                    if !ep_send_ws_text(mut ep, ep_sig_build_sdp(kind, entry.peer_id, sdp_or_cand), now_ns) {
+                        entry.pending_ice_restart = true
+                    }
                 } else if kind == "candidate" && !sdp_or_cand.is_empty() {
                     let _ = ep_send_ws_text(mut ep, ep_sig_build_candidate(entry.peer_id, sdp_or_cand), now_ns)
                 }
@@ -265,6 +271,8 @@ priv fn ep_dial_new(
     now_ns: u64,
 ) -> Result<u64, i32> needs { crypto.Crypto, dtls.Dtls } {
     if !ep_sig_is_usable(ep.sig) { return .Err(BP_ERR_BAD_STATE) }
+    // relay_data, answer, and ice_restart are addressed only by peer_id on the wire.
+    if ep_has_active_peer(ep, peer_id) { return .Err(BP_ERR_BUSY) }
     let .Some((slot, gen, id)) = ep_alloc_slot(mut ep) else { return .Err(BP_ERR_FULL) }
     let .Some(conn) = ep_build_p2p_conn(
         mut ep, slot, gen, true, raw_dc, protocol, expected_peer_id, extra_tlv, now_ns,
@@ -290,11 +298,13 @@ priv fn ep_dial_new(
         closed: false,
         timed_out: false,
         ignore_relay_until_answer: false,
+        pending_ice_restart: false,
         remote_ufrag: "",
         accept_token: 0u64,
         pair_op_id,
         dial_deadline_ns: .Some(ep_after_ms(now_ns, eff_ms)),
         pending_remote_cands: std.VecDeque.new(),
+        pending_remote_cand_bytes: 0u64,
         streams: [],
     }
     ep.live_conns += 1u64
@@ -368,6 +378,14 @@ priv fn ep_restart_ice_one(mut ep: EndpointCore, conn_id: u64, now_ns: u64) need
         if !entry.closed { ep_put_conn(mut ep, move entry) }
         return
     }
+    if !ep_sig_is_authed(ep.sig) {
+        // Defer until the relay WS authenticates so the ice_restart SDP is not dropped
+        // while leaving the connection stranded in ice_paused = true.
+        entry.pending_ice_restart = true
+        ep_put_conn(mut ep, move entry)
+        return
+    }
+    entry.pending_ice_restart = false
     let old_ufrag = p2p_conn.mn_local_ufrag(entry.conn)
     let old_gen = p2p_conn.mn_describe(entry.conn).ice_gen
     let rr: [u8; 32] = [0u8; 32]
@@ -379,6 +397,7 @@ priv fn ep_restart_ice_one(mut ep: EndpointCore, conn_id: u64, now_ns: u64) need
     let next_gen = p2p_core.mc_sat_add(old_gen, 1u64).to_u32()
     let cands = ep_build_candidates(ep.local_v4, ep.local_v6, ep.stun.srflx, next_gen)
     entry.pending_remote_cands = std.VecDeque.new()
+    entry.pending_remote_cand_bytes = 0u64
     let (sdp, acts) = p2p_conn.mn_restart_ice_with_candidates(mut entry.conn, ufrag, pwd, tie, cands, now_ns)
     if !sdp.is_empty() {
         ep_demux_set_ufrag(mut ep.demux, old_ufrag, ufrag, entry.id)

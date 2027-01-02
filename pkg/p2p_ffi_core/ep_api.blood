@@ -174,7 +174,7 @@ pub fn bp_ep_refresh_network_impl(
             ep_pair_requeue_lookups(mut ep)
             ep.sig.phase = .Idle
             ep_sig_start_connect(mut ep, now_ns)
-        } else if ep.sig.phase is .Backoff { .. } || ep.sig.phase is .Idle {
+        } else if ep.sig.phase is .Backoff { .. } || ep.sig.phase is .Idle || (reconnect_relay != 0u32 && ep.sig.phase is .Offline) {
             ep.sig.attempt = 0u32
             ep_sig_start_connect(mut ep, now_ns)
         }

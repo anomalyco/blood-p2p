@@ -657,6 +657,50 @@ describe("SignalClient", () => {
     }
   })
 
+  test("ignores pre-auth non-auth text frames and ignores challenge once authed", async () => {
+    const id = await identityFromSeed(randomSeed())
+    const fake = new TestWebSocket()
+    const signals: InboundSignal[] = []
+    const errors: Array<{ code: string; message: string }> = []
+    const sc = new SignalClient({
+      url: "ws://relay.invalid/ws",
+      identity: id,
+      keepaliveMs: 0,
+      reconnect: false,
+      createWebSocket: () => fake as unknown as WebSocket,
+      onSignal: (m) => signals.push(m),
+      onError: (e) => errors.push(e),
+    })
+    try {
+      const peer = "aa".repeat(32)
+      fake.emit({ type: "offer", from: peer, sdp: "v=0\r\n" })
+      fake.emit({ type: "answer", from: peer, sdp: "v=0\r\n" })
+      fake.emit({ type: "candidate", from: peer, candidate: "candidate:1" })
+      fake.emit({ type: "reject", from: peer, reason: CloseReason.Busy })
+      expect(signals).toEqual([])
+
+      // Pre-auth error is still delivered.
+      fake.emit({ type: "error", code: "rate_limited", message: "slow" })
+      expect(errors).toEqual([{ code: "rate_limited", message: "slow" }])
+
+      // Authenticate, then verify a subsequent challenge is ignored (no signing oracle).
+      fake.emit({
+        type: "authed",
+        peer_id_hex: id.id,
+        max_relay_data_bytes: 65_536,
+        max_tx_buf_bytes: 458_752,
+        rate_per_sec: 60,
+        rate_burst: 120,
+      })
+      expect(sc.authed).toBe(true)
+      fake.emit({ type: "challenge", nonce_hex: "22".repeat(32) })
+      await Bun.sleep(20)
+      expect(fake.sent).toEqual([])
+    } finally {
+      sc.close()
+    }
+  })
+
   test("invalid_authed closes with 4000, invalidates immediately, and never throws InvalidAccessError", async () => {
     const id = await identityFromSeed(randomSeed())
     const fake = new TestWebSocket(true)
@@ -1600,6 +1644,54 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
       expect(dec.decode((await s2.read())!)).toBe("after-pair")
     } finally {
       await Promise.all([a.close(), b.close()])
+    }
+  })
+
+  test("quick reconnect after peer crash within 30s replaces stale connection and flows data", async () => {
+    const aSeed = randomSeed()
+    const a1 = await bind({ secretKey: aSeed, relayUrl: relay.url, stunAddr: false, udp: false })
+    const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
+    let a2: Awaited<ReturnType<typeof bind>> | null = null
+    try {
+      const [ca1, cb1] = await Promise.all([
+        a1.connect(b.id, { protocol: "opencode-link/1", timeoutMs: 5_000 }),
+        b.accept(),
+      ])
+      expect(cb1).not.toBeNull()
+      const s1a = ca1.openStream()
+      await s1a.write(enc.encode("ping-1"))
+      const s1b = (await cb1!.acceptStream())!
+      expect(dec.decode((await s1b.read())!)).toBe("ping-1")
+      await s1b.write(enc.encode("pong-1"))
+      expect(dec.decode((await s1a.read())!)).toBe("pong-1")
+
+      // Simulate abrupt crash of a1: drop its signaling WS before closing so no abort reaches b.
+      a1.signal.close()
+      await a1.close()
+      expect(cb1!.closed).toBe(false)
+
+      const cb1Closed = new Promise<void>((resolve) => {
+        cb1!.onClose(() => resolve())
+      })
+
+      // Immediately restart with the same identity and redial within the 30s idle timeout.
+      a2 = await bind({ secretKey: aSeed, relayUrl: relay.url, stunAddr: false, udp: false })
+      const [ca2, cb2] = await Promise.all([
+        a2.connect(b.id, { protocol: "opencode-link/1", timeoutMs: 5_000 }),
+        b.accept(),
+      ])
+      await cb1Closed
+      expect(cb2).not.toBeNull()
+      expect(cb2).not.toBe(cb1)
+
+      const s2a = ca2.openStream()
+      await s2a.write(enc.encode("ping-2"))
+      const s2b = (await cb2!.acceptStream())!
+      expect(dec.decode((await s2b.read())!)).toBe("ping-2")
+      await s2b.write(enc.encode("pong-2"))
+      expect(dec.decode((await s2a.read())!)).toBe("pong-2")
+    } finally {
+      await Promise.all([a1.close(), a2?.close(), b.close()])
     }
   })
 

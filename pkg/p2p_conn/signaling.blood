@@ -226,6 +226,19 @@ pub fn mn_local_ufrag(c: P2pConn) -> str { c.ice.local_ufrag.clone() }
 
 pub fn mn_awaiting_answer(c: P2pConn) -> bool { c.awaiting_answer }
 
+/// Returns `true` when `sdp_raw` is a valid SDP offer belonging to a different
+/// remote session than `c`'s recorded `o=` session ID or DTLS fingerprint (or
+/// when `c` has not yet recorded a remote description, e.g. relay-connected
+/// before an answer arrived). Callers must resolve simultaneous-dial glare first.
+pub fn mn_offer_is_new_session(c: P2pConn, sdp_raw: str) -> bool {
+    let d = p2p_ice.mi_sdp_decode(sdp_raw) catch { err => { let _ = err; return false } }
+    if !c.raw && d.max_message_size > 0 && d.max_message_size < MN_HEADER + 102 { return false }
+    let origin = mn_sdp_origin(sdp_raw)
+    if c.remote_fp is .Some(fp) && fp != d.fingerprint { return true }
+    if c.remote_origin is .Some((psid, _)) && origin is .Some((sid, _)) && sid != psid { return true }
+    c.remote_fp is .None && c.remote_origin is .None
+}
+
 pub fn mn_selected_local_addr(c: P2pConn) -> Option<p2p_core.SocketAddr> { c.local_addr }
 pub fn mn_selected_remote_addr(c: P2pConn) -> Option<p2p_core.SocketAddr> { c.remote_addr }
 pub fn mn_peer_id(c: P2pConn) -> Option<[u8; 32]> { c.peer_id }

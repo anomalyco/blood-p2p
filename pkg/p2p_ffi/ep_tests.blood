@@ -806,15 +806,12 @@ test "ep: glare resolution and second dial never clobbers live connection" { pro
     assert bp_ep_connect(a, b_pid, proto, wrong_pid, empty, 5000u64, EP_T_SECS, net.now_ns, mut reuse_buf)
         == p2p_ffi_core.BP_ERR_IDENTITY
 
-    // Different-protocol second dial (e.g. re-pair) gets a distinct conn_id, is rejected Busy (13),
-    // and leaves the live connection ca <-> cb completely intact and routable.
+    // Different-protocol second dial to the same peer_id is rejected locally with BP_ERR_BUSY
+    // (one active connection per peer_id) and leaves ca <-> cb completely intact and routable.
     let p2 = std.bytes.of_str("opencode-pair-token/2")
     let c2_buf: [u8; 8] = [0u8; 8]
-    assert bp_ep_connect(a, b_pid, p2, empty, empty, 5000u64, EP_T_SECS, net.now_ns, mut c2_buf) == 0i32
-    let ca2 = t_get_u64_le(c2_buf, 0u64)
-    assert ca2 != 0u64 && ca2 != ca
-    ep_t_pump(mut net, 6u64, 10u64)
-    assert ep_t_find_disc(net.evs_a, ca2) == .Some((13u8, 1u8, 0u8))
+    assert bp_ep_connect(a, b_pid, p2, empty, empty, 5000u64, EP_T_SECS, net.now_ns, mut c2_buf)
+        == p2p_ffi_core.BP_ERR_BUSY
     assert ep_t_find_disc(net.evs_a, ca) is .None
 
     let s = bp_ep_stream_open(a, ca)
@@ -921,11 +918,26 @@ test "ep: STUN srflx discovery and refresh_network re-STUN + ICE restart + WS bo
     assert ep_t_count_kind(net.evs_a, p2p_ffi_core.BP_EP_ACT_SRFLX_CHANGED) == 2u64
     assert net.saw_ice_restart_a
 
-    // Bounce relay WS on refresh_network(reconnect_relay = 1) and verify data still flows.
+    // Bounce relay WS on refresh_network(reconnect_relay = 1): ICE restart must be deferred
+    // until the new WS authenticates (not dropped while unauthed, stranding ice_paused = true).
+    let desc_before_a: [u8; 97] = [0u8; 97]
+    let desc_before_b: [u8; 97] = [0u8; 97]
+    assert bp_ep_conn_describe(a, ca, mut desc_before_a) >= 26i32
+    assert bp_ep_conn_describe(b, cb, mut desc_before_b) >= 26i32
+    let gen_a0 = t_get_u64_le(desc_before_a, 10u64)
+    let gen_b0 = t_get_u64_le(desc_before_b, 10u64)
     net.evs_a = []
+    net.saw_ice_restart_a = false
     assert bp_ep_refresh_network(a, 1u32, net.now_ns) == 0i32
-    ep_t_pump(mut net, 8u64, 20u64)
+    ep_t_pump(mut net, 10u64, 20u64)
     assert ep_t_has_authed(net.evs_a, "wss://r1.example/ws")
+    assert net.saw_ice_restart_a
+    let desc_after_a: [u8; 97] = [0u8; 97]
+    let desc_after_b: [u8; 97] = [0u8; 97]
+    assert bp_ep_conn_describe(a, ca, mut desc_after_a) >= 26i32
+    assert bp_ep_conn_describe(b, cb, mut desc_after_b) >= 26i32
+    assert t_get_u64_le(desc_after_a, 10u64) > gen_a0
+    assert t_get_u64_le(desc_after_b, 10u64) > gen_b0
     let s = bp_ep_stream_open(a, ca)
     assert s >= 0i32
     assert bp_ep_stream_send(a, ca, s.to_u16(), std.bytes.of_str("post-refresh"), net.now_ns) == 0i32
@@ -1052,4 +1064,124 @@ test "ep: invalid authed, auth_failed, tampered pair_found, and bounded outbound
     assert hit_wb
     assert bp_ep_stream_credit(a, ca, sid, 3u64, net.now_ns) == 0i32
     let _ = cb
+} }
+
+test "ep: quick reconnect within 30s replaces stale connection and flows bidirectional data" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys } {
+    let empty: [u8; 0] = []
+    let a_seed = ep_t_seed(0x31u8)
+    let a1 = bp_ep_new(a_seed, ep_t_seed(0x41u8), ep_t_cfg_inbound(false), EP_T_SECS, 1_000_000_000u64)
+    let b = bp_ep_new(ep_t_seed(0x32u8), ep_t_seed(0x42u8), ep_t_cfg_inbound(true), EP_T_SECS, 1_000_000_000u64)
+    let net = ep_t_net_new(a1, b)
+    defer ep_t_net_wipe(mut net)
+
+    let urls: [str; 1] = ["wss://r1.example/ws"]
+    assert bp_ep_set_relays(a1, ep_t_pack_urls(urls), net.now_ns) == 0i32
+    assert bp_ep_set_relays(b, ep_t_pack_urls(urls), net.now_ns) == 0i32
+    ep_t_pump(mut net, 4u64, 5u64)
+
+    let b_pid = ep_t_peer_id(b)
+    let proto = std.bytes.of_str("opencode-http/1")
+    let cid_buf: [u8; 8] = [0u8; 8]
+    assert bp_ep_connect(a1, b_pid, proto, empty, empty, 5000u64, EP_T_SECS, net.now_ns, mut cid_buf) == 0i32
+    let ca1 = t_get_u64_le(cid_buf, 0u64)
+    ep_t_pump(mut net, 10u64, 20u64)
+    assert ep_t_find_connected(net.evs_a) == .Some(ca1)
+    let .Some(cb1) = ep_t_find_connected(net.evs_b) else { assert false; return }
+
+    // Exchange bidirectional frames so B's stream 0 expected_rx_seq advances past 0.
+    let s1 = bp_ep_stream_open(a1, ca1)
+    assert s1 == 0i32
+    assert bp_ep_stream_send(a1, ca1, 0u16, std.bytes.of_str("hello-1"), net.now_ns) == 0i32
+    ep_t_pump(mut net, 6u64, 10u64)
+    assert ep_t_has_data(net.evs_b, cb1, 0u16, "hello-1")
+    assert bp_ep_stream_send(b, cb1, 0u16, std.bytes.of_str("reply-1"), net.now_ns) == 0i32
+    ep_t_pump(mut net, 6u64, 10u64)
+    assert ep_t_has_data(net.evs_a, ca1, 0u16, "reply-1")
+
+    // Simulate A crashing (no close/abort frame sent to B) and restarting 500 ms later (well within 30s).
+    for i in 0u64..net.links.len() {
+        if net.links[i].open && net.links[i].side == 0u8 {
+            net.links[i].open = false
+            p2p_relay.mr_sig_disconnect(mut net.r1, net.links[i].peer)
+        }
+    }
+    ep_t_free(a1)
+    net.now_ns += 500_000_000u64
+    let a2 = bp_ep_new(a_seed, ep_t_seed(0x49u8), ep_t_cfg_inbound(false), EP_T_SECS + 1u64, net.now_ns)
+    net.a = a2
+    net.evs_a = []
+    net.evs_b = []
+
+    assert bp_ep_set_relays(a2, ep_t_pack_urls(urls), net.now_ns) == 0i32
+    ep_t_pump(mut net, 4u64, 5u64)
+    let cid2_buf: [u8; 8] = [0u8; 8]
+    assert bp_ep_connect(a2, b_pid, proto, empty, empty, 5000u64, EP_T_SECS + 1u64, net.now_ns, mut cid2_buf) == 0i32
+    let ca2 = t_get_u64_le(cid2_buf, 0u64)
+    ep_t_pump(mut net, 12u64, 20u64)
+
+    assert ep_t_find_connected(net.evs_a) == .Some(ca2)
+    assert ep_t_find_disc(net.evs_b, cb1) is .Some(_)
+    let .Some(cb2) = ep_t_find_connected(net.evs_b) else { assert false; return }
+    assert cb2 != cb1
+
+    // Fresh stream 0 (seq=0) must flow bidirectionally without being dropped as a duplicate.
+    let s2 = bp_ep_stream_open(a2, ca2)
+    assert s2 == 0i32
+    assert bp_ep_stream_send(a2, ca2, 0u16, std.bytes.of_str("hello-2"), net.now_ns) == 0i32
+    ep_t_pump(mut net, 6u64, 10u64)
+    assert ep_t_has_data(net.evs_b, cb2, 0u16, "hello-2")
+    assert bp_ep_stream_send(b, cb2, 0u16, std.bytes.of_str("reply-2"), net.now_ns) == 0i32
+    ep_t_pump(mut net, 6u64, 10u64)
+    assert ep_t_has_data(net.evs_a, ca2, 0u16, "reply-2")
+} }
+
+test "ep: pair_lookup rate_limited returns relay error and reconnect=0 marks endpoint unusable" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys } {
+    let empty: [u8; 0] = []
+    let cfg_b = std.bytes.Bytes.new()
+    cfg_b.push_byte(p2p_ffi_core.BP_EP_CFG_RECONNECT)
+    t_push_u16_le(mut cfg_b, 1u16)
+    cfg_b.push_byte(0u8)
+    let ep = bp_ep_new(ep_t_seed(0x51u8), ep_t_seed(0x52u8), cfg_b.into_vec(), EP_T_SECS, 100u64)
+    assert ep != 0u64
+    defer { let _ = bp_ep_free(ep) }
+
+    let urls: [str; 1] = ["wss://r1.example/ws"]
+    assert bp_ep_set_relays(ep, ep_t_pack_urls(urls), 100u64) == 0i32
+    let r1 = ep_t_poll_all(ep)
+    let ws1 = t_get_u32_le(r1[0u64].payload, 0u64)
+    assert bp_ep_on_ws_open(ep, ws1, 110u64) == 0i32
+    let ch = std.bytes.of_str("{\"type\":\"challenge\",\"nonce_hex\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}")
+    assert bp_ep_on_ws_text(ep, ws1, ch, 120u64) == 0i32
+    let _ = ep_t_poll_all(ep)
+    let pid_hex = p2p_core.mc_hex_encode(ep_t_peer_id(ep))
+    let ok_authed = "{\"type\":\"authed\",\"peer_id_hex\":\"${pid_hex}\",\"max_relay_data_bytes\":65536,\"max_tx_buf_bytes\":458752,\"rate_per_sec\":60,\"rate_burst\":120}"
+    assert bp_ep_on_ws_text(ep, ws1, std.bytes.of_str(ok_authed), 130u64) == 0i32
+    let _ = ep_t_poll_all(ep)
+
+    // rate_limited immediately settles an in-flight pair_lookup with BP_EP_PAIR_ERR_RELAY (not hang/protocol).
+    let lid = ep_t_seed(0x77u8)
+    let op_buf: [u8; 8] = [0u8; 8]
+    assert bp_ep_pair_lookup(ep, lid, 10_000u64, 140u64, mut op_buf) == 0i32
+    let op_id = t_get_u64_le(op_buf, 0u64)
+    let _ = ep_t_poll_all(ep)
+    assert bp_ep_on_ws_text(ep, ws1, std.bytes.of_str("{\"type\":\"error\",\"code\":\"rate_limited\"}"), 150u64) == 0i32
+    let r2 = ep_t_poll_all(ep)
+    let saw_relay_err = false
+    for e in r2 {
+        if e.kind == p2p_ffi_core.BP_EP_ACT_PAIR_FAILED
+            && t_get_u64_le(e.payload, 0u64) == op_id
+            && e.payload[8u64] == p2p_ffi_core.BP_EP_PAIR_ERR_RELAY {
+            saw_relay_err = true
+        }
+    }
+    assert saw_relay_err
+
+    // With BP_EP_CFG_RECONNECT = 0, disconnect transitions to Offline so new dials/lookups fail with BP_ERR_BAD_STATE.
+    assert bp_ep_on_ws_closed(ep, ws1, 1006u16, empty, 200u64) == 0i32
+    let r3 = ep_t_poll_all(ep)
+    assert ep_t_count_kind(r3, p2p_ffi_core.BP_EP_ACT_WS_CONNECT) == 0u64
+    let cid_buf: [u8; 8] = [0u8; 8]
+    assert bp_ep_connect(ep, ep_t_seed(0x88u8), std.bytes.of_str("opencode-http/1"), empty, empty, 1000u64, EP_T_SECS, 210u64, mut cid_buf)
+        == p2p_ffi_core.BP_ERR_BAD_STATE
+    assert bp_ep_pair_lookup(ep, lid, 1000u64, 210u64, mut op_buf) == p2p_ffi_core.BP_ERR_BAD_STATE
 } }

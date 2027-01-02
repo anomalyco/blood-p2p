@@ -820,9 +820,13 @@ export class SignalClient {
       return
     }
     if (!parsed || typeof parsed !== "object" || typeof parsed.type !== "string") return
+    if (!this._authed && parsed.type !== "challenge" && parsed.type !== "authed" && parsed.type !== "error") {
+      return
+    }
 
     switch (parsed.type) {
       case "challenge": {
+        if (this._authed) return
         if (typeof parsed.nonce_hex !== "string" || parsed.nonce_hex.length !== 64) return
         let nonce: Uint8Array
         try {
@@ -833,7 +837,7 @@ export class SignalClient {
         const msg = buildAuthMessage(nonce, this.identity.sigAlg)
         void this.identity.sign(msg).then((sig) => {
           msg.fill(0)
-          if (this.ws !== ws || this.closed || ws.readyState !== WebSocket.OPEN) return
+          if (this._authed || this.ws !== ws || this.closed || ws.readyState !== WebSocket.OPEN) return
           ws.send(
             JSON.stringify({
               type: "auth",

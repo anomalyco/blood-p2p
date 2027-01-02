@@ -181,6 +181,51 @@ pub fn mr_sig_find_remote_link(s: SigServer, peer_key: [u8; 32]) -> Option<LinkI
     if s.remote.get_cloned(mr_key32(peer_key)) is .Some(route) { .Some(route.link) } else { .None }
 }
 
+/// Minimum interval between `rate_limited` error replies emitted per peer token bucket (100 ms).
+priv const MR_SIG_RL_ERR_COOLDOWN_NS: u64 = 100_000_000
+
+/// Per-peer token bucket with throttled `rate_limited` reply emission.
+@derive(Copy, Eq)
+priv struct SigBucket {
+    tokens: u32
+    rem_num: u64
+    last_refill_ns: u64
+    next_err_ns: u64
+}
+
+priv fn mr_sig_bucket_new(burst: u32, now_ns: u64) -> SigBucket {
+    SigBucket { tokens: burst, rem_num: 0, last_refill_ns: now_ns, next_err_ns: 0 }
+}
+
+/// Attempts to take one token from `b`, returning `(allowed, emit_err)`.
+priv fn mr_sig_bucket_take(mut b: SigBucket, burst_u32: u32, rate_u32: u32, now_ns: u64) -> (bool, bool) {
+    let burst: u64 = burst_u32.to_u64()
+    let rate: u64 = rate_u32.to_u64()
+    if now_ns > b.last_refill_ns && rate > 0 {
+        let dt_ns: u64 = p2p_core.mc_sat_sub(now_ns, b.last_refill_ns)
+        let add_secs: u64 = (dt_ns / MR_NS_PER_SEC).saturating_mul(rate)
+        let num: u64 = b.rem_num.saturating_add((dt_ns % MR_NS_PER_SEC).saturating_mul(rate))
+        let total: u64 = b.tokens.to_u64().saturating_add(add_secs).saturating_add(num / MR_NS_PER_SEC)
+        if total >= burst {
+            b.tokens = burst_u32
+            b.rem_num = 0
+        } else {
+            b.tokens = total.to_u32()
+            b.rem_num = num % MR_NS_PER_SEC
+        }
+        b.last_refill_ns = now_ns
+    }
+    if b.tokens == 0 {
+        if now_ns >= b.next_err_ns {
+            b.next_err_ns = p2p_core.mc_sat_add(now_ns, MR_SIG_RL_ERR_COOLDOWN_NS)
+            return (false, true)
+        }
+        return (false, false)
+    }
+    b.tokens -= 1
+    (true, false)
+}
+
 /// Encodes a 1-hop cluster `RelayBp` frame (`from_key || to_key || flags || avail_bytes[4 be]`).
 pub fn mr_cl_encode_relay_bp(from_key: [u8; 32], to_key: [u8; 32], flags: u8, avail_bytes: u32) -> Vec<u8> {
     let out = mr_cl_begin(MR_CL_TAG_RELAY_BP, 69)
