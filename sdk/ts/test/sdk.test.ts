@@ -709,7 +709,7 @@ describe("SignalClient", () => {
 })
 
 describe("BrowserConn", () => {
-  test("relay fallback enforces negotiated maxRelayDataBytes", async () => {
+  test("unsolicited relay input cannot select fallback", async () => {
     const custom = startMockRelay({
       limits: { maxRelayDataBytes: 4096, maxTxBufBytes: 8192, ratePerSec: 60, rateBurst: 120 },
     })
@@ -737,9 +737,7 @@ describe("BrowserConn", () => {
       await sc.ready(2000)
       const conn = new BrowserConn(sc, new Uint8Array(32).fill(3), "b".repeat(64), [], 0, true, () => {})
       conn._onRelay(new Uint8Array([1]))
-      expect(conn.mode).toBe("relay")
-      const err = await captureError(() => conn.send(new Uint8Array(4097)))
-      expect(err).toBeInstanceOf(RangeError)
+      expect(conn.mode).toBe("none")
       conn.close()
     } finally {
       globals.RTCPeerConnection = prevRtc
@@ -756,6 +754,135 @@ describe("Bun native PeerEndpoint (bun:ffi)", () => {
   })
   afterAll(() => {
     relay.stop()
+  })
+
+  test("dial-only endpoints reject unsolicited offers; accept enables listening unless explicitly disabled", async () => {
+    const opts = { relayUrl: relay.url, stunAddr: false, udp: false } as const
+    const a = await bind({ ...opts, secretKey: randomSeed() })
+    const b = await bind({ ...opts, secretKey: randomSeed(), listen: false })
+    try {
+      expect(await b.accept()).toBeNull()
+      await expect(a.connect(b.id)).rejects.toMatchObject({ reason: CloseReason.PolicyDenied })
+      await expect(b.connect(a.id)).rejects.toMatchObject({ reason: CloseReason.PolicyDenied })
+      const [accepted, dialed] = await Promise.all([a.accept(), b.connect(a.id)])
+      expect(accepted!.verifiedPeerKey).toEqual(b.publicKey)
+      expect(dialed.verifiedPeerKey).toEqual(a.publicKey)
+    } finally {
+      await Promise.all([a.close(), b.close()])
+    }
+  })
+
+  test("pending, established and inbound connections require the same effective dial policy", async () => {
+    const opts = { relayUrl: relay.url, stunAddr: false, udp: false } as const
+    const a = await bind({ ...opts, secretKey: randomSeed() })
+    const b = await bind({ ...opts, secretKey: randomSeed(), listen: true })
+    try {
+      const config = { idleTimeoutMs: 45_000 }
+      const dial = a.connect(b.id, { connConfig: config })
+      config.idleTimeoutMs++
+      await expect(a.connect(b.id, { connConfig: config })).rejects.toThrow(/incompatible policy/)
+      const ca = await dial
+      const cb = await b.accept()
+      expect(await a.connect(b.id, { expectedPeerKey: b.id, connConfig: { idleTimeoutMs: 45_000 } })).toBe(ca)
+      expect(await b.connect(a.id)).toBe(cb!)
+      for (const change of [
+        { expectedPeerKey: false as const }, { expectedPeerKey: randomSeed() }, { rawDataChannel: true },
+        { rxHighWaterBytes: 300_000 }, { connConfig: { maxStreams: 4 } },
+      ]) {
+        await expect(b.connect(a.id, change)).rejects.toThrow(/incompatible policy/)
+      }
+      await expect(a.connect(b.id)).rejects.toThrow(/incompatible policy/)
+    } finally {
+      await Promise.all([a.close(), b.close()])
+    }
+  })
+
+  test("stalled proof and canceled or retired connections never accumulate in accept()", async () => {
+    const opts = { relayUrl: relay.url, stunAddr: false, udp: false } as const
+    const a = await bind({ ...opts, secretKey: randomSeed() })
+    const b = await bind({ ...opts, secretKey: randomSeed(), listen: true, maxConns: 1 })
+    const server = b as unknown as { conns: Map<string, PeerConn>; incoming: { length: number } }
+    const send = a.signal.sendRelay.bind(a.signal)
+    try {
+      a.signal.sendRelay = () => true
+      for (let i = 0; i < 4; i++) {
+        const dial = captureError(() => a.connect(b.id))
+        while (!server.conns.has(a.id)) await Bun.sleep(1)
+        const pending = server.conns.get(a.id)!
+        expect(pending.verifiedPeerKey).toBeNull()
+        expect(() => pending.remotePeerKey).toThrow(/not verified/)
+        expect(pending._onConnected("relay", null, [])).toBe(false)
+        expect(server.incoming.length).toBe(0)
+        await pending.abort()
+        expect(await dial).toBeInstanceOf(ConnClosedError)
+        expect(server.incoming.length).toBe(0)
+      }
+      a.signal.sendRelay = send
+      const ca = await a.connect(b.id)
+      while (server.incoming.length === 0) await Bun.sleep(1)
+      expect(server.incoming.length).toBe(1)
+      await ca.abort()
+      while (server.conns.size) await Bun.sleep(1)
+      expect(server.incoming.length).toBe(0)
+      const [, cb] = await Promise.all([a.connect(b.id), b.accept()])
+      expect(cb!.verifiedPeerKey).toEqual(a.publicKey)
+    } finally {
+      await Promise.all([a.close(), b.close()])
+    }
+  })
+
+  test("expired authorization cannot commit after another peer takes the only reservation", async () => {
+    const opts = { relayUrl: relay.url, stunAddr: false, udp: false } as const
+    const a = await bind({ ...opts, secretKey: randomSeed() })
+    const b = await bind({ ...opts, secretKey: randomSeed() })
+    const first = Promise.withResolvers<null>()
+    const signals: AbortSignal[] = []
+    const server = await bind({
+      ...opts, secretKey: randomSeed(),
+      acceptPool: { budgets: { test: 1 }, maxTotal: 1, ttlMs: 100 },
+      onAuthorize: (_, __, signal) => {
+        signals.push(signal)
+        return signals.length === 1 ? first.promise : null
+      },
+    })
+    try {
+      const dial = captureError(() => a.connect(server.id, { protocol: "test" }))
+      while (!signals[0]?.aborted) await Bun.sleep(2)
+      const [, accepted] = await Promise.all([b.connect(server.id, { protocol: "test" }), server.accept()])
+      expect(signals).toHaveLength(2)
+      first.resolve(null)
+      await Promise.resolve()
+      expect((server as unknown as { conns: Map<string, PeerConn> }).conns.has(a.id)).toBe(false)
+      expect(accepted!.verifiedPeerKey).toEqual(b.publicKey)
+      await a.close()
+      expect(await dial).toBeInstanceOf(ConnClosedError)
+    } finally {
+      first.resolve(null)
+      await Promise.all([a.close(), b.close(), server.close()])
+    }
+  })
+
+  test("unsettled authorizers stay bounded without a native pool and are canceled at shutdown", async () => {
+    const gate = Promise.withResolvers<null>()
+    const signals: AbortSignal[] = []
+    const server = await bind({
+      secretKey: randomSeed(), relayUrl: false, udp: false,
+      onAuthorize: (_, __, signal) => {
+        signals.push(signal)
+        return gate.promise
+      },
+    })
+    try {
+      const target = server as unknown as { handleSignal(msg: InboundSignal): void }
+      for (let i = 0; i < 300; i++) {
+        target.handleSignal({ type: "offer", from: i.toString(16).padStart(64, "0"), sdp: "v=0\r\n" })
+      }
+      expect(signals).toHaveLength(256)
+    } finally {
+      await server.close()
+      gate.resolve(null)
+    }
+    expect(signals.every((s) => s.aborted)).toBe(true)
   })
 
   test("relay-only connection and toCarrier()", async () => {
@@ -874,8 +1001,8 @@ describe("Bun native PeerEndpoint (bun:ffi)", () => {
   })
 
   test("relay-first -> direct UDP upgrade, multi-stream, half-close, reset, and abort(Revoked)", async () => {
-    const a = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, bindHost: "127.0.0.1" })
-    const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, bindHost: "127.0.0.1" })
+    const a = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, connConfig: { allowLoopback: true }, bindHost: "127.0.0.1" })
+    const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, connConfig: { allowLoopback: true }, bindHost: "127.0.0.1" })
     try {
       const acceptP = b.accept()
       const ca = await a.connect(b.id)
@@ -945,20 +1072,26 @@ describe("Bun native PeerEndpoint (bun:ffi)", () => {
       secretKey: randomSeed(),
       relayUrl: relay.url,
       stunAddr: false,
-      bindHost: "127.0.0.1",
+      connConfig: { allowLoopback: true }, bindHost: "127.0.0.1",
       rawDataChannel: true,
     })
     const b = await bind({
       secretKey: randomSeed(),
       relayUrl: relay.url,
       stunAddr: false,
-      bindHost: "127.0.0.1",
+      connConfig: { allowLoopback: true }, bindHost: "127.0.0.1",
       rawDataChannel: true,
     })
     try {
       const acceptP = b.accept()
       const ca = await a.connect(b.id, { rawDataChannel: true })
       const cb = (await acceptP)!
+      expect(ca.verifiedPeerKey).toBeNull()
+      expect(cb.verifiedPeerKey).toBeNull()
+      expect(() => cb.remotePeerKey).toThrow(/not verified/)
+      await expect(a.connect(b.id)).rejects.toThrow(/incompatible policy/)
+      await expect(b.connect(a.id)).rejects.toThrow(/incompatible policy/)
+      await expect(a.connect(b.id, { rawDataChannel: true, expectedPeerKey: b.id })).rejects.toThrow(/cannot verify/)
       expect(isDirectMode(ca.mode)).toBe(true)
       expect(ca.send(enc.encode("raw-hello"), 0)).toBe(true)
       const sb = (await cb.acceptStream())!
@@ -969,8 +1102,8 @@ describe("Bun native PeerEndpoint (bun:ffi)", () => {
   })
 
   test("throughput benchmark: 1 MiB and 16 MiB direct UDP loopback", async () => {
-    const a = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, bindHost: "127.0.0.1" })
-    const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, bindHost: "127.0.0.1" })
+    const a = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, connConfig: { allowLoopback: true }, bindHost: "127.0.0.1" })
+    const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, connConfig: { allowLoopback: true }, bindHost: "127.0.0.1" })
     try {
       const acceptP = b.accept()
       const ca = await a.connect(b.id)
@@ -1085,8 +1218,8 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
   })
 
   test("expectedPeerKey pinning, stats/pathInfo, oversized FFI send, and onNetworkChange + trickle ICE", async () => {
-    const a = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, bindHost: "127.0.0.1" })
-    const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, bindHost: "127.0.0.1" })
+    const a = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, connConfig: { allowLoopback: true }, bindHost: "127.0.0.1" })
+    const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, connConfig: { allowLoopback: true }, bindHost: "127.0.0.1", listen: true })
     try {
       // Wrong expectedPeerKey fails with IdentityMismatch inside p2p_conn.
       const wrongKey = (await identityFromSeed(randomSeed())).publicKey
@@ -1098,8 +1231,8 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
       }
       expect(caught).toBeInstanceOf(ConnClosedError)
       expect((caught as ConnClosedError).reason).toBe(CloseReason.IdentityMismatch)
-      // Drain and abort B's half of the rejected attempt before re-dialing.
-      const staleB = await b.accept()
+      // The rejected attempt may never complete proof on B, so it need not reach accept().
+      const staleB = (b as unknown as { conns: Map<string, PeerConn> }).conns.get(a.id)
       await staleB?.abort(CloseReason.Aborted, { lingerMs: 20 })
 
       // Fresh pinned connection with connConfig.
@@ -1293,7 +1426,7 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
       onForward: (msg) => (msg.type === "offer" ? { ...msg, protocol: "opencode-pair-token/1" } : msg),
     })
     const a = await bind({ secretKey: randomSeed(), relayUrl: evil.url, stunAddr: false, udp: false })
-    const b = await bind({ secretKey: randomSeed(), relayUrl: evil.url, stunAddr: false, udp: false })
+    const b = await bind({ secretKey: randomSeed(), relayUrl: evil.url, stunAddr: false, udp: false, listen: true })
     try {
       const err = await a.connect(b.id, { protocol: "opencode-http/1", timeoutMs: 5_000 }).catch((e) => e)
       expect(err).toBeInstanceOf(ConnClosedError)
@@ -1326,8 +1459,8 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
     }
 
     // 2. Direct path + ep.close({ reason: Shutdown, lingerMs: 50 }).
-    const a = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, bindHost: "127.0.0.1" })
-    const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, bindHost: "127.0.0.1" })
+    const a = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, connConfig: { allowLoopback: true }, bindHost: "127.0.0.1" })
+    const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, connConfig: { allowLoopback: true }, bindHost: "127.0.0.1" })
     try {
       const [ca, cb] = await Promise.all([a.connect(b.id), b.accept()])
       await Promise.all([waitForDirect(ca), waitForDirect(cb!)])
@@ -1506,13 +1639,13 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
       secretKey: randomSeed(),
       relayUrls: [deadUrl, relay.url],
       stunAddr: false,
-      bindHost: "127.0.0.1",
+      connConfig: { allowLoopback: true }, bindHost: "127.0.0.1",
     })
     const b = await bind({
       secretKey: randomSeed(),
       relayUrl: relay.url,
       stunAddr: false,
-      bindHost: "127.0.0.1",
+      connConfig: { allowLoopback: true }, bindHost: "127.0.0.1",
     })
     try {
       expect(a.signal.url).toBe(relay.url)
@@ -1657,7 +1790,7 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
         relayUrl: relay.url,
         stunAddr: false,
         udp,
-        bindHost: "127.0.0.1",
+        connConfig: { allowLoopback: true }, bindHost: "127.0.0.1",
         onConnection: (c) => acceptedA.push(c),
       })
       const b = await bind({
@@ -1665,7 +1798,7 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
         relayUrl: relay.url,
         stunAddr: false,
         udp,
-        bindHost: "127.0.0.1",
+        connConfig: { allowLoopback: true }, bindHost: "127.0.0.1",
         onConnection: (c) => acceptedB.push(c),
       })
       try {
@@ -1680,6 +1813,10 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
         expect(cb.protocol).toBe("opencode-link/1")
         expect(acceptedA).toHaveLength(0)
         expect(acceptedB).toHaveLength(0)
+        for (const [ep, conn] of [[a, ca], [b, cb]] as const) {
+          expect(await ep.connect(conn.remoteId, { protocol: conn.protocol })).toBe(conn)
+          await expect(ep.connect(conn.remoteId, { protocol: conn.protocol, expectedPeerKey: false })).rejects.toThrow(/incompatible policy/)
+        }
 
         const sa = ca.openStream()
         await sa.write(enc.encode("from-a"))
@@ -1918,9 +2055,23 @@ describe("BrowserEndpoint & BrowserConn", () => {
     }
   })
 
-  test("inbound signaling reject fails pending connect with ConnClosedError and relayFallback enforces 64 KiB cap", async () => {
+  test("inbound signaling reject fails pending connect and signed fallback respects the relay cap", async () => {
     const rtc = installFakeRtc({ autoOpen: false })
-    const a = await bindBrowser({ secretKey: randomSeed(), relayUrl: relay.url, keepaliveMs: 0 })
+    let lastFrame = new Uint8Array()
+    const a = await bindBrowser({
+      secretKey: randomSeed(),
+      relayUrl: relay.url,
+      keepaliveMs: 0,
+      createWebSocket: (url) => {
+        const ws = new WebSocket(url)
+        const send = ws.send.bind(ws)
+        ws.send = (data) => {
+          if (data instanceof Uint8Array) lastFrame = new Uint8Array(data.subarray(33))
+          return send(data)
+        }
+        return ws
+      },
+    })
     const peerId = await identityFromSeed(randomSeed())
     let nextReject: CloseReasonCode = CloseReason.Busy
     const peer = new SignalClient({
@@ -1954,17 +2105,22 @@ describe("BrowserEndpoint & BrowserConn", () => {
       expect((deniedErr as ConnClosedError).reason).toBe(CloseReason.PolicyDenied)
       expect((deniedErr as ConnClosedError).retryable).toBe(false)
 
-      // Relay fallback activates on timeout, preserves 64 KiB as 1 frame, and rejects > 64 KiB.
+      // Both peers commit to fallback on timeout. The signature consumes 64 bytes.
       const [ca, cb] = await Promise.all([
         a.connect(b.id, { relayFallback: true, timeoutMs: 60 }),
         b.accept(),
       ])
       expect(ca.mode).toBe("relay")
       expect(cb!.mode).toBe("relay")
-      const full = new Uint8Array(MAX_RELAY_DATA_BYTES).fill(0x33)
+      const full = new Uint8Array(MAX_RELAY_DATA_BYTES - 64).fill(0x33)
+      cb!._onRelay(new Uint8Array(65))
       await ca.send(full)
-      expect((await cb!.receive()).byteLength).toBe(MAX_RELAY_DATA_BYTES)
-      await expect(ca.send(new Uint8Array(MAX_RELAY_DATA_BYTES + 1))).rejects.toBeInstanceOf(RangeError)
+      expect(await cb!.receive()).toEqual(full)
+      expect(lastFrame.byteLength).toBe(MAX_RELAY_DATA_BYTES)
+      cb!._onRelay(lastFrame)
+      await ca.send(new Uint8Array([5]))
+      expect(await cb!.receive()).toEqual(new Uint8Array([5]))
+      await expect(ca.send(new Uint8Array(full.length + 1))).rejects.toBeInstanceOf(RangeError)
     } finally {
       a.close()
       b.close()
@@ -1995,7 +2151,7 @@ describe("BrowserEndpoint & BrowserConn", () => {
     }
   })
 
-  test("enforces maxRxBytes on direct DataChannel and relay fallback, decrementing on receive", async () => {
+  test("enforces maxRxBytes on direct DataChannel and ignores off-path relay frames", async () => {
     const rtc = installFakeRtc({ autoOpen: true })
     await expect(
       bindBrowser({ secretKey: randomSeed(), relayUrl: relay.url, keepaliveMs: 0, maxRxBytes: 0 }),
@@ -2025,14 +2181,12 @@ describe("BrowserEndpoint & BrowserConn", () => {
       expect(dcErr).toBeInstanceOf(ConnClosedError)
       expect((dcErr as ConnClosedError).reason).toBe(CloseReason.Aborted)
 
-      // Relay fallback override (maxRxBytes: 50 on connect).
+      // Relay bytes must never consume the direct receive budget.
       ac._onRelay(new Uint8Array(30).fill(5))
       expect(ac.closed).toBe(false)
       ac._onRelay(new Uint8Array(21).fill(6))
-      expect(ac.closed).toBe(true)
-      const relErr = await ac.receive().catch((e) => e)
-      expect(relErr).toBeInstanceOf(ConnClosedError)
-      expect((relErr as ConnClosedError).reason).toBe(CloseReason.Aborted)
+      expect(ac.closed).toBe(false)
+      expect(ac.mode).toBe("direct")
     } finally {
       a.close()
       b.close()

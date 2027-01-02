@@ -297,6 +297,15 @@ export class AsyncQueue<T> {
     return true
   }
 
+  /** Unlink a canceled item from a bounded queue before handing it to a consumer. */
+  remove(item: T): boolean {
+    const index = this.items.indexOf(item, this.head)
+    if (index < 0) return false
+    if (index === this.head) this.tryShift()
+    else this.items.splice(index, 1)
+    return true
+  }
+
   tryShift(): T | undefined {
     if (this.head >= this.items.length) return undefined
     const item = this.items[this.head]!

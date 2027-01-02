@@ -82,6 +82,7 @@ const LOOPBACK_BE = 0x7f00_0001
 const LOOPBACK_V6 = new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
 const EMPTY = new Uint8Array(0)
 const MAX_UDP_RETRY_QUEUE = 256
+const MAX_AUTH_IN_FLIGHT = 256
 const DEFAULT_RX_HIGH_WATER_BYTES = 2 * 1024 * 1024
 const textEncoder = new TextEncoder()
 
@@ -109,9 +110,18 @@ interface StreamTxQueue {
   finPending: boolean
 }
 
+interface ConnPolicy {
+  readonly rawDc: boolean
+  readonly pin: Uint8Array
+  readonly tlv: Uint8Array
+  readonly rxHighWater: number
+  readonly protocol: string | undefined
+}
+
 interface PendingAuth {
-  cancelled: boolean
-  token: bigint
+  readonly controller: AbortController
+  readonly timer: ReturnType<typeof setTimeout>
+  readonly token: bigint
   readonly protocol: string | undefined
 }
 
@@ -158,6 +168,8 @@ export interface BindOptions {
   readonly libPath?: string
   /** Maximum concurrent connections in the native engine (default 256). */
   readonly maxConns?: number
+  /** Allow unsolicited offers. By default, listen once accept()/iteration starts or an inbound hook or pool is configured. Explicit false disables listening. */
+  readonly listen?: boolean
   /** Default `raw_datachannel_mode` for inbound connections (default `false`). */
   readonly rawDataChannel?: boolean
   /** Default `P2pConfig` knobs applied to new connections via `bp_conn_new_ex`. */
@@ -175,17 +187,19 @@ export interface BindOptions {
   readonly acceptPool?: true | "opencode" | AcceptPoolConfig
   /**
    * Optional inbound-offer authorization hook invoked after `acceptPool` admits and before
-   * `bp_conn_new_ex`. Return a `CloseReason` code to reject with that exact reason.
+   * `bp_conn_new_ex`. The key and protocol are unverified signaling claims.
+   * Stop work when the signal aborts (cancellation, expiry, shutdown). Return a `CloseReason` code to reject with that exact reason.
    */
   readonly onAuthorize?: (
     peerKey: Uint8Array,
     protocol: string | undefined,
+    signal: AbortSignal,
   ) => CloseReasonCode | null | undefined | Promise<CloseReasonCode | null | undefined>
   /** Signal keepalive interval in ms (default 30000). */
   readonly keepaliveMs?: number
   /** Optional WebSocket factory (e.g. custom headers/TLS SNI). */
   readonly createWebSocket?: (url: string) => WebSocket
-  /** Optional callback for incoming connections (otherwise use `accept()` / `for await`). */
+  /** Delivered after carrier proof or raw channel readiness (raw mode does not prove identity). */
   readonly onConnection?: (conn: PeerConn) => void
   /** Optional callback for relay signaling errors. */
   readonly onSignalError?: (err: SignalError) => void
@@ -467,9 +481,11 @@ export class PeerStream implements StreamLike {
   }
 }
 
-/** One authenticated P2P connection (relay-first, upgrading to direct UDP). */
+/** Carrier connections authenticate the peer; raw DataChannels require application authentication. */
 export class PeerConn {
+  /** Signaling address. In raw mode this is never authenticated by the transport. */
   readonly remoteId: string
+  /** Claimed signaling key; use verifiedPeerKey for identity decisions. */
   readonly remoteKey: Uint8Array
   readonly protocol: string | undefined
   readonly isInitiator: boolean
@@ -492,9 +508,9 @@ export class PeerConn {
   /** @internal */
   _ignoreRelayUntilAnswer = false
   /** @internal */
-  _dialPin: Uint8Array = EMPTY
+  _acceptTimer: ReturnType<typeof setTimeout> | undefined
   /** @internal */
-  _dialConnConfig: ConnConfig | undefined = undefined
+  _acceptDeadline: bigint | undefined
 
   private readonly ep: PeerEndpoint
   private readonly streams = new Map<number, PeerStream>()
@@ -522,23 +538,28 @@ export class PeerConn {
     remoteKey: Uint8Array,
     remoteId: string,
     isInitiator: boolean,
-    rawDataChannel: boolean,
-    protocol: string | undefined,
-    rxHighWaterBytes: number,
+    /** @internal */ readonly _policy: ConnPolicy,
   ) {
     this.ep = ep
     this._handle = handle
-    this.remoteKey = remoteKey
+    this.remoteKey = remoteKey.slice()
     this.remoteId = remoteId
     this.isInitiator = isInitiator
-    this.rawDataChannel = rawDataChannel
-    this.protocol = protocol
-    this._rxHighWaterBytes = rxHighWaterBytes
+    this.rawDataChannel = _policy.rawDc
+    this.protocol = _policy.protocol
+    this._rxHighWaterBytes = _policy.rxHighWater
   }
 
-  /** Alias for `remoteKey` (the peer's verified 32-byte Ed25519 public key). */
+  /** Verified Ed25519 identity, absent before carrier proof and always absent in raw mode. */
+  get verifiedPeerKey(): Uint8Array | null {
+    return this._connected && !this.rawDataChannel ? normalizePeerKey(this.remoteId).bytes : null
+  }
+
+  /** Carrier-only accessor. Throws when the transport has not authenticated this peer. */
   get remotePeerKey(): Uint8Array {
-    return this.remoteKey
+    const key = this.verifiedPeerKey
+    if (!key) throw new Error("peer identity is not verified")
+    return key
   }
 
   /** @internal */
@@ -1083,7 +1104,7 @@ export class PeerConn {
 
   /** @internal Returns `false` if identity pinning failed and the connection must be aborted. */
   _onConnected(mode: PathMode, peerKey: Uint8Array | null, deferred: Array<() => void>): boolean {
-    if (!this.rawDataChannel && peerKey !== null && toHex(peerKey) !== this.remoteId) {
+    if (!this.rawDataChannel && (peerKey === null || toHex(peerKey) !== this.remoteId)) {
       return false
     }
     this._mode = mode
@@ -1263,6 +1284,11 @@ export class PeerEndpoint {
   private readonly onConnection?: (conn: PeerConn) => void
   private readonly onAuthorize?: BindOptions["onAuthorize"]
   private readonly onSignalError?: (err: SignalError) => void
+  private listening: boolean | undefined
+  private readonly acceptTtlMs: number
+  private readonly maxIncoming: number
+  // Count outstanding user promises even after expiration if they ignore cancellation.
+  private authInFlight = 0
   private acceptPool: bigint
   private readonly acceptTokBuf = new Uint8Array(8)
   private readonly acceptTokView = new DataView(this.acceptTokBuf.buffer)
@@ -1280,10 +1306,10 @@ export class PeerEndpoint {
 
   private readonly deferred: Array<() => void> = []
   private activeConn: PeerConn | null = null
-  private activeMismatch = false
+  private activeAbort: CloseReasonCode | undefined
   private readonly visitor: PollVisitor = {
     onSendUdpV4: (ipBe, port, data, fromIpBe, fromPort) => {
-      if (this.activeMismatch) return
+      if (this.activeAbort !== undefined) return
       const sock = (fromIpBe !== null ? this.udpV4ByAddr.get(fromIpBe * 65536 + fromPort) : undefined) ?? this.udp
       if (!sock) return
       const conn = this.activeConn!
@@ -1296,7 +1322,7 @@ export class PeerEndpoint {
       conn._udpPacketsTx++
     },
     onSendUdpV6: (ip, port, data, fromIp, fromPort) => {
-      if (this.activeMismatch) return
+      if (this.activeAbort !== undefined) return
       const sock = (fromIp !== null ? this.udpV6ByAddr.get(`${formatIpv6(fromIp)}:${fromPort}`) : undefined) ?? this.udp6
       if (!sock) return
       const conn = this.activeConn!
@@ -1306,12 +1332,12 @@ export class PeerEndpoint {
       conn._udpPacketsTx++
     },
     onSendRelay: (data) => {
-      if (this.activeMismatch) return
+      if (this.activeAbort !== undefined) return
       const conn = this.activeConn!
       if (this.signal.sendRelay(conn.remoteKey, data)) conn._relayFramesTx++
     },
     onSendSignal: (kind, value) => {
-      if (this.activeMismatch) return
+      if (this.activeAbort !== undefined) return
       const conn = this.activeConn!
       if (kind === "offer") {
         this.signal.sendSignal(
@@ -1326,31 +1352,47 @@ export class PeerEndpoint {
       }
     },
     onConnected: (mode, peerKey) => {
-      if (!this.activeConn!._onConnected(mode, peerKey, this.deferred)) this.activeMismatch = true
+      const conn = this.activeConn!
+      if (this.activeAbort !== undefined || conn._isConnected) return
+      const inbound = conn._acceptDeadline !== undefined
+      if (conn._acceptDeadline !== undefined && nowNs() >= conn._acceptDeadline) {
+        this.activeAbort = CloseReason.Transient
+        return
+      }
+      if (!conn._onConnected(mode, peerKey, this.deferred)) {
+        this.activeAbort = CloseReason.IdentityMismatch
+        return
+      }
+      if (!inbound) return
+      this.deferred.push(() => {
+        if (this.closed || this.closing || conn.closed) return
+        if (this.onConnection) this.onConnection(conn)
+        else if (this.incoming.length >= this.maxIncoming || !this.incoming.push(conn)) conn._abortNow(CloseReason.Busy, false)
+      })
     },
     onPathChanged: (mode, rttMs) => {
-      if (!this.activeMismatch) this.activeConn!._onPathChanged(mode, rttMs, this.deferred)
+      if (this.activeAbort === undefined) this.activeConn!._onPathChanged(mode, rttMs, this.deferred)
     },
     onFrame: (streamId, data) => {
-      if (!this.activeMismatch) this.activeConn!._onFrame(streamId, data)
+      if (this.activeAbort === undefined) this.activeConn!._onFrame(streamId, data)
     },
     onStreamOpened: (streamId) => {
-      if (!this.activeMismatch) this.activeConn!._ensureStream(streamId)
+      if (this.activeAbort === undefined) this.activeConn!._ensureStream(streamId)
     },
     onStreamHalfClosed: (streamId) => {
-      if (!this.activeMismatch) this.activeConn!._onStreamHalfClosed(streamId)
+      if (this.activeAbort === undefined) this.activeConn!._onStreamHalfClosed(streamId)
     },
     onStreamReset: (streamId, code) => {
-      if (!this.activeMismatch) this.activeConn!._onStreamReset(streamId, code)
+      if (this.activeAbort === undefined) this.activeConn!._onStreamReset(streamId, code)
     },
     onHalfClosed: () => {
-      if (!this.activeMismatch) this.activeConn!._onHalfClosed()
+      if (this.activeAbort === undefined) this.activeConn!._onHalfClosed()
     },
     onClosed: (reason, retryable) => {
       this.activeConn!._onClosed(reason, retryable, this.deferred)
     },
     onNeedIceRestart: () => {
-      if (this.activeMismatch) return
+      if (this.activeAbort !== undefined) return
       const conn = this.activeConn!
       this.deferred.push(() => {
         if (!this.closed && !conn.closed) this._restartConnIce(conn)
@@ -1398,7 +1440,10 @@ export class PeerEndpoint {
     this.primaryIpBe = primaryIpBe
     this.hasLoopback = hasLoopback
     this.defaultRawDc = options.rawDataChannel ?? false
-    this.defaultConnConfig = options.connConfig
+    this.defaultConnConfig = { ...options.connConfig }
+    this.listening = options.listen ?? (options.onAuthorize || options.onConnection || options.acceptPool ? true : undefined)
+    this.maxIncoming = options.maxConns ?? 256
+    this.acceptTtlMs = typeof options.acceptPool === "object" ? options.acceptPool.ttlMs ?? 15_000 : 15_000
     this.defaultRxHighWater =
       options.rxHighWaterBytes ?? options.connConfig?.maxStreamRxBytes ?? DEFAULT_RX_HIGH_WATER_BYTES
     this.onConnection = options.onConnection
@@ -1442,6 +1487,10 @@ export class PeerEndpoint {
       (!Number.isSafeInteger(options.rxHighWaterBytes) || options.rxHighWaterBytes < 1)
     ) {
       throw new RangeError("rxHighWaterBytes must be a positive safe integer")
+    }
+    if (!Number.isSafeInteger(maxConns) || maxConns < 1 || maxConns > 0xffff_ffff) throw new RangeError("invalid maxConns")
+    if (typeof options.acceptPool === "object" && (options.acceptPool.ttlMs ?? 0) > 0x7fff_ffff) {
+      throw new RangeError("acceptPool.ttlMs exceeds timer range")
     }
     const acceptCfg = options.acceptPool !== undefined ? encodeAcceptConfig(options.acceptPool) : null
     const engine = lib.bp_engine_new(maxConns)
@@ -1571,12 +1620,19 @@ export class PeerEndpoint {
   async connect(peerKey: Uint8Array | string, options?: ConnectOptions): Promise<PeerConn> {
     if (this.closed || this.closing) throw new Error("endpoint closed")
     if (this.signal.urls.length === 0) throw new Error("endpoint is offline (no relay configured)")
-    const protocol = options?.protocol ?? options?.connConfig?.protocol
+    const protocol = options?.protocol ?? options?.connConfig?.protocol ?? this.defaultConnConfig?.protocol
     if (protocol !== undefined && !isValidProtocol(protocol)) {
       throw new RangeError("protocol must be 1..=64 printable non-whitespace ASCII bytes")
     }
     const { bytes, hex } = normalizePeerKey(peerKey)
     const timeoutMs = options?.timeoutMs ?? 15_000
+    const rawDc = options?.rawDataChannel ?? false
+    if (rawDc && options?.expectedPeerKey !== undefined && options.expectedPeerKey !== false) {
+      throw new Error("raw DataChannel cannot verify expectedPeerKey")
+    }
+    const pin = rawDc || options?.expectedPeerKey === false ? EMPTY
+      : options?.expectedPeerKey !== undefined ? normalizePeerKey(options.expectedPeerKey).bytes : bytes
+    const policy = this.connPolicy(rawDc, pin, options?.connConfig, protocol, options?.rxHighWaterBytes)
     const existing = this.conns.get(hex)
     if (existing && !existing.closed) {
       if (existing.protocol !== protocol) {
@@ -1584,19 +1640,16 @@ export class PeerEndpoint {
           `connection to ${hex} already open with protocol ${existing.protocol ?? "<none>"} (requested ${protocol ?? "<none>"}); concurrent multi-protocol connections to the same peer are not supported`,
         )
       }
+      const current = existing._policy
+      if (current.rawDc !== rawDc || current.rxHighWater !== policy.rxHighWater ||
+          toHex(current.pin) !== toHex(pin) || toHex(current.tlv) !== toHex(policy.tlv)) {
+        throw new Error("connection already open with incompatible policy")
+      }
       return existing._isConnected ? existing : await existing._waitConnected(timeoutMs)
     }
 
-    const rawDc = options?.rawDataChannel ?? false
-    const pin =
-      rawDc || options?.expectedPeerKey === false
-        ? EMPTY
-        : options?.expectedPeerKey !== undefined
-          ? normalizePeerKey(options.expectedPeerKey).bytes
-          : bytes
-    const conn = this.createConn(bytes, hex, true, rawDc, pin, options?.connConfig, protocol, options?.rxHighWaterBytes)
-    conn._dialPin = pin
-    conn._dialConnConfig = options?.connConfig
+    if (this.pendingAuth.has(hex)) throw new Error("inbound authorization pending")
+    const conn = this.createConn(bytes, hex, true, policy)
     const now = nowNs()
     try {
       this.addLocalCandidates(conn._handle, now)
@@ -1613,12 +1666,16 @@ export class PeerEndpoint {
     return await conn._waitConnected(timeoutMs)
   }
 
-  /** Accepts the next inbound connection, or `null` once the endpoint closes. */
+  /** Starts listening unless disabled. Returns a connected peer or `null` when disabled or closed. */
   accept(): Promise<PeerConn | null> {
+    if (this.listening === false) return Promise.resolve(null)
+    this.listening = true
     return this.incoming.shift()
   }
 
   [Symbol.asyncIterator](): AsyncGenerator<PeerConn, void, void> {
+    if (this.listening === false) this.incoming.close()
+    else this.listening = true
     return this.incoming[Symbol.asyncIterator]()
   }
 
@@ -1674,10 +1731,7 @@ export class PeerEndpoint {
       r(null)
     }
     for (const [peerId, entry] of this.pendingAuth) {
-      entry.cancelled = true
-      const tok = entry.token
-      entry.token = 0n
-      this.releaseAcceptToken(tok)
+      this.cancelAuth(peerId, entry)
       if (options?.reason !== undefined) this._sendReject(peerId, options.reason, entry.protocol)
     }
     this.pendingAuth.clear()
@@ -1803,16 +1857,13 @@ export class PeerEndpoint {
     return decodePathInfo(this.descBuf, this.descView, rc)
   }
 
-  private createConn(
-    remoteKey: Uint8Array,
-    remoteId: string,
-    isInitiator: boolean,
+  private connPolicy(
     rawDc: boolean,
     expectedPeerKey: Uint8Array,
     connConfig?: ConnConfig,
     protocol?: string,
     rxHighWaterOverride?: number,
-  ): PeerConn {
+  ): ConnPolicy {
     if (
       rxHighWaterOverride !== undefined &&
       (!Number.isSafeInteger(rxHighWaterOverride) || rxHighWaterOverride < 1)
@@ -1831,7 +1882,11 @@ export class PeerEndpoint {
           }
         : {}),
     }
-    const tlv = encodeConnConfig(merged)
+    return { rawDc, pin: expectedPeerKey, tlv: encodeConnConfig(merged), rxHighWater, protocol }
+  }
+
+  private createConn(remoteKey: Uint8Array, remoteId: string, isInitiator: boolean, policy: ConnPolicy): PeerConn {
+    const { rawDc, pin: expectedPeerKey, tlv } = policy
     // 64-byte seed = ed25519_seed[32] || fresh_rng_seed[32] so p2p_conn uses our exact identity key.
     let handle: bigint
     this.seed64.set(this.seed, 0)
@@ -1854,7 +1909,7 @@ export class PeerEndpoint {
       this.seed64.fill(0)
     }
     if (handle === 0n) throw new Error("bp_conn_new_ex failed (engine full or invalid config)")
-    const conn = new PeerConn(this, handle, remoteKey, remoteId, isInitiator, rawDc, protocol, rxHighWater)
+    const conn = new PeerConn(this, handle, remoteKey, remoteId, isInitiator, policy)
     this.conns.set(remoteId, conn)
     return conn
   }
@@ -1953,6 +2008,9 @@ export class PeerEndpoint {
 
   /** @internal */
   _releaseConnAcceptToken(conn: PeerConn): void {
+    if (conn._acceptTimer !== undefined) clearTimeout(conn._acceptTimer)
+    conn._acceptTimer = undefined
+    conn._acceptDeadline = undefined
     if (conn._acceptToken !== 0n) {
       const tok = conn._acceptToken
       conn._acceptToken = 0n
@@ -1965,8 +2023,9 @@ export class PeerEndpoint {
     sdp: string,
     protocol: string | undefined,
     token: bigint,
+    deadline: bigint,
   ): void {
-    if (this.closed || this.closing) {
+    if (this.closed || this.closing || nowNs() >= deadline) {
       this.releaseAcceptToken(token)
       return
     }
@@ -1981,16 +2040,16 @@ export class PeerEndpoint {
     const now = nowNs()
     let conn: PeerConn
     try {
-      conn = this.createConn(
-        key.bytes, key.hex, false, this.defaultRawDc,
-        this.defaultRawDc ? EMPTY : key.bytes, undefined, protocol,
-      )
+      const policy = this.connPolicy(this.defaultRawDc, this.defaultRawDc ? EMPTY : key.bytes, undefined, protocol)
+      conn = this.createConn(key.bytes, key.hex, false, policy)
     } catch {
       this.releaseAcceptToken(token)
       this._sendReject(key.hex, CloseReason.Transient, protocol)
       return
     }
     conn._acceptToken = token
+    conn._acceptDeadline = deadline
+    conn._acceptTimer = this.atDeadline(deadline, () => conn._abortNow(CloseReason.Transient, true))
     this.addLocalCandidates(conn._handle, now)
     if (!this.callOnOffer(conn._handle, sdp, now)) {
       conn._abortNow(CloseReason.Aborted, true)
@@ -2001,10 +2060,19 @@ export class PeerEndpoint {
       this._lib.bp_conn_set_relay_ready(this._engine, conn._handle, 1, now)
     }
     this._pollAndSchedule(conn)
-    if (!conn.closed) {
-      if (this.onConnection) this.onConnection(conn)
-      else this.incoming.push(conn)
-    }
+  }
+
+  private atDeadline(deadline: bigint, expire: () => void): ReturnType<typeof setTimeout> {
+    const delay = Number((deadline - nowNs() + 999_999n) / 1_000_000n)
+    return setTimeout(expire, Math.max(0, Math.min(delay, 0x7fff_ffff)))
+  }
+
+  private cancelAuth(id: string, entry: PendingAuth): void {
+    if (this.pendingAuth.get(id) !== entry) return
+    this.pendingAuth.delete(id)
+    clearTimeout(entry.timer)
+    this.releaseAcceptToken(entry.token)
+    entry.controller.abort()
   }
 
   private handleNewOffer(from: string, sdp: string, protocol: string | undefined, now: bigint): void {
@@ -2014,15 +2082,25 @@ export class PeerEndpoint {
     } catch {
       return
     }
+    if (!this.listening) {
+      this._sendReject(key.hex, CloseReason.PolicyDenied, protocol)
+      return
+    }
     // Reject duplicate offers while an earlier onAuthorize for this peer is still in flight
     // so repeated offers cannot spawn unbounded concurrent callbacks or recycle its pool slot.
     if (this.pendingAuth.has(key.hex)) {
       this._sendReject(key.hex, CloseReason.Busy, protocol)
       return
     }
+    if (this.authInFlight >= MAX_AUTH_IN_FLIGHT || this.incoming.length >= this.maxIncoming) {
+      this._sendReject(key.hex, CloseReason.Transient, protocol)
+      return
+    }
+    const deadline = now + BigInt(this.acceptTtlMs) * 1_000_000n
     let token = 0n
     if (this.acceptPool !== 0n) {
       const protoBytes = protocol !== undefined ? textEncoder.encode(protocol) : EMPTY
+      this.acceptTokBuf.fill(0)
       const rc = this._lib.bp_accept_admit(
         this.acceptPool,
         slicePtr(protoBytes),
@@ -2041,53 +2119,59 @@ export class PeerEndpoint {
         return
       }
       token = this.acceptTokView.getBigUint64(0, true)
-    }
-    if (!this.onAuthorize) {
-      this.finishInboundOffer(key, sdp, protocol, token)
-      return
-    }
-    const entry: PendingAuth = { cancelled: false, token, protocol }
-    this.pendingAuth.set(key.hex, entry)
-    const settle = (decision: CloseReasonCode | null | undefined) => {
-      if (this.pendingAuth.get(key.hex) === entry) this.pendingAuth.delete(key.hex)
-      const tok = entry.token
-      entry.token = 0n
-      if (entry.cancelled || this.closed || this.closing) {
-        this.releaseAcceptToken(tok)
+      if (token === 0n) {
+        this._sendReject(key.hex, CloseReason.Transient, protocol)
         return
       }
+    }
+    if (!this.onAuthorize) {
+      this.finishInboundOffer(key, sdp, protocol, token, deadline)
+      return
+    }
+    const controller = new AbortController()
+    const timer = this.atDeadline(deadline, () => this.cancelAuth(key.hex, entry))
+    const entry: PendingAuth = { controller, timer, token, protocol }
+    this.pendingAuth.set(key.hex, entry)
+    this.authInFlight++
+    const settle = (decision: CloseReasonCode | null | undefined) => {
+      this.authInFlight--
+      if (this.pendingAuth.get(key.hex) !== entry) return
+      if (controller.signal.aborted || this.closed || this.closing || nowNs() >= deadline) {
+        this.cancelAuth(key.hex, entry)
+        return
+      }
+      this.pendingAuth.delete(key.hex)
+      clearTimeout(timer)
       if (decision !== null && decision !== undefined) {
-        this.releaseAcceptToken(tok)
+        this.releaseAcceptToken(token)
         this._sendReject(key.hex, decision, protocol)
         return
       }
-      this.finishInboundOffer(key, sdp, protocol, tok)
+      this.finishInboundOffer(key, sdp, protocol, token, deadline)
     }
+    let result: ReturnType<NonNullable<BindOptions["onAuthorize"]>>
     try {
-      const res = this.onAuthorize(key.bytes.slice(), protocol)
-      if (res && typeof (res as Promise<unknown>).then === "function") {
-        void (res as Promise<CloseReasonCode | null | undefined>).then(settle, () => settle(CloseReason.PolicyDenied))
-      } else {
-        settle(res as CloseReasonCode | null | undefined)
-      }
+      result = this.onAuthorize(key.bytes.slice(), protocol, controller.signal)
     } catch {
       settle(CloseReason.PolicyDenied)
+      return
+    }
+    if (typeof result === "object" && result !== null) {
+      void Promise.resolve(result).then(settle, () => settle(CloseReason.PolicyDenied))
+    } else {
+      settle(result)
     }
   }
 
   private yieldGlareOffer(oldConn: PeerConn, sdp: string, protocol: string | undefined, now: bigint): void {
     const waiters = oldConn._takeConnectWaiters()
-    const rawDc = oldConn.rawDataChannel
-    const pin = oldConn._dialPin
-    const connConfig = oldConn._dialConnConfig
-    const rxHighWater = oldConn._rxHighWaterBytes
     const remoteKey = oldConn.remoteKey
     const remoteId = oldConn.remoteId
     // Close the yielded outgoing attempt silently so we do not reject the winning peer's dial.
     oldConn._abortNow(CloseReason.LocalClose, false)
     let next: PeerConn
     try {
-      next = this.createConn(remoteKey, remoteId, false, rawDc, pin, connConfig, protocol, rxHighWater)
+      next = this.createConn(remoteKey, remoteId, false, oldConn._policy)
     } catch (err) {
       const e = err instanceof Error ? err : new Error(String(err))
       for (const w of waiters) {
@@ -2108,10 +2192,6 @@ export class PeerEndpoint {
       this._lib.bp_conn_set_relay_ready(this._engine, next._handle, 1, now)
     }
     this._pollAndSchedule(next)
-    if (!next.closed && waiters.length === 0) {
-      if (this.onConnection) this.onConnection(next)
-      else this.incoming.push(next)
-    }
   }
 
   private handleSignal(msg: InboundSignal): void {
@@ -2120,8 +2200,8 @@ export class PeerEndpoint {
     if (msg.type === "reject") {
       const pending = this.pendingAuth.get(msg.from)
       if (pending && (msg.protocol === undefined || msg.protocol === pending.protocol)) {
-        // Hold the entry and its AcceptPool token until the in-flight onAuthorize settles.
-        pending.cancelled = true
+        // Keep the reservation until the callback settles or the deadline expires.
+        pending.controller.abort()
       }
       const conn = this.conns.get(msg.from)
       // Only honor unauthenticated signaling rejects pre-handshake so a relay cannot tear down live sessions.
@@ -2378,7 +2458,7 @@ export class PeerEndpoint {
 
   private drainConn(conn: PeerConn): void {
     this.activeConn = conn
-    this.activeMismatch = false
+    this.activeAbort = undefined
     const udpBatch = this.udpBatch
     try {
       while (!conn.closed && conn._handle !== 0n) {
@@ -2397,14 +2477,14 @@ export class PeerEndpoint {
         udpBatch.length = 0
         decodePollBatch(this.pollBuf.buf, this.pollBuf.view, n, this.visitor)
         if (udpBatch.length > 0) this.flushUdpBatch(udpBatch)
-        if (this.activeMismatch && !conn.closed && conn._handle !== 0n) {
-          this._lib.bp_conn_abort(this._engine, conn._handle, CloseReason.IdentityMismatch)
-          this.activeMismatch = false
+        if (this.activeAbort !== undefined && !conn.closed && conn._handle !== 0n) {
+          this._lib.bp_conn_abort(this._engine, conn._handle, this.activeAbort)
+          this.activeAbort = undefined
         }
       }
     } finally {
       this.activeConn = null
-      this.activeMismatch = false
+      this.activeAbort = undefined
     }
   }
 
@@ -2522,6 +2602,7 @@ export class PeerEndpoint {
 
   /** @internal */
   _removeConn(conn: PeerConn): void {
+    this.incoming.remove(conn)
     this._releaseConnAcceptToken(conn)
     if (conn._handle !== 0n) {
       if (!this.closed) this._lib.bp_conn_free(this._engine, conn._handle)

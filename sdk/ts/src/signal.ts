@@ -422,6 +422,7 @@ export class SignalClient {
   private readonly txScratch = new Uint8Array(MAX_RELAY_BIN_BYTES)
   private ws: WebSocket | null = null
   private _authed = false
+  private challenged = false
   private _limits: RelayLimits | null = null
   private closed = false
   private fatal = false
@@ -478,6 +479,7 @@ export class SignalClient {
     if (this._authed) return Promise.resolve()
     if (this.closed || this.fatal) return Promise.reject(new Error("signal client closed"))
     if (this._urls.length === 0) return Promise.reject(new Error("signal client is offline"))
+    if (this.readyWaiters.length >= 1024) return Promise.reject(new Error("too many pending signal waiters"))
     return new Promise<void>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | null = null
       const waiter = {
@@ -575,6 +577,7 @@ export class SignalClient {
     if (!this._authed || !ws || ws.readyState !== WebSocket.OPEN) {
       throw new Error("signal client not authenticated")
     }
+    if (this.pendingPair.length >= 1024) throw new Error("too many pending pair requests")
     const timeoutMs = options.timeoutMs ?? 10_000
     const lookupPubHex = lookupId.id
     return new Promise<PairPublished>((resolve, reject) => {
@@ -628,6 +631,7 @@ export class SignalClient {
     if (!this._authed || !ws || ws.readyState !== WebSocket.OPEN) {
       throw new Error("signal client not authenticated")
     }
+    if (this.pendingPair.length >= 1024) throw new Error("too many pending pair requests")
     const timeoutMs = options?.timeoutMs ?? 10_000
     const found = await new Promise<PairFound | null>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | null = null
@@ -728,6 +732,7 @@ export class SignalClient {
     }
     ws.binaryType = "arraybuffer"
     this.ws = ws
+    this.challenged = false
 
     ws.onmessage = (ev) => {
       if (this.ws !== ws) return
@@ -768,6 +773,7 @@ export class SignalClient {
   }
 
   private handleText(ws: WebSocket, raw: string): void {
+    if (this.fatal || raw.length > 196_608) return
     let parsed: RawSigMsg
     try {
       parsed = JSON.parse(raw) as RawSigMsg
@@ -776,8 +782,12 @@ export class SignalClient {
     }
     if (!parsed || typeof parsed !== "object" || typeof parsed.type !== "string") return
 
+    if (!this._authed && parsed.type !== "challenge" && parsed.type !== "authed" && parsed.type !== "error") return
+    if (parsed.from !== undefined && (typeof parsed.from !== "string" || !/^[a-fA-F0-9]{64}$/.test(parsed.from))) return
+
     switch (parsed.type) {
       case "challenge": {
+        if (this._authed || this.challenged) return
         if (typeof parsed.nonce_hex !== "string" || parsed.nonce_hex.length !== 64) return
         let nonce: Uint8Array
         try {
@@ -786,9 +796,10 @@ export class SignalClient {
           return
         }
         const msg = buildAuthMessage(nonce)
+        nonce.fill(0)
+        this.challenged = true
         void this.identity.sign(msg).then((sig) => {
-          msg.fill(0)
-          if (this.ws !== ws || this.closed || ws.readyState !== WebSocket.OPEN) return
+          if (this.ws !== ws || this.closed || this.fatal || this._authed || ws.readyState !== WebSocket.OPEN) return
           ws.send(
             JSON.stringify({
               type: "auth",
@@ -796,12 +807,15 @@ export class SignalClient {
               sig_hex: toHex(sig),
             }),
           )
-        })
+        }).catch(() => {
+          if (this.ws === ws) ws.close(4000, "auth_failed")
+        }).finally(() => msg.fill(0))
         return
       }
       case "authed": {
+        if (this._authed) return
         const limits = parseAuthedLimits(parsed as unknown as Record<string, unknown>)
-        if (limits === null) {
+        if (limits === null || parsed.peer_key_hex !== this.identity.id) {
           const wasAuthed = this._authed
           this._authed = false
           this._limits = null
@@ -948,6 +962,11 @@ export class SignalClient {
         const message = typeof parsed.message === "string" ? parsed.message : ""
         if (code === "auth_failed" || code === "duplicate_login") {
           this.fatal = true
+          const wasAuthed = this._authed
+          this._authed = false
+          this._limits = null
+          this.stopPing()
+          if (wasAuthed) this.onStateChange?.(false)
           const err = new SignalRequestError(code, message)
           this.rejectWaiters(err)
           this.rejectPendingPair(err)
