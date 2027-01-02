@@ -11,7 +11,7 @@ import {
   type PathMode,
 } from "./types.ts"
 
-export const BP_VERSION = 0x0002_0100
+export const BP_VERSION = 0x0002_0200
 export const BP_NO_DEADLINE = 0xffff_ffff_ffff_ffffn
 
 export const BP_OK = 0
@@ -26,6 +26,8 @@ export const BP_ERR_INVALID_FORMAT = -8
 export const BP_ERR_OVERFLOW = -9
 export const BP_ERR_INTERNAL = -10
 export const BP_ERR_NOT_FOUND = -11
+export const BP_ERR_AUTH = -12
+export const BP_ERR_IDENTITY = -13
 
 export const BP_CAND_HOST = 0
 export const BP_CAND_SRFLX = 1
@@ -53,6 +55,10 @@ export const BP_CFG_MANUAL_RX_CREDIT = 18
 
 export const BP_STATS_LEN = 82
 export const BP_DESCRIBE_MAX_LEN = 97
+export const BP_PAIR_TOKEN_BYTES = 16
+export const BP_PAIR_KEYS_LEN = 96
+export const BP_PAIR_JOINER_START_MAX_LEN = 544
+export const BP_PAIR_ENROLL_RESP_MAX_LEN = 9674
 
 export const BP_ACT_SEND_UDP = 1
 export const BP_ACT_SEND_RELAY = 2
@@ -120,6 +126,12 @@ const SYMBOLS = {
   bp_accept_release: { args: [U64, U64], returns: I32 },
   bp_accept_evict: { args: [U64, U64], returns: I32 },
   bp_accept_pending: { args: [U64, PTR, U64], returns: I32 },
+  bp_pair_token_parse: { args: [PTR, U64, PTR, U64], returns: I32 },
+  bp_pair_token_derive: { args: [PTR, U64, PTR, U64], returns: I32 },
+  bp_pair_record_verify: { args: [PTR, U64, U64, U8, PTR, U64, PTR, U64], returns: I32 },
+  bp_pair_joiner_start: { args: [PTR, U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64], returns: I32 },
+  bp_pair_joiner_finish: { args: [U64, PTR, U64, PTR, U64, PTR, U64], returns: I32 },
+  bp_pair_joiner_free: { args: [U64], returns: I32 },
   blood_thread_enter: { args: [], returns: I32 },
 } as const
 

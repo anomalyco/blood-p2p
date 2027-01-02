@@ -120,7 +120,7 @@ jobs:
 
           bp_count="$(nm -D --defined-only "$SO" | awk '$3 ~ /^bp_/ { print $3 }' | wc -l | tr -d ' ')"
           echo "bp_* exports: $bp_count"
-          test "$bp_count" -eq 42
+          test "$bp_count" -eq 48
 
           needed="$(readelf -d "$SO" | grep NEEDED || true)"
           printf '%s\n' "$needed"
@@ -256,7 +256,7 @@ jobs:
 
           bp_count="$("$NM" -D --defined-only "$SO" | awk '$3 ~ /^bp_/ { print $3 }' | wc -l | tr -d ' ')"
           echo "android-arm64 bp_* exports: $bp_count"
-          test "$bp_count" -eq 42
+          test "$bp_count" -eq 48
 
           needed="$("$READELF" -d "$SO" | grep NEEDED || true)"
           printf '%s\n' "$needed"
@@ -309,7 +309,7 @@ jobs:
             lipo -info "$dylib"
             bp_count="$(nm -gU "$dylib" | grep -c ' _bp_')"
             echo "$plat bp_* exports: $bp_count"
-            test "$bp_count" -eq 42
+            test "$bp_count" -eq 48
             deps="$(otool -L "$dylib")"
             printf '%s\n' "$deps"
             if printf '%s\n' "$deps" | grep -qiE 'libcrypto|libssl'; then
@@ -417,7 +417,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "llvm-readobj --coff-exports failed" }
           $bpExports = @($expLines | Where-Object { $_ -match '^\s*Name:\s+bp_' })
           Write-Host "blood_p2p.dll bp_* exports: $($bpExports.Count)"
-          if ($bpExports.Count -ne 42) { throw "expected 42 bp_* exports, got $($bpExports.Count)" }
+          if ($bpExports.Count -ne 48) { throw "expected 48 bp_* exports, got $($bpExports.Count)" }
 
           $impLines = @(& $readobj --coff-imports $dll)
           if ($LASTEXITCODE -ne 0) { throw "llvm-readobj --coff-imports failed" }

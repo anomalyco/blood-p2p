@@ -1,6 +1,6 @@
 # `@anomaly/p2p`
 
-Minimal, zero-dependency TypeScript SDK for `blood-p2p` (ABI `2.1.0`, `0x00020100`):
+Minimal, zero-dependency TypeScript SDK for `blood-p2p` (ABI `2.2.0`, `0x00020200`):
 
 - `@anomaly/p2p` / `@anomaly/p2p/signal` — shared WebSocket signaling + binary `relay_data` client (`0x01 || peer_key[32] || payload[..<=65536]`) with WebCrypto Ed25519 challenge auth (`blood-p2p.v1.sig-auth || nonce[32]`), `pair_publish` / `pair_lookup` rendezvous (`blood-p2p.v1.pair-pub`, WebCrypto Ed25519 signing and verification), keepalive pings, and equal-jittered exponential backoff. Runs in Bun, Node, and modern browsers (no `bun:ffi` or `node:*` imports).
 - `@anomaly/p2p/ffi` + `@anomaly/p2p/bun` — native Bun endpoint over `libblood_p2p.{so,dylib,dll}` via `bun:ffi`, using reused caller-owned scratch buffers for `bp_conn_send_batch` and `bp_conn_poll_batch`, IPv4 + optional IPv6 `Bun.udpSocket` (with `from`-address steering), trickle ICE, local ICE restart (`ep.onNetworkChange()` / `conn.restartIce()` / `NeedIceRestart`), native `expectedPeerKey` pinning and `ConnConfig` TLV knobs, `conn.stats()` (`bp_conn_stats`) and `conn.pathInfo()` / `conn.describe()` (`bp_conn_describe`), a single timer driven by `bp_conn_next_deadline_ns`, and RFC 5389 STUN `srflx` discovery (`@anomaly/p2p/stun`) with `related` `raddr`/`rport`.

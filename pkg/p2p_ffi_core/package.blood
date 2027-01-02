@@ -14,6 +14,7 @@ Package {
         Dep { name: "p2p_ice", caps: [.Fs] }
         Dep { name: "p2p_relay", caps: [.Fs] }
         Dep { name: "p2p_conn", caps: [.Fs] }
+        Dep { name: "p2p_pair", caps: [] }
     ]
     batches: [
         Batch { name: "p2p_ffi_core", include: ["pkg/p2p_ffi_core/*.blood"], exclude: ["pkg/p2p_ffi_core/*_tests.blood"] }

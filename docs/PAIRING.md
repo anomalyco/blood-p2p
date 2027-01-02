@@ -123,5 +123,26 @@ replication via `PairPub` `0x09`; see [`RELAY_WIRE.md`](RELAY_WIRE.md)) and in
 ## 6. Test vectors (`vectors/token-pair-v1.json`)
 
 Cross-language byte-identical test vectors live in `vectors/token-pair-v1.json` and are verified by
-`pkg/p2p_pair/token_tests.blood`, `pkg/p2p_verify/awslc_tests.blood` (including rejection of
-`(A = I, R = I, S = 0)` under AWS-LC), and `sdk/ts/test/token-pair.test.ts`.
+`pkg/p2p_pair/token_tests.blood`, `pkg/p2p_ffi/pair_tests.blood`, `pkg/p2p_verify/awslc_tests.blood`
+(including rejection of `(A = I, R = I, S = 0)` under AWS-LC), `sdk/ts/test/token-pair.test.ts`, and
+`sdk/ts/test/sdk.test.ts` (via `libblood_p2p` FFI).
+
+## 7. C / WASM FFI (`bp_pair_*`, ABI `2.2.0`)
+
+`pkg/p2p_ffi` (native AWS-LC) and `pkg/p2p_ffi_wasm` (`crypto.Unaudited`) export 6 pure sans-I/O
+joiner and rendezvous-verification helpers (implemented in `pkg/p2p_ffi_core/pair.blood`, C11
+prototypes emitted into `blood_p2p.h`; full doc comments in `pkg/p2p_ffi/pair.blood`):
+
+| Symbol | Purpose | Output / return |
+|---|---|---|
+| `bp_pair_token_parse(input, out)` | Parse 22-char base64url token or URL/path | 16 B raw token (`16`) |
+| `bp_pair_token_derive(token, out)` | HKDF-SHA256 key derivation from 16 B token | `[lookup_pub: 32][lookup_hash: 32][psk: 32]` (`96`); `lookup_seed` wiped and omitted |
+| `bp_pair_record_verify(lookup_pub, seq, status, host_pub, sig)` | Strict Ed25519 check on `pair_found` (`status`: `1=open, 2=used, 3=closed`) | `0` (`BP_OK`) or `-12` (`BP_ERR_AUTH`) |
+| `bp_pair_joiner_start(keys, client_seed, role, name, platform, rand64, out)` | Build `TokenReq` and allocate generation-stamped `std.hot` joiner handle | `[handle: u64_le][token_req_frame]` (`225..=544` B) |
+| `bp_pair_joiner_finish(joiner, resp_frame, expected_host_pub, out)` | Verify `TokenResp` + `server_pub == expected_host_pub` (32 B, required), wipe secrets | Canonical unframed `EnrollResp` body (§3, `39..=9674` B) |
+| `bp_pair_joiner_free(joiner)` | Wipe and release joiner handle (always call, even after `finish`) | `0` (`BP_OK`) or `-1` (`BP_ERR_INVALID`) |
+
+Error codes added in `2.2.0`: `BP_ERR_AUTH = -12` (bad MAC or Ed25519 signature) and
+`BP_ERR_IDENTITY = -13` (`server_pub != expected_host_pub`). `bp_pair_joiner_finish` returns
+`BP_ERR_BUF_TOO_SMALL` (`-2`) without consuming the session when `out` is smaller than
+`resp_frame.len() - 146`, so callers may retry with a larger buffer.

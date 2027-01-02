@@ -2,8 +2,8 @@
 /// for the `p2p_ffi` C ABI and WASM32 wrapper.
 namespace p2p_ffi_core
 
-/// ABI version (`major << 16 | minor << 8 | patch` = 2.1.0).
-pub const BP_VERSION: u32 = 0x00020100u32
+/// ABI version (`major << 16 | minor << 8 | patch` = 2.2.0).
+pub const BP_VERSION: u32 = 0x00020200u32
 
 /// Sentinel returned by `bp_conn_next_deadline_ns` when no timer is armed or the handle is invalid.
 pub const BP_NO_DEADLINE: u64 = 0xffff_ffff_ffff_ffffu64
@@ -30,6 +30,8 @@ pub const BP_ERR_INVALID_FORMAT: i32 = -8i32
 pub const BP_ERR_OVERFLOW: i32 = -9i32
 pub const BP_ERR_INTERNAL: i32 = -10i32
 pub const BP_ERR_NOT_FOUND: i32 = -11i32
+pub const BP_ERR_AUTH: i32 = -12i32
+pub const BP_ERR_IDENTITY: i32 = -13i32
 
 /// TLV tags for `bp_conn_new_ex`'s `cfg_tlv` (`[tag: u8][len: u16_le][val: len bytes]*`).
 pub const BP_CFG_MAX_TX_BYTES: u8 = 1u8
