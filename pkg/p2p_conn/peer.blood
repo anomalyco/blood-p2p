@@ -555,6 +555,7 @@ pub fn mn_on_timer(mut c: P2pConn, now_ns: u64) -> Vec<P2pAction> needs { crypto
     if c.phase == .Closed { return out }
     if !c.raw { mn_pace_tick_timers(mut c.pace, now_ns) }
     mn_relay_timer(mut c.relay, now_ns, mut out)
+    mn_relay_pending_timer(mut c, now_ns, mut out)
     let dh = c.dtls
     if c.remote_addr is .Some(_) && mn_dtls_claim(dh) is .Some(d) {
         let res = try dtls.Dtls.handle_timeout(d, now_ns)
@@ -601,6 +602,7 @@ pub fn mn_next_deadline_ns(c: P2pConn) -> Option<u64> needs { dtls.Dtls } {
         next = mn_earlier(next, mn_pace_next_deadline_ns(c.pace))
     }
     next = mn_earlier(next, c.relay.retry)
+    if c.relay_pending is .Some(p) { next = mn_earlier(next, p.retry) }
     next = mn_earlier(next, c.direct_reprobe)
     // A normally scheduled idle timer must not look like a suspended process.
     let jump = c.path.cfg.clock_jump_threshold_ms.saturating_mul(1000000)

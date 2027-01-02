@@ -35,6 +35,7 @@ import {
   BP_ERR_INVALID_FORMAT,
   BP_OK,
   BP_PAIR_ENROLL_RESP_MAX_LEN,
+  BP_VALID,
   BP_PAIR_JOINER_START_MAX_LEN,
   BP_PAIR_KEYS_LEN,
   BP_PAIR_TOKEN_BYTES,
@@ -2374,7 +2375,8 @@ describe("bp_pair_* native FFI (token-pair-v2.json)", () => {
     const lookupId = await identityFromSeed(randomSeed())
     const hostPub = (await identityFromSeed(randomSeed())).publicKey
     const sig = await signPairPublish(lookupId, 42, "open", hostPub)
-    expect(lib.bp_pair_record_verify(1, slicePtr(lookupId.publicKey), 32n, 42n, PAIR_STATUS_BYTE.open, slicePtr(hostPub), 32n, slicePtr(sig), 64n)).toBe(BP_OK)
+    expect(lib.bp_pair_record_verify(1, slicePtr(lookupId.publicKey), 32n, 42n, PAIR_STATUS_BYTE.open, slicePtr(hostPub), 32n, slicePtr(sig), 64n)).toBe(BP_VALID)
+    expect(lib.blood_last_trap_code()).toBe(0)
     expect(lib.bp_pair_record_verify(1, slicePtr(lookupId.publicKey), 32n, 43n, PAIR_STATUS_BYTE.open, slicePtr(hostPub), 32n, slicePtr(sig), 64n)).toBe(BP_ERR_AUTH)
     expect(lib.bp_pair_record_verify(1, slicePtr(lookupId.publicKey), 32n, 42n, PAIR_STATUS_BYTE.used, slicePtr(hostPub), 32n, slicePtr(sig), 64n)).toBe(BP_ERR_AUTH)
     expect(lib.bp_pair_record_verify(1, slicePtr(lookupId.publicKey), 32n, 42n, 99, slicePtr(hostPub), 32n, slicePtr(sig), 64n)).toBe(BP_ERR_INVALID)

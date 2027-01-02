@@ -67,8 +67,9 @@ pub fn bp_accept_free_impl(pool: u64) -> i32 {
     BP_OK
 }
 
-/// Returns `0` (`BP_OK`) and writes `[token: u64_le]` into `out_token` on admission,
-/// a positive `CloseReason` code (`10=PolicyDenied`, `11=Transient`) on rejection,
+/// Returns `1` (`BP_VALID`) and writes `[token: u64_le]` into `out_token` on admission
+/// (never `0`, so a Blood FFI trap returning `0` cannot be mistaken for admission),
+/// a `CloseReason` code (`10=PolicyDenied`, `11=Transient`) on rejection,
 /// or a negative `BP_ERR_*` code on caller/handle error.
 pub fn bp_accept_admit_impl(
     pool: u64,
@@ -88,7 +89,7 @@ pub fn bp_accept_admit_impl(
     match p2p_conn.mn_accept_admit(mut b.pool, proto, source_tag, now_ns) {
         .Accepted { token } => {
             bp_put_u64_le(mut out_token, 0u64, token)
-            BP_OK
+            BP_VALID
         }
         .Rejected { reason } => bp_close_reason_code(reason).to_u64().to_i32()
     }

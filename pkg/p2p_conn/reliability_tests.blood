@@ -77,6 +77,40 @@ test "relay: differing Init stages in pending slot without wiping verified keys,
     mn_ordered(p.right, 2)
 }}
 
+test "relay: staged re-handshake retries when peer Auth_B2 is dropped" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    let old_tx = p.a.relay.tx.key
+
+    // B reconnects and sends Init_B2; A stages relay_pending and replies Init_A2 + Auth_A2.
+    p.now = 10
+    let b_init = mn_wire(mn_update_relay(mut p.b, true, p.now), 1)
+    let a_rep = mn_on_relay_data(mut p.a, b_init, p.now)
+    assert p.a.relay_pending is .Some(_)
+    let a_init = mn_wire(a_rep, 1)
+    let a_auth = mn_wire(a_rep, 2)
+
+    // B processes Init_A2 and Auth_A2, becoming verified and clearing its own retry timer,
+    // while its Auth_B2 is dropped in transit.
+    let b_auth = mn_wire(mn_on_relay_data(mut p.b, a_init, p.now), 2)
+    assert !b_auth.is_empty()
+    let _ = mn_on_relay_data(mut p.b, a_auth, p.now)
+    assert p.b.relay_verified && p.b.relay.retry is .None
+    assert p.a.relay_pending is .Some(_)
+
+    // A's staged retry timer fires at MN_RTO_MS, retransmitting Init_A2 + Auth_A2,
+    // which elicits B's Auth_B2 and promotes A's pending keys.
+    p.now = mn_after_ms(10, MN_RTO_MS)
+    let retry = mn_on_timer(mut p.a, p.now)
+    assert !mn_wire(retry, 1).is_empty() && !mn_wire(retry, 2).is_empty()
+    mn_route(mut p, true, move retry)
+    assert p.a.relay_verified && p.a.relay_pending is .None
+    assert !p2p_core.mc_ct_eq(p.a.relay.tx.key, old_tx)
+    mn_number(mut p, 0)
+    mn_ordered(p.right, 1)
+}}
+
 test "relay: pending rekey with WrongKey discards only pending slot and preserves verified session" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)

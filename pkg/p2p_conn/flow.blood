@@ -218,11 +218,13 @@ priv fn mn_fc_on_window_update(mut cs: CarrierState, flags: u8, sid: u16, max_da
     if (flags & MN_WIN_INITIAL) != 0 {
         cs.peer_wants_fc = true
         cs.peer_init_rx_win = .Some(max_data)
-        for st in mut cs.streams {
-            if !st.tx_win_seen {
-                st.tx_fc_active = true
-                st.tx_max_data = max_data
+        let n = cs.streams.len()
+        for i in 0u64..n {
+            if !cs.streams[i].tx_win_seen {
+                cs.streams[i].tx_fc_active = true
+                cs.streams[i].tx_max_data = max_data
             }
+            let _ = mn_fc_maybe_update(mut cs, i)
         }
         return
     }

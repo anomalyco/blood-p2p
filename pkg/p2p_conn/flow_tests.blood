@@ -341,3 +341,31 @@ test "manual_rx_credit: WINDOW_UPDATE dropped on relay is re-emitted on probe" {
     assert p.right.frames.len() == 2
 }}
 
+test "flow control: late MN_WIN_INITIAL emits WINDOW_UPDATE for already-consumed streams" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
+    let ca = mn_test_config(true)
+    ca.max_stream_rx_bytes = 1024
+    let cb = mn_test_config(false)
+    cb.max_stream_rx_bytes = 1024
+    let p = mn_pair(ca, cb)
+    defer mn_test_wipe(mut p)
+    mft_connect_relay(mut p)
+
+    // Deliver and auto-consume a full 1024-byte window on B before B learns peer_wants_fc.
+    let .Ok(s0) = mn_open_stream(mut p.a) else { assert false; return }
+    let (st, acts) = mn_send(mut p.a, s0, [0x41u8; 1024], p.now)
+    assert st == .Sent
+    mn_route(mut p, true, move acts)
+    let .Some(ib) = mn_st_find(p.b.carrier, s0) else { assert false; return }
+    assert !p.b.carrier.peer_wants_fc && p.b.carrier.streams[ib].rx_max_data == 1024
+
+    // Late MN_WIN_INITIAL arrives at B -> B immediately advances rx_max_data and sends WINDOW_UPDATE.
+    let init_wu = mn_car_encode_window_update(0, 1024, true)
+    let out: Vec<P2pAction> = []
+    mn_receive(mut p.b, false, init_wu, p.now, mut out)
+    assert p.b.carrier.peer_wants_fc && p.b.carrier.streams[ib].rx_max_data == 2048
+    assert !out.is_empty()
+    mn_route(mut p, false, move out)
+    let .Some(ia) = mn_st_find(p.a.carrier, s0) else { assert false; return }
+    assert p.a.carrier.streams[ia].tx_max_data == 2048
+}}
+

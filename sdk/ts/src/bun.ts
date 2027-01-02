@@ -13,6 +13,8 @@ import {
   BP_NO_DEADLINE,
   BP_OK,
   BP_STATS_LEN,
+  BP_VALID,
+  assertNoTrap,
   PollBuffer,
   SendBatchWriter,
   decodeConnStats,
@@ -386,8 +388,15 @@ export class PeerStream implements StreamLike {
   /** @internal */
   readonly _rx = new AsyncQueue<Uint8Array>()
   private localClosed = false
+  /** @internal */
+  _remoteClosed = false
   private _rxBytes = 0
   private _pendingCredit = 0
+
+  /** @internal */
+  get _isDone(): boolean {
+    return this.localClosed && this._remoteClosed
+  }
 
   /** @internal */
   constructor(conn: PeerConn, id: number) {
@@ -429,14 +438,15 @@ export class PeerStream implements StreamLike {
   close(): void {
     if (this.localClosed) return
     this.localClosed = true
-    this.conn._closeStream(this.id)
+    this.conn._closeStream(this.id, this)
   }
 
   /** Abruptly resets this stream in both directions. */
   reset(code = 0): void {
+    if (this.localClosed && this._remoteClosed) return
     this.localClosed = true
     this._closeRx(new StreamResetError(this.id, code))
-    this.conn._resetStream(this.id, code)
+    this.conn._resetStream(this.id, code, this)
   }
 
   /** Adapts this stream into an OpenCode-shaped `Carrier`. */
@@ -459,6 +469,7 @@ export class PeerStream implements StreamLike {
 
   /** @internal */
   _closeRx(err?: unknown): void {
+    this._remoteClosed = true
     if (err !== undefined) {
       this._rxBytes = 0
       this._pendingCredit = 0
@@ -466,10 +477,16 @@ export class PeerStream implements StreamLike {
     this._rx.close(err)
   }
 
+  /** @internal */
+  _markReset(err: unknown): void {
+    this.localClosed = true
+    this._closeRx(err)
+  }
+
   private _onConsumed(n: number): void {
     if (n <= 0) return
     this._rxBytes = this._rxBytes > n ? this._rxBytes - n : 0
-    if (this.conn.rawDataChannel || this.conn.closed) return
+    if (this._remoteClosed || this.conn.rawDataChannel || this.conn.closed) return
     this._pendingCredit += n
     const step = Math.max(1, Math.floor(this.conn._rxHighWaterBytes / 4))
     if (this._pendingCredit >= step || this._rxBytes === 0) {
@@ -1081,7 +1098,11 @@ export class PeerConn {
   }
 
   /** @internal */
-  _closeStream(streamId: number): void {
+  _closeStream(streamId: number, stream?: PeerStream): void {
+    if (stream !== undefined) {
+      if (this.streams.get(streamId) !== stream) return
+      if (stream._isDone) this.streams.delete(streamId)
+    }
     if (this._closed || this._handle === 0n) return
     const q = this.txQueues.get(streamId)
     if (q && q.head < q.items.length) {
@@ -1093,7 +1114,13 @@ export class PeerConn {
   }
 
   /** @internal */
-  _resetStream(streamId: number, code: number): void {
+  _resetStream(streamId: number, code: number, stream?: PeerStream): void {
+    if (stream !== undefined) {
+      if (this.streams.get(streamId) !== stream) return
+      this.streams.delete(streamId)
+    } else {
+      this.streams.delete(streamId)
+    }
     this.failStreamTxQueue(streamId, new StreamResetError(streamId, code))
     if (this._closed || this._handle === 0n) return
     this.ep._lib.bp_conn_reset_stream(this.ep._engine, this._handle, streamId, code, nowNs())
@@ -1105,8 +1132,7 @@ export class PeerConn {
     if (
       !this.rawDataChannel &&
       this._dialPin.byteLength > 0 &&
-      peerKey !== null &&
-      !keysEqual(peerKey, this._dialPin)
+      (peerKey === null || !keysEqual(peerKey, this._dialPin))
     ) {
       return false
     }
@@ -1147,12 +1173,21 @@ export class PeerConn {
   /** @internal */
   _ensureStream(streamId: number): PeerStream {
     let s = this.streams.get(streamId)
-    if (!s) {
+    if (!s || s._isDone) {
       s = new PeerStream(this, streamId)
       this.streams.set(streamId, s)
       this.incomingStreams.push(s)
     }
     return s
+  }
+
+  /** @internal */
+  _onStreamOpened(streamId: number): void {
+    const existing = this.streams.get(streamId)
+    if (existing && !existing._remoteClosed) return
+    const s = new PeerStream(this, streamId)
+    this.streams.set(streamId, s)
+    this.incomingStreams.push(s)
   }
 
   /** @internal */
@@ -1165,7 +1200,9 @@ export class PeerConn {
 
   /** @internal */
   _onStreamHalfClosed(streamId: number): void {
-    this._ensureStream(streamId)._closeRx()
+    const s = this._ensureStream(streamId)
+    s._closeRx()
+    if (s._isDone) this.streams.delete(streamId)
   }
 
   /** @internal */
@@ -1173,12 +1210,18 @@ export class PeerConn {
     const err = new StreamResetError(streamId, code)
     this.failStreamTxQueue(streamId, err)
     const s = this.streams.get(streamId)
-    if (s) s._closeRx(err)
+    if (s) {
+      this.streams.delete(streamId)
+      s._markReset(err)
+    }
   }
 
   /** @internal */
   _onHalfClosed(): void {
-    for (const s of this.streams.values()) s._closeRx()
+    for (const [sid, s] of this.streams) {
+      s._closeRx()
+      if (s._isDone) this.streams.delete(sid)
+    }
   }
 
   /** @internal */
@@ -1203,6 +1246,7 @@ export class PeerConn {
     this.incomingStreams.close()
     const clean = reason === CloseReason.LocalClose || reason === CloseReason.RemoteClose
     for (const s of this.streams.values()) s._closeRx(clean ? undefined : err)
+    this.streams.clear()
     if (this.closeListeners.size > 0) {
       const fns = [...this.closeListeners]
       this.closeListeners.clear()
@@ -1315,7 +1359,7 @@ export class PeerEndpoint {
       const sock = (fromIpBe !== null ? this.udpV4ByAddr.get(fromIpBe * 65536 + fromPort) : undefined) ?? this.udp
       if (!sock) return
       const conn = this.activeConn!
-      if (this.conns.size > 1) this.udpRoutes.set(ipBe * 65536 + port, conn)
+      this.udpRoutes.set(ipBe * 65536 + port, conn)
       if (sock === this.udp) {
         this.udpBatch.push(data, port, formatIpv4Be(ipBe))
       } else {
@@ -1329,7 +1373,7 @@ export class PeerEndpoint {
       if (!sock) return
       const conn = this.activeConn!
       const dst = formatIpv6(ip)
-      if (this.conns.size > 1) this.udp6Routes.set(`${dst}:${port}`, conn)
+      this.udp6Routes.set(`${dst}:${port}`, conn)
       try { sock.send(data, port, dst) } catch { /* best-effort UDP */ }
       conn._udpPacketsTx++
     },
@@ -1363,7 +1407,7 @@ export class PeerEndpoint {
       if (!this.activeMismatch) this.activeConn!._onFrame(streamId, data)
     },
     onStreamOpened: (streamId) => {
-      if (!this.activeMismatch) this.activeConn!._ensureStream(streamId)
+      if (!this.activeMismatch) this.activeConn!._onStreamOpened(streamId)
     },
     onStreamHalfClosed: (streamId) => {
       if (!this.activeMismatch) this.activeConn!._onStreamHalfClosed(streamId)
@@ -2071,12 +2115,14 @@ export class PeerEndpoint {
         slicePtr(this.acceptTokBuf),
         8n,
       )
-      if (rc > 0) {
-        this._sendReject(key.hex, closeReasonFromCode(rc), protocol)
+      if (rc === 0) {
+        // bp_accept_admit never returns 0 normally; 0 indicates a native Blood trap.
+        this._sendReject(key.hex, CloseReason.Transient, protocol)
+        assertNoTrap(this._lib, "bp_accept_admit")
         return
       }
-      if (rc < 0) {
-        this._sendReject(key.hex, CloseReason.Transient, protocol)
+      if (rc !== BP_VALID) {
+        this._sendReject(key.hex, rc > 0 ? closeReasonFromCode(rc) : CloseReason.Transient, protocol)
         return
       }
       token = this.acceptTokView.getBigUint64(0, true)

@@ -17,8 +17,9 @@ pub fn bp_accept_free(pool: u64) -> i32 {
 }
 
 /// Attempts to reserve a pre-handshake slot for `(protocol, source_tag)` at `now_ns`.
-/// Returns `0` (`BP_OK`) and writes `[token: u64_le]` (8 B) into `out_token` on admission,
-/// a positive `CloseReason` code (`10=PolicyDenied`, `11=Transient`) on rejection,
+/// Returns `1` (`BP_VALID`) and writes `[token: u64_le]` (8 B) into `out_token` on admission
+/// (never `0`, so a Blood FFI trap returning `0` cannot be mistaken for admission),
+/// a `CloseReason` code (`10=PolicyDenied`, `11=Transient`) on rejection,
 /// or a negative `BP_ERR_*` code on error.
 @export("bp_accept_admit")
 pub fn bp_accept_admit(

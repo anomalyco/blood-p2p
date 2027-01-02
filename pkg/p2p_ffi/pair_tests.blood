@@ -71,7 +71,7 @@ test "ffi pair: record verify enforces strict Ed25519 and sig_alg under aws-lc" 
     let sig = provide { crypto.awslc.Sys, crypto.awslc.Live } {
         p2p_core.mc_ed25519_sign(lookup_seed, msg)
     }
-    assert bp_pair_record_verify(1u8, lookup_pub, seq, 1u8, host_id, sig) == p2p_ffi_core.BP_OK
+    assert bp_pair_record_verify(1u8, lookup_pub, seq, 1u8, host_id, sig) == p2p_ffi_core.BP_VALID
     assert bp_pair_record_verify(3u8, lookup_pub, seq, 1u8, host_id, sig) == p2p_ffi_core.BP_ERR_INVALID
     assert bp_pair_record_verify(1u8, lookup_pub, seq + 1u64, 1u8, host_id, sig) == p2p_ffi_core.BP_ERR_AUTH
     assert bp_pair_record_verify(1u8, lookup_pub, seq, 2u8, host_id, sig) == p2p_ffi_core.BP_ERR_AUTH

@@ -92,7 +92,7 @@ pub fn bp_pair_record_verify_impl(
         return BP_ERR_INVALID
     }
     let .Some(hp) = bp_copy32_opt(host_peer_id) else { return BP_ERR_INVALID }
-    if p2p_relay.mr_pair_verify(sig_alg, lookup_pub, seq, status, hp, sig) { BP_OK } else { BP_ERR_AUTH }
+    if p2p_relay.mr_pair_verify(sig_alg, lookup_pub, seq, status, hp, sig) { BP_VALID } else { BP_ERR_AUTH }
 }
 
 /// Starts a single-use joiner session and writes `[handle: u64_le][token_req_frame]` into `out`.

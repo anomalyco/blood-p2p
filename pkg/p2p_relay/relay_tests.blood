@@ -1607,11 +1607,24 @@ test "pair_publish and pair_lookup validate sig, peer key, seq, ttl, expiry, and
     let (ms0, _, _) = mrt_pair_pub_msg(lseed, host_pub, 0, "used", 60)
     assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(ms0), 2 * T_SEC), 0, host)?.code == .Some("stale_seq")
 
-    // Update open -> used -> closed with higher seq and short ttl=5s.
+    // Stale seq is rejected before signature verification.
+    let (ms_bad, _, _) = mrt_pair_pub_msg(lseed, host_pub, 1, "used", 60)
+    ms_bad.sig_hex = .Some(p2p_core.mc_hex_encode([0xBBu8; 64]))
+    assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(ms_bad), 2 * T_SEC), 0, host)?.code == .Some("stale_seq")
+
+    // Redirecting peer_id on a live record is rejected even with a valid signature.
+    let (m_redir, _, _) = mrt_pair_pub_msg(lseed, other_pub, 2, "open", 60)
+    assert mrt_expect_json(mr_sig_on_text(mut s, joiner, std.json.encode(m_redir), 2 * T_SEC), 0, joiner)?.code == .Some("invalid_message")
+
+    // Update open -> used -> closed with higher seq and short ttl=5s; reverting to open is rejected.
     let (m2, _, _) = mrt_pair_pub_msg(lseed, host_pub, 2, "used", 5)
     assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(m2), 3 * T_SEC), 0, host)?.kind == "pair_published"
+    let (m_rev1, _, _) = mrt_pair_pub_msg(lseed, host_pub, 3, "open", 5)
+    assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(m_rev1), 3 * T_SEC), 0, host)?.code == .Some("invalid_message")
     let (m3, _, sig3) = mrt_pair_pub_msg(lseed, host_pub, 3, "closed", 5)
     assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(m3), 4 * T_SEC), 0, host)?.kind == "pair_published"
+    let (m_rev2, _, _) = mrt_pair_pub_msg(lseed, host_pub, 4, "open", 5)
+    assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(m_rev2), 4 * T_SEC), 0, host)?.code == .Some("invalid_message")
 
     // Survives host disconnect while unexpired.
     mr_sig_disconnect(mut s, host)
@@ -1630,6 +1643,9 @@ test "pair_publish and pair_lookup validate sig, peer key, seq, ttl, expiry, and
         let (mi, _, _) = mrt_pair_pub_msg(seed_i, host_pub, 1, "open", 2)
         assert mrt_expect_json(mr_sig_on_text(mut s, host2, std.json.encode(mi), 10 * T_SEC), 0, host2)?.kind == "pair_published"
     }
+    let (m_over_bad, _, _) = mrt_pair_pub_msg([0xED; 32], host_pub, 1, "open", 2)
+    m_over_bad.sig_hex = .Some(p2p_core.mc_hex_encode([0xCCu8; 64]))
+    assert mrt_expect_json(mr_sig_on_text(mut s, host2, std.json.encode(m_over_bad), 11 * T_SEC), 0, host2)?.code == .Some("quota_exceeded")
     let (m_over, _, _) = mrt_pair_pub_msg([0xEE; 32], host_pub, 1, "open", 2)
     assert mrt_expect_json(mr_sig_on_text(mut s, host2, std.json.encode(m_over), 11 * T_SEC), 0, host2)?.code == .Some("quota_exceeded")
     // After expiry at 12s, publishing succeeds again.
