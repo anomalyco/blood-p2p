@@ -199,6 +199,21 @@ priv fn mn_relay_timer(mut r: MnRelay, now: u64, mut out: Vec<P2pAction>) {
     }
 }
 
+/// Retransmits a staged re-handshake reply so a dropped peer `Auth` (after the peer already
+/// verified ours and cleared its own retry timer) still elicits a retry. Bounded so a spoofed
+/// `Init` is discarded once backoff hits 8 s instead of retrying indefinitely.
+priv fn mn_relay_pending_timer(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) {
+    let .Some(p) = std.mem.take(mut c.relay_pending) else { return }
+    if p.retry is .Some(at) && now >= at {
+        if p.retry_ms >= 8000u64 {
+            mn_relay_wipe(mut p)
+            return
+        }
+        mn_relay_timer(mut p, now, mut out)
+    }
+    c.relay_pending = .Some(move p)
+}
+
 priv fn mn_relay_fail(mut c: P2pConn, mut out: Vec<P2pAction>) needs { dtls.Dtls } {
     if c.direct_verified && c.path.via_channel && c.path.active != .None && c.path.active != .Relay {
         mn_relay_reset(mut c)
@@ -410,6 +425,7 @@ priv fn mn_peer_init(mut c: P2pConn, hello: [u8], now: u64, mut out: Vec<P2pActi
                         mn_relay_init(p, mut out)
                         if !p.auth.is_empty() { out.push(.SendRelay { bytes: p.auth.clone() }) }
                         p.reply_after = mn_after_ms(now, MN_RTO_MS)
+                        p.retry = .Some(mn_after_ms(now, std.num.max(MN_RTO_MS, p.retry_ms)))
                     }
                     c.relay_pending = .Some(move p)
                     return
@@ -419,6 +435,8 @@ priv fn mn_peer_init(mut c: P2pConn, hello: [u8], now: u64, mut out: Vec<P2pActi
             if now < c.relay_pending_after { return }
             let .Some(p) = mn_relay_build_reply(mut c, hello, parsed) else { return }
             p.reply_after = mn_after_ms(now, MN_RTO_MS)
+            p.retry_ms = MN_RTO_MS
+            p.retry = .Some(mn_after_ms(now, MN_RTO_MS))
             mn_relay_clear_pending(mut c)
             mn_relay_init(p, mut out)
             out.push(.SendRelay { bytes: p.auth.clone() })

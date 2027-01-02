@@ -143,11 +143,10 @@ priv fn mrs_run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.St
             } else if cluster_io_owns_token(tok) {
                 let cl_outs = cluster_io_on_event(mut cluster, ev, mut sig, mut poller, now_mono)
                 if !cl_outs.is_empty() { mrs_dispatch_sig_outs(mut ct, cl_outs, mut sig, mut cluster, mut poller, now_mono) }
-            } else if tok >= MRS_TOKEN_CONN_BASE && tok < MRS_TOKEN_CONN_END {
-                let idx = tok - MRS_TOKEN_CONN_BASE
+            } else if mrs_conn_token_idx(ct, tok) is .Some(idx) {
                 if ev.readable { mrs_on_conn_readable(mut ct, idx, mut sig, mut cluster, mut poller, now_mono) }
-                if ev.writable { mrs_conn_flush_bp(mut ct, idx, mut sig, mut cluster, mut poller, now_mono) }
-                if ev.hangup || ev.error { mrs_conn_close(mut ct, idx, mut sig, mut poller) }
+                if ev.writable && mrs_conn_token_idx(ct, tok) is .Some(_) { mrs_conn_flush_bp(mut ct, idx, mut sig, mut cluster, mut poller, now_mono) }
+                if (ev.hangup || ev.error) && mrs_conn_token_idx(ct, tok) is .Some(_) { mrs_conn_close(mut ct, idx, mut sig, mut poller) }
             }
         }
         mrs_ct_on_timer(mut ct, mut sig, mut poller, now_mono)

@@ -22,7 +22,7 @@ pub fn bp_pair_token_derive(token: [u8], mut out: [u8]) -> i32 {
 
 /// Strictly verifies the Ed25519 signature on a `pair_found` / `pair_publish` rendezvous
 /// record (`status`: `1=open, 2=used, 3=closed`).
-/// Returns `0` (`BP_OK`), `-1` (`BP_ERR_INVALID`), or `-12` (`BP_ERR_AUTH`).
+/// Returns `1` (`BP_VALID`), `-1` (`BP_ERR_INVALID`), or `-12` (`BP_ERR_AUTH`).
 @export("bp_pair_record_verify")
 pub fn bp_pair_record_verify(
     sig_alg: u8, lookup_pub: [u8], seq: u64, status: u8, host_peer_id: [u8], sig: [u8],
@@ -33,7 +33,7 @@ pub fn bp_pair_record_verify(
 }
 
 /// Starts a single-use `opencode-pair-token/2` joiner session and writes
-/// `[handle: u64_le][token_req_frame: 217..=536 B]` (at most 544 bytes) into `out`.
+/// `[handle: u64_le][token_req_frame]` (`<= 553` B for Ed25519/X25519; `BP_PAIR_JOINER_START_MAX_LEN = 16_809` B) into `out`.
 /// Returns total bytes written or a negative `BP_ERR_*` code.
 @export("bp_pair_joiner_start")
 pub fn bp_pair_joiner_start(
@@ -45,9 +45,9 @@ pub fn bp_pair_joiner_start(
     }
 }
 
-/// Decrypts and verifies a `TokenResp` wire frame for `joiner`, checks
+/// Decrypts and verifies a v2 `TokenResp` wire frame for `joiner`, checks
 /// `server_peer_id == expected_host_peer_id` (32 B), wipes session secrets, and writes the
-/// canonical unframed `EnrollResp` body (`39..=9674` B) into `out`.
+/// canonical unframed v2 `EnrollResp` body (`<= 13_741` B, `BP_PAIR_ENROLL_RESP_MAX_LEN`) into `out`.
 /// Returns bytes written or a negative `BP_ERR_*` code.
 @export("bp_pair_joiner_finish")
 pub fn bp_pair_joiner_finish(

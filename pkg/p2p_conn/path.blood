@@ -267,6 +267,7 @@ priv fn mn_choose(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { cry
 }
 
 priv fn mn_promote(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
+    if !c.raw && !c.direct_verified { return }
     let mode = c.path.direct_mode
     let rtt = c.path.direct_rtt_ms
     mn_path_set_direct(mut c.path, true, mode, rtt)
@@ -313,7 +314,7 @@ priv fn mn_received(mut c: P2pConn, channel: bool, pong: bool, now: u64, mut out
             c.path.direct_rtt_ms = p2p_core.mc_sat_sub(now, at) / 1000000
         }
         c.direct_probe = .None
-        if !c.path.direct_up { mn_promote(mut c, now, mut out) }
+        if !c.path.direct_up && (c.raw || c.direct_verified) { mn_promote(mut c, now, mut out) }
     } else {
         c.path.last_rx_ns = .Some(now)
         if pong && c.relay_probe is .Some(at) {

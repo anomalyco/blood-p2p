@@ -326,8 +326,8 @@ priv fn me_dispatch_event(mut ep: Endpoint, mut entry: ConnEntry, move ev: p2p_c
         .Connected { mode, peer_id: peer_key } => {
             if !entry.raw_datachannel {
                 let mismatch = match entry.dial_pin {
-                    .RemoteKey => peer_key is .Some(pk) && !p2p_core.mc_ct_eq(pk, entry.remote_key)
-                    .Key { key } => peer_key is .Some(pk) && !p2p_core.mc_ct_eq(pk, key)
+                    .RemoteKey => match peer_key { .Some(pk) => !p2p_core.mc_ct_eq(pk, entry.remote_key), .None => true }
+                    .Key { key } => match peer_key { .Some(pk) => !p2p_core.mc_ct_eq(pk, key), .None => true }
                     .None => false
                 }
                 if mismatch { return p2p_conn.mn_abort(mut entry.conn, .IdentityMismatch) }

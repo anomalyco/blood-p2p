@@ -7,7 +7,7 @@ test "bp_accept_* defaults, custom config, admission, release, eviction, and pen
     let def = bp_accept_new([])
     assert def != 0u64
     let tok_buf = [0u8; 8]
-    assert bp_accept_admit(def, "opencode-pair-token/2", 1u64, 100u64, mut tok_buf) == 0i32
+    assert bp_accept_admit(def, "opencode-pair-token/2", 1u64, 100u64, mut tok_buf) == p2p_ffi_core.BP_VALID
     let t1 = std.bytes.load_u64_le(tok_buf, 0u64)
     assert t1 != 0u64
     assert bp_accept_admit(def, "unknown/1", 1u64, 100u64, mut tok_buf) == 10i32 // PolicyDenied
@@ -31,11 +31,11 @@ test "bp_accept_* defaults, custom config, admission, release, eviction, and pen
     b.push_u64_le(2u64)
     let pool = bp_accept_new(b.into_vec())
     assert pool != 0u64
-    assert bp_accept_admit(pool, proto, 42u64, 0u64, mut tok_buf) == 0i32
+    assert bp_accept_admit(pool, proto, 42u64, 0u64, mut tok_buf) == p2p_ffi_core.BP_VALID
     // Same source hits max_per_source=1 -> Transient (11).
     assert bp_accept_admit(pool, proto, 42u64, 0u64, mut tok_buf) == 11i32
     // Different source succeeds, 3rd hits max_total=2 -> Transient (11).
-    assert bp_accept_admit(pool, proto, 43u64, 0u64, mut tok_buf) == 0i32
+    assert bp_accept_admit(pool, proto, 43u64, 0u64, mut tok_buf) == p2p_ffi_core.BP_VALID
     assert bp_accept_admit(pool, proto, 44u64, 0u64, mut tok_buf) == 11i32
     // Evict after 10 ms.
     assert bp_accept_evict(pool, 10_000_000u64) == 2i32

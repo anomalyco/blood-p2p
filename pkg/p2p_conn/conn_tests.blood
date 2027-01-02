@@ -661,6 +661,57 @@ test "direct channel requires the pinned Ed25519 proof even with a valid DTLS ce
     assert p.left.connected.is_empty() && p.left.frames.is_empty()
 }}
 
+test "malformed v2 id_proof (kind 6) aborts without verifying, promoting, or flushing data" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    // Queue an unacked outbound frame on A (do not route it to B so it stays queued for replay).
+    let (st, _relay_acts) = mn_send(mut p.a, 0, b"secret-payload", p.now)
+    assert st == .Sent && mn_car_has_unacked(p.a.carrier)
+
+    // Simulate a nominated direct channel awaiting id_proof verification.
+    p.a.path.direct_mode = .DirectV4
+    p.a.channel = .Some(0u16)
+    p.a.remote_fp = .Some(p.b.cert.fingerprint)
+    assert !p.a.direct_verified && !p.a.path.direct_up
+
+    // mn_promote itself must refuse to promote an unverified non-raw direct channel.
+    let noop: Vec<P2pAction> = []
+    mn_promote(mut p.a, p.now, mut noop)
+    assert !p.a.path.direct_up && p.a.path.active == .Relay && noop.is_empty()
+
+    // Construct a kind == 6 frame that passes mn_car_valid (version 2, >= 7 B body)
+    // but fails mc_decode_id_proof (pk_len = 0).
+    let bad = mn_car_header(6, 0, 0, 0, 1 + p2p_core.MC_MIN_ID_PROOF_BYTES)
+    bad.push_byte(2)
+    bad.push_byte(p2p_core.MC_SIG_ALG_ED25519)
+    bad.push_u16_be(0)
+    bad.push_bytes([0u8; 4])
+    let raw = bad.into_vec()
+    assert mn_car_valid(raw)
+
+    let out: Vec<P2pAction> = []
+    mn_receive(mut p.a, true, raw, p.now, mut out)
+    assert !p.a.direct_verified
+    assert !p.a.path.direct_up
+    assert p.a.path.active != .DirectV4
+    assert mn_stats(p.a).bytes_tx_direct == 0
+    assert mn_phase(p.a) == .Closed
+    let saw_mismatch = false
+    for act in out {
+        match act {
+            .SendUdp { .. } => assert false
+            .Event { ev } => match ev {
+                .Closed { reason, .. } => { if reason == .IdentityMismatch { saw_mismatch = true } }
+                .PathChanged { .. } | .Connected { .. } => assert false
+                _ => ()
+            }
+            _ => ()
+        }
+    }
+    assert saw_mismatch
+}}
+
 test "trickled candidate and SCTP backpressure preserve carrier sequence and bytes" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
@@ -900,12 +951,12 @@ test "SDP rejects undersized identity proof limits and accepts unlimited message
     defer mn_test_wipe(mut p)
     let offer = mn_offer(mut p)
     assert offer.contains("a=max-message-size:65511")
-    let small = offer.replace("size:65511", "size:109")
+    let small = offer.replace("size:65511", "size:115")
     assert mn_on_offer(mut p.b, small, 1) is .Err(.InvalidFormat)
     let unlimited = offer.replace("size:65511", "size:0")
     let .Ok((answer, _)) = mn_on_offer(mut p.b, unlimited, 1) else { assert false; return }
-    assert mn_on_answer(mut p.a, answer.replace("size:65511", "size:1"), 1) is .Err(.InvalidFormat)
-    assert mn_on_answer(mut p.a, answer.replace("size:65511", "size:110"), 1) is .Ok(_)
+    assert mn_on_answer(mut p.a, answer.replace("size:65511", "size:115"), 1) is .Err(.InvalidFormat)
+    assert mn_on_answer(mut p.a, answer.replace("size:65511", "size:116"), 1) is .Ok(_)
 }}
 
 test "relay survives DTLS sealing failure and carries pending data" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {

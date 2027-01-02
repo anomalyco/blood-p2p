@@ -31,6 +31,7 @@ priv struct ClusterConn {
     tx: std.bytes.Bytes
     tx_off: u64
     want_writable: bool
+    gen: u32
 }
 
 priv struct ClusterTarget {
@@ -51,6 +52,7 @@ pub struct ClusterIo {
     peers_host: str
     state: p2p_relay.Cluster
     priv conns: Vec<Option<ClusterConn>>
+    priv gens: Vec<u32>
     priv targets: Vec<ClusterTarget>
     next_refresh_ns: u64
     dropped_tx: u64
@@ -68,6 +70,7 @@ pub fn cluster_io_disabled() -> ClusterIo {
         peers_host: "",
         state: p2p_relay.mr_cl_new([0u8; 16], "", [0u8; 32], [0u8; 32]),
         conns: [],
+        gens: [],
         targets: [],
         next_refresh_ns: std.u64.MAX,
         dropped_tx: 0,
@@ -124,6 +127,7 @@ pub fn cluster_io_new(
         peers_host: c.peers_host.clone(),
         state,
         conns: [],
+        gens: [],
         targets: [],
         next_refresh_ns: now_mono,
         dropped_tx: 0,
@@ -142,13 +146,14 @@ priv fn cl_conn_put(mut conns: Vec<Option<ClusterConn>>, idx: u64, move conn: Cl
     if std.mem.replace(mut conns[idx], .Some(move conn)) is .Some(old) { cl_conn_drop(move old) }
 }
 
-priv fn cl_alloc_slot(mut conns: Vec<Option<ClusterConn>>) -> Option<u64> {
+priv fn cl_alloc_slot(mut conns: Vec<Option<ClusterConn>>, mut gens: Vec<u32>) -> Option<u64> {
     for i in 0u64..conns.len() {
         if conns[i] is .None { return .Some(i) }
     }
     if conns.len() >= MRS_CL_MAX_CONNS { return .None }
     let idx = conns.len()
     conns.push(.None)
+    gens.push(1u32)
     .Some(idx)
 }
 
@@ -192,6 +197,7 @@ priv fn cl_close_idx(
     if idx >= io.conns.len() { return }
     let old = std.mem.replace(mut io.conns[idx], .None)
     let conn = match move old { .Some(c) => c, .None => return }
+    io.gens[idx] = io.gens[idx].wrapping_add(1)
     let link = conn.link
     let key = conn.target_key.clone()
     let ClusterConn { fd, rx, tx, .. } = move conn
@@ -245,7 +251,7 @@ priv fn cl_flush_idx(
         let need_w = conn.tx_off < conn.tx.len()
         if need_w != conn.want_writable {
             let interest = if need_w { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
-            let tok = std.sys.Token { raw: MRS_TOKEN_CLUSTER_BASE + idx }
+            let tok = cl_token(idx, conn.gen)
             try { std.sys.Poll.modify(mut poller, fd.borrow().raw_fd(), tok, interest)? } catch {
                 std.sys.IoError { .. } => { ok = false }
             }
@@ -424,10 +430,11 @@ priv fn cl_accept(
         try { std.sys.Net.set_nonblocking(fd, true)? } catch {
             std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd); continue }
         }
-        let .Some(idx) = cl_alloc_slot(mut io.conns) else {
+        let .Some(idx) = cl_alloc_slot(mut io.conns, mut io.gens) else {
             std.sys.Net.close_quiet(move fd); continue
         }
-        let tok = std.sys.Token { raw: MRS_TOKEN_CLUSTER_BASE + idx }
+        let gen = io.gens[idx]
+        let tok = cl_token(idx, gen)
         try { std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), tok, std.sys.Interest.of(.Readable))? } catch {
             std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd); continue }
         }
@@ -435,7 +442,7 @@ priv fn cl_accept(
             fd: .Some(move fd), link: p2p_relay.mr_cl_null_link(), connecting: false,
             outbound: false, authed: false, target_key: "", started_ns: now_ns,
             rx: std.bytes.Bytes.with_capacity(4096), tx: std.bytes.Bytes.with_capacity(4096),
-            tx_off: 0, want_writable: false,
+            tx_off: 0, want_writable: false, gen,
         })
         cl_start_handshake(mut io, idx, mut sig, mut poller, now_ns)
     }
@@ -482,7 +489,7 @@ priv fn cl_dial_target(
     mut io: ClusterIo, addr: std.sys.SocketAddr, key: str,
     mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller, now_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
-    let .Some(idx) = cl_alloc_slot(mut io.conns) else {
+    let .Some(idx) = cl_alloc_slot(mut io.conns, mut io.gens) else {
         cl_bump_backoff(mut io.targets, key, now_ns); return
     }
     let started = std.sys.Net.connect_start(addr) catch {
@@ -493,7 +500,8 @@ priv fn cl_dial_target(
         .InProgress { fd: f } => (move f, false)
     }
     let interest = if connected { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Readable).with(.Writable) }
-    let tok = std.sys.Token { raw: MRS_TOKEN_CLUSTER_BASE + idx }
+    let gen = io.gens[idx]
+    let tok = cl_token(idx, gen)
     try { std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), tok, interest)? } catch {
         std.sys.IoError { .. } => {
             std.sys.Net.close_quiet(move fd)
@@ -505,14 +513,26 @@ priv fn cl_dial_target(
         fd: .Some(move fd), link: p2p_relay.mr_cl_null_link(), connecting: !connected,
         outbound: true, authed: false, target_key: key.clone(), started_ns: now_ns,
         rx: std.bytes.Bytes.with_capacity(4096), tx: std.bytes.Bytes.with_capacity(4096),
-        tx_off: 0, want_writable: !connected,
+        tx_off: 0, want_writable: !connected, gen,
     })
     if connected { cl_start_handshake(mut io, idx, mut sig, mut poller, now_ns) }
 }
 
+priv fn cl_token(idx: u64, gen: u32) -> std.sys.Token {
+    std.sys.Token { raw: (gen.to_u64() << 32) | (MRS_TOKEN_CLUSTER_BASE + idx) }
+}
+
+priv fn cl_token_idx(io: ClusterIo, tok: u64) -> Option<u64> {
+    let low = tok & 0xffff_ffffu64
+    if low < MRS_TOKEN_CLUSTER_BASE || low >= MRS_TOKEN_CLUSTER_END { return .None }
+    let idx = low - MRS_TOKEN_CLUSTER_BASE
+    if idx < io.gens.len() && io.gens[idx] == (tok >> 32).to_u32() { .Some(idx) } else { .None }
+}
+
 /// Returns `true` when `tok` belongs to the cluster listener or a cluster TCP connection.
 pub fn cluster_io_owns_token(tok: u64) -> bool {
-    tok == MRS_TOKEN_CLUSTER_LISTEN || (tok >= MRS_TOKEN_CLUSTER_BASE && tok < MRS_TOKEN_CLUSTER_END)
+    let low = tok & 0xffff_ffffu64
+    tok == MRS_TOKEN_CLUSTER_LISTEN || (low >= MRS_TOKEN_CLUSTER_BASE && low < MRS_TOKEN_CLUSTER_END)
 }
 
 /// Handles one `PollEvent` owned by `ClusterIo`, returning any local `SigOut`s to deliver.
@@ -527,8 +547,7 @@ pub fn cluster_io_on_event(
         cl_accept(mut io, mut sig, mut poller, now_ns)
         return deliver
     }
-    if tok < MRS_TOKEN_CLUSTER_BASE || tok >= MRS_TOKEN_CLUSTER_END { return deliver }
-    let idx = tok - MRS_TOKEN_CLUSTER_BASE
+    let .Some(idx) = cl_token_idx(io, tok) else { return deliver }
     let is_connecting = idx < io.conns.len() && (io.conns[idx] is .Some(c) && c.connecting)
     if is_connecting {
         if ev.writable || ev.error || ev.hangup {
@@ -537,8 +556,8 @@ pub fn cluster_io_on_event(
         return deliver
     }
     if ev.readable { cl_on_readable(mut io, idx, mut sig, mut poller, now_ns, mut deliver) }
-    if ev.writable { cl_flush_idx(mut io, idx, mut sig, mut poller, now_ns) }
-    if ev.hangup || ev.error { cl_close_idx(mut io, idx, mut sig, mut poller, now_ns) }
+    if ev.writable && cl_token_idx(io, tok) is .Some(_) { cl_flush_idx(mut io, idx, mut sig, mut poller, now_ns) }
+    if (ev.hangup || ev.error) && cl_token_idx(io, tok) is .Some(_) { cl_close_idx(mut io, idx, mut sig, mut poller, now_ns) }
     deliver
 }
 

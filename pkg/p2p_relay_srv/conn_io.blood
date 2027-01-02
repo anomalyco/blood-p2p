@@ -5,6 +5,17 @@ namespace p2p_relay_srv
 priv const MRS_TOKEN_CONN_BASE: u64 = 0x2000_0000
 priv const MRS_TOKEN_CONN_END: u64 = 0x2010_0000
 
+priv fn mrs_conn_token(idx: u64, gen: u32) -> std.sys.Token {
+    std.sys.Token { raw: (gen.to_u64() << 32) | (MRS_TOKEN_CONN_BASE + idx) }
+}
+
+priv fn mrs_conn_token_idx(ct: ConnTable, tok: u64) -> Option<u64> {
+    let low = tok & 0xffff_ffffu64
+    if low < MRS_TOKEN_CONN_BASE || low >= MRS_TOKEN_CONN_END { return .None }
+    let idx = low - MRS_TOKEN_CONN_BASE
+    if idx < ct.gens.len() && ct.gens[idx] == (tok >> 32).to_u32() { .Some(idx) } else { .None }
+}
+
 priv const MRS_NO_CONN: u64 = std.u64.MAX
 priv const MRS_ACCEPT_BATCH: u64 = 128
 priv const MRS_MAX_HTTP_HEAD: u64 = 8192
@@ -38,11 +49,13 @@ priv struct HttpConn {
     in_frag: bool
     frag_is_bin: bool
     want_writable: bool
+    gen: u32
 }
 
 /// O(1) connection table with a slot free-list, `peer.slot -> conn_idx` map, and one shared RX scratch buffer.
 priv struct ConnTable {
     slots: Vec<Option<HttpConn>>
+    gens: Vec<u32>
     free: Vec<u64>
     peer_to_conn: Vec<u64>
     max_conns: u64
@@ -66,6 +79,7 @@ priv fn mrs_ct_new_with_tx(max_conns: u64, max_data_tx_bytes: u64) -> ConnTable 
     let data_cap = std.num.max(max_data_tx_bytes, MRS_MIN_DATA_TX_BYTES)
     ConnTable {
         slots: [],
+        gens: [],
         free: [],
         peer_to_conn: [],
         max_conns,
@@ -86,11 +100,11 @@ priv fn mrs_dec_timed(mut ct: ConnTable) {
     if ct.timed_count > 0 { ct.timed_count -= 1 }
 }
 
-priv fn mrs_conn_new(move fd: std.os.Fd, now_ns: u64) -> HttpConn {
+priv fn mrs_conn_new(move fd: std.os.Fd, gen: u32, now_ns: u64) -> HttpConn {
     HttpConn {
         fd: .Some(move fd), phase: .HttpHead { deadline_ns: p2p_core.mc_sat_add(now_ns, MRS_HTTP_HEAD_TIMEOUT_NS) },
         rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
-        tx_off: 0, frag: std.bytes.Bytes.new(), in_frag: false, frag_is_bin: false, want_writable: false,
+        tx_off: 0, frag: std.bytes.Bytes.new(), in_frag: false, frag_is_bin: false, want_writable: false, gen,
     }
 }
 
@@ -142,6 +156,7 @@ priv fn mrs_conn_close(
     }
     mrs_partial_clear(mut ct, idx)
     mrs_bp_clear_dest(mut ct, idx)
+    ct.gens[idx] = ct.gens[idx].wrapping_add(1)
     ct.free.push(idx)
     let HttpConn { fd, phase, .. } = move conn
     if phase is .WebSocket { peer } {
@@ -178,7 +193,7 @@ priv fn mrs_conn_queue2(mut conn: HttpConn, a: [u8], b: [u8], max_tx_bytes: u64)
 priv fn mrs_set_writable(mut conn: HttpConn, fd: std.os.Fd, idx: u64, need_w: bool, mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
     if need_w == conn.want_writable { return true }
     let interest = if need_w { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
-    let tok = std.sys.Token { raw: MRS_TOKEN_CONN_BASE + idx }
+    let tok = mrs_conn_token(idx, conn.gen)
     try { std.sys.Poll.modify(mut poller, fd.borrow().raw_fd(), tok, interest)? } catch {
         std.sys.IoError { .. } => return false
     }
@@ -639,12 +654,14 @@ priv fn mrs_accept_conns(
         } else if ct.slots.len() < ct.max_conns {
             let next_i = ct.slots.len()
             ct.slots.push(.None)
+            ct.gens.push(1u32)
             next_i
         } else {
             std.sys.Net.close_quiet(move fd)
             continue
         }
-        let tok = std.sys.Token { raw: MRS_TOKEN_CONN_BASE + idx }
+        let gen = ct.gens[idx]
+        let tok = mrs_conn_token(idx, gen)
         try { std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), tok, std.sys.Interest.of(.Readable))? } catch {
             std.sys.IoError { .. } => {
                 ct.free.push(idx)
@@ -652,7 +669,7 @@ priv fn mrs_accept_conns(
                 continue
             }
         }
-        mrs_conn_put(mut ct, idx, mrs_conn_new(move fd, now_ns))
+        mrs_conn_put(mut ct, idx, mrs_conn_new(move fd, gen, now_ns))
         ct.timed_count += 1
     }
 }

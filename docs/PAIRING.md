@@ -133,7 +133,7 @@ prototypes emitted into `blood_p2p.h`):
 |---|---|---|
 | `bp_pair_token_parse(input, out)` | Parse 22-char base64url token or URL/path | 16 B raw token (`16`) |
 | `bp_pair_token_derive(token, out)` | HKDF-SHA256 key derivation from 16 B token | `[lookup_pub: 32][lookup_id: 32][psk: 32]` (`96`); `lookup_seed` wiped and omitted |
-| `bp_pair_record_verify(sig_alg, lookup_pub, seq, status, host_peer_id, sig)` | Strict tagged signature check on v2 `pair_found` (`status`: `1=open, 2=used, 3=closed`) | `0` (`BP_OK`), `-1` (`BP_ERR_INVALID`), or `-12` (`BP_ERR_AUTH`) |
+| `bp_pair_record_verify(sig_alg, lookup_pub, seq, status, host_peer_id, sig)` | Strict tagged signature check on v2 `pair_found` (`status`: `1=open, 2=used, 3=closed`) | `1` (`BP_VALID`; never `0` so traps cannot look valid), `-1` (`BP_ERR_INVALID`), or `-12` (`BP_ERR_AUTH`) |
 | `bp_pair_joiner_start(keys, client_seed, role, name, platform, rand64, out)` | Build v2 `TokenReq` and allocate generation-stamped `std.hot` joiner handle | `[handle: u64_le][token_req_frame]` (`<= 553` B for Ed25519/X25519; `BP_PAIR_JOINER_START_MAX_LEN = 16_809`) |
 | `bp_pair_joiner_finish(joiner, resp_frame, expected_host_peer_id, out)` | Verify v2 `TokenResp` + `server_peer_id == expected_host_peer_id` (32 B hashed `peer_id`), wipe secrets | Canonical unframed v2 `EnrollResp` body (§3, `<= 13_741` B) |
 | `bp_pair_joiner_free(joiner)` | Wipe and release joiner handle (always call, even after `finish`) | `0` (`BP_OK`) or `-1` (`BP_ERR_INVALID`) |

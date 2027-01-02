@@ -15,6 +15,7 @@ export const BP_VERSION = 0x0003_0000
 export const BP_NO_DEADLINE = 0xffff_ffff_ffff_ffffn
 
 export const BP_OK = 0
+export const BP_VALID = 1
 export const BP_ERR_INVALID = -1
 export const BP_ERR_BUF_TOO_SMALL = -2
 export const BP_ERR_BUSY = -3
@@ -133,6 +134,7 @@ const SYMBOLS = {
   bp_pair_joiner_finish: { args: [U64, PTR, U64, PTR, U64, PTR, U64], returns: I32 },
   bp_pair_joiner_free: { args: [U64], returns: I32 },
   blood_thread_enter: { args: [], returns: I32 },
+  blood_last_trap_code: { args: [], returns: I32 },
 } as const
 
 export type BloodP2pSymbols = ReturnType<typeof dlopen<typeof SYMBOLS>>["symbols"]
@@ -183,11 +185,23 @@ export function loadBloodP2p(libPath?: string): BloodP2pSymbols {
   const lib = dlopen(resolved, SYMBOLS)
   lib.symbols.blood_thread_enter()
   const ver = lib.symbols.bp_version()
+  assertNoTrap(lib.symbols, "bp_version")
   if (ver !== BP_VERSION) {
     throw new Error(`blood_p2p ABI mismatch: expected 0x${BP_VERSION.toString(16)}, got 0x${ver.toString(16)}`)
   }
   libCache.set(resolved, lib.symbols)
   return lib.symbols
+}
+
+/**
+ * Throws if the most recent native `blood_p2p` FFI call on this thread trapped.
+ * Native Blood cdylib exports return `0` on trap, which collides with `BP_OK` (`0`).
+ */
+export function assertNoTrap(lib: BloodP2pSymbols, fnName: string): void {
+  const code = lib.blood_last_trap_code()
+  if (code !== 0) {
+    throw new Error(`blood_p2p native trap in ${fnName} (code ${code})`)
+  }
 }
 
 /** Returns `ptr(buf)` or `null` for empty slices (`bun:ffi`'s `ptr()` throws on 0-length buffers). */

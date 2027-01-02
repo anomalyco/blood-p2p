@@ -18,7 +18,12 @@ pub const BP_STATS_LEN: u64 = 82u64
 pub const BP_DESCRIBE_MAX_LEN: u64 = 97u64
 
 /// Status and error codes returned by `bp_*` entrypoints.
+/// Note: native Blood `cdylib`/`staticlib` exports return `0` on a runtime trap,
+/// so security-decision entrypoints (`bp_pair_record_verify`, `bp_accept_admit`)
+/// return `BP_VALID` (`1`) instead of `BP_OK` (`0`). Callers of `BP_OK`-returning
+/// entrypoints should also check `blood_last_trap_code() == 0` when `0` is returned.
 pub const BP_OK: i32 = 0i32
+pub const BP_VALID: i32 = 1i32
 pub const BP_ERR_INVALID: i32 = -1i32
 pub const BP_ERR_BUF_TOO_SMALL: i32 = -2i32
 pub const BP_ERR_BUSY: i32 = -3i32

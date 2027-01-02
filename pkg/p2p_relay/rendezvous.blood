@@ -201,10 +201,11 @@ priv fn mr_pair_upsert(
     if !p2p_core.mc_sig_alg_supported(sig_alg) {
         return .Err(("invalid_message", "unsupported sig_alg"))
     }
-    let clamped: u64 = std.num.min(ttl_secs, MR_PAIR_MAX_TTL_SECS)
-    if !mr_pair_verify(sig_alg, lookup_pub, seq, status, peer_id, sig) {
-        return .Err(("invalid_signature", "invalid pair_publish signature"))
+    if !mr_pair_status_valid(status) {
+        return .Err(("invalid_message", "invalid status"))
     }
+    let clamped: u64 = std.num.min(ttl_secs, MR_PAIR_MAX_TTL_SECS)
+    // Run cheap seq, ownership, transition, and quota checks before signature verification.
     let lookup_id = p2p_core.mc_peer_id(sig_alg, lookup_pub)
     let new_bytes = mr_pair_rec_bytes(lookup_pub, sig)
     mr_pair_maybe_prune(mut t, now_ns)
@@ -217,22 +218,20 @@ priv fn mr_pair_upsert(
             if seq <= prev.seq {
                 return .Err(("stale_seq", "seq must be greater than previous seq"))
             }
+            if mr_key32(prev.peer_id) != hk {
+                return .Err(("invalid_message", "cannot redirect peer_id on live pairing record"))
+            }
+            if prev.status != MR_PAIR_STATUS_OPEN && status == MR_PAIR_STATUS_OPEN {
+                return .Err(("invalid_message", "cannot revert pairing record to open"))
+            }
             if new_bytes > prev_bytes && p2p_core.mc_sat_add(p2p_core.mc_sat_sub(t.used_bytes, prev_bytes), new_bytes) > t.max_bytes {
                 mr_pair_prune_on_cap(mut t, now_ns)
                 if p2p_core.mc_sat_add(p2p_core.mc_sat_sub(t.used_bytes, prev_bytes), new_bytes) > t.max_bytes {
                     return .Err(("table_full", "pairing rendezvous byte budget full"))
                 }
             }
-            let prev_hk = mr_key32(prev.peer_id)
-            if prev_hk != hk {
-                if mr_pair_peer_count(t, hk) >= t.max_per_peer {
-                    mr_pair_prune_on_cap(mut t, now_ns)
-                }
-                if mr_pair_peer_count(t, hk) >= t.max_per_peer {
-                    return .Err(("quota_exceeded", "per-peer pairing record limit reached"))
-                }
-                mr_pair_dec_peer(mut t, prev_hk)
-                mr_pair_inc_peer(mut t, hk)
+            if !mr_pair_verify(sig_alg, lookup_pub, seq, status, peer_id, sig) {
+                return .Err(("invalid_signature", "invalid pair_publish signature"))
             }
             t.used_bytes = p2p_core.mc_sat_add(p2p_core.mc_sat_sub(t.used_bytes, prev_bytes), new_bytes)
             let _ = t.records.insert(lk, PairRecord { lookup_id, peer_id, seq, status, sig_alg, lookup_pub: lookup_pub.clone(), sig: sig.clone(), expires_ns })
@@ -253,6 +252,9 @@ priv fn mr_pair_upsert(
     }
     if t.records.len() >= t.max_records || p2p_core.mc_sat_add(t.used_bytes, new_bytes) > t.max_bytes {
         return .Err(("table_full", "pairing rendezvous table full"))
+    }
+    if !mr_pair_verify(sig_alg, lookup_pub, seq, status, peer_id, sig) {
+        return .Err(("invalid_signature", "invalid pair_publish signature"))
     }
     t.used_bytes = p2p_core.mc_sat_add(t.used_bytes, new_bytes)
     let _ = t.records.insert(lk, PairRecord { lookup_id, peer_id, seq, status, sig_alg, lookup_pub: lookup_pub.clone(), sig: sig.clone(), expires_ns })

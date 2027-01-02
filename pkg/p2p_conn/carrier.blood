@@ -614,6 +614,7 @@ priv fn mn_receive(mut c: P2pConn, channel: bool, raw: [u8], now: u64, mut out: 
     if raw[2] == MN_KIND_WINDOW_UPDATE {
         mn_fc_on_window_update(mut c.carrier, raw[3], std.bytes.load_u16_be(raw, 4), std.bytes.load_u64_be(raw, MN_HEADER))
         mn_received(mut c, channel, false, now, mut out)
+        if (raw[3] & MN_WIN_INITIAL) != 0 { mn_fc_flush_pending(mut c, now, mut out) }
         return
     }
     let buffered = c.carrier.rx_bytes
@@ -626,6 +627,9 @@ priv fn mn_receive(mut c: P2pConn, channel: bool, raw: [u8], now: u64, mut out: 
         }
         c.peer_id = .Some(pid)
         c.direct_verified = true
+    } else if raw[2] == 6 {
+        mn_finish(mut c, .IdentityMismatch, mut out)
+        return
     }
     if rx.duplicate { c.stats.dup_frames_dropped = c.stats.dup_frames_dropped.saturating_add(1) }
     if raw[2] == 1 && (!rx.delivered.is_empty() || c.carrier.rx_bytes > buffered) {
