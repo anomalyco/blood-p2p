@@ -92,6 +92,7 @@ pub struct DtlsSession {
     send_number: u16
     recv_number: u16
     hvr_count: u8
+    budget: DtlsReassemblyBudget
     pending: Vec<DtlsPartial>
     flight: Vec<DtlsFlightRecord>
     deadline: Option<u64>
@@ -110,10 +111,9 @@ priv fn md_p256_scalar_valid(scalar: [u8; 32]) -> bool {
         0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84,
         0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
     ]
-    let nz = false
-    for b in scalar {
-        if b != 0 { nz = true; break }
-    }
+    let nz = for b in scalar {
+        if b != 0 { break true }
+    } else { false }
     if !nz { return false }
     for i in 0u64..32 {
         if scalar[i] < order[i] { return true }
@@ -160,7 +160,7 @@ pub fn md_new(cfg: DtlsConfig, seed: [u8; 32], now_ns: u64) -> DtlsSession needs
         master: [], tx: md_empty_keys(), rx: md_empty_keys(), seq: [0u64; 2],
         epoch: 0, window: md_replay_new(),
         transcript: std.bytes.Bytes.new(), send_number: 0, recv_number: 0, hvr_count: 0,
-        pending: [], flight: [], deadline: .None, expiry: now_ns, delay: 0,
+        budget: md_budget(), pending: [], flight: [], deadline: .None, expiry: now_ns, delay: 0,
         last_finished: [0u8; 12],
         early_ccs: false,
         early_fin_seq: 0,
@@ -347,7 +347,7 @@ priv fn md_receive_handshake(mut s: DtlsSession, tag: [u8], data: [u8], now: u64
         if f.number < s.recv_number || f.number - s.recv_number >= 16 { continue }
         if s.epoch == 0 {
             if !md_kind_ok(s, f.number, f.kind) { continue }
-            md_insert_unauth(mut s.pending, f, body)
+            md_insert_unauth(mut s.pending, mut s.budget, f, body)?
         } else {
             md_insert(mut s.pending, f, body)?
         }
@@ -468,6 +468,8 @@ priv fn md_records(mut s: DtlsSession, tag: [u8], raw: [u8], now: u64, mut out: 
 pub fn md_on_datagram(mut s: DtlsSession, peer_tag: [u8], raw: [u8], now_ns: u64) -> Vec<DtlsOut> needs { crypto.Crypto } {
     let out: Vec<DtlsOut> = []
     if s.state == DtlsState.Handshaking || s.state == DtlsState.Established {
+        s.budget.packet_bytes = 0
+        s.budget.packet_slots = 0
         md_records(mut s, peer_tag, raw, now_ns, mut out) catch { e => md_abort(mut s, e, mut out) }
     }
     out

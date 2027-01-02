@@ -236,6 +236,8 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
     if !p2p_core.mc_seq32_le(tx.cum_ack, s.cum_tsn_ack)
         || !p2p_core.mc_seq32_le(s.cum_tsn_ack, tx.highest_sent) { return }
     if s.gap_blocks.len() > 0 {
+        let (first, _) = s.gap_blocks[0]
+        if first <= 1 { return }
         let (_, last) = s.gap_blocks[s.gap_blocks.len() - 1]
         if !p2p_core.mc_seq32_le(s.cum_tsn_ack.wrapping_add(last.to_u32()), tx.highest_sent) { return }
     }
@@ -328,13 +330,13 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
                 tx.queue[i].fast = true
                 tx.rtx_count += 1
                 if tx.cc.recovery is .None { sc_loss(mut tx.cc, true, tx.highest_sent) }
-                tx.t3 = .None
             }
         }
     }
-    if tx.flight == 0 {
+    // Only cumulative progress releases retained packets, even at zero flight.
+    if tx.flight == 0 { tx.cc.partial_bytes_acked = 0 }
+    if tx.head == tx.unsent {
         tx.t3 = .None
-        tx.cc.partial_bytes_acked = 0
     } else if tx.t3 is .None {
         tx.t3 = .Some(p2p_core.mc_sat_add(now, tx.cc.rto))
     }

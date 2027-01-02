@@ -89,20 +89,45 @@ priv fn md_insert(mut slots: Vec<DtlsPartial>, f: DtlsFragment, part: [u8]) fail
     md_cover(mut slots[index], f, part)?
 }
 
-/// Epoch-0 records are unauthenticated: replace a conflicting partial so one spoofed
-/// fragment cannot permanently wedge a handshake slot, and evict strictly later
-/// out-of-order slots when full so future spam cannot starve `recv_number`.
-priv fn md_insert_unauth(mut slots: Vec<DtlsPartial>, f: DtlsFragment, part: [u8]) {
-    loop {
-        let err = try { md_insert(mut slots, f, part)?; return } catch { e => e }
-        if err == p2p_core.P2pErr.InvalidFormat {
-            if !md_drop(mut slots, f.number) { return }
-        } else if err == p2p_core.P2pErr.Full {
-            if !md_evict_after(mut slots, f.number) { return }
-        } else {
-            return
+// Charge payload and bitmap initialization across all records in a datagram,
+// including slots removed by conflicts, eviction, HVR or failed parsing.
+@derive(Copy)
+struct DtlsReassemblyBudget {
+    packet_bytes: u64
+    packet_slots: u64
+    total_bytes: u64
+    total_slots: u64
+}
+
+priv fn md_budget() -> DtlsReassemblyBudget {
+    DtlsReassemblyBudget { packet_bytes: 0, packet_slots: 0, total_bytes: 0, total_slots: 0 }
+}
+
+priv fn md_insert_unauth(mut slots: Vec<DtlsPartial>, mut budget: DtlsReassemblyBudget, f: DtlsFragment, part: [u8]) fails { p2p_core.P2pErr } {
+    // Matching retransmits and continuations never consume allocation credit.
+    // Check before dropping a conflict so excess input cannot erase progress.
+    for i in 0..slots.len() {
+        if slots[i].number != f.number { continue }
+        md_cover(mut slots[i], f, part) catch {
+            p2p_core.P2pErr.InvalidFormat => break
+            e => fail e
         }
+        return
     }
+    let cost = f.size + (f.size + 7) / 8
+    // One pending window plus its bitmap per datagram, eight per handshake.
+    let window = MD_MAX_PENDING_BYTES + MD_MAX_PENDING_BYTES / 8
+    if budget.packet_bytes + cost > window || budget.packet_slots >= 16
+        || budget.total_bytes + cost > 8 * window || budget.total_slots >= 128 { return }
+    let _ = md_drop(mut slots, f.number)
+    while slots.len() >= 16 || md_pending_bytes(slots) + f.size > MD_MAX_PENDING_BYTES {
+        if !md_evict_after(mut slots, f.number) { return }
+    }
+    budget.packet_bytes += cost
+    budget.packet_slots += 1
+    budget.total_bytes += cost
+    budget.total_slots += 1
+    md_insert(mut slots, f, part)?
 }
 
 priv fn md_cover(mut p: DtlsPartial, f: DtlsFragment, part: [u8]) fails { p2p_core.P2pErr } {

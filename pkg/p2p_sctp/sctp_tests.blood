@@ -736,3 +736,86 @@ test "delayed SACK fires well before rto_min on isolated low-RTT packet" { provi
     let _ = sc_on_packet(mut a, sack, sack_at + 2500000)
     assert a.tx.buffered == 0 && a.tx.cc.cwnd == cwnd_before
 }}
+
+test "4095 blocked SSNs stay outside fragment scans and release in order" {
+    let rx = sc_rx(1)
+    let ready: Vec<ScData> = []
+    for i in 1u32..4096 {
+        sc_receive(mut rx, ScData { flags: 3, tsn: i, stream_id: 1, ssn: i.to_u16(), ppid: 53, payload: [1u8] }, mut ready)
+    }
+    assert rx.held_chunks == 4095 && rx.parts.is_empty() && ready.is_empty()
+    for i in 4096u32..4160 {
+        sc_receive(mut rx, ScData { flags: 7, tsn: i, stream_id: 2, ssn: 0, ppid: 53, payload: [2u8] }, mut ready)
+        assert ready.len() == 1 && ready[0].stream_id == 2 && rx.parts.is_empty()
+        ready.clear()
+    }
+    sc_receive(mut rx, ScData { flags: 3, tsn: 4160, stream_id: 2, ssn: 0, ppid: 53, payload: [3u8] }, mut ready)
+    assert ready.len() == 1 && rx.buffered == 4095
+    ready.clear()
+    sc_receive(mut rx, ScData { flags: 3, tsn: 4161, stream_id: 1, ssn: 0, ppid: 53, payload: [0u8] }, mut ready)
+    assert ready.len() == 4096 && rx.held_chunks == 0 && rx.buffered == 0
+    for i in 0u64..ready.len() { assert ready[i].ssn == i.to_u16() }
+}
+
+test "packet scan budget leaves excess DATA for retransmission" { provide { crypto.Unaudited } {
+    let (a, b) = sc_test_pair()
+    let first = a.tx.next_tsn
+    let ready: Vec<ScData> = []
+    for i in 1u32..1025 {
+        sc_receive(mut b.rx, ScData {
+            flags: 7, tsn: first.wrapping_add(i), stream_id: 0, ssn: 0, ppid: 53, payload: [1u8],
+        }, mut ready)
+    }
+    let chunks: Vec<ScChunk> = []
+    for i in 1025u32..1089 {
+        chunks.push(.Data(ScData {
+            flags: 7, tsn: first.wrapping_add(i), stream_id: 0, ssn: 0, ppid: 53, payload: [2u8],
+        }))
+    }
+    let packet = sc_encode(sc_header(a, a.peer.init_tag), chunks)?
+    let _ = sc_on_packet(mut b, packet, 11)
+    assert b.rx.seen.len() > 1024 && b.rx.seen.len() <= 1056
+    let before = b.rx.seen.len()
+    let _ = sc_on_packet(mut b, packet, 12)
+    assert b.rx.seen.len() > before
+    let fill = sc_packet(a, .Data(ScData { flags: 7, tsn: first, stream_id: 0, ssn: 0, ppid: 53, payload: [0u8] }))
+    let _ = sc_on_packet(mut b, fill, 12)
+    let _ = sc_on_packet(mut b, packet, 13)
+    assert b.rx.cum_tsn_ack == first.wrapping_add(1088) && b.rx.seen.is_empty()
+}}
+
+test "gap one is rejected and zero flight retained after SHUTDOWN still fires T3" { provide { crypto.Unaudited } {
+    let (a, b) = sc_test_pair()
+    let first = a.tx.next_tsn
+    let _ = sc_send(mut a, 0, 53, "a", false, 10)
+    let (_, second) = sc_send(mut a, 0, 53, "b", false, 11)
+    let bad = ScSack { cum_tsn_ack: first.wrapping_sub(1), a_rwnd: 0, gap_blocks: [(1, 2)], dup_tsns: [] }
+    let flight = a.tx.flight
+    sc_ack(mut a.tx, bad, 12)
+    assert a.tx.flight == flight && !sc_valid(sc_packet(b, .Sack(move bad)))
+    let gap = sc_packet(b, .Sack(ScSack {
+        cum_tsn_ack: first.wrapping_sub(1), a_rwnd: 65536, gap_blocks: [(2, 2)], dup_tsns: [],
+    }))
+    let _ = sc_on_packet(mut a, gap, 13)
+    let shutdown = sc_packet(b, .Shutdown(first))
+    let _ = sc_on_packet(mut a, shutdown, 14)
+    assert a.tx.flight == 0 && a.tx.buffered == 1
+    let .Some(at) = a.tx.t3 else { assert false; return }
+    let _ = sc_on_packet(mut a, shutdown, 15)
+    assert p2p_core.mc_ct_eq(sc_test_packet(sc_on_timer(mut a, at)), second[0])
+}}
+
+test "withdraw fragmented gaps as a unit while retaining delivered gap reports" {
+    let rx = sc_rx(1)
+    rx.max_rx_bytes = 3
+    let ready: Vec<ScData> = []
+    sc_receive(mut rx, ScData { flags: 2, tsn: 2, stream_id: 1, ssn: 1, ppid: 53, payload: [1u8] }, mut ready)
+    sc_receive(mut rx, ScData { flags: 1, tsn: 3, stream_id: 1, ssn: 1, ppid: 53, payload: [2u8] }, mut ready)
+    sc_receive(mut rx, ScData { flags: 7, tsn: 4, stream_id: 0, ssn: 0, ppid: 53, payload: [3u8] }, mut ready)
+    assert rx.held_chunks == 2 && ready.len() == 1
+    sc_receive(mut rx, ScData { flags: 3, tsn: 1, stream_id: 1, ssn: 0, ppid: 53, payload: [4u8, 5, 6] }, mut ready)
+    assert rx.held_chunks == 0 && rx.buffered == 0 && rx.seen.len() == 1 && rx.seen[0] == 4
+    sc_receive(mut rx, ScData { flags: 2, tsn: 2, stream_id: 1, ssn: 1, ppid: 53, payload: [1u8] }, mut ready)
+    sc_receive(mut rx, ScData { flags: 1, tsn: 3, stream_id: 1, ssn: 1, ppid: 53, payload: [2u8] }, mut ready)
+    assert ready.len() == 3 && ready[2].payload.len() == 2 && rx.cum_tsn_ack == 4
+}

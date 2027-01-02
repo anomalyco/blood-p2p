@@ -817,7 +817,8 @@ test "md_epoch0_poison_hvr_clear_and_pending_byte_cap" { provide { crypto.Unaudi
     } catch { e => e == p2p_core.P2pErr.Full }
     assert over && md_pending_bytes(slots) == 65536
     // Later slot 6 is evicted to make room for earlier slot 1; slot 7 cannot evict 1 or 5.
-    md_insert_unauth(mut slots, DtlsFragment { kind: 2, number: 1, size: 100, offset: 0, len: 1 }, [0x01])
+    let budget = md_budget()
+    md_insert_unauth(mut slots, mut budget, DtlsFragment { kind: 2, number: 1, size: 100, offset: 0, len: 1 }, [0x01])?
     assert md_pending_bytes(slots) <= MD_MAX_PENDING_BYTES
     assert slots.len() == 2 && (slots[0].number == 1 || slots[1].number == 1)
 
@@ -850,4 +851,30 @@ test "md_epoch0_poison_hvr_clear_and_pending_byte_cap" { provide { crypto.Unaudi
     let fin = md_deliver(mut p.server, cli_flight, 7)
     let _ = md_deliver(mut p.client, fin, 8)
     assert md_state(p.client) == DtlsState.Established && md_state(p.server) == DtlsState.Established
+}}
+
+test "epoch zero conflict work is bounded across records and retransmits continue" { provide { crypto.Unaudited } {
+    let p = md_pair(MD_AES, MD_X25519, false, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    let _ = md_start(mut p.client, 0)
+    let packet = std.bytes.Bytes.new()
+    for seq in 0u64..2 {
+        let b = std.bytes.Bytes.new()
+        for i in 0u64..101 {
+            md_fragment(mut b, 11, 1, 32768, 0, [(i % 2).to_u8()])
+        }
+        packet.push_bytes(md_encode(p.server.tx, 0, 0, seq, 22, b)?)
+    }
+    for i in 0u64..12 {
+        let _ = md_on_datagram(mut p.client, "peer", packet, i)
+        assert p.client.budget.packet_bytes <= 73728 && p.client.budget.packet_slots <= 2
+    }
+    assert p.client.budget.total_bytes == 589824 && p.client.budget.total_slots == 16
+    let b = std.bytes.Bytes.new()
+    md_fragment(mut b, 11, 1, 32768, 0, [1u8, 2])
+    let rec = md_encode(p.server.tx, 0, 0, 90, 22, b)?
+    let _ = md_on_datagram(mut p.client, "peer", rec, 15)
+    let _ = md_on_datagram(mut p.client, "peer", rec, 16)
+    assert p.client.pending.len() == 1 && p.client.pending[0].missing == 32766
+    assert p.client.budget.packet_slots == 0
 }}

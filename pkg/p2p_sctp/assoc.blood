@@ -78,6 +78,7 @@ pub fn sc_wipe(mut a: ScAssoc) {
     p2p_core.mc_wipe_vec(mut a.heartbeat_token)
     for f in mut a.tx.queue { p2p_core.mc_wipe_vec(mut f.packet) }
     for d in mut a.rx.parts { p2p_core.mc_wipe_vec(mut d.payload) }
+    for h in mut a.rx.held { p2p_core.mc_wipe_vec(mut h.data.payload) }
     a.channels.clear()
     a.rx = sc_rx(0)
     a.tx = sc_tx(0, 1160, 0)
@@ -332,6 +333,7 @@ pub fn sc_on_packet(mut a: ScAssoc, raw: [u8], now_ns: u64) -> Vec<SctpOut> need
     let pkt = sc_decode(raw) ?? return []
     if !sc_tag_ok(a, pkt) { return [] }
     if a.finished { return sc_late_ack(a, pkt) }
+    let remaining = SC_SCAN_BUDGET
     let data_packet = false
     let liveness = false
     let ready: Vec<ScData> = []
@@ -370,7 +372,7 @@ pub fn sc_on_packet(mut a: ScAssoc, raw: [u8], now_ns: u64) -> Vec<SctpOut> need
                 if !sc_live(a) || a.state == .ShutdownReceived { continue }
                 if d.stream_id >= std.num.min(a.local.in_streams, a.peer.out_streams) { continue }
                 data_packet = true
-                sc_receive_owned(mut a.rx, move d, mut ready)
+                sc_receive_owned(mut a.rx, move d, mut ready, mut remaining)
                 if a.rx.invalid {
                     sc_emit(mut out, sc_abort(mut a, now_ns))
                     out.push(.Closed { reason: "invalid fragmented message" })

@@ -11,6 +11,10 @@ pub struct ScRx {
     seen: Vec<u32>
     dup_tsns: Vec<u32>
     parts: Vec<ScData>
+    held: Vec<ScHeld>
+    held_chunks: u64
+    by_ssn: Map<u32, u64>
+    by_end: Map<u32, u64>
     expected: Map<u16, u16>
     delayed_sack: Option<u64>
     immediate: bool
@@ -21,12 +25,13 @@ pub fn sc_rx(initial_tsn: u32) -> ScRx {
     ScRx {
         cum_tsn_ack: initial_tsn.wrapping_sub(1), max_rx_bytes: 4194304, max_rx_chunks: 4096,
         max_message_size: 262144, buffered: 0, seen: [], dup_tsns: [], parts: [],
+        held: [], held_chunks: 0, by_ssn: Map.new(), by_end: Map.new(),
         expected: Map.new(), delayed_sack: .None, immediate: false, invalid: false,
     }
 }
 
 priv fn sc_rwnd(rx: ScRx) -> u32 {
-    if rx.parts.len() >= rx.max_rx_chunks || rx.seen.len() >= rx.max_rx_chunks { return 0 }
+    if rx.parts.len() + rx.held_chunks >= rx.max_rx_chunks || rx.seen.len() >= rx.max_rx_chunks { return 0 }
     std.num.min(rx.max_rx_bytes.saturating_sub(rx.buffered), 4294967295).to_u32()
 }
 
@@ -35,25 +40,100 @@ priv fn sc_rwnd(rx: ScRx) -> u32 {
 /// Never revoke cumulatively acknowledged or already delivered data.
 priv fn sc_room(mut rx: ScRx, tsn: u32, n: u64) -> bool {
     if n > rx.max_rx_bytes { return false }
-    while n > sc_rwnd(rx).to_u64() {
-        if rx.parts.len() == 0 { return false }
-        let tail = rx.parts.len() - 1
-        let high = rx.parts[tail].tsn
-        if !p2p_core.mc_seq32_lt(tsn, high) || !p2p_core.mc_seq32_lt(rx.cum_tsn_ack, high) { return false }
-        let i: u64 = 0
-        while i < rx.seen.len() && rx.seen[i] != high { i += 1 }
-        if i == rx.seen.len() { return false }
-        let _ = rx.seen.remove(i) catch { std.NotFound {} => return false }
-        rx.buffered -= rx.parts[tail].payload.len()
-        let _ = rx.parts.pop() catch { std.NotFound {} => return false }
+    if n <= sc_rwnd(rx).to_u64() { return true }
+    // Walk gaps once from the right. Compact surviving entries in one pass,
+    // skipping delivered TSNs and withdrawing held messages only as a whole.
+    let read = rx.seen.len()
+    let write = read
+    while read > 0 && n > sc_rwnd(rx).to_u64() {
+        let high = rx.seen[read - 1]
+        if !p2p_core.mc_seq32_lt(tsn, high) { break }
+        let len = rx.parts.len()
+        let i = rx.by_end.get(high) ?? rx.held.len()
+        if len > 0 && rx.parts[len - 1].tsn == high {
+            rx.buffered -= rx.parts[len - 1].payload.len()
+            let _ = rx.parts.pop() catch { std.NotFound => return false }
+            read -= 1
+        } else if i < rx.held.len() && p2p_core.mc_seq32_lt(tsn, rx.held[i].data.tsn) {
+            read -= rx.held[i].chunks
+            let _ = sc_unhold(mut rx, i)
+        } else {
+            read -= 1
+            write -= 1
+            rx.seen[write] = high
+        }
+    }
+    if write > read {
+        let keep = rx.seen.len() - write
+        for i in 0u64..keep { rx.seen[read + i] = rx.seen[write + i] }
+        rx.seen.truncate(read + keep)
         rx.immediate = true
     }
-    true
+    n <= sc_rwnd(rx).to_u64()
 }
 
-priv fn sc_note_tsn(mut rx: ScRx, tsn: u32, n: u64) -> bool {
+// Complete messages are keyed by stream and SSN. A missing SSN never causes
+// a scan of other streams, or of later complete messages on its own stream.
+struct ScHeld {
+    data: ScData
+    chunks: u64
+}
+
+priv fn sc_key(sid: u16, ssn: u16) -> u32 {
+    (sid.to_u32() << 16) | ssn.to_u32()
+}
+
+priv fn sc_index(mut rx: ScRx, i: u64) {
+    let d = rx.held[i].data
+    let last = d.tsn.wrapping_add((rx.held[i].chunks - 1).to_u32())
+    rx.by_ssn.insert(sc_key(d.stream_id, d.ssn), i)
+    rx.by_end.insert(last, i)
+}
+
+priv fn sc_unhold(mut rx: ScRx, i: u64) -> Option<ScData> {
+    let h = rx.held.swap_remove(i) catch { std.NotFound => return .None }
+    let _ = rx.by_ssn.remove(sc_key(h.data.stream_id, h.data.ssn))
+    let _ = rx.by_end.remove(h.data.tsn.wrapping_add((h.chunks - 1).to_u32()))
+    if i < rx.held.len() { sc_index(mut rx, i) }
+    rx.held_chunks -= h.chunks
+    rx.buffered -= h.data.payload.len()
+    .Some(h.data)
+}
+
+priv fn sc_complete(mut rx: ScRx, move d: ScData, chunks: u64, mut ready: Vec<ScData>) {
+    if (d.flags & 4) != 0 { ready.push(move d); return }
+    let sid = d.stream_id
+    let want = sc_expected(rx, sid)
+    if d.ssn != want {
+        let key = sc_key(sid, d.ssn)
+        if p2p_core.mc_seq16_lt(d.ssn, want) || (rx.by_ssn.get(key) ?? rx.held.len()) < rx.held.len() { return }
+        rx.buffered += d.payload.len()
+        rx.held_chunks += chunks
+        let i = rx.held.len()
+        rx.held.push(ScHeld { data: d, chunks })
+        sc_index(mut rx, i)
+        return
+    }
+    ready.push(move d)
+    want = want.wrapping_add(1)
+    loop {
+        let i = rx.by_ssn.get(sc_key(sid, want)) ?? break
+        let .Some(next) = sc_unhold(mut rx, i) else { rx.invalid = true; return }
+        ready.push(move next)
+        want = want.wrapping_add(1)
+    }
+    rx.expected.insert(sid, want)
+}
+
+priv const SC_SCAN_BUDGET: u64 = 32768
+
+priv fn sc_note_tsn(mut rx: ScRx, tsn: u32, size: u64, mut remaining: u64) -> bool {
     let pos: u64 = 0
-    while pos < rx.seen.len() && p2p_core.mc_seq32_lt(rx.seen[pos], tsn) { pos += 1 }
+    let hi = rx.seen.len()
+    while pos < hi {
+        let mid = pos + (hi - pos) / 2
+        if p2p_core.mc_seq32_lt(rx.seen[mid], tsn) { pos = mid + 1 } else { hi = mid }
+    }
     if p2p_core.mc_seq32_le(tsn, rx.cum_tsn_ack) || (pos < rx.seen.len() && tsn == rx.seen[pos]) {
         if rx.dup_tsns.len() < 32 { rx.dup_tsns.push(tsn) }
         rx.immediate = true
@@ -63,7 +143,13 @@ priv fn sc_note_tsn(mut rx: ScRx, tsn: u32, n: u64) -> bool {
         rx.immediate = true
         return false
     }
-    if !sc_room(mut rx, tsn, n) {
+    // Bound sorted-list scans and shifts across bundled DATA. Duplicate
+    // prefixes cost only a binary search, so retrying a bundle makes progress.
+    // Excess chunks stay unacknowledged for ordinary retransmission.
+    let cost = 1 + rx.parts.len() + rx.seen.len()
+    if cost > remaining { rx.immediate = true; return false }
+    remaining -= cost
+    if !sc_room(mut rx, tsn, size) {
         rx.immediate = true
         return false
     }
@@ -71,7 +157,7 @@ priv fn sc_note_tsn(mut rx: ScRx, tsn: u32, n: u64) -> bool {
     if tsn != rx.cum_tsn_ack.wrapping_add(1) {
         rx.immediate = true
         // Leave a slot for the TSN that closes the hole.
-        if rx.seen.len() + 1 >= rx.max_rx_chunks || rx.parts.len() + 1 >= rx.max_rx_chunks {
+        if rx.seen.len() + 1 >= rx.max_rx_chunks || rx.parts.len() + rx.held_chunks + 1 >= rx.max_rx_chunks {
             return false
         }
         rx.seen.insert(pos, tsn) catch { std.NotFound {} => return false }
@@ -167,30 +253,18 @@ priv fn sc_deliver(mut rx: ScRx, mut ready: Vec<ScData>) {
             i += 1
             continue
         }
-        let sid = rx.parts[i].stream_id
-        let ssn = rx.parts[i].ssn
-        let ordered = (rx.parts[i].flags & 4) == 0
-        let want = sc_expected(rx, sid)
-        if ordered && !p2p_core.mc_seq16_le(ssn, want) {
-            i = end
-            continue
-        }
         let d = sc_extract(mut rx, i, end)
-        if !ordered || !p2p_core.mc_seq16_lt(ssn, want) {
-            if ordered { rx.expected.insert(sid, want.wrapping_add(1)) }
-            ready.push(move d)
-        }
-        i = 0
+        sc_complete(mut rx, move d, end - i, mut ready)
     }
 }
 
-priv fn sc_receive_owned(mut rx: ScRx, move d: ScData, mut ready: Vec<ScData>) {
+priv fn sc_receive_owned(mut rx: ScRx, move d: ScData, mut ready: Vec<ScData>, mut remaining: u64) {
     let n = d.payload.len()
     if n == 0 || n > rx.max_message_size || rx.invalid {
         rx.immediate = true
         return
     }
-    if !sc_note_tsn(mut rx, d.tsn, n) { return }
+    if !sc_note_tsn(mut rx, d.tsn, n, mut remaining) { return }
     if (d.flags & 8) != 0 { rx.immediate = true }
     let len = rx.parts.len()
     let flags = d.flags
@@ -227,7 +301,8 @@ pub fn sc_receive(mut rx: ScRx, d: ScData, mut ready: Vec<ScData>) {
         flags: d.flags, tsn: d.tsn, stream_id: d.stream_id, ssn: d.ssn,
         ppid: d.ppid, payload: d.payload.clone(),
     }
-    sc_receive_owned(mut rx, move copy, mut ready)
+    let remaining = SC_SCAN_BUDGET
+    sc_receive_owned(mut rx, move copy, mut ready, mut remaining)
 }
 
 /// Delayed-SACK timer (100 ms), kept well below `ScCong.rto_min` (250 ms) so
