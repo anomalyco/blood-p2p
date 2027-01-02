@@ -214,9 +214,30 @@ test "20 KiB B E fragments in reverse order with duplicate and separate unordere
 }}
 
 
+/// Packets wait in a queue on the path, thus a loss makes the window smaller.
+priv fn sc_test_queue(mut c: ScCong) {
+    c.min_rtt = 10_000_000
+    c.srtt = 100_000_000
+}
+
+test "a long path without a queue keeps its window when it loses single packets" {
+    let cc = sc_cong(1160, 262144)
+    cc.cwnd = 1_160_000
+    sc_sample(mut cc, 150_000_000)
+    // 1000 packets are on the way. 20 of them are 2 %.
+    for _ in 0u64..20 { sc_lost(mut cc, 1160, 100, 1100, 1_160_000) }
+    assert cc.cwnd == 1_160_000 && cc.recovery is .None
+    sc_lost(mut cc, 1160, 100, 1100, 1_160_000)
+    assert cc.cwnd == 812_000 && cc.recovery is .Some(1100)
+    // The same round makes it smaller only one time.
+    for _ in 0u64..50 { sc_lost(mut cc, 1160, 200, 1200, 1_160_000) }
+    assert cc.cwnd == 812_000
+}
+
 test "three distinct gap reports fast retransmit the missing TSN before T3" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     a.tx.cc.cwnd = 12000
+    sc_test_queue(mut a.tx.cc)
     let packets: Vec<Vec<u8>> = []
     for i in 0u64..6 {
         let (_, p) = sc_send(mut a, 0, 53, [i.to_u8()], false, 10)
@@ -250,6 +271,7 @@ priv fn sc_test_fast_loss_cwnd(n: u64) -> u64 {
     assert sc_enqueue(mut tx, h, 0, 53, sc_test_data(n * 972), false)
     let sent = sc_flush(mut tx, 10)
     assert sent.len() == n
+    sc_test_queue(mut tx.cc)
     let lost: u32 = 99
     let s1 = ScSack { cum_tsn_ack: lost, a_rwnd: 262144, gap_blocks: [(2, 2)], dup_tsns: [] }
     sc_ack(mut tx, s1, 20)
