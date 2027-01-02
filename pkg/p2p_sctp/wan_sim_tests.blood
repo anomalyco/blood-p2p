@@ -482,8 +482,16 @@ test "wan_170ms_loss_0p1pct_8m" { provide { crypto.Unaudited } {
     let r = wan_run(8_388_608, 170_000_000, 12_500_000, 1_048_576, 0, 1000, 0, 60_000_000_000)
     assert r.completed
     assert r.rand_drops >= 1
-    assert r.mb_milli >= 600
-    assert r.t3_timeouts == 0
+    assert r.mb_milli >= 2000
+    // The window fills the queue now. The last packets of the transfer can get lost there two times.
+    assert r.t3_timeouts <= 1
+}}
+
+test "wan_150ms_loss_1pct_16m" { provide { crypto.Unaudited } {
+    let r = wan_run(16_777_216, 150_000_000, 12_500_000, 1_048_576, 0, 10_000, 0, 60_000_000_000)
+    assert r.completed
+    assert r.rand_drops >= 50
+    assert r.mb_milli >= 2000
 }}
 
 test "wan_70ms_shallow_q_16m" { provide { crypto.Unaudited } {

@@ -16,6 +16,13 @@ pub struct ScCong {
     rto_max: u64
     max_rtx: u32
     recovery: Option<u32>
+    /// The shortest round trip of this connection. Zero: no sample yet.
+    priv min_rtt: u64
+    /// The TSN that ends the round of the last lost packet, and the bytes lost in that round.
+    priv loss_end: Option<u32>
+    priv loss_bytes: u64
+    /// The window is smaller already because of this round.
+    priv loss_cut: bool
     priv cubic: ScCubic
     priv hs: ScHyStart
 }
@@ -26,12 +33,14 @@ pub fn sc_cong(mtu: u64, peer_rwnd: u32) -> ScCong {
         mtu: size, cwnd: std.num.min(10 * size, std.num.max(2 * size, 14600)),
         ssthresh: peer_rwnd.to_u64(), partial_bytes_acked: 0,
         srtt: 0, rttvar: 0, rto: 1000000000, rto_min: 250000000, rto_max: 10000000000,
-        max_rtx: 10, recovery: .None, cubic: sc_cubic_new(), hs: sc_hystart_new(),
+        max_rtx: 10, recovery: .None, min_rtt: 0, loss_end: .None, loss_bytes: 0, loss_cut: false,
+        cubic: sc_cubic_new(), hs: sc_hystart_new(),
     }
 }
 
 pub fn sc_sample(mut c: ScCong, elapsed_ns: u64) {
     let sample = std.num.max(1u64, std.num.min(elapsed_ns, 86400000000000))
+    if c.min_rtt == 0 || sample < c.min_rtt { c.min_rtt = sample }
     if c.srtt == 0 {
         c.srtt = sample
         c.rttvar = sample / 2
@@ -42,6 +51,29 @@ pub fn sc_sample(mut c: ScCong, elapsed_ns: u64) {
     }
     let estimate = p2p_core.mc_sat_add(c.srtt, std.num.max(SC_RTO_ACK_DELAY_FLOOR_NS, c.rttvar.saturating_mul(4)))
     c.rto = std.num.min(c.rto_max, std.num.max(c.rto_min, estimate))
+}
+
+/// True when the peer has the last copy of this packet, and not an older one.
+priv fn sc_is_fresh(tx: ScTx, i: u64, now: u64) -> bool {
+    tx.queue[i].transmissions == 1 || now.saturating_sub(tx.queue[i].sent_at) >= tx.cc.min_rtt
+}
+
+/// A long path loses some packets when it is not full, and CUBIC needs minutes to come back from each one. Thus a loss
+/// makes the window smaller only when packets wait in a queue, or when more than 2 % of a flight is lost. One packet of a
+/// small flight is more than 2 %, and it still says nothing about the path.
+priv fn sc_lost(mut c: ScCong, size: u64, cum_ack: u32, highest_sent: u32, flight: u64) {
+    let same = c.loss_end is .Some(end) && p2p_core.mc_seq32_lt(cum_ack, end)
+    if !same {
+        c.loss_end = .Some(highest_sent)
+        c.loss_bytes = 0
+        c.loss_cut = false
+    }
+    c.loss_bytes += size
+    let queue = c.srtt > c.min_rtt + std.num.max(5_000_000u64, c.min_rtt / 8)
+    if c.loss_cut || (!queue && c.loss_bytes <= std.num.max(flight / 50, 3 * c.mtu)) { return }
+    c.loss_cut = true
+    // RFC 9438 §4.6: anchor multiplicative decrease to FlightSize when smaller than cwnd.
+    if c.recovery is .None { sc_cubic_on_loss(mut c, true, highest_sent, std.num.min(c.cwnd, flight)) }
 }
 
 struct ScFlight {
@@ -284,12 +316,15 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
     let new_high = prev_high
     let acked: u64 = 0
     let sampled = false
+    // When the newest packet left that the peer has now.
+    let newest: u64 = 0
     while tx.head < tx.unsent && p2p_core.mc_seq32_le(tx.queue[tx.head].tsn, tx.cum_ack) {
         let i = tx.head
         let plen = tx.queue[i].packet.len()
         let pay = tx.queue[i].payload
         if !tx.queue[i].ever_gap_acked {
             acked += plen
+            if sc_is_fresh(tx, i, now) { newest = std.num.max(newest, tx.queue[i].sent_at) }
             if !sampled && tx.queue[i].transmissions == 1 {
                 sc_sample_fresh(mut tx, now, tx.queue[i].sent_at)
                 sampled = true
@@ -322,6 +357,7 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
                 tx.queue[i].ever_gap_acked = true
                 if p2p_core.mc_seq32_lt(new_high, tx.queue[i].tsn) { new_high = tx.queue[i].tsn }
                 acked += plen
+                if sc_is_fresh(tx, i, now) { newest = std.num.max(newest, tx.queue[i].sent_at) }
                 if !sampled && tx.queue[i].transmissions == 1 {
                     sc_sample_fresh(mut tx, now, tx.queue[i].sent_at)
                     sampled = true
@@ -344,7 +380,8 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
     if p2p_core.mc_seq32_lt(tx.highest_sack_tsn, tx.cum_ack) {
         tx.highest_sack_tsn = tx.cum_ack
     }
-    if advance {
+    // A long path that loses packets nearly always has a gap. Thus the window also grows when only gaps close.
+    if acked > 0 {
         let has_unsent = tx.unsent < tx.queue.len()
         let next_pay = if has_unsent { tx.queue[tx.unsent].payload } else { 0u64 }
         let rwnd_limited = has_unsent && prev_outstanding != 0
@@ -353,6 +390,8 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
         let cwnd_limited = prev_flight >= tx.cc.cwnd
             || (has_unsent && !rwnd_limited && p2p_core.mc_sat_add(prev_flight, slack) >= tx.cc.cwnd)
         sc_increase(mut tx.cc, acked, cwnd_limited, now)
+    }
+    if advance {
         if tx.cc.recovery is .Some(end) {
             if p2p_core.mc_seq32_le(end, tx.cum_ack) { tx.cc.recovery = .None }
         }
@@ -360,21 +399,26 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
         tx.t3 = .None
         sc_compact(mut tx)
     }
-    if p2p_core.mc_seq32_lt(prev_high, new_high) {
+    let higher = p2p_core.mc_seq32_lt(prev_high, new_high)
+    if higher || newest > 0 {
         for i in tx.head..tx.unsent {
-            if !p2p_core.mc_seq32_lt(tx.queue[i].tsn, new_high) { break }
-            if !sc_active(tx.queue[i]) || tx.queue[i].transmissions != 1 { continue }
-            tx.queue[i].miss_count += 1
-            if tx.queue[i].miss_count == 3 {
+            if !p2p_core.mc_seq32_lt(tx.queue[i].tsn, tx.highest_sack_tsn) { break }
+            if !sc_active(tx.queue[i]) { continue }
+            // The TSN of a retransmission is old. It is lost when the peer has a packet that left later, and the
+            // difference is too large for a change of the order (RFC 8985 §6.2).
+            let missed = if tx.queue[i].transmissions == 1 {
+                if higher { tx.queue[i].miss_count += 1 }
+                higher && tx.queue[i].miss_count == 3
+            } else {
+                newest > tx.queue[i].sent_at + tx.cc.min_rtt / 4
+            }
+            if missed {
                 tx.flight -= tx.queue[i].packet.len()
                 tx.outstanding -= tx.queue[i].payload
                 tx.queue[i].retransmit = true
                 tx.queue[i].fast = true
                 tx.rtx_count += 1
-                if tx.cc.recovery is .None {
-                    // RFC 9438 §4.6: anchor multiplicative decrease to FlightSize when smaller than cwnd.
-                    sc_cubic_on_loss(mut tx.cc, true, tx.highest_sent, std.num.min(tx.cc.cwnd, prev_flight))
-                }
+                sc_lost(mut tx.cc, tx.queue[i].packet.len(), tx.cum_ack, tx.highest_sent, prev_flight)
                 tx.t3 = .None
             }
         }
