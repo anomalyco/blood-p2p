@@ -80,7 +80,7 @@ pub fn mn_relay_pace_stats(c: P2pConn) -> RelayPaceStats {
         fast_rtx: c.pace.fast_rtx,
     }
 }
-priv fn mn_pace_send_frame(mut c: P2pConn, sid: u16, seq: u32, move bytes: Vec<u8>, wire: u64, now_ns: u64, mut out: Vec<P2pAction>) -> bool needs { crypto.Crypto } {
+priv fn mn_pace_send_frame(mut c: P2pConn, sid: u16, seq: u32, move bytes: Vec<u8>, wire: u64, now_ns: u64, mut out: Vec<P2pAction>) -> bool needs { crypto.Crypto, dtls.Dtls } {
     let status = mn_write(mut c, false, move bytes, now_ns, mut out)
     if status != .Sent { return false }
     let epoch = c.carrier.relay_epoch
@@ -88,7 +88,7 @@ priv fn mn_pace_send_frame(mut c: P2pConn, sid: u16, seq: u32, move bytes: Vec<u
     c.pace.in_flight_bytes = p2p_core.mc_sat_add(c.pace.in_flight_bytes, wire)
     true
 }
-priv fn mn_relay_pump(mut c: P2pConn, now_ns: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_relay_pump(mut c: P2pConn, now_ns: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     if c.raw || c.path.via_channel || !c.relay_verified || c.phase == .Closed { return }
     let epoch = c.carrier.relay_epoch
     let n = c.carrier.streams.len()
@@ -159,7 +159,7 @@ priv fn mn_relay_pump(mut c: P2pConn, now_ns: u64, mut out: Vec<P2pAction>) need
     }
     c.pace.has_unsent = mn_car_has_unsent_relay(c.carrier)
 }
-priv fn mn_pace_try_send_relay(mut c: P2pConn, stream_id: u16, created: bool, move frame: Vec<u8>, now_ns: u64, mut out: Vec<P2pAction>) -> p2p_core.SendResult needs { crypto.Crypto } {
+priv fn mn_pace_try_send_relay(mut c: P2pConn, stream_id: u16, created: bool, move frame: Vec<u8>, now_ns: u64, mut out: Vec<P2pAction>) -> p2p_core.SendResult needs { crypto.Crypto, dtls.Dtls } {
     let wire = mn_relay_wire_len(frame.len())
     let epoch = c.carrier.relay_epoch
     mn_pace_mark_tail(mut c.carrier, stream_id, epoch)
@@ -192,7 +192,7 @@ priv fn mn_pace_shorten_repair(mut c: P2pConn, now_ns: u64) {
     }
     mn_car_sync_rtx(mut c.carrier)
 }
-priv fn mn_pace_fast_rtx(mut c: P2pConn, sid: u16, now_ns: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_pace_fast_rtx(mut c: P2pConn, sid: u16, now_ns: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let .Some(i) = mn_st_find(c.carrier, sid) else { return }
     let .Some(tx) = c.carrier.streams[i].unacked.front() else { return }
     if c.pace.rate_pause_until_ns is .Some(dl) {
@@ -210,7 +210,7 @@ priv fn mn_pace_fast_rtx(mut c: P2pConn, sid: u16, now_ns: u64, mut out: Vec<P2p
     c.carrier.streams[i].next_rtx_ns = .Some(mn_after_ms(now_ns, MN_RTO_MS))
     mn_car_sync_rtx(mut c.carrier)
 }
-priv fn mn_pace_after_frame(mut c: P2pConn, channel: bool, now_ns: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_pace_after_frame(mut c: P2pConn, channel: bool, now_ns: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let acked = c.carrier.last_acked_relay_wire
     let released = c.carrier.released_relay_wire
     let fast_sid = c.carrier.fast_rtx_sid
@@ -328,7 +328,7 @@ priv fn mn_pace_tick_timers(mut p: RelayPace, now_ns: u64) {
     mn_pace_refill(mut p, now_ns)
     if p.eff_rate == 0 || p.tokens > 0 { p.want_rate_wake = false }
 }
-priv fn mn_pace_relay_timer(mut c: P2pConn, now_ns: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_pace_relay_timer(mut c: P2pConn, now_ns: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let was_paused = c.pace.paused
     mn_pace_tick_timers(mut c.pace, now_ns)
     let unpaused = was_paused && !c.pace.paused
@@ -397,7 +397,7 @@ priv fn mn_pace_relay_timer(mut c: P2pConn, now_ns: u64, mut out: Vec<P2pAction>
         mn_relay_pump(mut c, now_ns, mut out)
     }
 }
-pub fn mn_set_relay_limits(mut c: P2pConn, limits: p2p_relay.RelayLimits, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
+pub fn mn_set_relay_limits(mut c: P2pConn, limits: p2p_relay.RelayLimits, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let out: Vec<P2pAction> = []
     let lim = mn_pace_clamp_limits(limits)
     let new_msg_limit = p2p_core.mc_sat_sub(lim.max_relay_data_bytes, MN_RELAY_OVERHEAD)
@@ -445,7 +445,7 @@ pub fn mn_set_relay_limits(mut c: P2pConn, limits: p2p_relay.RelayLimits, now_ns
     }
     out
 }
-pub fn mn_on_relay_backpressure(mut c: P2pConn, flags: u8, avail_bytes: u32, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto } {
+pub fn mn_on_relay_backpressure(mut c: P2pConn, flags: u8, avail_bytes: u32, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let out: Vec<P2pAction> = []
     if c.raw || c.phase == .Closed || !p2p_relay.mr_sig_bp_flags_valid(flags) { return out }
     let dropped = (flags & p2p_relay.MR_SIG_BP_FLAG_DROPPED) != 0

@@ -27,7 +27,17 @@ import {
   BP_ACT_SEND_RELAY,
   BP_ACT_SEND_SIGNAL,
   BP_ACT_SEND_UDP,
+  BP_ERR_AUTH,
+  BP_ERR_BAD_STATE,
+  BP_ERR_BUF_TOO_SMALL,
+  BP_ERR_IDENTITY,
+  BP_ERR_INVALID,
   BP_ERR_INVALID_FORMAT,
+  BP_OK,
+  BP_PAIR_ENROLL_RESP_MAX_LEN,
+  BP_PAIR_JOINER_START_MAX_LEN,
+  BP_PAIR_KEYS_LEN,
+  BP_PAIR_TOKEN_BYTES,
   SendBatchWriter,
   decodePollBatch,
   formatIpv4Be,
@@ -360,7 +370,7 @@ describe("SignalClient", () => {
       await Promise.all([a.ready(), b.ready()])
       expect(a.sendSignal({ type: "offer", to: b.id, sdp: "v=0\r\n" })).toBe(true)
       expect(a.sendSignal({ type: "candidate", to: b.id, candidate: "candidate:1", sdpMid: "0" })).toBe(true)
-      expect(a.sendRelay(idB.publicKey, new Uint8Array(65_536).fill(0x42))).toBe(true)
+      expect(a.sendRelay(idB.peerId, new Uint8Array(65_536).fill(0x42))).toBe(true)
 
       await Bun.sleep(100)
       expect(sigsB).toEqual([
@@ -449,7 +459,7 @@ describe("SignalClient", () => {
     expect(decoded).not.toBeNull()
     expect(decoded!.flags).toBe(0x05)
     expect(decoded!.availBytes).toBe(0x0102_0304)
-    expect(Array.from(decoded!.peerKey)).toEqual(Array.from(pk))
+    expect(Array.from(decoded!.peerId)).toEqual(Array.from(pk))
 
     expect(decodeRelayBpFrame(new Uint8Array(37))).toBeNull()
     expect(decodeRelayBpFrame(new Uint8Array(39))).toBeNull()
@@ -471,16 +481,16 @@ describe("SignalClient", () => {
     expect(() => encodeRelayBpFrame(pk, 1, -1)).toThrow(RangeError)
     expect(() => encodeRelayBpFrame(pk, 1, 0x1_0000_0000)).toThrow(RangeError)
 
-    const valid = { max_relay_data_bytes: 4096, max_tx_buf_bytes: 8192, rate_per_sec: 60, rate_burst: 120 }
+    const valid = { max_relay_data_bytes: 16_384, max_tx_buf_bytes: 32_768, rate_per_sec: 60, rate_burst: 120 }
     expect(parseAuthedLimits(valid)).toEqual({
-      maxRelayDataBytes: 4096,
-      maxTxBufBytes: 8192,
+      maxRelayDataBytes: 16_384,
+      maxTxBufBytes: 32_768,
       ratePerSec: 60,
       rateBurst: 120,
     })
-    expect(parseAuthedLimits({ max_relay_data_bytes: 135, max_tx_buf_bytes: 135, rate_per_sec: 0, rate_burst: 0 })).toEqual({
-      maxRelayDataBytes: 135,
-      maxTxBufBytes: 135,
+    expect(parseAuthedLimits({ max_relay_data_bytes: 16_384, max_tx_buf_bytes: 16_384, rate_per_sec: 0, rate_burst: 0 })).toEqual({
+      maxRelayDataBytes: 16_384,
+      maxTxBufBytes: 16_384,
       ratePerSec: 0,
       rateBurst: 0,
     })
@@ -490,8 +500,8 @@ describe("SignalClient", () => {
       rate_per_sec: 0xffff_ffff,
       rate_burst: 0xffff_ffff,
     })).not.toBeNull()
-    expect(parseAuthedLimits({ max_relay_data_bytes: 4096, max_tx_buf_bytes: 8192, rate_per_sec: 60 })).toBeNull()
-    expect(parseAuthedLimits({ ...valid, max_relay_data_bytes: 134 })).toBeNull()
+    expect(parseAuthedLimits({ max_relay_data_bytes: 16_384, max_tx_buf_bytes: 32_768, rate_per_sec: 60 })).toBeNull()
+    expect(parseAuthedLimits({ ...valid, max_relay_data_bytes: 16_383 })).toBeNull()
     expect(parseAuthedLimits({ ...valid, max_relay_data_bytes: 65_537 })).toBeNull()
     expect(parseAuthedLimits({ ...valid, max_tx_buf_bytes: 4095 })).toBeNull()
     expect(parseAuthedLimits({ ...valid, rate_per_sec: -1 })).toBeNull()
@@ -503,12 +513,12 @@ describe("SignalClient", () => {
   test("authed missing or invalid relay limits is rejected strictly", async () => {
     const id = await identityFromSeed(randomSeed())
     const variants: Array<Record<string, unknown>> = [
-      { type: "authed", peer_key_hex: id.id },
-      { type: "authed", peer_key_hex: id.id, max_relay_data_bytes: 134, max_tx_buf_bytes: 458_752, rate_per_sec: 60, rate_burst: 120 },
-      { type: "authed", peer_key_hex: id.id, max_relay_data_bytes: 65_537, max_tx_buf_bytes: 458_752, rate_per_sec: 60, rate_burst: 120 },
-      { type: "authed", peer_key_hex: id.id, max_relay_data_bytes: 4096, max_tx_buf_bytes: 4095, rate_per_sec: 60, rate_burst: 120 },
-      { type: "authed", peer_key_hex: id.id, max_relay_data_bytes: 4096, max_tx_buf_bytes: 8192, rate_per_sec: -1, rate_burst: 120 },
-      { type: "authed", peer_key_hex: id.id, max_relay_data_bytes: 4096, max_tx_buf_bytes: 8192, rate_per_sec: 60, rate_burst: 0x1_0000_0000 },
+      { type: "authed", peer_id_hex: id.id },
+      { type: "authed", peer_id_hex: id.id, max_relay_data_bytes: 16_383, max_tx_buf_bytes: 458_752, rate_per_sec: 60, rate_burst: 120 },
+      { type: "authed", peer_id_hex: id.id, max_relay_data_bytes: 65_537, max_tx_buf_bytes: 458_752, rate_per_sec: 60, rate_burst: 120 },
+      { type: "authed", peer_id_hex: id.id, max_relay_data_bytes: 16_384, max_tx_buf_bytes: 16_383, rate_per_sec: 60, rate_burst: 120 },
+      { type: "authed", peer_id_hex: id.id, max_relay_data_bytes: 16_384, max_tx_buf_bytes: 32_768, rate_per_sec: -1, rate_burst: 120 },
+      { type: "authed", peer_id_hex: id.id, max_relay_data_bytes: 16_384, max_tx_buf_bytes: 32_768, rate_per_sec: 60, rate_burst: 0x1_0000_0000 },
     ]
     for (const authedMsg of variants) {
       let closeCode = 0
@@ -561,7 +571,7 @@ describe("SignalClient", () => {
 
   test("SignalClient exposes limits and dispatches relay_bp to onBackpressure", async () => {
     const custom = startMockRelay({
-      limits: { maxRelayDataBytes: 4096, maxTxBufBytes: 8192, ratePerSec: 60, rateBurst: 120 },
+      limits: { maxRelayDataBytes: 16_384, maxTxBufBytes: 32_768, ratePerSec: 60, rateBurst: 120 },
     })
     const idA = await identityFromSeed(randomSeed())
     const idB = await identityFromSeed(randomSeed())
@@ -570,22 +580,22 @@ describe("SignalClient", () => {
       url: custom.url,
       identity: idA,
       keepaliveMs: 0,
-      onBackpressure: (bp) => bps.push({ peerKey: bp.peerKey.slice(), flags: bp.flags, availBytes: bp.availBytes }),
+      onBackpressure: (bp) => bps.push({ peerId: bp.peerId.slice(), flags: bp.flags, availBytes: bp.availBytes }),
     })
     const sc2 = new SignalClient({ url: custom.url, identity: idB, keepaliveMs: 0 })
     try {
       await Promise.all([sc.ready(2000), sc2.ready(2000)])
-      expect(sc.limits).toEqual({ maxRelayDataBytes: 4096, maxTxBufBytes: 8192, ratePerSec: 60, rateBurst: 120 })
-      expect(custom.sendBackpressure(sc.id, idB.publicKey, RELAY_BP_FLAG_PAUSE, 0)).toBe(true)
-      expect(custom.sendBackpressure(sc.id, idB.publicKey, RELAY_BP_FLAG_RESUME | RELAY_BP_FLAG_DROPPED, 4096)).toBe(true)
+      expect(sc.limits).toEqual({ maxRelayDataBytes: 16_384, maxTxBufBytes: 32_768, ratePerSec: 60, rateBurst: 120 })
+      expect(custom.sendBackpressure(sc.id, idB.peerId, RELAY_BP_FLAG_PAUSE, 0)).toBe(true)
+      expect(custom.sendBackpressure(sc.id, idB.peerId, RELAY_BP_FLAG_RESUME | RELAY_BP_FLAG_DROPPED, 4096)).toBe(true)
       await Bun.sleep(80)
       expect(bps).toEqual([
-        { peerKey: idB.publicKey, flags: RELAY_BP_FLAG_PAUSE, availBytes: 0 },
-        { peerKey: idB.publicKey, flags: RELAY_BP_FLAG_RESUME | RELAY_BP_FLAG_DROPPED, availBytes: 4096 },
+        { peerId: idB.peerId, flags: RELAY_BP_FLAG_PAUSE, availBytes: 0 },
+        { peerId: idB.peerId, flags: RELAY_BP_FLAG_RESUME | RELAY_BP_FLAG_DROPPED, availBytes: 4096 },
       ])
       expect(custom.sendBackpressure("ff".repeat(32), idB.publicKey, RELAY_BP_FLAG_PAUSE, 0)).toBe(false)
-      expect(sc.sendRelay(idB.publicKey, new Uint8Array(4096).fill(1))).toBe(true)
-      expect(() => sc.sendRelay(idB.publicKey, new Uint8Array(4097).fill(1))).toThrow(RangeError)
+      expect(sc.sendRelay(idB.peerId, new Uint8Array(16_384).fill(1))).toBe(true)
+      expect(() => sc.sendRelay(idB.peerId, new Uint8Array(16_385).fill(1))).toThrow(RangeError)
       sc.updateUrls([custom.url])
       expect(sc.limits).toBeNull()
       sc.close()
@@ -613,7 +623,7 @@ describe("SignalClient", () => {
     try {
       fake.emit({
         type: "authed",
-        peer_key_hex: id.id,
+        peer_id_hex: id.id,
         max_relay_data_bytes: 65_536,
         max_tx_buf_bytes: 458_752,
         rate_per_sec: 60,
@@ -628,11 +638,11 @@ describe("SignalClient", () => {
       void p1.then(() => {
         resolved = true
       })
-      fake.emit({ type: "pair_published", lookup_pub_hex: lookupId.id, seq: 1, status: "open", ttl_secs: 300 })
+      fake.emit({ type: "pair_published", lookup_id_hex: lookupId.id, seq: 1, status: "open", ttl_secs: 300 })
       await Bun.sleep(10)
       expect(resolved).toBe(false)
-      fake.emit({ type: "pair_published", lookup_pub_hex: lookupId.id, seq: 2, status: "open", ttl_secs: 300 })
-      await expect(p1).resolves.toEqual({ lookupPubHex: lookupId.id, seq: 2, status: "open", ttlSecs: 300 })
+      fake.emit({ type: "pair_published", lookup_id_hex: lookupId.id, seq: 2, status: "open", ttl_secs: 300 })
+      await expect(p1).resolves.toEqual({ lookupIdHex: lookupId.id, seq: 2, status: "open", ttlSecs: 300 })
 
       const p2 = sc.pairPublish({ lookupKey: lookupId, seq: 3, status: "used", timeoutMs: 2000 })
       for (let i = 0; i < 100 && fake.sent.length < 2; i++) await Bun.sleep(1)
@@ -660,7 +670,7 @@ describe("SignalClient", () => {
     })
     try {
       const readyP = sc.ready(500)
-      fake.emit({ type: "authed", peer_key_hex: id.id })
+      fake.emit({ type: "authed", peer_id_hex: id.id })
       const err = await readyP.catch((e) => e)
       expect(err).toBeInstanceOf(SignalRequestError)
       expect((err as SignalRequestError).code).toBe("invalid_authed")
@@ -694,7 +704,7 @@ describe("SignalClient", () => {
       expect(relays).toEqual([])
       fake.emit({
         type: "authed",
-        peer_key_hex: id.id,
+        peer_id_hex: id.id,
         max_relay_data_bytes: 65_536,
         max_tx_buf_bytes: 458_752,
         rate_per_sec: 60,
@@ -711,7 +721,7 @@ describe("SignalClient", () => {
 describe("BrowserConn", () => {
   test("relay fallback enforces negotiated maxRelayDataBytes", async () => {
     const custom = startMockRelay({
-      limits: { maxRelayDataBytes: 4096, maxTxBufBytes: 8192, ratePerSec: 60, rateBurst: 120 },
+      limits: { maxRelayDataBytes: 16_384, maxTxBufBytes: 32_768, ratePerSec: 60, rateBurst: 120 },
     })
     const id = await identityFromSeed(randomSeed())
     const sc = new SignalClient({ url: custom.url, identity: id, keepaliveMs: 0 })
@@ -738,7 +748,7 @@ describe("BrowserConn", () => {
       const conn = new BrowserConn(sc, new Uint8Array(32).fill(3), "b".repeat(64), [], 0, true, () => {})
       conn._onRelay(new Uint8Array([1]))
       expect(conn.mode).toBe("relay")
-      const err = await captureError(() => conn.send(new Uint8Array(4097)))
+      const err = await captureError(() => conn.send(new Uint8Array(16_385)))
       expect(err).toBeInstanceOf(RangeError)
       conn.close()
     } finally {
@@ -788,17 +798,17 @@ describe("Bun native PeerEndpoint (bun:ffi)", () => {
 
   test("relayLimits reflects authed limits and relay_bp backpressure is accepted", async () => {
     const custom = startMockRelay({
-      limits: { maxRelayDataBytes: 4096, maxTxBufBytes: 8192, ratePerSec: 60, rateBurst: 120 },
+      limits: { maxRelayDataBytes: 16_384, maxTxBufBytes: 32_768, ratePerSec: 60, rateBurst: 120 },
     })
     const a = await bind({ secretKey: randomSeed(), relayUrl: custom.url, stunAddr: false, udp: false })
     const b = await bind({ secretKey: randomSeed(), relayUrl: custom.url, stunAddr: false, udp: false })
     try {
-      expect(a.relayLimits).toEqual({ maxRelayDataBytes: 4096, maxTxBufBytes: 8192, ratePerSec: 60, rateBurst: 120 })
-      expect(b.relayLimits).toEqual({ maxRelayDataBytes: 4096, maxTxBufBytes: 8192, ratePerSec: 60, rateBurst: 120 })
+      expect(a.relayLimits).toEqual({ maxRelayDataBytes: 16_384, maxTxBufBytes: 32_768, ratePerSec: 60, rateBurst: 120 })
+      expect(b.relayLimits).toEqual({ maxRelayDataBytes: 16_384, maxTxBufBytes: 32_768, ratePerSec: 60, rateBurst: 120 })
       const [ca, cb] = await Promise.all([a.connect(b.id), b.accept()])
       expect(ca.mode).toBe("relay")
-      expect(custom.sendBackpressure(b.id, a.publicKey, RELAY_BP_FLAG_PAUSE, 0)).toBe(true)
-      expect(custom.sendBackpressure(b.id, a.publicKey, RELAY_BP_FLAG_RESUME, 8192)).toBe(true)
+      expect(custom.sendBackpressure(b.id, a.peerId, RELAY_BP_FLAG_PAUSE, 0)).toBe(true)
+      expect(custom.sendBackpressure(b.id, a.peerId, RELAY_BP_FLAG_RESUME, 8192)).toBe(true)
       await Bun.sleep(30)
       const sa = ca.openStream()
       await sa.write(enc.encode("after-backpressure"))
@@ -813,14 +823,14 @@ describe("Bun native PeerEndpoint (bun:ffi)", () => {
 
   test("negotiated max frame size is enforced and permanent flush failures reject and drain", async () => {
     const custom = startMockRelay({
-      limits: { maxRelayDataBytes: 4096, maxTxBufBytes: 8192, ratePerSec: 60, rateBurst: 120 },
+      limits: { maxRelayDataBytes: 16_384, maxTxBufBytes: 32_768, ratePerSec: 60, rateBurst: 120 },
     })
     const a = await bind({ secretKey: randomSeed(), relayUrl: custom.url, stunAddr: false, udp: false })
     const b = await bind({ secretKey: randomSeed(), relayUrl: custom.url, stunAddr: false, udp: false })
     try {
       const [ca, cb] = await Promise.all([a.connect(b.id), b.accept()])
-      expect(ca.maxFrameBytes).toBe(4096 - 39)
-      expect(cb!.maxFrameBytes).toBe(4096 - 39)
+      expect(ca.maxFrameBytes).toBe(16_384 - 39)
+      expect(cb!.maxFrameBytes).toBe(16_384 - 39)
       const sa = ca.openStream()
       const errWrite = await captureError(() => sa.write(new Uint8Array(ca.maxFrameBytes + 1)))
       expect(errWrite).toBeInstanceOf(RangeError)
@@ -1033,24 +1043,27 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
     relay.stop()
   })
 
-  test("buildPairPublishMessage matches exact 63-byte wire layout and status bytes", async () => {
-    const hostPub = new Uint8Array(32).fill(0xab)
-    const mOpen = buildPairPublishMessage(0x0102_0304_0506_0708n, "open", hostPub)
-    expect(mOpen.byteLength).toBe(63)
-    expect(dec.decode(mOpen.subarray(0, 21))).toBe("blood-p2p.v1.pair-pub")
+  test("buildPairPublishMessage matches exact 64-byte v2 wire layout and status bytes", async () => {
+    const hostId = new Uint8Array(32).fill(0xab)
+    const mOpen = buildPairPublishMessage(0x0102_0304_0506_0708n, "open", hostId)
+    expect(mOpen.byteLength).toBe(64)
+    expect(dec.decode(mOpen.subarray(0, 21))).toBe("blood-p2p.v2.pair-pub")
     expect(mOpen[21]).toBe(0x00)
-    expect(toHex(mOpen.subarray(22, 30))).toBe("0102030405060708")
-    expect(mOpen[30]).toBe(PAIR_STATUS_BYTE.open)
-    expect(mOpen[30]).toBe(0x01)
-    expect(mOpen.subarray(31)).toEqual(hostPub)
-    expect(buildPairPublishMessage(1, "used", hostPub)[30]).toBe(0x02)
-    expect(buildPairPublishMessage(2, "closed", hostPub)[30]).toBe(0x03)
+    expect(mOpen[22]).toBe(0x01)
+    expect(toHex(mOpen.subarray(23, 31))).toBe("0102030405060708")
+    expect(mOpen[31]).toBe(PAIR_STATUS_BYTE.open)
+    expect(mOpen[31]).toBe(0x01)
+    expect(mOpen.subarray(32)).toEqual(hostId)
+    expect(buildPairPublishMessage(1, "used", hostId)[31]).toBe(0x02)
+    expect(buildPairPublishMessage(2, "closed", hostId)[31]).toBe(0x03)
 
     const lookupId = await identityFromSeed(randomSeed())
-    const sig = await signPairPublish(lookupId, 7, "open", hostPub)
-    expect(await verifyPairRecord({ lookupPub: lookupId.publicKey, peerKey: hostPub, seq: 7, status: "open", sig })).toBe(true)
-    expect(await verifyPairRecord({ lookupPub: lookupId.publicKey, peerKey: hostPub, seq: 8, status: "open", sig })).toBe(false)
-    expect(await verifyPairRecord({ lookupPub: lookupId.publicKey, peerKey: hostPub, seq: 7, status: "used", sig })).toBe(false)
+    const sig = await signPairPublish(lookupId, 7, "open", hostId)
+    const base = { lookupId: lookupId.peerId, sigAlg: 1, lookupPub: lookupId.publicKey, peerId: hostId, sig }
+    expect(await verifyPairRecord({ ...base, seq: 7, status: "open" })).toBe(true)
+    expect(await verifyPairRecord({ ...base, seq: 8, status: "open" })).toBe(false)
+    expect(await verifyPairRecord({ ...base, seq: 7, status: "used" })).toBe(false)
+    expect(await verifyPairRecord({ ...base, lookupId: hostId, seq: 7, status: "open" })).toBe(false)
   })
 
   test("SignalClient pairPublish / pairLookup + stale_seq + not_found + TTL clamp", async () => {
@@ -1062,14 +1075,14 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
     const joiner = new SignalClient({ url: relay.url, identity: joinerId, keepaliveMs: 0 })
     try {
       await Promise.all([host.ready(), joiner.ready()])
-      expect(await joiner.pairLookup(lookupId.publicKey)).toBeNull()
+      expect(await joiner.pairLookup(lookupId.peerId)).toBeNull()
 
       const pub1 = await host.pairPublish({ lookupKey: lookupSeed, seq: 1, status: "open", ttlSecs: 999 })
-      expect(pub1).toEqual({ lookupPubHex: lookupId.id, seq: 1, status: "open", ttlSecs: 300 })
+      expect(pub1).toEqual({ lookupIdHex: lookupId.id, seq: 1, status: "open", ttlSecs: 300 })
 
       const found = await joiner.pairLookup(lookupId.id)
       expect(found).not.toBeNull()
-      expect(found!.peerKeyHex).toBe(hostId.id)
+      expect(found!.peerIdHex).toBe(hostId.id)
       expect(found!.status).toBe("open")
       expect(found!.seq).toBe(1)
 
@@ -1077,7 +1090,7 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
 
       const pub2 = await host.pairPublish({ lookupKey: lookupId, seq: 2, status: "used", ttlSecs: 60 })
       expect(pub2.status).toBe("used")
-      expect((await joiner.pairLookup(lookupId.publicKey))?.status).toBe("used")
+      expect((await joiner.pairLookup(lookupId.peerId))?.status).toBe("used")
     } finally {
       host.close()
       joiner.close()
@@ -1092,7 +1105,7 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
       const wrongKey = (await identityFromSeed(randomSeed())).publicKey
       let caught: unknown
       try {
-        await a.connect(b.id, { expectedPeerKey: wrongKey, timeoutMs: 5000 })
+        await a.connect(b.id, { expectedPeerId: wrongKey, timeoutMs: 5000 })
       } catch (err) {
         caught = err
       }
@@ -1123,7 +1136,7 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
 
       const info = ca.pathInfo()
       expect(isDirectMode(info.mode)).toBe(true)
-      expect(info.peerKey ? toHex(info.peerKey) : null).toBe(b.id)
+      expect(info.peerId ? toHex(info.peerId) : null).toBe(b.id)
       expect(info.localAddr?.ip).toBe("127.0.0.1")
       expect(info.remoteAddr?.ip).toBe("127.0.0.1")
 
@@ -1152,14 +1165,14 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
       stunAddr: false,
       udp: false,
       acceptPool: {
-        budgets: { "opencode-pair-token/1": 1, "opencode-http/1": 4 },
+        budgets: { "opencode-pair-token/2": 1, "opencode-http/1": 4 },
         maxTotal: 4,
         maxPerSource: 2,
         ttlMs: 5_000,
       },
       onAuthorize: async (peerKey, protocol) => {
         authCalls.push({ id: toHex(peerKey), protocol })
-        if (protocol === "opencode-pair-token/1") {
+        if (protocol === "opencode-pair-token/2") {
           return new Promise<CloseReasonCode | null>((r) => {
             gateResolve = r
           })
@@ -1177,10 +1190,10 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
       expect((badErr as ConnClosedError).retryable).toBe(false)
       expect(authCalls.length).toBe(0)
 
-      // Hold the single opencode-pair-token/1 slot in async onAuthorize; a 2nd caller gets Transient (retryable).
-      const p1 = c1.connect(server.id, { protocol: "opencode-pair-token/1", timeoutMs: 5_000 }).catch((e) => e)
+      // Hold the single opencode-pair-token/2 slot in async onAuthorize; a 2nd caller gets Transient (retryable).
+      const p1 = c1.connect(server.id, { protocol: "opencode-pair-token/2", timeoutMs: 5_000 }).catch((e) => e)
       while (!gateResolve) await Bun.sleep(5)
-      const satErr = await c2.connect(server.id, { protocol: "opencode-pair-token/1", timeoutMs: 5_000 }).catch((e) => e)
+      const satErr = await c2.connect(server.id, { protocol: "opencode-pair-token/2", timeoutMs: 5_000 }).catch((e) => e)
       expect(satErr).toBeInstanceOf(ConnClosedError)
       expect((satErr as ConnClosedError).reason).toBe(CloseReason.Transient)
       expect((satErr as ConnClosedError).retryable).toBe(true)
@@ -1193,15 +1206,15 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
       expect((roleErr as ConnClosedError).reason).toBe(CloseReason.WrongRole)
       expect((roleErr as ConnClosedError).retryable).toBe(false)
 
-      // Authorized opencode-http/1 succeeds and exposes conn.protocol + conn.remotePeerKey.
+      // Authorized opencode-http/1 succeeds and exposes conn.protocol + conn.remotePeerId.
       const [cc, sc] = await Promise.all([
         c1.connect(server.id, { protocol: "opencode-http/1", timeoutMs: 5_000 }),
         server.accept(),
       ])
       expect(cc.protocol).toBe("opencode-http/1")
       expect(sc!.protocol).toBe("opencode-http/1")
-      expect(toHex(sc!.remotePeerKey)).toBe(c1.id)
-      expect(toHex(cc.remotePeerKey)).toBe(server.id)
+      expect(toHex(sc!.remotePeerId)).toBe(c1.id)
+      expect(toHex(cc.remotePeerId)).toBe(server.id)
     } finally {
       if (gateResolve) (gateResolve as (r: CloseReasonCode | null) => void)(CloseReason.Shutdown)
       await Promise.all([c1.close(), c2.close(), server.close()])
@@ -1217,7 +1230,7 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
       stunAddr: false,
       udp: false,
       acceptPool: {
-        budgets: { "opencode-pair-token/1": 1 },
+        budgets: { "opencode-pair-token/2": 1 },
         maxTotal: 1,
         maxPerSource: 2,
         ttlMs: 5_000,
@@ -1246,26 +1259,26 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
     const c2 = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
     try {
       // 1. First offer enters async onAuthorize and holds the single AcceptPool slot.
-      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair-token/1" })
+      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair-token/2" })
       while (!gateResolve) await Bun.sleep(5)
       expect(authCalls).toBe(1)
 
       // 2. Duplicate offers from the same peer are rejected with Busy without spawning new callbacks.
-      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair-token/1" })
-      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair-token/1" })
+      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair-token/2" })
+      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair-token/2" })
       while (attackerRejects.length < 2) await Bun.sleep(5)
       expect(attackerRejects).toEqual([CloseReason.Busy, CloseReason.Busy])
       expect(authCalls).toBe(1)
 
       // 3. Rejecting/cancelling the pending offer keeps the AcceptPool slot and pendingAuth entry
       //    until the in-flight onAuthorize promise actually settles.
-      attacker.sendSignal({ type: "reject", to: server.id, reason: CloseReason.LocalClose, protocol: "opencode-pair-token/1" })
-      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair-token/1" })
+      attacker.sendSignal({ type: "reject", to: server.id, reason: CloseReason.LocalClose, protocol: "opencode-pair-token/2" })
+      attacker.sendSignal({ type: "offer", to: server.id, sdp: "v=0\r\n", protocol: "opencode-pair-token/2" })
       while (attackerRejects.length < 3) await Bun.sleep(5)
       expect(attackerRejects[2]).toBe(CloseReason.Busy)
       expect(authCalls).toBe(1)
 
-      const satErr = await c2.connect(server.id, { protocol: "opencode-pair-token/1", timeoutMs: 5_000 }).catch((e) => e)
+      const satErr = await c2.connect(server.id, { protocol: "opencode-pair-token/2", timeoutMs: 5_000 }).catch((e) => e)
       expect(satErr).toBeInstanceOf(ConnClosedError)
       expect((satErr as ConnClosedError).reason).toBe(CloseReason.Transient)
 
@@ -1275,11 +1288,11 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
       await Bun.sleep(20)
 
       const [cc, sc] = await Promise.all([
-        c2.connect(server.id, { protocol: "opencode-pair-token/1", timeoutMs: 5_000 }),
+        c2.connect(server.id, { protocol: "opencode-pair-token/2", timeoutMs: 5_000 }),
         server.accept(),
       ])
-      expect(toHex(sc!.remotePeerKey)).toBe(c2.id)
-      expect(toHex(cc.remotePeerKey)).toBe(server.id)
+      expect(toHex(sc!.remotePeerId)).toBe(c2.id)
+      expect(toHex(cc.remotePeerId)).toBe(server.id)
       expect(authCalls).toBe(2)
     } finally {
       if (gateResolve) (gateResolve as (r: CloseReasonCode | null) => void)(CloseReason.Shutdown)
@@ -1290,7 +1303,7 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
 
   test("relay-rewritten offer.protocol fails closed with IdentityMismatch", async () => {
     const evil = startMockRelay({
-      onForward: (msg) => (msg.type === "offer" ? { ...msg, protocol: "opencode-pair-token/1" } : msg),
+      onForward: (msg) => (msg.type === "offer" ? { ...msg, protocol: "opencode-pair-token/2" } : msg),
     })
     const a = await bind({ secretKey: randomSeed(), relayUrl: evil.url, stunAddr: false, udp: false })
     const b = await bind({ secretKey: randomSeed(), relayUrl: evil.url, stunAddr: false, udp: false })
@@ -1541,16 +1554,16 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
     const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
     try {
       const [ca, cb] = await Promise.all([
-        a.connect(b.id, { protocol: "opencode-pair-token/1", timeoutMs: 5_000 }),
+        a.connect(b.id, { protocol: "opencode-pair-token/2", timeoutMs: 5_000 }),
         b.accept(),
       ])
-      expect(ca.protocol).toBe("opencode-pair-token/1")
-      expect(cb!.protocol).toBe("opencode-pair-token/1")
+      expect(ca.protocol).toBe("opencode-pair-token/2")
+      expect(cb!.protocol).toBe("opencode-pair-token/2")
 
       // Same protocol returns the existing connection.
-      expect(await a.connect(b.id, { protocol: "opencode-pair-token/1" })).toBe(ca)
+      expect(await a.connect(b.id, { protocol: "opencode-pair-token/2" })).toBe(ca)
 
-      // Different protocol (or omitted protocol) must never silently return opencode-pair-token/1.
+      // Different protocol (or omitted protocol) must never silently return opencode-pair-token/2.
       await expect(a.connect(b.id, { protocol: "opencode-link/1" })).rejects.toThrow(/already open with protocol/)
       await expect(a.connect(b.id)).rejects.toThrow(/already open with protocol/)
 
@@ -1586,6 +1599,125 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
       expect(dec.decode((await s2.read())!)).toBe("after-pair")
     } finally {
       await Promise.all([a.close(), b.close()])
+    }
+  })
+
+  test("connect() validates rawDataChannel mode and expectedPeerKey before reusing existing or pending connections", async () => {
+    const expectIdentityMismatch = async (p: Promise<unknown>) => {
+      let caught: unknown
+      try {
+        await p
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeInstanceOf(ConnClosedError)
+      expect((caught as ConnClosedError).reason).toBe(CloseReason.IdentityMismatch)
+      expect((caught as ConnClosedError).retryable).toBe(false)
+    }
+
+    const wrongKey = (await identityFromSeed(randomSeed())).publicKey
+    const otherKey = (await identityFromSeed(randomSeed())).publicKey
+
+    // 1. Pending & established carrier connection reuse, mode mismatch, and pin mismatch.
+    const a = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
+    const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
+    const pendingGhosts: Promise<unknown>[] = []
+    try {
+      // Pending matching reuse resolves to the same PeerConn; mismatched mode/pin fail immediately.
+      const acceptP = b.accept()
+      const p1 = a.connect(b.id, { protocol: "reuse/1", timeoutMs: 5_000 })
+      const p2 = a.connect(b.id, { protocol: "reuse/1", expectedPeerId: b.id, timeoutMs: 5_000 })
+      const p3 = a.connect(b.id, { protocol: "reuse/1", expectedPeerId: false, timeoutMs: 5_000 })
+      const pPendingWrong = a.connect(b.id, { protocol: "reuse/1", expectedPeerId: wrongKey })
+      const pPendingRaw = a.connect(b.id, { protocol: "reuse/1", rawDataChannel: true })
+
+      await expectIdentityMismatch(pPendingWrong)
+      await expect(pPendingRaw).rejects.toThrow(/already open with rawDataChannel=false \(requested true\)/)
+
+      const [ca, ca2, ca3, cb] = await Promise.all([p1, p2, p3, acceptP])
+      expect(ca2).toBe(ca)
+      expect(ca3).toBe(ca)
+      expect(cb).not.toBeNull()
+
+      // Established carrier reuse succeeds when mode and pin match (or pin is disabled).
+      expect(await a.connect(b.id, { protocol: "reuse/1" })).toBe(ca)
+      expect(await a.connect(b.id, { protocol: "reuse/1", expectedPeerId: b.id })).toBe(ca)
+      expect(await a.connect(b.id, { protocol: "reuse/1", expectedPeerId: ca.remoteKey })).toBe(ca)
+      expect(await a.connect(b.id, { protocol: "reuse/1", expectedPeerId: false })).toBe(ca)
+
+      // Established carrier rejects invalid pin, mismatched pin, and rawDataChannel mismatch without closing ca.
+      await expect(a.connect(b.id, { protocol: "reuse/1", expectedPeerId: "not-a-key" })).rejects.toThrow(RangeError)
+      await expectIdentityMismatch(a.connect(b.id, { protocol: "reuse/1", expectedPeerId: wrongKey }))
+      await expect(a.connect(b.id, { protocol: "reuse/1", rawDataChannel: true })).rejects.toThrow(
+        /already open with rawDataChannel=false \(requested true\)/,
+      )
+      expect(ca.closed).toBe(false)
+
+      // Pending dial with explicit non-remote pin rejects default remoteKey pin and different explicit pin.
+      const ghost1 = (await identityFromSeed(randomSeed())).id
+      const g1 = a.connect(ghost1, { expectedPeerId: wrongKey, timeoutMs: 5_000 }).catch(() => {})
+      pendingGhosts.push(g1)
+      await expectIdentityMismatch(a.connect(ghost1))
+      await expectIdentityMismatch(a.connect(ghost1, { expectedPeerId: otherKey }))
+
+      // Pending unpinned dial (expectedPeerId: false) rejects any pinned caller.
+      const ghost2 = (await identityFromSeed(randomSeed())).id
+      const g2 = a.connect(ghost2, { expectedPeerId: false, timeoutMs: 5_000 }).catch(() => {})
+      pendingGhosts.push(g2)
+      await expectIdentityMismatch(a.connect(ghost2))
+      await expectIdentityMismatch(a.connect(ghost2, { expectedPeerId: wrongKey }))
+
+      // Pending rawDataChannel dial rejects carrier-mode caller.
+      const ghost3 = (await identityFromSeed(randomSeed())).id
+      const g3 = a.connect(ghost3, { rawDataChannel: true, timeoutMs: 5_000 }).catch(() => {})
+      pendingGhosts.push(g3)
+      await expect(a.connect(ghost3)).rejects.toThrow(/already open with rawDataChannel=true \(requested false\)/)
+
+      // Established connection originally dialed with expectedPeerId: false still validates the authenticated key.
+      const cbClosed = new Promise<void>((resolve) => {
+        cb!.onClose(() => resolve())
+      })
+      await ca.abort(CloseReason.LocalClose)
+      await cbClosed
+      const [unpinnedA] = await Promise.all([
+        a.connect(b.id, { expectedPeerId: false, timeoutMs: 5_000 }),
+        b.accept(),
+      ])
+      expect(await a.connect(b.id)).toBe(unpinnedA)
+      await expectIdentityMismatch(a.connect(b.id, { expectedPeerId: wrongKey }))
+      expect(unpinnedA.closed).toBe(false)
+    } finally {
+      await Promise.all([a.close(), b.close()])
+      await Promise.all(pendingGhosts)
+    }
+
+    // 2. Established rawDataChannel connection must not be returned to a carrier-mode caller.
+    const ra = await bind({
+      secretKey: randomSeed(),
+      relayUrl: relay.url,
+      stunAddr: false,
+      bindHost: "127.0.0.1",
+      rawDataChannel: true,
+    })
+    const rb = await bind({
+      secretKey: randomSeed(),
+      relayUrl: relay.url,
+      stunAddr: false,
+      bindHost: "127.0.0.1",
+      rawDataChannel: true,
+    })
+    try {
+      const acceptRaw = rb.accept()
+      const rawConn = await ra.connect(rb.id, { rawDataChannel: true, timeoutMs: 5_000 })
+      await acceptRaw
+      expect(await ra.connect(rb.id, { rawDataChannel: true })).toBe(rawConn)
+      await expect(ra.connect(rb.id)).rejects.toThrow(/already open with rawDataChannel=true \(requested false\)/)
+      await expect(ra.connect(rb.id, { rawDataChannel: false })).rejects.toThrow(
+        /already open with rawDataChannel=true \(requested false\)/,
+      )
+      expect(rawConn.closed).toBe(false)
+    } finally {
+      await Promise.all([ra.close(), rb.close()])
     }
   })
 
@@ -2038,5 +2170,219 @@ describe("BrowserEndpoint & BrowserConn", () => {
       b.close()
       rtc.restore()
     }
+  })
+})
+
+describe("bp_pair_* native FFI (token-pair-v2.json)", () => {
+  const lib = loadBloodP2p()
+  const te = new TextEncoder()
+  const td = new TextDecoder("utf-8", { fatal: true })
+  const hex = (s: string) => new Uint8Array(Buffer.from(s, "hex"))
+  const u16be = (b: Uint8Array, off: number) => (b[off]! << 8) | b[off + 1]!
+
+  function decodeEnrollRespBody(buf: Uint8Array) {
+    expect(buf[0]).toBe(1)
+    const pkLen = u16be(buf, 1)
+    const serverPubHex = toHex(buf.subarray(3, 3 + pkLen))
+    let pos = 3 + pkLen
+    const readStr = () => {
+      const n = u16be(buf, pos)
+      pos += 2
+      const s = td.decode(buf.subarray(pos, pos + n))
+      pos += n
+      return s
+    }
+    const deviceId = readStr()
+    const assignedName = readStr()
+    const count = u16be(buf, pos)
+    pos += 2
+    const relayUrls: string[] = []
+    for (let i = 0; i < count; i++) relayUrls.push(readStr())
+    const serverName = readStr()
+    const extLen = u16be(buf, pos)
+    pos += 2
+    const extHex = toHex(buf.subarray(pos, pos + extLen))
+    pos += extLen
+    expect(pos).toBe(buf.byteLength)
+    return { serverPubHex, deviceId, assignedName, relayUrls, serverName, extHex }
+  }
+
+  test("token parse, derive, joiner start/finish/free, and negative vectors via cdylib", async () => {
+    const vectors = await Bun.file(new URL("../../../vectors/token-pair-v2.json", import.meta.url)).json()
+    const raw = new Uint8Array(BP_PAIR_TOKEN_BYTES)
+    const short15 = new Uint8Array(15)
+
+    for (const v of vectors.token_encodings) {
+      const inp = te.encode(v.token)
+      expect(lib.bp_pair_token_parse(slicePtr(inp), BigInt(inp.byteLength), slicePtr(raw), 16n)).toBe(16)
+      expect(toHex(raw)).toBe(v.bytes_hex)
+    }
+    for (const v of vectors.url_parse_valid) {
+      const inp = te.encode(v.input)
+      expect(lib.bp_pair_token_parse(slicePtr(inp), BigInt(inp.byteLength), slicePtr(raw), 16n)).toBe(16)
+      expect(toHex(raw)).toBe(v.bytes_hex)
+    }
+    for (const v of vectors.url_parse_invalid) {
+      const inp = te.encode(v.input)
+      expect(lib.bp_pair_token_parse(slicePtr(inp), BigInt(inp.byteLength), slicePtr(raw), 16n)).toBe(BP_ERR_INVALID_FORMAT)
+    }
+    // Short output buffer & (NULL, 0) input/output.
+    const validTok = te.encode(vectors.session.token)
+    expect(lib.bp_pair_token_parse(slicePtr(validTok), BigInt(validTok.byteLength), slicePtr(short15), 15n)).toBe(BP_ERR_BUF_TOO_SMALL)
+    expect(lib.bp_pair_token_parse(slicePtr(validTok), BigInt(validTok.byteLength), null, 0n)).toBe(BP_ERR_BUF_TOO_SMALL)
+    expect(lib.bp_pair_token_parse(null, 0n, slicePtr(raw), 16n)).toBe(BP_ERR_INVALID_FORMAT)
+
+    // Key derivation.
+    const s = vectors.session
+    const tokBytes = hex(s.token_hex)
+    const keys = new Uint8Array(BP_PAIR_KEYS_LEN)
+    const short95 = new Uint8Array(95)
+    expect(lib.bp_pair_token_derive(slicePtr(short15), 15n, slicePtr(keys), 96n)).toBe(BP_ERR_INVALID)
+    expect(lib.bp_pair_token_derive(slicePtr(tokBytes), 16n, slicePtr(short95), 95n)).toBe(BP_ERR_BUF_TOO_SMALL)
+    expect(lib.bp_pair_token_derive(slicePtr(tokBytes), 16n, slicePtr(keys), 96n)).toBe(96)
+    expect(toHex(keys.subarray(0, 32))).toBe(s.lookup_pub_hex)
+    expect(toHex(keys.subarray(32, 64))).toBe(s.lookup_id_hex)
+    expect(toHex(keys.subarray(64, 96))).toBe(s.psk_hex)
+
+    // Joiner start + finish (full session).
+    const joinerSk = hex(s.joiner_sk_hex)
+    const serverPub = hex(s.server_peer_id_hex)
+    const wrongPub = hex(s.joiner_peer_id_hex)
+    const rand64 = hex(s.nonce_j_hex + s.eph_j_sk_hex)
+    const role = te.encode(s.enroll_req.role)
+    const name = te.encode(s.enroll_req.name)
+    const platform = te.encode(s.enroll_req.platform)
+    const startOut = new Uint8Array(BP_PAIR_JOINER_START_MAX_LEN)
+    const respFrame = hex(s.token_resp_hex)
+    const bodyOut = new Uint8Array(BP_PAIR_ENROLL_RESP_MAX_LEN)
+
+    const start = () => {
+      const n = lib.bp_pair_joiner_start(
+        slicePtr(keys), 96n,
+        slicePtr(joinerSk), 32n,
+        slicePtr(role), BigInt(role.byteLength),
+        slicePtr(name), BigInt(name.byteLength),
+        slicePtr(platform), BigInt(platform.byteLength),
+        slicePtr(rand64), 64n,
+        slicePtr(startOut), BigInt(startOut.byteLength),
+      )
+      expect(n).toBeGreaterThan(8)
+      const handle = new DataView(startOut.buffer, startOut.byteOffset, 8).getBigUint64(0, true)
+      expect(handle).not.toBe(0n)
+      return { handle, req: startOut.slice(8, n) }
+    }
+
+    // Short start output buffer.
+    expect(
+      lib.bp_pair_joiner_start(
+        slicePtr(keys), 96n, slicePtr(joinerSk), 32n,
+        slicePtr(role), BigInt(role.byteLength),
+        slicePtr(name), BigInt(name.byteLength),
+        slicePtr(platform), BigInt(platform.byteLength),
+        slicePtr(rand64), 64n,
+        slicePtr(short95), 95n,
+      ),
+    ).toBe(BP_ERR_BUF_TOO_SMALL)
+
+    const j1 = start()
+    try {
+      expect(toHex(j1.req)).toBe(s.token_req_hex)
+      // Short finish buffer does not consume the session; retry succeeds.
+      expect(
+        lib.bp_pair_joiner_finish(j1.handle, slicePtr(respFrame), BigInt(respFrame.byteLength), slicePtr(serverPub), 32n, slicePtr(short15), 15n),
+      ).toBe(BP_ERR_BUF_TOO_SMALL)
+      const bn = lib.bp_pair_joiner_finish(
+        j1.handle, slicePtr(respFrame), BigInt(respFrame.byteLength), slicePtr(serverPub), 32n, slicePtr(bodyOut), BigInt(bodyOut.byteLength),
+      )
+      expect(bn).toBe(respFrame.byteLength - 152)
+      expect(decodeEnrollRespBody(bodyOut.subarray(0, bn))).toEqual({
+        serverPubHex: s.server_pub_hex,
+        deviceId: s.enroll_resp.device_id,
+        assignedName: s.enroll_resp.assigned_name,
+        relayUrls: s.enroll_resp.relay_urls,
+        serverName: s.enroll_resp.server_name,
+        extHex: s.enroll_resp.ext_hex,
+      })
+      // Replay rejected.
+      expect(
+        lib.bp_pair_joiner_finish(j1.handle, slicePtr(respFrame), BigInt(respFrame.byteLength), slicePtr(serverPub), 32n, slicePtr(bodyOut), BigInt(bodyOut.byteLength)),
+      ).toBe(BP_ERR_BAD_STATE)
+    } finally {
+      expect(lib.bp_pair_joiner_free(j1.handle)).toBe(BP_OK)
+    }
+    expect(lib.bp_pair_joiner_free(j1.handle)).toBe(BP_ERR_INVALID)
+
+    // Minimal session (empty name/platform passed as (NULL, 0), no trailing server_name/ext).
+    const m = vectors.minimal_session
+    const mTok = te.encode(m.token)
+    const mRaw = new Uint8Array(16)
+    const mKeys = new Uint8Array(96)
+    expect(lib.bp_pair_token_parse(slicePtr(mTok), BigInt(mTok.byteLength), slicePtr(mRaw), 16n)).toBe(16)
+    expect(lib.bp_pair_token_derive(slicePtr(mRaw), 16n, slicePtr(mKeys), 96n)).toBe(96)
+    const workerRole = te.encode("worker")
+    const mn = lib.bp_pair_joiner_start(
+      slicePtr(mKeys), 96n, slicePtr(joinerSk), 32n,
+      slicePtr(workerRole), BigInt(workerRole.byteLength),
+      null, 0n, null, 0n,
+      slicePtr(rand64), 64n,
+      slicePtr(startOut), BigInt(startOut.byteLength),
+    )
+    expect(mn).toBeGreaterThan(8)
+    const mh = new DataView(startOut.buffer, startOut.byteOffset, 8).getBigUint64(0, true)
+    try {
+      expect(toHex(startOut.subarray(8, mn))).toBe(m.token_req_hex)
+      const mResp = hex(m.token_resp_hex)
+      const mbn = lib.bp_pair_joiner_finish(
+        mh, slicePtr(mResp), BigInt(mResp.byteLength), slicePtr(serverPub), 32n, slicePtr(bodyOut), BigInt(bodyOut.byteLength),
+      )
+      expect(mbn).toBe(mResp.byteLength - 152)
+      expect(decodeEnrollRespBody(bodyOut.subarray(0, mbn))).toEqual({
+        serverPubHex: s.server_pub_hex,
+        deviceId: "w1",
+        assignedName: "",
+        relayUrls: [],
+        serverName: "",
+        extHex: "",
+      })
+    } finally {
+      expect(lib.bp_pair_joiner_free(mh)).toBe(BP_OK)
+    }
+
+    // Wrong expected_host_pub, bad host sig, low-order eph_h, and tampered MAC.
+    const jWrong = start()
+    expect(lib.bp_pair_joiner_finish(jWrong.handle, slicePtr(respFrame), BigInt(respFrame.byteLength), slicePtr(wrongPub), 32n, slicePtr(bodyOut), BigInt(bodyOut.byteLength))).toBe(BP_ERR_IDENTITY)
+    expect(lib.bp_pair_joiner_free(jWrong.handle)).toBe(BP_OK)
+
+    const badSigResp = hex(vectors.negative_frames.bad_host_sig_resp_hex)
+    const jSig = start()
+    expect(lib.bp_pair_joiner_finish(jSig.handle, slicePtr(badSigResp), BigInt(badSigResp.byteLength), slicePtr(serverPub), 32n, slicePtr(bodyOut), BigInt(bodyOut.byteLength))).toBe(BP_ERR_AUTH)
+    expect(lib.bp_pair_joiner_free(jSig.handle)).toBe(BP_OK)
+
+    const lowOrderResp = hex(vectors.negative_frames.low_order_eph_h_resp_hex)
+    const jLo = start()
+    expect(lib.bp_pair_joiner_finish(jLo.handle, slicePtr(lowOrderResp), BigInt(lowOrderResp.byteLength), slicePtr(serverPub), 32n, slicePtr(bodyOut), BigInt(bodyOut.byteLength))).toBe(BP_ERR_INVALID)
+    expect(lib.bp_pair_joiner_free(jLo.handle)).toBe(BP_OK)
+
+    const badMacResp = respFrame.slice()
+    badMacResp[badMacResp.byteLength - 1]! ^= 1
+    const jMac = start()
+    expect(lib.bp_pair_joiner_finish(jMac.handle, slicePtr(badMacResp), BigInt(badMacResp.byteLength), slicePtr(serverPub), 32n, slicePtr(bodyOut), BigInt(bodyOut.byteLength))).toBe(BP_ERR_AUTH)
+    expect(lib.bp_pair_joiner_free(jMac.handle)).toBe(BP_OK)
+  })
+
+  test("bp_pair_record_verify checks pair_found strictly via cdylib", async () => {
+    const lookupId = await identityFromSeed(randomSeed())
+    const hostPub = (await identityFromSeed(randomSeed())).publicKey
+    const sig = await signPairPublish(lookupId, 42, "open", hostPub)
+    expect(lib.bp_pair_record_verify(1, slicePtr(lookupId.publicKey), 32n, 42n, PAIR_STATUS_BYTE.open, slicePtr(hostPub), 32n, slicePtr(sig), 64n)).toBe(BP_OK)
+    expect(lib.bp_pair_record_verify(1, slicePtr(lookupId.publicKey), 32n, 43n, PAIR_STATUS_BYTE.open, slicePtr(hostPub), 32n, slicePtr(sig), 64n)).toBe(BP_ERR_AUTH)
+    expect(lib.bp_pair_record_verify(1, slicePtr(lookupId.publicKey), 32n, 42n, PAIR_STATUS_BYTE.used, slicePtr(hostPub), 32n, slicePtr(sig), 64n)).toBe(BP_ERR_AUTH)
+    expect(lib.bp_pair_record_verify(1, slicePtr(lookupId.publicKey), 32n, 42n, 99, slicePtr(hostPub), 32n, slicePtr(sig), 64n)).toBe(BP_ERR_INVALID)
+    // Reject (A = I, R = I, S = 0).
+    const idPt = new Uint8Array(32)
+    idPt[0] = 1
+    const idSig = new Uint8Array(64)
+    idSig[0] = 1
+    expect(lib.bp_pair_record_verify(1, slicePtr(idPt), 32n, 1n, PAIR_STATUS_BYTE.open, slicePtr(hostPub), 32n, slicePtr(idSig), 64n)).toBe(BP_ERR_AUTH)
   })
 })

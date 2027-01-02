@@ -198,7 +198,7 @@ priv fn pp_listen_from_flags(move f: RawFlags) -> Result<ListenArgs, str> {
     .Ok(ListenArgs { common, echo: echo_req || !sink_req, sink: sink_req, expect_bytes, max_conns, rx_pause_ms })
 }
 priv fn pp_dial_from_flags(move f: RawFlags) -> Result<DialArgs, str> {
-    let .Some(peer_key) = f.dial_peer_key else { return .Err("dial requires <PEER_KEY_HEX>") }
+    let .Some(peer_key) = f.dial_peer_key else { return .Err("dial requires <PEER_ID_HEX>") }
     if f.streams == 0 { return .Err("--streams must be >= 1") }
     if f.bench_bytes > 0 && f.echo_bytes > 0 { return .Err("--bench-bytes and --echo-bytes are mutually exclusive") }
     if f.echo_bytes > 0 && f.streams != 1 { return .Err("--echo-bytes requires --streams 1") }
@@ -338,8 +338,8 @@ pub fn pp_fmt_mb_per_sec(bytes: u64, elapsed_ns: u64) -> str {
     "${x1000 / 1000u64}.${pp_pad3(x1000 % 1000u64)}"
 }
 /// Lowercase hex SHA-256 of `data`.
-pub fn pp_sha256_hex(data: [u8]) -> str {
-    let digest = std.crypto.sha256(data)
+pub fn pp_sha256_hex(data: [u8]) -> str needs { crypto.Crypto } {
+    let digest = p2p_core.mc_sha256(data)
     std.enc.hex_str(digest)
 }
 /// Writes a big-endian `u64` into `buf` at `at` when in bounds.
@@ -367,7 +367,7 @@ pub fn pp_stream_len(total: u64, streams: u64, index: u64) -> u64 {
     if index < rem { base + 1 } else { base }
 }
 /// Combines per-stream SHA-256 hex digests into one hex digest (identity for 1 stream).
-pub fn pp_combine_digests_hex(hexes: [str]) -> str {
+pub fn pp_combine_digests_hex(hexes: [str]) -> str needs { crypto.Crypto } {
     if hexes.len() == 0 { return pp_sha256_hex([]) }
     if hexes.len() == 1 { return hexes[0].clone() }
     let cat = std.bytes.Bytes.new()
@@ -416,6 +416,6 @@ pub fn pp_parse_done_receipt(raw: [u8]) -> Option<DoneReceipt> {
 }
 /// Renders the full telemetry report as one compact JSON object line.
 pub fn pp_report_json(r: PpReport) -> str {
-    let s = "\"event\":${pp_json_str(r.event)},\"role\":${pp_json_str(r.role)},\"ok\":${pp_json_bool(r.ok)},\"peer_key\":${pp_json_str(r.peer_key)},\"remote_key\":${pp_json_str(r.remote_key)},\"srflx\":${pp_json_opt_addr(r.srflx)},\"turn_addr\":${pp_json_opt_addr(r.turn_addr)},\"path_mode\":${pp_json_str(r.path_mode)},\"path_mode_class\":${pp_json_str(r.path_mode_class)},\"phase\":${pp_json_str(r.phase)},\"rtt_ms\":${r.rtt_ms},\"bytes_sent\":${r.bytes_sent},\"bytes_recv\":${r.bytes_recv},\"sha256\":${pp_json_str(r.sha256)},\"remote_sha256\":${pp_json_str(r.remote_sha256)},\"sha256_match\":${pp_json_bool(r.sha256_match)},\"elapsed_ms\":${r.elapsed_ms},\"mb_per_sec\":${r.mb_per_sec},\"direct_upgrades\":${r.direct_upgrades},\"relay_failovers\":${r.relay_failovers},\"ice_restarts\":${r.ice_restarts},\"bytes_tx_direct\":${r.bytes_tx_direct},\"bytes_tx_relay\":${r.bytes_tx_relay},\"bytes_rx_direct\":${r.bytes_rx_direct},\"bytes_rx_relay\":${r.bytes_rx_relay},\"tx_full_count\":${r.tx_full_count},\"unacked_bytes\":${r.unacked_bytes},\"remote_addr\":${pp_json_opt_addr(r.remote_addr)},\"local_addr\":${pp_json_opt_addr(r.local_addr)},\"relay_limits\":${pp_json_relay_limits(r.relay_limits)},\"relay_cwnd_bytes\":${r.relay_cwnd_bytes},\"relay_max_cwnd_bytes\":${r.relay_max_cwnd_bytes},\"relay_bp_pauses\":${r.relay_bp_pauses},\"relay_bp_resumes\":${r.relay_bp_resumes},\"relay_bp_drops\":${r.relay_bp_drops},\"relay_rate_limited\":${r.relay_rate_limited},\"relay_fast_rtx\":${r.relay_fast_rtx}"
+    let s = "\"event\":${pp_json_str(r.event)},\"role\":${pp_json_str(r.role)},\"ok\":${pp_json_bool(r.ok)},\"peer_id\":${pp_json_str(r.peer_key)},\"remote_id\":${pp_json_str(r.remote_key)},\"srflx\":${pp_json_opt_addr(r.srflx)},\"turn_addr\":${pp_json_opt_addr(r.turn_addr)},\"path_mode\":${pp_json_str(r.path_mode)},\"path_mode_class\":${pp_json_str(r.path_mode_class)},\"phase\":${pp_json_str(r.phase)},\"rtt_ms\":${r.rtt_ms},\"bytes_sent\":${r.bytes_sent},\"bytes_recv\":${r.bytes_recv},\"sha256\":${pp_json_str(r.sha256)},\"remote_sha256\":${pp_json_str(r.remote_sha256)},\"sha256_match\":${pp_json_bool(r.sha256_match)},\"elapsed_ms\":${r.elapsed_ms},\"mb_per_sec\":${r.mb_per_sec},\"direct_upgrades\":${r.direct_upgrades},\"relay_failovers\":${r.relay_failovers},\"ice_restarts\":${r.ice_restarts},\"bytes_tx_direct\":${r.bytes_tx_direct},\"bytes_tx_relay\":${r.bytes_tx_relay},\"bytes_rx_direct\":${r.bytes_rx_direct},\"bytes_rx_relay\":${r.bytes_rx_relay},\"tx_full_count\":${r.tx_full_count},\"unacked_bytes\":${r.unacked_bytes},\"remote_addr\":${pp_json_opt_addr(r.remote_addr)},\"local_addr\":${pp_json_opt_addr(r.local_addr)},\"relay_limits\":${pp_json_relay_limits(r.relay_limits)},\"relay_cwnd_bytes\":${r.relay_cwnd_bytes},\"relay_max_cwnd_bytes\":${r.relay_max_cwnd_bytes},\"relay_bp_pauses\":${r.relay_bp_pauses},\"relay_bp_resumes\":${r.relay_bp_resumes},\"relay_bp_drops\":${r.relay_bp_drops},\"relay_rate_limited\":${r.relay_rate_limited},\"relay_fast_rtx\":${r.relay_fast_rtx}"
     "{$s}"
 }

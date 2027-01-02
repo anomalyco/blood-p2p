@@ -268,7 +268,7 @@ priv fn me_turn_queue(mut tm: TurnMux, peer: p2p_core.SocketAddr, data: [u8]) ->
     tm.queued.push(MeTurnQueued { peer, data: b.into_vec() })
     true
 }
-priv fn me_turn_apply_outs(mut tm: TurnMux, mut c: p2p_stun.TurnClient, mut outs: Vec<p2p_stun.TurnOut>, now_ns: u64,) -> Vec<p2p_stun.TurnOut> {
+priv fn me_turn_apply_outs(mut tm: TurnMux, mut c: p2p_stun.TurnClient, mut outs: Vec<p2p_stun.TurnOut>, now_ns: u64,) -> Vec<p2p_stun.TurnOut> needs { crypto.Crypto } {
     let res: Vec<p2p_stun.TurnOut> = []
     let st = p2p_stun.turn_state(c)
     if st == p2p_stun.TurnState.Failed || st == p2p_stun.TurnState.Closed { tm.relayed = .None }
@@ -324,7 +324,7 @@ priv fn me_turn_apply_outs(mut tm: TurnMux, mut c: p2p_stun.TurnClient, mut outs
     }
     res
 }
-pub fn me_turn_start(mut tm: TurnMux, now_ns: u64) -> Vec<p2p_stun.TurnOut> needs { std.sys.Dns } {
+pub fn me_turn_start(mut tm: TurnMux, now_ns: u64) -> Vec<p2p_stun.TurnOut> needs { std.sys.Dns, crypto.Crypto } {
     let out: Vec<p2p_stun.TurnOut> = []
     if !tm.enabled || tm.client is .Some(_) { return out }
     let .Ok((host, port)) = me_parse_host_port(tm.cfg_server) else {
@@ -368,7 +368,7 @@ pub fn me_turn_handles(tm: TurnMux, remote: p2p_core.SocketAddr, raw: [u8]) -> b
     }
     msg.method != p2p_stun.StunMethod.Binding
 }
-pub fn me_turn_on_packet(mut tm: TurnMux, raw: [u8], now_ns: u64) -> Vec<p2p_stun.TurnOut> {
+pub fn me_turn_on_packet(mut tm: TurnMux, raw: [u8], now_ns: u64) -> Vec<p2p_stun.TurnOut> needs { crypto.Crypto } {
     let taken = std.mem.replace(mut tm.client, .None)
     let c = match move taken { .Some(x) => x, .None => return [] }
     let outs = p2p_stun.turn_on_packet(mut c, raw, now_ns)
@@ -376,7 +376,7 @@ pub fn me_turn_on_packet(mut tm: TurnMux, raw: [u8], now_ns: u64) -> Vec<p2p_stu
     tm.client = .Some(move c)
     res
 }
-pub fn me_turn_on_timer(mut tm: TurnMux, now_ns: u64) -> Vec<p2p_stun.TurnOut> {
+pub fn me_turn_on_timer(mut tm: TurnMux, now_ns: u64) -> Vec<p2p_stun.TurnOut> needs { crypto.Crypto } {
     let taken = std.mem.replace(mut tm.client, .None)
     let c = match move taken { .Some(x) => x, .None => return [] }
     let outs = p2p_stun.turn_on_timer(mut c, now_ns)
@@ -388,7 +388,7 @@ pub fn me_turn_next_deadline_ns(tm: TurnMux) -> Option<u64> {
     if tm.client is .Some(c) { p2p_stun.turn_next_deadline_ns(c) } else { .None }
 }
 pub fn me_turn_relayed(tm: TurnMux) -> Option<p2p_core.SocketAddr> { tm.relayed }
-pub fn me_turn_send_to_peer(mut tm: TurnMux, peer: p2p_core.SocketAddr, data: [u8], now_ns: u64,) -> Vec<p2p_stun.TurnOut> {
+pub fn me_turn_send_to_peer(mut tm: TurnMux, peer: p2p_core.SocketAddr, data: [u8], now_ns: u64,) -> Vec<p2p_stun.TurnOut> needs { crypto.Crypto } {
     let taken = std.mem.replace(mut tm.client, .None)
     let c = match move taken { .Some(x) => x, .None => return [] }
     let out: Vec<p2p_stun.TurnOut> = []
@@ -416,7 +416,7 @@ pub fn me_turn_send_to_peer(mut tm: TurnMux, peer: p2p_core.SocketAddr, data: [u
     tm.client = .Some(move c)
     out
 }
-pub fn me_turn_close(mut tm: TurnMux, now_ns: u64) -> Vec<p2p_stun.TurnOut> {
+pub fn me_turn_close(mut tm: TurnMux, now_ns: u64) -> Vec<p2p_stun.TurnOut> needs { crypto.Crypto } {
     me_turn_wipe_queue(mut tm)
     tm.permitted_ips = []
     tm.pending_perm_ips = []

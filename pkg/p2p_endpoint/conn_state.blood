@@ -119,7 +119,7 @@ pub enum PairReqKind {
 @derive(Eq)
 pub struct PendingPair {
     kind: PairReqKind
-    lookup_pub: [u8; 32]
+    lookup_id: [u8; 32]
     seq: u64
     deadline_ns: Option<u64>
     token: u64
@@ -129,7 +129,7 @@ pub struct PendingPair {
 /// Settled pairing response retained for the waiting API call.
 pub struct PairResult {
     kind: PairReqKind
-    lookup_pub: [u8; 32]
+    lookup_id: [u8; 32]
     token: u64
     record_pub: Option<PairPublished>
     record_found: Option<PairFound>
@@ -159,7 +159,7 @@ pub fn me_entry_sample(mut entry: ConnEntry) {
     entry.path_phase = info.phase
     entry.path_rtt_ms = info.rtt_ms
     entry.path_ice_gen = info.ice_gen
-    entry.path_peer_key = info.peer_key
+    entry.path_peer_key = info.peer_id
     entry.path_local_addr = info.local_addr
     entry.path_remote_addr = info.remote_addr
     entry.path_unacked_bytes = info.unacked_bytes
@@ -488,7 +488,7 @@ pub fn me_entry_wipe_streams(mut entry: ConnEntry) {
 }
 
 /// Returns the number of pending manual-authorization offers for `peer_key`.
-pub fn me_auth_has_peer(auths: [PendingAuth], peer_key: [u8; 32]) -> bool {
+pub fn me_auth_has_peer(auths: [PendingAuth], peer_key: [u8; 32]) -> bool needs { crypto.Crypto } {
     for a in auths {
         if p2p_core.mc_ct_eq(a.peer_key, peer_key) { return true }
     }

@@ -63,7 +63,7 @@ priv fn t_bytes_eq(a: [u8], b: [u8]) -> bool {
 
 test "ffi: version, engine bounds, and handle lifecycle" {
     assert main() == 0i32
-    assert bp_version() == 0x00020100u32
+    assert bp_version() == 0x00030000u32
     assert bp_engine_new(0u32) == 0u64
     assert bp_engine_new(65536u32) == 0u64
     assert bp_engine_free(0u64) == p2p_ffi_core.BP_ERR_INVALID
@@ -126,8 +126,8 @@ test "ffi: batched codec round-trips all 9 action kinds" {
     q.push_back(.SendUdp { from: .None, to: v4, bytes: t_vec("u4") })
     q.push_back(.SendUdp { from: .Some(v4_from), to: v6, bytes: t_vec("u6") })
     q.push_back(.SendRelay { bytes: t_vec("rel") })
-    q.push_back(.Event { ev: .Connected { mode: .DirectLan, peer_key: .Some(pk) } })
-    q.push_back(.Event { ev: .Connected { mode: .Relay, peer_key: .None } })
+    q.push_back(.Event { ev: .Connected { mode: .DirectLan, peer_id: .Some(pk) } })
+    q.push_back(.Event { ev: .Connected { mode: .Relay, peer_id: .None } })
     q.push_back(.Event { ev: .PathChanged { mode: .DirectV4, rtt_ms: 0x0102030405060708u64 } })
     q.push_back(.Event { ev: .Frame { stream_id: 777u16, bytes: t_vec("hello") } })
     q.push_back(.Event { ev: .HalfClosed })
@@ -235,38 +235,42 @@ test "ffi: poll_batch overflow returns -2 and retains remaining actions in order
     assert p2p_ffi_core.bp_drain_queue(mut q, mut mid) == 0i32
 }
 
-priv fn t_pump_relay(eng: u64, a: u64, b: u64, start_ns: u64, rounds: u64) needs { crypto.Crypto } {
+priv fn t_pump_relay(eng: u64, a: u64, b: u64, start_ns: u64, rounds: u64) needs { crypto.Crypto, dtls.awslc.Sys } {
+    let .Claimed { value: w } = std.hot.try_box_claim<BpNativeEngine>(eng) else { assert false; return }
+    defer { std.hot.box_put<BpNativeEngine>(eng, move w) }
+    let core = w.core
+    provide { dtls.awslc.WithStore(w.dtls) } {
     let scratch = std.bytes.Bytes.zeroed(16384u64)
     for round in 0u64..rounds {
         let now = start_ns + round
         let d1 = scratch.slice_mut(0u64, 16384u64)
-        let na = p2p_ffi_core.bp_conn_poll_batch_impl(eng, a, mut d1)
+        let na = p2p_ffi_core.bp_conn_poll_batch_impl(core, a, mut d1)
         assert na >= 0i32
         let pa: u64 = 0u64
         while pa < na.to_u64() {
             let k = scratch.view_of()[pa]
             let l = t_get_u32_le(scratch.view_of(), pa + 3u64).to_u64()
             if k == p2p_ffi_core.BP_ACT_SEND_RELAY {
-                assert p2p_ffi_core.bp_conn_on_relay_impl(eng, b, scratch.view_range(pa + 7u64, pa + 7u64 + l), now) == p2p_ffi_core.BP_OK
+                assert p2p_ffi_core.bp_conn_on_relay_impl(core, b, scratch.view_range(pa + 7u64, pa + 7u64 + l), now) == p2p_ffi_core.BP_OK
             }
             pa += 7u64 + l
         }
         let d2 = scratch.slice_mut(0u64, 16384u64)
-        let nb = p2p_ffi_core.bp_conn_poll_batch_impl(eng, b, mut d2)
+        let nb = p2p_ffi_core.bp_conn_poll_batch_impl(core, b, mut d2)
         assert nb >= 0i32
         let pb: u64 = 0u64
         while pb < nb.to_u64() {
             let k = scratch.view_of()[pb]
             let l = t_get_u32_le(scratch.view_of(), pb + 3u64).to_u64()
             if k == p2p_ffi_core.BP_ACT_SEND_RELAY {
-                assert p2p_ffi_core.bp_conn_on_relay_impl(eng, a, scratch.view_range(pb + 7u64, pb + 7u64 + l), now) == p2p_ffi_core.BP_OK
+                assert p2p_ffi_core.bp_conn_on_relay_impl(core, a, scratch.view_range(pb + 7u64, pb + 7u64 + l), now) == p2p_ffi_core.BP_OK
             }
             pb += 7u64 + l
         }
     }
-}
+}}
 
-test "ffi: send_batch validates framing and stops cleanly on Full" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
+test "ffi: send_batch validates framing and stops cleanly on Full" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.Live } {
     let eng = bp_engine_new(2u32)
     defer { let _ = bp_engine_free(eng) }
     let c = bp_conn_new(eng, 1u32, 0u32, t_seed(9u8), T_SECS, 1u64)
@@ -331,7 +335,7 @@ test "ffi: send_batch validates framing and stops cleanly on Full" { provide { c
     assert relay_count == 2u64
 }}
 
-test "ffi: end-to-end offer/answer, relay batch transfer, timer, and close" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
+test "ffi: end-to-end offer/answer, relay batch transfer, timer, and close" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.Live } {
     let eng = bp_engine_new(4u32)
     defer { let _ = bp_engine_free(eng) }
     let a = bp_conn_new(eng, 1u32, 0u32, t_seed(11u8), T_SECS, 100u64)
@@ -449,6 +453,22 @@ priv fn t_count_actions(raw: [u8]) -> (u64, u64) {
     (total, signals)
 }
 
+priv fn t_bytes_eq_ignore_fp(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let tag = "a=fingerprint:sha-256 "
+    let tlen = tag.len()
+    let i: u64 = 0
+    while i < a.len() {
+        if i + tlen + 95 <= a.len() && t_bytes_eq(a[i..i + tlen], tag) && t_bytes_eq(b[i..i + tlen], tag) {
+            i += tlen + 95
+            continue
+        }
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
 test "ffi: SDP create_offer and on_offer sizing retry caches without duplicating actions" {
     let eng_ref = bp_engine_new(4u32)
     let eng = bp_engine_new(6u32)
@@ -458,7 +478,9 @@ test "ffi: SDP create_offer and on_offer sizing retry caches without duplicating
     }
 
     // Reference offerer (single full-size call) vs probed offerer (0, 8, n-1, then n),
-    // each in its own engine so (gen, slot) matches for deterministic 32-byte seed comparison.
+    // each in its own engine so (gen, slot) matches. AWS-LC's P-256 ECDSA uses randomized
+    // OS-DRBG nonces when signing the ephemeral DTLS leaf cert, so compare ignoring only the
+    // 95-byte SHA-256 fingerprint value after "a=fingerprint:sha-256 ".
     let a_ref = bp_conn_new(eng_ref, 1u32, 0u32, t_seed(41u8), T_SECS, 100u64)
     let a_try = bp_conn_new(eng, 1u32, 0u32, t_seed(41u8), T_SECS, 100u64)
     assert bp_conn_add_candidate(eng_ref, a_ref, 0x7f000001u32, 6000u16, 0u8, 100u64) == p2p_ffi_core.BP_OK
@@ -480,7 +502,7 @@ test "ffi: SDP create_offer and on_offer sizing retry caches without duplicating
     let exact_buf = std.bytes.Bytes.zeroed(ro_len.to_u64())
     let exact_dst = exact_buf.slice_mut(0u64, ro_len.to_u64())
     assert bp_conn_create_offer(eng, a_try, 104u64, mut exact_dst) == ro_len
-    assert t_bytes_eq(exact_buf.view_of(), ref_offer.view_range(0u64, ro_len.to_u64()))
+    assert t_bytes_eq_ignore_fp(exact_buf.view_of(), ref_offer.view_range(0u64, ro_len.to_u64()))
 
     let poll_ref = std.bytes.Bytes.zeroed(8192u64)
     let poll_try = std.bytes.Bytes.zeroed(8192u64)
@@ -489,7 +511,7 @@ test "ffi: SDP create_offer and on_offer sizing retry caches without duplicating
     let pr_n = bp_conn_poll_batch(eng_ref, a_ref, mut pr_dst)
     let pt_n = bp_conn_poll_batch(eng, a_try, mut pt_dst)
     assert pr_n == pt_n && pr_n > 0i32
-    assert t_bytes_eq(poll_ref.view_range(0u64, pr_n.to_u64()), poll_try.view_range(0u64, pt_n.to_u64()))
+    assert t_bytes_eq_ignore_fp(poll_ref.view_range(0u64, pr_n.to_u64()), poll_try.view_range(0u64, pt_n.to_u64()))
     let (_, sig_cnt) = t_count_actions(poll_try.view_range(0u64, pt_n.to_u64()))
     assert sig_cnt == 1u64
 
@@ -517,7 +539,7 @@ test "ffi: SDP create_offer and on_offer sizing retry caches without duplicating
     let ans_exact = std.bytes.Bytes.zeroed(ra_len.to_u64())
     let ae_dst = ans_exact.slice_mut(0u64, ra_len.to_u64())
     assert bp_conn_on_offer(eng, b_try, offer_slice, 112u64, mut ae_dst) == ra_len
-    assert t_bytes_eq(ans_exact.view_of(), ref_ans.view_range(0u64, ra_len.to_u64()))
+    assert t_bytes_eq_ignore_fp(ans_exact.view_of(), ref_ans.view_range(0u64, ra_len.to_u64()))
 
     let br_dst = poll_ref.slice_mut(0u64, 8192u64)
     let bt_dst = poll_try.slice_mut(0u64, 8192u64)
@@ -654,7 +676,7 @@ priv fn t_seed64(ed_tag: u8, rng_tag: u8) -> [u8; 64] {
     s
 }
 
-test "ffi: bp_conn_new_ex expected_peer_key pinning and cfg_tlv" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
+test "ffi: bp_conn_new_ex expected_peer_key pinning and cfg_tlv" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.Live } {
     let eng = bp_engine_new(8u32)
     assert eng != 0u64
     defer { let _ = bp_engine_free(eng) }
@@ -664,8 +686,8 @@ test "ffi: bp_conn_new_ex expected_peer_key pinning and cfg_tlv" { provide { cry
     let sb = t_seed64(31u8, 41u8)
     let ed_a = t_seed(11u8)
     let ed_b = t_seed(31u8)
-    let pk_a = p2p_core.mc_ed25519_public(ed_a)
-    let pk_b = p2p_core.mc_ed25519_public(ed_b)
+    let pk_a = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public(ed_a))
+    let pk_b = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public(ed_b))
 
     // Invalid pin length and invalid TLV rejected.
     let bad_pk: [u8; 16] = [1u8; 16]
@@ -891,7 +913,7 @@ test "ffi: 32-byte seed derives distinct ICE creds per connection in one engine"
     assert !t_bytes_eq(o2.view_range(0u64, n2.to_u64()), o3.view_range(0u64, n3.to_u64()))
 }
 
-test "ffi: relay limits and backpressure exports validate arguments" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
+test "ffi: relay limits and backpressure exports validate arguments" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.Live } {
     let eng = bp_engine_new(2u32)
     defer { let _ = bp_engine_free(eng) }
     let c = bp_conn_new(eng, 1u32, 0u32, t_seed(111u8), T_SECS, 100u64)
@@ -899,12 +921,12 @@ test "ffi: relay limits and backpressure exports validate arguments" { provide {
     assert c != 0u64 && peer != 0u64
 
     // set_relay_limits validates max_relay_data_bytes range and max_tx_buf_bytes >= max_relay_data_bytes.
-    assert bp_conn_set_relay_limits(eng, c, 134u64, 458_752u64, 60u32, 120u32, 1u64) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_conn_set_relay_limits(eng, c, 16_383u64, 458_752u64, 60u32, 120u32, 1u64) == p2p_ffi_core.BP_ERR_INVALID
     assert bp_conn_set_relay_limits(eng, c, 65_537u64, 458_752u64, 60u32, 120u32, 1u64) == p2p_ffi_core.BP_ERR_INVALID
-    assert bp_conn_set_relay_limits(eng, c, 4096u64, 4095u64, 60u32, 120u32, 1u64) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_conn_set_relay_limits(eng, c, 16_384u64, 16_383u64, 60u32, 120u32, 1u64) == p2p_ffi_core.BP_ERR_INVALID
     assert bp_conn_set_relay_limits(0u64, c, 4096u64, 4096u64, 0u32, 0u32, 1u64) == p2p_ffi_core.BP_ERR_INVALID
     assert bp_conn_set_relay_limits(eng, 0u64, 4096u64, 4096u64, 0u32, 0u32, 1u64) == p2p_ffi_core.BP_ERR_INVALID
-    assert bp_conn_set_relay_limits(eng, c, 135u64, 135u64, 0u32, 0u32, 1u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_set_relay_limits(eng, c, 16_384u64, 16_384u64, 0u32, 0u32, 1u64) == p2p_ffi_core.BP_OK
     assert bp_conn_set_relay_limits(eng, c, 65_536u64, 458_752u64, 60u32, 120u32, 2u64) == p2p_ffi_core.BP_OK
 
     // on_relay_bp rejects zero, undefined bits, and PAUSE|RESUME together.
@@ -920,10 +942,10 @@ test "ffi: relay limits and backpressure exports validate arguments" { provide {
     assert bp_conn_on_relay_rate_limited(eng, c, 6u64) == p2p_ffi_core.BP_OK
     assert bp_conn_on_relay_rate_limited(0u64, c, 6u64) == p2p_ffi_core.BP_ERR_INVALID
     assert bp_conn_on_relay_rate_limited(eng, 0u64, 6u64) == p2p_ffi_core.BP_ERR_INVALID
-    assert bp_conn_set_relay_limits(eng, c, 4096u64, 8192u64, 10u32, 20u32, 7u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_set_relay_limits(eng, c, 16_384u64, 32_768u64, 10u32, 20u32, 7u64) == p2p_ffi_core.BP_OK
 
     // Limits and backpressure on an active relay-only pair.
-    assert bp_conn_set_relay_limits(eng, peer, 4096u64, 8192u64, 10u32, 20u32, 7u64) == p2p_ffi_core.BP_OK
+    assert bp_conn_set_relay_limits(eng, peer, 16_384u64, 32_768u64, 10u32, 20u32, 7u64) == p2p_ffi_core.BP_OK
     assert bp_conn_set_relay_ready(eng, c, 1u32, 8u64) == p2p_ffi_core.BP_OK
     assert bp_conn_set_relay_ready(eng, peer, 1u32, 8u64) == p2p_ffi_core.BP_OK
     t_pump_relay(eng, c, peer, 8u64, 12u64)

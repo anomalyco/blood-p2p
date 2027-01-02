@@ -211,7 +211,7 @@ priv fn mrs_bp_maybe_resume(
     let have_key = if dest_idx < ct.slots.len() {
         match ct.slots[dest_idx] {
             .Some(c) => if c.phase is .WebSocket { peer } {
-                if p2p_relay.mr_sig_peer_key(sig, peer) is .Some(k) {
+                if p2p_relay.mr_sig_peer_id(sig, peer) is .Some(k) {
                     let _ = std.slice.copy_bytes(mut dest_key, k)
                     true
                 } else { false }
@@ -242,7 +242,7 @@ priv fn mrs_dispatch_relay_data(
     mut sig: p2p_relay.SigServer, mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll } {
     let .Some(dest_idx) = mrs_find_peer_conn(ct, peer) else { return }
-    let .Some(dest_key) = p2p_relay.mr_sig_peer_key(sig, peer) else { return }
+    let .Some(dest_key) = p2p_relay.mr_sig_peer_id(sig, peer) else { return }
     let sender_key: [u8; 32] = [0u8; 32]
     let _ = std.slice.copy_bytes(mut sender_key, data[1..p2p_relay.MR_SIG_BIN_HDR_BYTES])
     let (dropped, pending_after) = mrs_send_ws_idx(

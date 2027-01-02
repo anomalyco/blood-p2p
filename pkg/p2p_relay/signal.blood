@@ -5,16 +5,16 @@ namespace p2p_relay
 pub const MR_SIG_MAX_JSON_BYTES: u64 = 196_608
 /// Maximum payload byte length of a binary `relay_data` WebSocket frame (64 KiB).
 pub const MR_SIG_MAX_RELAY_DATA: u64 = 65_536
-/// Binary WebSocket frame tag for `relay_data` v1 (`0x01 || peer_key[32] || payload`).
+/// Binary WebSocket frame tag for `relay_data` (`0x01 || peer_id[32] || payload`).
 pub const MR_SIG_BIN_TAG_RELAY_DATA: u8 = 0x01
-/// Fixed header length of a binary `relay_data` WebSocket frame (`tag[1] + peer_key[32]`).
+/// Fixed header length of a binary `relay_data` WebSocket frame (`tag[1] + peer_id[32]`).
 pub const MR_SIG_BIN_HDR_BYTES: u64 = 33
 /// Maximum total byte length of a binary `relay_data` WebSocket frame (`33 + 65536`).
 pub const MR_SIG_MAX_BIN_BYTES: u64 = 65_569
 /// Default cap on concurrent unauthenticated signaling connections (clamped to `max_peers`).
 pub const MR_SIG_DEFAULT_MAX_UNAUTHED: u64 = 4096
 
-priv const MR_SIG_AUTH_DOMAIN: str = "blood-p2p.v1.sig-auth"
+priv const MR_SIG_AUTH_DOMAIN: str = "blood-p2p.v2.sig-auth"
 priv const MR_NS_PER_MS: u64 = 1_000_000
 priv const MR_NS_PER_SEC: u64 = 1_000_000_000
 priv const MR_NO_SLOT: u32 = std.u32.MAX
@@ -27,7 +27,11 @@ pub struct SigMsg {
     @std.Json(omit_empty: true)
     nonce_hex: Option<str>
     @std.Json(omit_empty: true)
-    peer_key_hex: Option<str>
+    sig_alg: Option<u64>
+    @std.Json(omit_empty: true)
+    pub_key_hex: Option<str>
+    @std.Json(omit_empty: true)
+    peer_id_hex: Option<str>
     @std.Json(omit_empty: true)
     sig_hex: Option<str>
     @std.Json(rename: "from", omit_empty: true)
@@ -44,6 +48,8 @@ pub struct SigMsg {
     code: Option<str>
     @std.Json(omit_empty: true)
     message: Option<str>
+    @std.Json(omit_empty: true)
+    lookup_id_hex: Option<str>
     @std.Json(omit_empty: true)
     lookup_pub_hex: Option<str>
     @std.Json(omit_empty: true)
@@ -94,7 +100,7 @@ priv struct SigSlot {
     gen: u64
     authed: bool
     nonce: [u8; 32]
-    peer_key: [u8; 32]
+    peer_id: [u8; 32]
     epoch: u64
     accepted_ns: u64
     last_active_ns: u64
@@ -143,22 +149,24 @@ priv fn mr_min_opt(cur: Option<u64>, v: u64) -> Option<u64> {
 
 priv fn mr_empty_sig_slot() -> SigSlot {
     SigSlot {
-        occupied: false, gen: 0, authed: false, nonce: [0u8; 32], peer_key: [0u8; 32],
+        occupied: false, gen: 0, authed: false, nonce: [0u8; 32], peer_id: [0u8; 32],
         epoch: 0, accepted_ns: 0, last_active_ns: 0, tokens: 0, rem_num: 0, last_refill_ns: 0,
         t_prev: MR_NO_SLOT, t_next: MR_NO_SLOT,
     }
 }
 
-priv fn mr_sig_auth_msg(nonce: [u8; 32]) -> [u8; 53] {
-    let msg: [u8; 53] = [0u8; 53]
+priv fn mr_sig_auth_msg(sig_alg: u8, nonce: [u8; 32]) -> [u8; 55] {
+    let msg: [u8; 55] = [0u8; 55]
     for i in 0u64..21 { msg[i] = MR_SIG_AUTH_DOMAIN.byte(i) }
-    for i in 0u64..32 { msg[21 + i] = nonce[i] }
+    msg[21] = 0x00
+    msg[22] = sig_alg
+    for i in 0u64..32 { msg[23 + i] = nonce[i] }
     msg
 }
 
-/// Signs `"blood-p2p.v1.sig-auth" || nonce[32]` with an Ed25519 32-byte seed.
+/// Signs `"blood-p2p.v2.sig-auth" || 0x00 || 0x01 || nonce[32]` with an Ed25519 32-byte seed.
 pub fn mr_sig_sign_challenge(seed: [u8; 32], nonce: [u8; 32]) -> [u8; 64] needs { crypto.Crypto } {
-    let msg: [u8; 53] = mr_sig_auth_msg(nonce)
+    let msg: [u8; 55] = mr_sig_auth_msg(p2p_core.MC_SIG_ALG_ED25519, nonce)
     defer p2p_core.mc_wipe(mut msg)
     p2p_core.mc_ed25519_sign(seed, msg)
 }
@@ -183,7 +191,7 @@ pub fn mr_sig_wipe(mut s: SigServer) {
         p2p_core.mc_wipe(mut slot.nonce)
         slot.occupied = false
         slot.authed = false
-        slot.peer_key = [0u8; 32]
+        slot.peer_id = [0u8; 32]
         slot.epoch = 0
     }
     s.slots = []; s.free_list = []
@@ -267,12 +275,12 @@ priv fn mr_sig_remove_slot(mut s: SigServer, idx: u64, emit_gone: bool) {
     let was_authed = s.slots[idx].authed
     mr_sig_timer_unlink(mut s, idx, was_authed)
     if was_authed {
-        let k = mr_key32(s.slots[idx].peer_key)
+        let k = mr_key32(s.slots[idx].peer_id)
         if s.by_key.get_cloned(k) is .Some(mapped) && mapped.to_u64() == idx {
             let _ = s.by_key.remove(k)
             if emit_gone && s.cluster_enabled {
                 s.pending_presence.push(SigPresence {
-                    present: false, peer_key: s.slots[idx].peer_key, epoch: s.slots[idx].epoch,
+                    present: false, peer_id: s.slots[idx].peer_id, epoch: s.slots[idx].epoch,
                 })
             }
         }
@@ -281,7 +289,7 @@ priv fn mr_sig_remove_slot(mut s: SigServer, idx: u64, emit_gone: bool) {
     p2p_core.mc_wipe(mut s.slots[idx].nonce)
     s.slots[idx].occupied = false
     s.slots[idx].authed = false
-    s.slots[idx].peer_key = [0u8; 32]
+    s.slots[idx].peer_id = [0u8; 32]
     s.slots[idx].epoch = 0
     if s.active_count > 0 { s.active_count -= 1 }
     s.free_list.push(idx.to_u32())
@@ -320,7 +328,7 @@ priv fn mr_sig_take_token(mut s: SigServer, idx: u64, now_ns: u64) -> bool {
 }
 
 /// Accepts a new peer connection, allocates a generation-stamped `PeerId`, and emits a challenge.
-pub fn mr_sig_accept(mut s: SigServer, now_ns: u64) -> Result<(p2p_core.PeerId, Vec<SigOut>), p2p_core.P2pErr> {
+pub fn mr_sig_accept(mut s: SigServer, now_ns: u64) -> Result<(p2p_core.PeerId, Vec<SigOut>), p2p_core.P2pErr> needs { crypto.Crypto } {
     let unauthed_cap = std.num.min(s.cfg.max_peers, s.cfg.max_unauthed)
     if s.active_count >= s.cfg.max_peers || p2p_core.mc_sat_sub(s.active_count, s.authed_count) >= unauthed_cap {
         return .Err(p2p_core.P2pErr.Full)
@@ -339,7 +347,7 @@ pub fn mr_sig_accept(mut s: SigServer, now_ns: u64) -> Result<(p2p_core.PeerId, 
     s.rng.fill(mut nonce)
     let idx: u64 = slot_u32.to_u64()
     s.slots[idx] = SigSlot {
-        occupied: true, gen, authed: false, nonce, peer_key: [0u8; 32], epoch: 0,
+        occupied: true, gen, authed: false, nonce, peer_id: [0u8; 32], epoch: 0,
         accepted_ns: now_ns, last_active_ns: now_ns, tokens: s.cfg.rate_burst,
         rem_num: 0, last_refill_ns: now_ns, t_prev: MR_NO_SLOT, t_next: MR_NO_SLOT,
     }
@@ -362,39 +370,41 @@ priv fn mr_sig_decode_hex_32(hex: str) -> Option<[u8; 32]> {
     .Some(out)
 }
 
-priv fn mr_sig_decode_hex_64(hex: str) -> Option<[u8; 64]> {
-    if hex.len() != 128 { return .None }
+priv fn mr_sig_decode_hex_bounded(hex: str, max_bytes: u64) -> Option<Vec<u8>> {
+    if hex.is_empty() || (hex.len() & 1) != 0 || hex.len() > max_bytes * 2 { return .None }
     let raw = p2p_core.mc_hex_decode(hex) catch { err => { let _ = err; return .None } }
-    if raw.len() != 64 { return .None }
-    let out: [u8; 64] = [0u8; 64]
-    let _ = std.slice.copy_bytes(mut out, raw)
-    .Some(out)
+    if raw.is_empty() || raw.len() > max_bytes { return .None }
+    .Some(raw)
 }
 
 priv fn mr_sig_handle_auth(mut s: SigServer, idx: u64, peer: p2p_core.PeerId, msg: SigMsg, now_ns: u64, mut out: Vec<SigOut>) needs { crypto.Crypto } {
-    let .Some(pk_hex) = msg.peer_key_hex else {
-        mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "missing peer_key_hex", mut out)
-        return
+    let .Some(alg_raw) = msg.sig_alg else {
+        mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "missing sig_alg", mut out); return
+    }
+    if alg_raw > 255 || !p2p_core.mc_sig_alg_supported(alg_raw.to_u8()) {
+        mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "unsupported sig_alg", mut out); return
+    }
+    let sig_alg = alg_raw.to_u8()
+    let .Some(pk_hex) = msg.pub_key_hex else {
+        mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "missing pub_key_hex", mut out); return
     }
     let .Some(sig_hex) = msg.sig_hex else {
-        mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "missing sig_hex", mut out)
-        return
+        mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "missing sig_hex", mut out); return
     }
-    let .Some(pk) = mr_sig_decode_hex_32(pk_hex) else {
-        mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "invalid peer_key_hex", mut out)
-        return
+    let .Some(pk) = mr_sig_decode_hex_bounded(pk_hex, p2p_core.MC_MAX_PUBKEY_BYTES) else {
+        mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "invalid pub_key_hex", mut out); return
     }
-    let .Some(sig) = mr_sig_decode_hex_64(sig_hex) else {
-        mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "invalid sig_hex", mut out)
-        return
+    let .Some(sig) = mr_sig_decode_hex_bounded(sig_hex, p2p_core.MC_MAX_SIG_BYTES) else {
+        mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "invalid sig_hex", mut out); return
     }
-    let auth_msg: [u8; 53] = mr_sig_auth_msg(s.slots[idx].nonce)
+    let auth_msg: [u8; 55] = mr_sig_auth_msg(sig_alg, s.slots[idx].nonce)
     defer p2p_core.mc_wipe(mut auth_msg)
-    if !p2p_core.mc_ed25519_verify(pk, auth_msg, sig) {
-        mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "invalid signature", mut out)
-        return
+    if !p2p_core.mc_verify_id_sig(sig_alg, pk, auth_msg, sig) {
+        mr_sig_drop_peer(mut s, idx, peer, "auth_failed", "invalid signature", mut out); return
     }
-    let k = mr_key32(pk)
+    // Retain only the 32-byte hashed peer_id so idle slot RSS stays constant for PQ keys.
+    let pid = p2p_core.mc_peer_id(sig_alg, pk)
+    let k = mr_key32(pid)
     if s.by_key.get_cloned(k) is .Some(old_u32) {
         let old_idx: u64 = old_u32.to_u64()
         if old_idx != idx && old_idx < s.slots.len() && s.slots[old_idx].occupied {
@@ -412,17 +422,17 @@ priv fn mr_sig_handle_auth(mut s: SigServer, idx: u64, peer: p2p_core.PeerId, ms
     mr_sig_timer_unlink(mut s, idx, false)
     p2p_core.mc_wipe(mut s.slots[idx].nonce)
     s.slots[idx].authed = true
-    s.slots[idx].peer_key = pk
+    s.slots[idx].peer_id = pid
     s.slots[idx].epoch = epoch
     if now_ns > s.slots[idx].last_active_ns { s.slots[idx].last_active_ns = now_ns }
     mr_sig_timer_push(mut s, idx, true)
     let _ = s.by_key.insert(k, peer.slot)
     s.authed_count += 1
     if s.cluster_enabled {
-        s.pending_presence.push(SigPresence { present: true, peer_key: pk, epoch })
+        s.pending_presence.push(SigPresence { present: true, peer_id: pid, epoch })
     }
     let ok = mr_sig_msg("authed")
-    ok.peer_key_hex = .Some(p2p_core.mc_hex_encode(pk))
+    ok.peer_id_hex = .Some(p2p_core.mc_hex_encode(pid))
     mr_sig_apply_authed_limits(mut ok, s.cfg)
     mr_sig_send(mut out, peer, ok)
 }
@@ -481,7 +491,7 @@ priv fn mr_sig_forward(s: SigServer, sender_peer: p2p_core.PeerId, sender_key: [
 
 priv fn mr_sig_handle_authed(mut s: SigServer, idx: u64, peer: p2p_core.PeerId, msg: SigMsg, now_ns: u64, mut out: Vec<SigOut>) needs { crypto.Crypto } {
     mr_sig_touch_idle(mut s, idx, now_ns)
-    let sender_key = s.slots[idx].peer_key
+    let sender_key = s.slots[idx].peer_id
     if msg.kind == "ping" {
         mr_sig_send(mut out, peer, mr_sig_msg("pong"))
     } else if msg.kind == "auth" {
@@ -572,7 +582,7 @@ pub fn mr_sig_on_binary(mut s: SigServer, peer: p2p_core.PeerId, data: [u8], now
     let dst_key: [u8; 32] = [0u8; 32]
     let _ = std.slice.copy_bytes(mut dst_key, data[1..MR_SIG_BIN_HDR_BYTES])
     let payload = data[MR_SIG_BIN_HDR_BYTES..data.len()]
-    let src_key = s.slots[idx].peer_key
+    let src_key = s.slots[idx].peer_id
     let dk = mr_key32(dst_key)
     if mr_sig_lookup_local_key(s, dk) is .Some(target_peer) {
         if !mr_sig_queue_ok(s, target_peer, out) {

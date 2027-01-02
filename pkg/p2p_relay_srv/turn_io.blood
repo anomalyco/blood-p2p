@@ -227,7 +227,7 @@ priv fn turn_io_sync_sockets_at(
     mut io: TurnIo,
     mut poller: std.sys.Poller,
     now_ns: u64,
-) -> Vec<p2p_relay.TurnSrvOut> needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+) -> Vec<p2p_relay.TurnSrvOut> needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, crypto.Crypto } {
     let failed: Vec<p2p_relay.TurnSrvOut> = []
     if p2p_relay.mr_turn_alloc_epoch(io.server) == io.synced_epoch { return failed }
     io.sync_runs = io.sync_runs.saturating_add(1)
@@ -297,7 +297,7 @@ priv fn turn_io_sync_sockets_at(
 pub fn turn_io_sync_sockets(
     mut io: TurnIo,
     mut poller: std.sys.Poller,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, crypto.Crypto } {
     let now_ns = io.last_wall_ns
     let _ = turn_io_sync_sockets_at(mut io, mut poller, now_ns)
 }
@@ -382,7 +382,7 @@ priv fn turn_io_dispatch(
     reply_src_ip: Option<u32>,
     mut poller: std.sys.Poller,
     now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, PktInfoSys } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, PktInfoSys, crypto.Crypto } {
     let failed = turn_io_sync_sockets_at(mut io, mut poller, now_ns)
     for item in outs {
         match item {
@@ -496,7 +496,7 @@ pub fn turn_io_on_relay_readable(
     mut io: TurnIo,
     port: u16,
     mut poller: std.sys.Poller,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, PktInfoSys } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, PktInfoSys, crypto.Crypto } {
     let now_ns = turn_io_now_ns(mut io)
     let .Some(idx) = io.port_to_sock.get_cloned(port) else { return }
     let relay_addr = p2p_core.SocketAddr { ip: io.relay_ip, port }
@@ -527,7 +527,7 @@ pub fn turn_io_on_relay_readable(
 pub fn turn_io_on_timer(
     mut io: TurnIo,
     mut poller: std.sys.Poller,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, crypto.Crypto } {
     let now_ns = turn_io_now_ns(mut io)
     let prev_epoch = p2p_relay.mr_turn_alloc_epoch(io.server)
     p2p_relay.mr_turn_on_timer(mut io.server, now_ns)

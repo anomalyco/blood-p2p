@@ -287,7 +287,7 @@ pub fn mio_dispatch_actions(
 
 /// Computes the next wait interval in milliseconds, rounded up to avoid sub-millisecond spins
 /// and clamped to `cap_ms`.
-pub fn mio_next_wait_ms(conn: p2p_conn.P2pConn, now_ns: u64, cap_ms: u64) -> u64 {
+pub fn mio_next_wait_ms(conn: p2p_conn.P2pConn, now_ns: u64, cap_ms: u64) -> u64 needs { dtls.Dtls } {
     let .Some(deadline) = p2p_conn.mn_next_deadline_ns(conn) else { return cap_ms }
     if deadline <= now_ns { return 0 }
     let rem_ms = p2p_core.mc_sat_add(deadline - now_ns, 999999) / 1000000

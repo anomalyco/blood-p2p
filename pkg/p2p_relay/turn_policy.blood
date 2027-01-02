@@ -156,7 +156,7 @@ priv fn mr_turn_parse_expiry(username: str) -> Option<u64> {
 
 /// Removes the allocation owning `port` after a host relay-socket bind failure and returns a
 /// `508 Insufficient Capacity` Allocate error response (signed when the user's key is still valid).
-pub fn mr_turn_abort_alloc_port(mut s: TurnServer, port: u16, now_ns: u64) -> Option<TurnSrvOut> {
+pub fn mr_turn_abort_alloc_port(mut s: TurnServer, port: u16, now_ns: u64) -> Option<TurnSrvOut> needs { crypto.Crypto } {
     if port == 0 { return .None }
     for i in 0u64..s.allocs.len() {
         if s.allocs[i].occupied && s.allocs[i].relay_port == port {

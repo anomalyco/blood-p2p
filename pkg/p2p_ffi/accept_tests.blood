@@ -7,11 +7,11 @@ test "bp_accept_* defaults, custom config, admission, release, eviction, and pen
     let def = bp_accept_new([])
     assert def != 0u64
     let tok_buf = [0u8; 8]
-    assert bp_accept_admit(def, "opencode-pair-token/1", 1u64, 100u64, mut tok_buf) == 0i32
+    assert bp_accept_admit(def, "opencode-pair-token/2", 1u64, 100u64, mut tok_buf) == 0i32
     let t1 = std.bytes.load_u64_le(tok_buf, 0u64)
     assert t1 != 0u64
     assert bp_accept_admit(def, "unknown/1", 1u64, 100u64, mut tok_buf) == 10i32 // PolicyDenied
-    assert bp_accept_pending(def, "opencode-pair-token/1") == 1i32
+    assert bp_accept_pending(def, "opencode-pair-token/2") == 1i32
     assert bp_accept_pending(def, []) == 1i32
     assert bp_accept_release(def, t1) == 0i32
     assert bp_accept_release(def, t1) == -11i32 // BP_ERR_NOT_FOUND

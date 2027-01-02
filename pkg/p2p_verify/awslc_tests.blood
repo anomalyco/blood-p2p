@@ -49,9 +49,10 @@ test "awslc: Ed25519 sign/verify and strict rejection of torsion, -0, y >= p, an
         let id_pt: [u8; 32] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         let triv_sig: [u8; 64] = [0u8; 64]
         let _ = std.slice.copy_bytes(mut triv_sig[0..32], id_pt)
-        // Confirm why the strict pre-check in mc_ed25519_verify is required: raw AWS-LC
-        // ED25519_verify accepts the trivial (A = I, R = I, S = 0) signature.
-        assert crypto.Crypto.ed25519_verify(id_pt, "p2p", triv_sig)
+        // Both crypto.awslc (post-v0.0.28) and mc_ed25519_verify reject the trivial
+        // (A = I, R = I, S = 0) signature; mc_ed25519_verify keeps its pre-check for
+        // defense in depth across backends.
+        assert !crypto.Crypto.ed25519_verify(id_pt, "p2p", triv_sig)
         for k in bad_pts {
             assert !p2p_core.mc_ed25519_verify(k, "p2p", triv_sig)
             assert !p2p_core.mc_ed25519_verify(k, "", [0u8; 64])
@@ -144,13 +145,15 @@ test "awslc: AES-128-GCM and DTLS 1.2 handshake + record round-trip" {
     }
 }
 
-test "awslc: p2p_pair opencode-pair-token/1 full session against pinned vectors" {
+test "awslc: p2p_pair opencode-pair-token/2 full session against pinned vectors" {
     provide { crypto.awslc.Sys, crypto.awslc.Live } {
         let token = "https://opencode.ai/pair#ABEiM0RVZneImaq7zN3u_w"
         let joiner_sk: [u8; 32] = [0x11u8; 32]
         let server_sk: [u8; 32] = [0x22u8; 32]
         let joiner_pub = p2p_core.mc_ed25519_public(joiner_sk)
         let server_pub = p2p_core.mc_ed25519_public(server_sk)
+        // Verify p2p_pair's standalone mp_peer_id matches p2p_core.mc_peer_id.
+        assert p2p_pair.mp_peer_id(p2p_pair.MP_SIG_ALG_ED25519, joiner_pub) == p2p_core.mc_ed25519_peer_id(joiner_pub)
         let rand_j = mva_hex64("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
         let rand_h = mva_hex64("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")?
 
@@ -158,46 +161,55 @@ test "awslc: p2p_pair opencode-pair-token/1 full session against pinned vectors"
         defer table.wipe()
         let (id, keys) = p2p_pair.mp_token_table_insert(mut table, token, 0u64, 1_000_000_000u64)?
         defer keys.wipe()
-        assert std.enc.hex_str(keys.lookup_hash) == "1b3279662b096b5ba8dce449406b90c6d396d68d3fe5346ce2b58102df0b3ca9"
+        assert std.enc.hex_str(keys.lookup_id) == "b9db5eef74ac774139dc7ba65a664a2b59e916406ee4a8030a5bf80518a41385"
 
-        let req = p2p_pair.EnrollReq { ed25519_pub: joiner_pub, role: "client", name: "web-browser", platform: "browser-webrtc" }
+        let req = p2p_pair.EnrollReq {
+            device_sig_alg: p2p_pair.MP_SIG_ALG_ED25519,
+            device_pub: p2p_pair.mp_copy_vec(joiner_pub),
+            role: "client", name: "web-browser", platform: "browser-webrtc",
+        }
         let (joiner, req_frame) = p2p_pair.mp_token_joiner_start(token, joiner_sk, req, rand_j)?
         defer joiner.wipe()
-        assert std.enc.hex_str(req_frame.view_of()) == "01011b3279662b096b5ba8dce449406b90c6d396d68d3fe5346ce2b58102df0b3ca9a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a18f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f1eb6bceddcf0133b2f4259d6b9801088ef0f7dd5dd4a1f55211beda1064d5d5b2f358c55800ac327a792e623cb54a18b3170b43cd42795b275ff50b7621df096f8f2a6fc99a189d06c2758757f3138db63cfae8f6c33aaa25fa0413ee7cecca80bfa3ba43b9382b033f36d3cbab95e83aa28f45152659d22b7f6db20c3eb0b07e58b7a1d2128cc120cd3341ab2cba4daf3163bf436"
+        assert std.enc.hex_str(req_frame.view_of()) == "02010102b9db5eef74ac774139dc7ba65a664a2b59e916406ee4a8030a5bf80518a41385a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a100208f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f4b9b6f590a89b7ebacac10ed3bbcbeecda14403416d92861d0c2c28d7cd4234867a2e73b3eb3c4f3cf3ce2521ebb6f23ca447b3542a744140fa1493054032f74ae3f3d30f1d5b87deae0917c143db4da9155381e1e515468bbf68658056092cae1bdaea0f11eed0f66e0dc15896c3df1b1a2c50c9bbdc4492a3def834c2019bed9f1efb4b9d5a6ac1599460f65764a999b350b2bd83c4d4112a7"
 
-        // AWS-LC accepts trivial (A = I, R = I, S = 0) directly; verify token pairing rejects it
-        // with BadSignature even inside a validly AEAD-sealed TokenReq, without consuming the slot.
+        // Verify token pairing rejects trivial (A = I, R = I, S = 0) with BadSignature even inside
+        // a validly AES-256-GCM-sealed TokenReq, without consuming the slot.
         let id_pt: [u8; 32] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         let triv_sig: [u8; 64] = [0u8; 64]
         let _ = std.slice.copy_bytes(mut triv_sig[0..32], id_pt)
-        let req_aad = req_frame.view_of()[0..p2p_pair.MP_TOKEN_REQ_AAD_LEN]
-        let info = std.bytes.Bytes.with_capacity(p2p_pair.MP_TOKEN_REQ_INFO.len() + 65)
+        let req_aad = req_frame.view_of()[0..(p2p_pair.MP_TOKEN_REQ_HDR_LEN + 32)]
+        let info = std.bytes.Bytes.with_capacity(p2p_pair.MP_TOKEN_REQ_INFO.len() + 67)
         info.push_str(p2p_pair.MP_TOKEN_REQ_INFO)
-        info.push_bytes(req_aad[34..98])
+        info.push_byte(p2p_pair.MP_KEX_X25519)
+        info.push_byte(p2p_pair.MP_AEAD_AES_256_GCM)
+        info.push_bytes(req_aad[36..68])
+        info.push_bytes(req_aad[70..102])
         info.push_byte(1u8)
-        let k_full = p2p_core.mc_hmac_sha256(keys.psk, info.view_of())
-        defer p2p_core.mc_wipe(mut k_full)
-        let k_req: [u8; 16] = [0u8; 16]
+        let k_req = p2p_core.mc_hmac_sha256(keys.psk, info.view_of())
         defer p2p_core.mc_wipe(mut k_req)
-        let _ = std.slice.copy_bytes(mut k_req, k_full[0..16])
         let triv_body = p2p_pair.mp_encode_enroll_req_body(p2p_pair.EnrollReq {
-            ed25519_pub: id_pt, role: "client", name: "triv", platform: "test",
+            device_sig_alg: p2p_pair.MP_SIG_ALG_ED25519,
+            device_pub: p2p_pair.mp_copy_vec(id_pt),
+            role: "client", name: "triv", platform: "test",
         })?
-        let triv_pt = std.bytes.Bytes.with_capacity(triv_body.len() + 64)
+        let triv_pt = std.bytes.Bytes.with_capacity(triv_body.len() + 66)
         triv_pt.push_bytes(triv_body.view_of())
+        triv_pt.push_u16_be(64u16)
         triv_pt.push_bytes(triv_sig)
-        let triv_ct = std.bytes.Bytes.with_capacity(triv_pt.len() + 16)
-        p2p_core.mc_aes128_gcm_seal(k_req, [0u8; 12], req_aad, triv_pt.view_of(), mut triv_ct)?
+        let triv_ct: Vec<u8> = []
+        crypto.Crypto.aes_gcm_seal_into(k_req, [0u8; 12], req_aad, triv_pt.view_of(), mut triv_ct)?
         let triv_frame = std.bytes.Bytes.with_capacity(req_aad.len() + triv_ct.len())
         triv_frame.push_bytes(req_aad)
         triv_frame.push_bytes(triv_ct.view_of())
         assert (try p2p_pair.mp_token_table_claim_and_verify(mut table, triv_frame.view_of(), 1_500_000_000u64)) is .Err(p2p_pair.PairErr.BadSignature)
         assert p2p_pair.mp_token_table_state(table, id) == .Some(.Pending)
 
-        let (cid, got_req) = p2p_pair.mp_token_table_claim_and_verify(mut table, req_frame.view_of(), 2_000_000_000u64)?
-        assert cid == id && got_req.role == "client"
+        let claim = p2p_pair.mp_token_table_claim_and_verify(mut table, req_frame.view_of(), 2_000_000_000u64)?
+        assert claim.id == id && claim.req.role == "client"
+        assert std.enc.hex_str(claim.device_peer_id) == "2095b63a31c69e016e45b85325f7356382142f313fee34d677c6fcfb4e99a112"
         let resp = p2p_pair.EnrollResp {
-            server_pub,
+            server_sig_alg: p2p_pair.MP_SIG_ALG_ED25519,
+            server_pub: p2p_pair.mp_copy_vec(server_pub),
             device_id: "dev_01",
             assigned_name: "web-browser-1",
             relay_urls: ["wss://relay-us.example/ws", "wss://relay-eu.example/ws"],
@@ -205,10 +217,340 @@ test "awslc: p2p_pair opencode-pair-token/1 full session against pinned vectors"
             ext: [0x01u8, 0x02u8, 0xcau8, 0xfeu8],
         }
         let resp_frame = p2p_pair.mp_token_table_finish_resp(mut table, id, server_sk, resp, rand_h, 3_000_000_000u64)?
-        assert std.enc.hex_str(resp_frame.view_of()) == "0102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd16625450136cb3c78e33a9d7d4ef5773002abd1c1fd10a96cae61299012ab45306938cb1b87123ac4a090505b528c3eecc5475d520c4395d4ed460567f6b32776fd27f7bea7644d724bac686f90ed42fbed3cf5f62af0b43edd4a6a650c82cb7d5617c13dba158a9ae7a0862086ad9fc4cdf6e97b88d1b04ea8175b7ee996b6a9f63a60d06586d1c5ee9eead51a5999aeb15b91061aeb8f94950a4989d473d63637629393ffda0a1066cffa4f1c524042b83c2da415be6f96c14bece150c098aade00d39b473148329ce11b945cf4883670d"
+        assert std.enc.hex_str(resp_frame.view_of()) == "02020102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20020358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254fd1887f999036e819642eea008f27eb5e017c5ec2f9e00b49881f1f95ca7b413e0637866cb85f76ea06b1977eb5651ce2addc8ec05986b8934a61d544e6d05ae83b22beefb6a3a5b32acb985738cc80ab9740f56d67277f7b4426876d7a673d7abda02e9e2ed7d963ee5329cd17fbe7d4f528405750938d3210d0e33b1d6bc5a666c259562f260b4c454a8fced79ae4d11dc1c621bff35725bdd7837cfd572199071873cfcf84b1a938f87ae485ddfec0836a84df4c3dd0e729af4a6aacd92039f8596120ae28ddb6a72f0666b20e996e9402e75"
 
-        let got_resp = p2p_pair.mp_token_joiner_finish(mut joiner, resp_frame.view_of())?
-        assert got_resp.server_name == "home-box" && std.enc.hex_str(got_resp.ext.view_of()) == "0102cafe"
+        let joined = p2p_pair.mp_token_joiner_finish(mut joiner, resp_frame.view_of())?
+        assert std.enc.hex_str(joined.server_peer_id) == "b7177536620cb23186140e250877c1a57645eb8db587595d3f9621c5a3c3c153"
+        assert joined.resp.server_name == "home-box" && std.enc.hex_str(joined.resp.ext.view_of()) == "0102cafe"
         assert joiner.state() is .Completed
     }
+}
+
+test "awslc: SHA-256, SHA-1, MD5, HMAC-SHA1, HKDF-SHA256, ct_eq, and McPrng" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        assert p2p_core.mc_hex_encode(p2p_core.mc_sha256("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert p2p_core.mc_hex_encode(p2p_core.mc_sha1("abc")) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+        assert p2p_core.mc_hex_encode(p2p_core.mc_md5("abc")) == "900150983cd24fb0d6963f7d28e17f72"
+        // RFC 2202 test case 2.
+        assert p2p_core.mc_hex_encode(p2p_core.mc_hmac_sha1("Jefe", "what do ya want for nothing?")) == "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+        // RFC 5869 test case 1 (HKDF-SHA256).
+        let ikm: [u8; 22] = [0x0bu8; 22]
+        let salt = p2p_core.mc_hex_decode("000102030405060708090a0b0c")?
+        let info = p2p_core.mc_hex_decode("f0f1f2f3f4f5f6f7f8f9")?
+        let prk = crypto.hkdf.sha256_extract(salt.view_of(), ikm)?
+        defer p2p_core.mc_wipe(mut prk)
+        assert p2p_core.mc_hex_encode(prk) == "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+        let okm: [u8; 42] = [0u8; 42]
+        defer p2p_core.mc_wipe(mut okm)
+        crypto.hkdf.sha256_expand_into(prk, info.view_of(), mut okm)?
+        assert p2p_core.mc_hex_encode(okm) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+
+        assert p2p_core.mc_ct_eq("same", "same")
+        assert !p2p_core.mc_ct_eq("same", "samE")
+        assert !p2p_core.mc_ct_eq("same", "same!")
+
+        // McPrng is deterministic across runs, ratchets past 32 bytes, and wipes cleanly.
+        let r1 = p2p_core.mc_prng([0x55u8; 32])
+        let r2 = p2p_core.mc_prng([0x55u8; 32])
+        let b1: [u8; 80] = [0u8; 80]
+        let b2: [u8; 80] = [0u8; 80]
+        r1.fill(mut b1)
+        r2.fill(mut b2[0..17])
+        r2.fill(mut b2[17..80])
+        assert p2p_core.mc_ct_eq(b1, b2)
+        assert !p2p_core.mc_ct_eq(b1[0..32], b1[32..64])
+        r1.wipe()
+        r2.wipe()
+    }
+}
+
+test "awslc: ChaCha20-Poly1305, X25519, P-256 ECDH/ECDSA, and strict DER" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        // ChaCha20-Poly1305 round-trip and tamper rejection.
+        let key: [u8; 32] = [0x77u8; 32]
+        defer p2p_core.mc_wipe(mut key)
+        let nonce: [u8; 12] = [0x88u8; 12]
+        let sealed = std.bytes.Bytes.new()
+        p2p_core.mc_chacha20_poly1305_seal(key, nonce, "aad", "hello-chacha", mut sealed)?
+        let opened = std.bytes.Bytes.new()
+        p2p_core.mc_chacha20_poly1305_open(key, nonce, "aad", sealed.view_of(), mut opened)?
+        assert p2p_core.mc_ct_eq(opened.view_of(), "hello-chacha")
+        let bad = sealed.into_vec()
+        bad[bad.len() - 1] = bad[bad.len() - 1] ^ 1u8
+        let sink = std.bytes.Bytes.new()
+        assert (try p2p_core.mc_chacha20_poly1305_open(key, nonce, "aad", bad.view_of(), mut sink)) is .Err(p2p_core.P2pErr.BadAuth)
+        assert sink.len() == 0
+
+        // DTLS 1.2 ChaCha20-Poly1305 (0xCCA9) handshake under AWS-LC.
+        let dp = mv_tls(p2p_dtls.MD_CHACHA, false)?
+        defer mv_tls_wipe(mut dp)
+        assert mv_handshake(mut dp)
+        assert dp.client.suite == p2p_dtls.MD_CHACHA && dp.server.suite == p2p_dtls.MD_CHACHA
+
+        // X25519 agreement and low-order rejection.
+        let xa: [u8; 32] = [0x12u8; 32]
+        let xb: [u8; 32] = [0x34u8; 32]
+        defer p2p_core.mc_wipe(mut xa)
+        defer p2p_core.mc_wipe(mut xb)
+        let xpa = p2p_core.mc_x25519_public(xa)
+        let xpb = p2p_core.mc_x25519_public(xb)
+        let xsa = p2p_core.mc_x25519_shared(xa, xpb)?
+        let xsb = p2p_core.mc_x25519_shared(xb, xpa)?
+        defer p2p_core.mc_wipe(mut xsa)
+        defer p2p_core.mc_wipe(mut xsb)
+        assert p2p_core.mc_ct_eq(xsa, xsb)
+        assert (try p2p_core.mc_x25519_shared(xa, [0u8; 32])) is .Err(p2p_core.P2pErr.Crypto)
+
+        // P-256 ECDH agreement and invalid scalar / point rejection.
+        let pa: [u8; 32] = [0x21u8; 32]
+        let pb: [u8; 32] = [0x43u8; 32]
+        defer p2p_core.mc_wipe(mut pa)
+        defer p2p_core.mc_wipe(mut pb)
+        let ppa = p2p_core.mc_p256_public(pa)?
+        let ppb = p2p_core.mc_p256_public(pb)?
+        assert ppa[0] == 0x04u8 && ppb[0] == 0x04u8
+        let psa = p2p_core.mc_p256_shared(pa, ppb)?
+        let psb = p2p_core.mc_p256_shared(pb, ppa)?
+        defer p2p_core.mc_wipe(mut psa)
+        defer p2p_core.mc_wipe(mut psb)
+        assert p2p_core.mc_ct_eq(psa, psb)
+        assert (try p2p_core.mc_p256_public([0u8; 32])) is .Err(p2p_core.P2pErr.Crypto)
+        let bad_pt = ppb
+        bad_pt[64] = bad_pt[64] ^ 1u8
+        assert (try p2p_core.mc_p256_shared(pa, bad_pt)) is .Err(p2p_core.P2pErr.Crypto)
+        let bad_tag = ppb
+        bad_tag[0] = 0x02u8
+        assert (try p2p_core.mc_p256_shared(pa, bad_tag)) is .Err(p2p_core.P2pErr.Crypto)
+
+        // P-256 ECDSA-SHA256 raw-message sign/verify and strict DER checks.
+        let msg = "blood-p2p-awslc-p256-raw-msg"
+        let sig = p2p_core.mc_p256_sign(pa, msg)?
+        assert p2p_core.mc_p256_verify(ppa, msg, sig.view_of())
+        assert !p2p_core.mc_p256_verify(ppa, "blood-p2p-awslc-p256-raw-msG", sig.view_of())
+        assert !p2p_core.mc_p256_verify(bad_tag, msg, sig.view_of())
+
+        // Trailing byte after valid DER SEQUENCE.
+        let trailing = sig.clone()
+        trailing.push(0x00u8)
+        assert !p2p_core.mc_p256_verify(ppa, msg, trailing.view_of())
+        // Non-canonical DER encodings: long-form seq len, negative int, over-padded int, empty int, inner trailing byte.
+        assert p2p_core.mc_p256_der_to_p1363([0x30u8, 0x81, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]) is .None
+        assert p2p_core.mc_p256_der_to_p1363([0x30u8, 0x06, 0x02, 0x01, 0x80, 0x02, 0x01, 0x01]) is .None
+        assert p2p_core.mc_p256_der_to_p1363([0x30u8, 0x07, 0x02, 0x02, 0x00, 0x01, 0x02, 0x01, 0x01]) is .None
+        assert p2p_core.mc_p256_der_to_p1363([0x30u8, 0x05, 0x02, 0x00, 0x02, 0x01, 0x01]) is .None
+        assert p2p_core.mc_p256_der_to_p1363([0x30u8, 0x07, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01, 0x00]) is .None
+        // Valid minimal padding for MSB-set integer round-trips cleanly.
+        let rs: [u8; 64] = [0u8; 64]
+        rs[0] = 0x80u8
+        rs[63] = 0x01u8
+        let der = p2p_core.mc_p256_p1363_to_der(rs)
+        assert p2p_core.mc_p256_der_to_p1363(der.view_of()) == .Some(rs)
+    }
+}
+
+test "awslc: tls.awslc TLS 1.3 client/server handshake and record round-trip" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let now = std.time.Timestamp { ns: 1_800_000_000i64 * 1_000_000_000i64 }
+        let validity = tls.CertValidity {
+            not_before: std.time.Timestamp { ns: 1_799_913_600i64 * 1_000_000_000i64 },
+            not_after: std.time.Timestamp { ns: 1_800_086_400i64 * 1_000_000_000i64 },
+        }
+        let ca_key: [u8; 32] = [0x15u8; 32]
+        let leaf_key: [u8; 32] = [0x26u8; 32]
+        defer p2p_core.mc_wipe(mut ca_key)
+        defer p2p_core.mc_wipe(mut leaf_key)
+        let s1: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        let s2: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+        let ca_der = tls.cert_ca_p256(tls.CertAuthority { common_name: "p2p-test-ca", key: ca_key, serial: s1, validity })?
+        let leaf_der = tls.cert_leaf_p256("relay.test", validity, ca_der.view_of(), ca_key, leaf_key, s2)?
+
+        let pem = "-----BEGIN CERTIFICATE-----\n${p2p_core.mc_base64_encode(ca_der.view_of())}\n-----END CERTIFICATE-----\n"
+        let store = tls.TrustStore.from_pem(std.bytes.of_str(pem))?
+        let sname = tls.ServerName.parse("relay.test")?
+        let cfg = tls.ServerConfig {
+            identities: [tls.ServerIdentity {
+                chain: [leaf_der],
+                key: tls.ServerKey.p256(leaf_key)?,
+                names: ["relay.test"],
+            }],
+            fallback: .Some(0),
+            alpn: [],
+        }
+        let srv = tls.Tls.open_server(move cfg)?
+        let s_res = try tls.Tls.accept(srv, [0u8; 32])
+        tls.Tls.close_server(move srv)
+        let s_conn = s_res?
+        let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+        let c_res = try tls.Tls.open_client(sname, roots, [], [], [], [0u8; 32], now)
+        std.sync.Shared.release<tls.TrustStore>(move roots)
+        let c_conn = match move c_res {
+            .Ok(c) => c
+            .Err(e) => { tls.Tls.close(move s_conn); fail e }
+        }
+
+        let c2s: Vec<u8> = []
+        let s2c: Vec<u8> = []
+        let c_done = false
+        let s_done = false
+        let ok = true
+        for _step in 0u64..16 {
+            if !c_done {
+                match try tls.Tls.step(c_conn, mut s2c, mut c2s) {
+                    .Ok(.Established { .. }) => { c_done = true }
+                    .Ok(.NeedMore) => {}
+                    _ => { ok = false; break }
+                }
+            }
+            if !s_done {
+                match try tls.Tls.step(s_conn, mut c2s, mut s2c) {
+                    .Ok(.ServerEstablished { .. }) => { s_done = true }
+                    .Ok(.NeedMore) => {}
+                    _ => { ok = false; break }
+                }
+            }
+            if c_done && s_done { break }
+        }
+        let plain: Vec<u8> = []
+        if ok && c_done && s_done {
+            if (try tls.Tls.seal(c_conn, "ping-tls13", mut c2s)) is .Err(_) { ok = false }
+            while ok && c2s.len() > 0 {
+                match try tls.Tls.open_record(s_conn, mut c2s, mut plain, mut s2c) {
+                    .Ok(.NeedMore) => break
+                    .Ok(_) => {}
+                    .Err(_) => { ok = false; break }
+                }
+            }
+        }
+        let sent_close = tls.Tls.close_notify(move c_conn, mut c2s)
+        let saw_close = false
+        while ok && c2s.len() > 0 {
+            match try tls.Tls.open_record(s_conn, mut c2s, mut plain, mut s2c) {
+                .Ok(.PeerClosed) => { saw_close = true; break }
+                .Ok(.NeedMore) => break
+                .Ok(_) => {}
+                .Err(_) => { ok = false; break }
+            }
+        }
+        tls.Tls.close(move s_conn)
+        assert ok && c_done && s_done && sent_close && saw_close
+        assert p2p_core.mc_ct_eq(plain.view_of(), "ping-tls13")
+    }
+}
+
+test "awslc: dtls.awslc generate_cert, Store/WithStore cross-scope handshake, and pin mismatch" {
+    let store = dtls.awslc.Store.new()
+    defer { provide { dtls.awslc.Sys } { dtls.awslc.Store.close(move store) } }
+    let ck_raw: [u8; 32] = [0x31u8; 32]
+    let sk_raw: [u8; 32] = [0x42u8; 32]
+    defer p2p_core.mc_wipe(mut ck_raw)
+    defer p2p_core.mc_wipe(mut sk_raw)
+    let s1: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let s2: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+
+    // Scope 1: generate certs and open client + server in one provide scope.
+    let (c_der, c_fp, s_der, s_fp, c_conn, s_conn) = provide { dtls.awslc.Sys, dtls.awslc.WithStore(store) } {
+        let ck = dtls.SecretKey.from_bytes(ck_raw)?
+        let cr = try dtls.Dtls.generate_cert(ck, dtls.CertParams.webrtc(s1, 1_800_000_000i64))
+        ck.wipe()
+        let (cd, cf) = cr?
+        let sk = dtls.SecretKey.from_bytes(sk_raw)?
+        let sr = try dtls.Dtls.generate_cert(sk, dtls.CertParams.webrtc(s2, 1_800_000_000i64))
+        sk.wipe()
+        let (sd, sf) = sr?
+
+        let ck2 = dtls.SecretKey.from_bytes(ck_raw)?
+        let co = try dtls.Dtls.open(dtls.Config.client(sf), cd, ck2, 100u64)
+        ck2.wipe()
+        let cc = co?
+        let sk2 = match try dtls.SecretKey.from_bytes(sk_raw) {
+            .Ok(k) => k
+            .Err(e) => { dtls.Dtls.close(move cc); fail e }
+        }
+        let so = try dtls.Dtls.open(dtls.Config.server(cf), sd, sk2, 100u64)
+        sk2.wipe()
+        let sc = match move so {
+            .Ok(s) => s
+            .Err(e) => { dtls.Dtls.close(move cc); fail e }
+        }
+        (cd, cf, sd, sf, move cc, move sc)
+    }
+
+    // Scope 2: complete handshake, exchange app data, and close_notify across a fresh provide scope.
+    let ok = provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.WithStore(store) } {
+        let c_up = false
+        let s_up = false
+        let good = true
+        for step in 0u64..16 {
+            let now = 200u64 + step
+            let c_pkts = match try dtls.Dtls.drain_datagrams(c_conn) { .Ok(v) => v, .Err(_) => { good = false; [] } }
+            for pkt in c_pkts {
+                match try dtls.Dtls.handle_datagram(s_conn, pkt, now) {
+                    .Ok(evs) => { for ev in evs { if ev is .Connected { .. } { s_up = true } } }
+                    .Err(_) => { good = false }
+                }
+            }
+            let s_pkts = match try dtls.Dtls.drain_datagrams(s_conn) { .Ok(v) => v, .Err(_) => { good = false; [] } }
+            for pkt in s_pkts {
+                match try dtls.Dtls.handle_datagram(c_conn, pkt, now) {
+                    .Ok(evs) => { for ev in evs { if ev is .Connected { .. } { c_up = true } } }
+                    .Err(_) => { good = false }
+                }
+            }
+            if !good || (c_up && s_up) { break }
+        }
+        let got_app = false
+        if good && c_up && s_up {
+            if (try dtls.Dtls.send(c_conn, "ping-dtls-awslc", 300u64)) is .Err(_) { good = false }
+            let pkts = match try dtls.Dtls.drain_datagrams(c_conn) { .Ok(v) => v, .Err(_) => { good = false; [] } }
+            for pkt in pkts {
+                if (try dtls.Dtls.handle_datagram(s_conn, pkt, 301u64)) is .Ok(evs) {
+                    for ev in evs {
+                        if ev is .AppData { bytes } && p2p_core.mc_ct_eq(bytes, "ping-dtls-awslc") { got_app = true }
+                    }
+                }
+            }
+        }
+        let cn = dtls.Dtls.close_notify(move c_conn, 400u64)
+        let saw_close = false
+        for pkt in cn {
+            if (try dtls.Dtls.handle_datagram(s_conn, pkt, 401u64)) is .Ok(evs) {
+                for ev in evs { if ev is .PeerClosed { saw_close = true } }
+            }
+        }
+        dtls.Dtls.close(move s_conn)
+
+        // Wrong peer fingerprint must fail closed before Connected.
+        let bad_fp = s_fp
+        bad_fp[0] = bad_fp[0] ^ 0xffu8
+        let rejected = false
+        if (try dtls.SecretKey.from_bytes(ck_raw)) is .Ok(ck3) {
+            let co2 = try dtls.Dtls.open(dtls.Config.client(bad_fp), c_der, ck3, 500u64)
+            ck3.wipe()
+            if move co2 is .Ok(bc) {
+                if (try dtls.SecretKey.from_bytes(sk_raw)) is .Ok(sk3) {
+                    let so2 = try dtls.Dtls.open(dtls.Config.server(c_fp), s_der, sk3, 500u64)
+                    sk3.wipe()
+                    if move so2 is .Ok(bs) {
+                        for step in 0u64..12 {
+                            let now = 510u64 + step
+                            if (try dtls.Dtls.drain_datagrams(bc)) is .Ok(ps) {
+                                for p in ps { let _ = try dtls.Dtls.handle_datagram(bs, p, now) }
+                            }
+                            if (try dtls.Dtls.drain_datagrams(bs)) is .Ok(ps) {
+                                for p in ps {
+                                    if (try dtls.Dtls.handle_datagram(bc, p, now)) is .Err(_) { rejected = true }
+                                }
+                            }
+                            if rejected { break }
+                        }
+                        if dtls.Dtls.state(bc) == .Connected { rejected = false }
+                        dtls.Dtls.close(move bs)
+                    }
+                }
+                dtls.Dtls.close(move bc)
+            }
+        }
+        good && c_up && s_up && got_app && saw_close && rejected
+    }
+    assert ok
 }

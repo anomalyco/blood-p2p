@@ -2,14 +2,14 @@
 /// per-stream `WINDOW_UPDATE` (kind 10) RX flow control.
 namespace p2p_conn
 
-priv fn mft_connect_relay(mut p: MnPair) needs { crypto.Crypto } {
+priv fn mft_connect_relay(mut p: MnPair) needs { crypto.Crypto, dtls.Dtls } {
     let ra = mn_set_relay_ready(mut p.a, true, p.now)
     let rb = mn_set_relay_ready(mut p.b, true, p.now)
     mn_route(mut p, true, move ra)
     mn_route(mut p, false, move rb)
 }
 
-test "authenticated protocol binding succeeds on match and fails closed on mismatch (relay + direct)" { provide { crypto.Unaudited } {
+test "authenticated protocol binding succeeds on match and fails closed on mismatch (relay + direct)" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     // 1. Matching protocol over relay.
     let ca = mn_test_config(true); ca.protocol = "opencode-http/1"
     let cb = mn_test_config(false); cb.protocol = "opencode-http/1"
@@ -21,7 +21,7 @@ test "authenticated protocol binding succeeds on match and fails closed on misma
 
     // 2. Mismatched protocol over relay -> IdentityMismatch on both sides.
     let ca2 = mn_test_config(true); ca2.protocol = "opencode-http/1"
-    let cb2 = mn_test_config(false); cb2.protocol = "opencode-pair-token/1"
+    let cb2 = mn_test_config(false); cb2.protocol = "opencode-pair-token/2"
     let p2 = mn_pair(ca2, cb2)
     defer mn_test_wipe(mut p2)
     mft_connect_relay(mut p2)
@@ -68,7 +68,7 @@ test "authenticated protocol binding succeeds on match and fails closed on misma
     assert mn_phase(bc) == .Closed
 }}
 
-test "mn_abort delivers exact CloseReason over relay and direct, unknown code maps to Aborted" { provide { crypto.Unaudited } {
+test "mn_abort delivers exact CloseReason over relay and direct, unknown code maps to Aborted" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     // Relay delivery: WrongRole (non-retryable), Busy (retryable), Shutdown (retryable).
     let cases: [(CloseReason, bool); 3] = [(.WrongRole, false), (.Busy, true), (.Shutdown, true)]
     for (reason, want_retry) in cases {
@@ -102,7 +102,7 @@ test "mn_abort delivers exact CloseReason over relay and direct, unknown code ma
     assert pu.right.closed == .Some(.Aborted) && !pu.right.retryable
 }}
 
-test "manual_rx_credit enforces per-stream RX backpressure without stalling sibling streams" { provide { crypto.Unaudited } {
+test "manual_rx_credit enforces per-stream RX backpressure without stalling sibling streams" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let ca = mn_test_config(true)
     ca.manual_rx_credit = true
     ca.max_stream_rx_bytes = 1024
@@ -147,7 +147,7 @@ test "manual_rx_credit enforces per-stream RX backpressure without stalling sibl
     assert p.right.frames.len() == 4
 }}
 
-test "manual_rx_credit sender interoperates with auto-credit receiver" { provide { crypto.Unaudited } {
+test "manual_rx_credit sender interoperates with auto-credit receiver" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let ca = mn_test_config(true)
     ca.manual_rx_credit = true
     ca.max_stream_rx_bytes = 512
@@ -175,7 +175,7 @@ priv fn mft_push_actions(mut q: std.VecDeque<P2pAction>, move actions: Vec<P2pAc
     }
 }
 
-priv fn mft_drain_direct(mut p: MnPair, mut qa: std.VecDeque<P2pAction>, mut qb: std.VecDeque<P2pAction>) needs { crypto.Crypto } {
+priv fn mft_drain_direct(mut p: MnPair, mut qa: std.VecDeque<P2pAction>, mut qb: std.VecDeque<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let steps: u64 = 0
     while true {
         steps += 1
@@ -219,7 +219,7 @@ priv fn mft_drain_direct(mut p: MnPair, mut qa: std.VecDeque<P2pAction>, mut qb:
     }
 }
 
-test "manual_rx_credit: WINDOW_UPDATE dropped on full SCTP TX permanently stalls sender" { provide { crypto.Unaudited } {
+test "manual_rx_credit: WINDOW_UPDATE dropped on full SCTP TX permanently stalls sender" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let ca = mn_test_config(true)
     ca.manual_rx_credit = true
     ca.max_stream_rx_bytes = 8388608
@@ -284,7 +284,7 @@ test "manual_rx_credit: WINDOW_UPDATE dropped on full SCTP TX permanently stalls
     assert still == .Sent
 }}
 
-test "manual_rx_credit: WINDOW_UPDATE dropped on relay is re-emitted on probe" { provide { crypto.Unaudited } {
+test "manual_rx_credit: WINDOW_UPDATE dropped on relay is re-emitted on probe" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let ca = mn_test_config(true)
     ca.manual_rx_credit = true
     ca.max_stream_rx_bytes = 1024

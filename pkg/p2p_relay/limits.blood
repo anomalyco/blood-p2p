@@ -3,7 +3,7 @@ namespace p2p_relay
 
 /// Binary WebSocket frame tag for server-emitted `relay_bp` backpressure notifications.
 pub const MR_SIG_BIN_TAG_RELAY_BP: u8 = 0x02
-/// Fixed byte length of a `relay_bp` frame (`tag[1] || peer_key[32] || flags[1] || avail_bytes[4 be]`).
+/// Fixed byte length of a `relay_bp` frame (`tag[1] || peer_id[32] || flags[1] || avail_bytes[4 be]`).
 pub const MR_SIG_BP_FRAME_BYTES: u64 = 38
 /// Backpressure flag: receiver TX queue crossed the high watermark (sender should pause).
 pub const MR_SIG_BP_FLAG_PAUSE: u8 = 0x01
@@ -13,8 +13,9 @@ pub const MR_SIG_BP_FLAG_RESUME: u8 = 0x02
 pub const MR_SIG_BP_FLAG_DROPPED: u8 = 0x04
 /// Mask of all defined backpressure flags.
 pub const MR_SIG_BP_FLAG_MASK: u8 = 0x07
-/// Minimum relay_data payload (25 B relay AEAD + 14 B carrier header + 96 B identity proof).
-pub const MR_SIG_MIN_RELAY_DATA: u64 = 135
+/// Minimum `relay_data` payload (16 KiB; fits `MC_MAX_ID_PROOF_BYTES` = 12,293 B plus AEAD/carrier
+/// overhead and future `ML-DSA-87` + `SecP384r1MLKEM1024` handshake frames).
+pub const MR_SIG_MIN_RELAY_DATA: u64 = 16_384
 /// Default per-connection advertised data TX buffer (448 KiB).
 pub const MR_SIG_DEFAULT_MAX_TX_BUF: u64 = 458_752
 /// Default signaling per-peer token bucket refill rate (tokens per second).
@@ -34,7 +35,7 @@ pub struct RelayLimits {
 /// Decoded `relay_bp` backpressure frame.
 @derive(Copy, Eq, Show)
 pub struct RelayBp {
-    peer_key: [u8; 32]
+    peer_id: [u8; 32]
     flags: u8
     avail_bytes: u32
 }
@@ -44,7 +45,9 @@ pub fn mr_sig_msg(kind: str) -> SigMsg {
     SigMsg {
         kind: kind.clone(),
         nonce_hex: .None,
-        peer_key_hex: .None,
+        sig_alg: .None,
+        pub_key_hex: .None,
+        peer_id_hex: .None,
         sig_hex: .None,
         from_peer: .None,
         to: .None,
@@ -53,6 +56,7 @@ pub fn mr_sig_msg(kind: str) -> SigMsg {
         sdp_mid: .None,
         code: .None,
         message: .None,
+        lookup_id_hex: .None,
         lookup_pub_hex: .None,
         seq: .None,
         status: .None,
@@ -108,7 +112,7 @@ pub fn mr_sig_decode_relay_bp(data: [u8]) -> Result<RelayBp, p2p_core.P2pErr> {
     let key: [u8; 32] = [0u8; 32]
     let _ = std.slice.copy_bytes(mut key, data[1..33])
     let avail = mr_cl_read_u32_be(data, 34)
-    .Ok(RelayBp { peer_key: key, flags, avail_bytes: avail })
+    .Ok(RelayBp { peer_id: key, flags, avail_bytes: avail })
 }
 
 /// Returns `true` when `flags` is a non-zero subset of `MR_SIG_BP_FLAG_MASK` without both PAUSE and RESUME.
@@ -160,11 +164,11 @@ pub fn mr_sig_parse_authed_limits(msg: SigMsg) -> Result<RelayLimits, p2p_core.P
     })
 }
 
-/// Returns the verified Ed25519 public key of `peer` if it is connected and authenticated.
-pub fn mr_sig_peer_key(s: SigServer, peer: p2p_core.PeerId) -> Option<[u8; 32]> {
+/// Returns the verified 32-byte hashed `peer_id` of `peer` if it is connected and authenticated.
+pub fn mr_sig_peer_id(s: SigServer, peer: p2p_core.PeerId) -> Option<[u8; 32]> {
     let .Some(idx) = mr_sig_lookup(s, peer) else { return .None }
     if !s.slots[idx].authed { return .None }
-    .Some(s.slots[idx].peer_key)
+    .Some(s.slots[idx].peer_id)
 }
 
 /// Finds the locally connected authenticated `PeerId` owning `peer_key`.

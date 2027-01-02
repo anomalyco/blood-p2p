@@ -156,21 +156,21 @@ describe.skipIf(!LIVE)("live p2p.dev.anoma.ly e2e", () => {
     const token = generatePairToken()
     const lk = await deriveTokenLookupKey(token)
     try {
-      expect(await joiner.signal.pairLookup(lk.lookupPub)).toBeNull()
+      expect(await joiner.signal.pairLookup(lk.lookupId)).toBeNull()
       const pub = await host.signal.pairPublish({ lookupKey: lk.lookupIdentity, seq: 1, status: "open", ttlSecs: 30 })
       expect(pub.status).toBe("open")
       expect(pub.seq).toBe(1)
       expect(pub.ttlSecs).toBe(30)
 
-      const found = await joiner.signal.pairLookup(lk.lookupPub)
+      const found = await joiner.signal.pairLookup(lk.lookupId)
       expect(found).not.toBeNull()
-      expect(found!.peerKeyHex).toBe(host.id)
+      expect(found!.peerIdHex).toBe(host.id)
       expect(found!.status).toBe("open")
       expect(found!.seq).toBe(1)
 
       const closed = await host.signal.pairPublish({ lookupKey: lk.lookupIdentity, seq: 2, status: "closed", ttlSecs: 5 })
       expect(closed.status).toBe("closed")
-      expect((await joiner.signal.pairLookup(lk.lookupPub))?.status).toBe("closed")
+      expect((await joiner.signal.pairLookup(lk.lookupId))?.status).toBe("closed")
     } finally {
       lk.wipe()
       await Promise.all([host.close(), joiner.close()])

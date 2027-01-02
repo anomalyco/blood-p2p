@@ -29,7 +29,7 @@ priv fn mc_normalize_serial(serial: [u8; 16]) -> [u8; 16] {
 /// `seed_key` is used directly as the P-256 scalar (fails `.Crypto` if outside `[1, n - 1]`).
 /// `serial` has its MSB cleared and is forced non-zero if all bytes are zero.
 /// Validity spans `[now_secs - 1h, now_secs + 30d]` (clamped at 0; fails `.InvalidFormat` past 2261).
-pub fn mc_dtls_cert_generate(seed_key: [u8; 32], serial: [u8; 16], now_secs: u64) -> McDtlsCert fails { P2pErr } {
+pub fn mc_dtls_cert_generate(seed_key: [u8; 32], serial: [u8; 16], now_secs: u64) -> McDtlsCert needs { crypto.Crypto } fails { P2pErr } {
     if !tls.p256_scalar_valid(seed_key) { fail .Crypto }
     if now_secs > MC_CERT_MAX_SECS { fail .InvalidFormat }
     let nb_secs: u64 = mc_sat_sub(now_secs, MC_CERT_BACKDATE_SECS)
@@ -66,7 +66,7 @@ pub fn mc_dtls_cert_generate(seed_key: [u8; 32], serial: [u8; 16], now_secs: u64
 
 /// Computes the SHA-256 fingerprint of a DER-encoded X.509 certificate.
 @inline
-pub fn mc_cert_fingerprint(cert_der: [u8]) -> [u8; 32] { std.crypto.sha256(cert_der) }
+pub fn mc_cert_fingerprint(cert_der: [u8]) -> [u8; 32] needs { crypto.Crypto } { mc_sha256(cert_der) }
 
 /// Volatile-zeroes the private P-256 scalar inside `c`.
 @inline

@@ -2,8 +2,8 @@
 /// for the `p2p_ffi` C ABI and WASM32 wrapper.
 namespace p2p_ffi_core
 
-/// ABI version (`major << 16 | minor << 8 | patch` = 2.1.0).
-pub const BP_VERSION: u32 = 0x00020100u32
+/// ABI version (`major << 16 | minor << 8 | patch` = 3.0.0).
+pub const BP_VERSION: u32 = 0x00030000u32
 
 /// Sentinel returned by `bp_conn_next_deadline_ns` when no timer is armed or the handle is invalid.
 pub const BP_NO_DEADLINE: u64 = 0xffff_ffff_ffff_ffffu64
@@ -30,6 +30,8 @@ pub const BP_ERR_INVALID_FORMAT: i32 = -8i32
 pub const BP_ERR_OVERFLOW: i32 = -9i32
 pub const BP_ERR_INTERNAL: i32 = -10i32
 pub const BP_ERR_NOT_FOUND: i32 = -11i32
+pub const BP_ERR_AUTH: i32 = -12i32
+pub const BP_ERR_IDENTITY: i32 = -13i32
 
 /// TLV tags for `bp_conn_new_ex`'s `cfg_tlv` (`[tag: u8][len: u16_le][val: len bytes]*`).
 pub const BP_CFG_MAX_TX_BYTES: u8 = 1u8
@@ -317,7 +319,7 @@ priv fn bp_action_payload_len(a: p2p_conn.P2pAction) -> u64 {
             p2p_core.mc_sat_add(2u64 + kind.len(), sdp_or_cand.len())
         }
         .Event { ev } => match ev {
-            .Connected { peer_key, .. } => if peer_key is .Some(_) { 34u64 } else { 2u64 }
+            .Connected { peer_id, .. } => if peer_id is .Some(_) { 34u64 } else { 2u64 }
             .PathChanged { .. } => 9u64
             .Frame { bytes, .. } => bytes.len()
             .StreamOpened { .. } => 0u64
@@ -362,10 +364,10 @@ priv fn bp_encode_action_at(mut out: [u8], at: u64, move a: p2p_conn.P2pAction, 
             bp_copy_str_at(mut out, p + 2u64 + klen, sdp_or_cand)
         }
         .Event { ev } => match move ev {
-            .Connected { mode, peer_key } => {
+            .Connected { mode, peer_id } => {
                 bp_put_header(mut out, at, BP_ACT_EVENT_CONNECTED, 0u16, payload_len)
                 out[p] = bp_path_mode_code(mode)
-                match peer_key {
+                match peer_id {
                     .Some(pk) => {
                         out[p + 1u64] = 1u8
                         bp_copy_bytes_at(mut out, p + 2u64, pk)

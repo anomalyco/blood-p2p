@@ -46,6 +46,8 @@ if git rev-parse --verify HEAD >/dev/null 2>&1; then
   trap 'rm -rf "$EXT_TMP"' EXIT
   EXT_REV="$(git rev-parse HEAD)"
   EXT_TC="$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' workspace.blood | head -n 1)"
+  # shellcheck disable=SC1091
+  source "$ROOT/scripts/blood-rev"
   mkdir -p "$EXT_TMP/ws/pkg/consumer" "$EXT_TMP/db"
   chmod 700 "$EXT_TMP/db"
   cat > "$EXT_TMP/ws/workspace.blood" <<EOF
@@ -66,7 +68,8 @@ Package {
     caps: [.Fs, .Random, .Clock, .Net]
     ffi: Ffi { symbols: [] }
     deps: [
-        Dep { name: "crypto", source: .Blood, caps: [] }
+        Dep { name: "crypto", source: .Git { url: "https://github.com/${BLOOD_REPO}.git", rev: "$BLOOD_CRYPTO_REV", path: "pkg/crypto" }, caps: [] }
+        Dep { name: "dtls", source: .Git { url: "https://github.com/${BLOOD_REPO}.git", rev: "$BLOOD_CRYPTO_REV", path: "pkg/dtls" }, caps: [] }
         Dep { name: "p2p_core", source: .Git { url: "file://$ROOT", rev: "$EXT_REV", path: "pkg/p2p_core" }, caps: [.Fs] }
         Dep { name: "p2p_conn", source: .Git { url: "file://$ROOT", rev: "$EXT_REV", path: "pkg/p2p_conn" }, caps: [.Fs] }
         Dep { name: "p2p_ice", source: .Git { url: "file://$ROOT", rev: "$EXT_REV", path: "pkg/p2p_ice" }, caps: [.Fs] }

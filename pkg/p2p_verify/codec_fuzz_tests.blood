@@ -16,7 +16,7 @@ test "mv_crc32c_differential" {
         |raw| p2p_core.mc_crc32c_oracle(raw))
 }
 
-test "mv_reverse_chunk_splits" {
+test "mv_reverse_chunk_splits" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
     let tape = std.tape.fresh(931)
     let data = mv_bytes(mut tape, 131072)
     for size in [1u64, 7, 64, 4096] {
@@ -43,9 +43,9 @@ test "mv_reverse_chunk_splits" {
             assert rx.buffered == 0 && rx.slots == 0
         }
     }
-}
+}}
 
-priv fn mv_signed() -> Vec<u8> {
+priv fn mv_signed() -> Vec<u8> needs { crypto.Crypto } {
     p2p_stun.ms_encode_signed(p2p_stun.ms_make_binding_req([7u8; 12]), .Some("integrity"), true)
 }
 
@@ -54,7 +54,7 @@ priv fn mv_flip(mut data: Vec<u8>, bit: u64) {
     data[i] = data[i] ^ (1u8 << (bit % 8).to_u8())
 }
 
-test "mv_stun_single_bit_integrity_and_fingerprint" {
+test "mv_stun_single_bit_integrity_and_fingerprint" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
     let data = mv_signed()
     assert p2p_stun.ms_verify_integrity(data, "integrity") && p2p_stun.ms_verify_fingerprint(data)
     for bit in 0u64..data.len() * 8 {
@@ -65,7 +65,7 @@ test "mv_stun_single_bit_integrity_and_fingerprint" {
         if bit < (data.len() - 8) * 8 { assert !valid }
         mv_flip(mut data, bit)
     }
-}
+}}
 
 priv struct MVPair { client: p2p_dtls.DtlsSession, server: p2p_dtls.DtlsSession }
 
@@ -179,7 +179,7 @@ priv fn mv_hot_order(a: u32, b: u32) -> bool { p2p_core.mc_seq32_lt(a, b) }
 priv fn mv_hot_add(a: u64, b: u64) -> u64 { p2p_core.mc_sat_add(a, b) }
 
 @budget(max_heap_allocs: 0)
-priv fn mv_hot_eq(a: [u8], b: [u8]) -> bool { p2p_core.mc_ct_eq(a, b) }
+priv fn mv_hot_eq(a: [u8], b: [u8]) -> bool needs { crypto.Crypto } { p2p_core.mc_ct_eq(a, b) }
 
 @budget(max_heap_allocs: 0)
 priv fn mv_hot_stun(b: [u8]) -> bool { p2p_stun.ms_is_stun_packet(b) }
@@ -190,7 +190,7 @@ priv fn mv_hot_check(w: p2p_dtls.DtlsReplay, n: u64) -> bool { p2p_dtls.md_repla
 @budget(max_heap_allocs: 0)
 priv fn mv_hot_accept(mut w: p2p_dtls.DtlsReplay, n: u64) -> bool { p2p_dtls.md_replay_accept(mut w, n) }
 
-test "mv_hot_paths_allocate_nothing" {
+test "mv_hot_paths_allocate_nothing" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
     let b = mv_signed()
     assert mv_hot_demux(b) == .Stun && mv_hot_stun(b)
     assert mv_hot_crc(b) == p2p_core.mc_crc32c_oracle(b)
@@ -198,7 +198,7 @@ test "mv_hot_paths_allocate_nothing" {
     assert mv_hot_eq(b, b) && !mv_hot_eq(b, "other")
     let w = p2p_dtls.md_replay_new()
     assert mv_hot_check(w, 1) && mv_hot_accept(mut w, 1) && !mv_hot_check(w, 1)
-}
+}}
 
 // Negative fixtures have a known result: an incomplete STUN header, a channel
 // payload shorter than its declared length, an incomplete DTLS header, an empty
@@ -300,7 +300,7 @@ priv fn mv_fuzz_json(mut t: std.Tape, hex: str) -> str {
     let kinds = ["auth", "offer", "answer", "candidate", "relay_data", "ping", "join", "unknown"]
     let k = kinds[t.pick(8)]
     let templates = [
-        "{\"type\":\"${k}\",\"peer_key_hex\":\"${hex}\",\"sig_hex\":\"${hex}\"}",
+        "{\"type\":\"${k}\",\"sig_alg\":1,\"pub_key_hex\":\"${hex}\",\"sig_hex\":\"${hex}\"}",
         "{\"type\":\"${k}\",\"to\":\"${hex}\",\"payload_hex\":\"${hex}\"}",
         "{\"type\":\"${k}\",\"sdp\":\"v=0\\\\r\\\\nm=application ${t.pick(65535)}\",\"candidate\":\"${hex}\"}",
         "{\"type\":\"${k}\",\"nonce_hex\":${t.pick(999)},\"code\":\"${hex}\"}",
@@ -315,7 +315,7 @@ priv fn mv_sig_new() -> p2p_relay.SigServer {
     }, [2u8; 32])
 }
 
-test "mv_negative_wire_fixtures" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
+test "mv_negative_wire_fixtures" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.Live } {
     let t = std.tape.fresh(20261219)
     let c = mv_conn(true)
     defer p2p_conn.mn_wipe(mut c)

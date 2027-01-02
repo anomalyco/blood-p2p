@@ -6,7 +6,9 @@ Package {
     test_caps: []
     ffi: Ffi { symbols: ["bp_*"] }
     deps: [
-        Dep { name: "crypto", source: .Blood, caps: [] }
+        Dep { name: "crypto", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/crypto" }, caps: [] }
+        Dep { name: "dtls", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/dtls" }, caps: [] }
+        Dep { name: "p2p_dtls", caps: [.Fs] }
         Dep { name: "p2p_ffi_core", caps: [.Fs] }
     ]
     batches: [

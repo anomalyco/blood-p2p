@@ -1,4 +1,8 @@
-/// Shared constants, error domain, generation-stamped handles, and small pure helpers for `p2p_pair`.
+/// Shared constants, algorithm IDs, error domain, generation-stamped handles, and small pure
+/// helpers for `p2p_pair` (`opencode-pair-token/2`).
+///
+/// Algorithm IDs and `MP_PEER_ID_DOMAIN` mirror `p2p_core` (kept local so `p2p_pair` stays
+/// `caps: []`, depending only on pure `crypto`).
 namespace p2p_pair
 
 /// Default pairing token lifetime: 5 minutes in nanoseconds.
@@ -6,6 +10,23 @@ pub const MP_DEFAULT_TTL_NS: u64 = 300_000_000_000
 
 /// Default maximum number of concurrently active pending pairing tokens on a host.
 pub const MP_DEFAULT_MAX_ACTIVE: u64 = 8
+
+/// Signature algorithm ID: Ed25519 (32 B pubkey, 64 B sig — active; mirrors `p2p_core`).
+pub const MP_SIG_ALG_ED25519: u8 = 0x01
+/// Key-exchange / KEM suite ID: X25519 (32 B share — active; mirrors `p2p_core`).
+pub const MP_KEX_X25519: u8 = 0x01
+/// AEAD suite ID: AES-256-GCM (32 B key — active in `opencode-pair-token/2`; mirrors `p2p_core`).
+pub const MP_AEAD_AES_256_GCM: u8 = 0x02
+
+/// Maximum accepted encoded identity public key length in bytes (mirrors `p2p_core`).
+pub const MP_MAX_PUBKEY_BYTES: u64 = 4096
+/// Maximum accepted encoded identity signature length in bytes (mirrors `p2p_core`).
+pub const MP_MAX_SIG_BYTES: u64 = 8192
+/// Maximum accepted encoded key-exchange share / KEM `ek` or `ct` length in bytes (mirrors `p2p_core`).
+pub const MP_MAX_KEX_BYTES: u64 = 4096
+
+/// Canonical domain separator for 32-byte hashed `peer_id` / `lookup_id` (mirrors `p2p_core`).
+pub const MP_PEER_ID_DOMAIN: str = "blood-p2p.v2.peer-id"
 
 /// Error domain for all `p2p_pair` operations.
 @derive(Copy, Eq, Show)
@@ -16,9 +37,11 @@ pub enum PairErr {
     InvalidToken
     /// Invalid configuration or cryptographic backend parameter.
     InvalidParams
+    /// Unknown, reserved, or mismatched `sig_alg`, `kex_suite`, or `aead_alg`.
+    UnsupportedAlg
     /// X25519 peer public key is low-order (all-zero shared secret).
     InvalidPoint
-    /// Incoming `TokenReq` named a `lookup_hash` that does not match any pending token.
+    /// Incoming `TokenReq` named a `lookup_id` that does not match any pending token.
     UnknownLookup
     /// Pending pairing token was already claimed or completed (or duplicate insert).
     AlreadyClaimed
@@ -26,11 +49,11 @@ pub enum PairErr {
     Expired
     /// Operation is not permitted in the session's current state.
     BadState
-    /// AES-128-GCM authentication tag did not match.
+    /// AES-256-GCM authentication tag did not match.
     BadMac
-    /// Ed25519 proof-of-possession signature failed strict verification.
+    /// Proof-of-possession signature failed strict verification.
     BadSignature
-    /// Enrollment identity key did not match the signing key.
+    /// Enrollment identity key or algorithm did not match the signing key.
     IdentityMismatch
     /// Malformed, truncated, wrong-version, wrong-type, or non-UTF-8 wire frame.
     InvalidFrame
@@ -51,9 +74,9 @@ pub struct TokenPairId {
 @inline
 pub fn TokenPairId.is_valid(id: TokenPairId) -> bool { id.gen >= 1 }
 
-/// Constant-time byte slice equality (delegates to `std.crypto.ct_eq`).
+/// Constant-time byte slice equality via `crypto.Crypto`.
 @inline
-pub fn mp_ct_eq(a: [u8], b: [u8]) -> bool { std.crypto.ct_eq(a, b) }
+pub fn mp_ct_eq(a: [u8], b: [u8]) -> bool needs { crypto.Crypto } { crypto.ct_eq(a, b) }
 
 /// Volatile-zeroes a `Vec<u8>`'s full backing buffer and leaves it empty.
 @inline
@@ -69,4 +92,11 @@ pub fn mp_copy32(src: [u8], off: u64) -> [u8; 32] fails { PairErr } {
     let out: [u8; 32] = [0u8; 32]
     let _ = std.slice.copy_bytes(mut out, src[off..off + 32])
     out
+}
+
+/// Copies a byte slice into a fresh `Vec<u8>`.
+pub fn mp_copy_vec(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    out.into_vec()
 }

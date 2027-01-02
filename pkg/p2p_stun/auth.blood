@@ -3,7 +3,7 @@ namespace p2p_stun
 
 /// Derives the RFC 5389 §15.4 / RFC 8656 long-term key `MD5(username ":" realm ":" password)`
 /// from raw byte slices, wiping the temporary concatenation buffer before returning.
-pub fn ms_long_term_key_bytes(username: [u8], realm: [u8], password: [u8]) -> [u8; 16] {
+pub fn ms_long_term_key_bytes(username: [u8], realm: [u8], password: [u8]) -> [u8; 16] needs { crypto.Crypto } {
     let total: u64 = username.len() + realm.len() + password.len() + 2
     let buf = std.bytes.Bytes.with_capacity(total)
     defer buf.zeroize()
@@ -16,7 +16,7 @@ pub fn ms_long_term_key_bytes(username: [u8], realm: [u8], password: [u8]) -> [u
 }
 
 /// Derives the RFC 5389 §15.4 long-term authentication key `MD5(username ":" realm ":" password)`.
-pub fn ms_long_term_key(username: str, realm: str, password: str) -> [u8; 16] {
+pub fn ms_long_term_key(username: str, realm: str, password: str) -> [u8; 16] needs { crypto.Crypto } {
     ms_long_term_key_bytes(username, realm, password)
 }
 
@@ -34,7 +34,7 @@ pub fn ms_is_stun_packet(raw: [u8]) -> bool {
 
 /// Fallibly encodes `msg` and optionally appends `MESSAGE-INTEGRITY` and `FINGERPRINT`.
 /// Rejects oversized attributes, body lengths, keys, or total attribute counts (`> 64`) atomically.
-pub fn ms_try_encode_signed(msg: StunMsg, integrity_key: Option<[u8]>, add_fingerprint: bool) -> Result<Vec<u8>, p2p_core.P2pErr> {
+pub fn ms_try_encode_signed(msg: StunMsg, integrity_key: Option<[u8]>, add_fingerprint: bool) -> Result<Vec<u8>, p2p_core.P2pErr> needs { crypto.Crypto } {
     if integrity_key is .Some(key) && key.len() >= (1u64 << 61) { return .Err(.TooLarge) }
     let tail: MsEncodeTail = if integrity_key is .Some(_) {
         if add_fingerprint { MsEncodeTail.Both } else { MsEncodeTail.Integrity }
@@ -69,7 +69,7 @@ pub fn ms_try_encode_signed(msg: StunMsg, integrity_key: Option<[u8]>, add_finge
 
 /// Encodes `msg` and optionally appends `MESSAGE-INTEGRITY` (HMAC-SHA1) and `FINGERPRINT` (CRC-32).
 /// Compatibility wrapper over `ms_try_encode_signed`; returns empty `Vec` if strict limits are exceeded.
-pub fn ms_encode_signed(msg: StunMsg, integrity_key: Option<[u8]>, add_fingerprint: bool) -> Vec<u8> {
+pub fn ms_encode_signed(msg: StunMsg, integrity_key: Option<[u8]>, add_fingerprint: bool) -> Vec<u8> needs { crypto.Crypto } {
     match ms_try_encode_signed(msg, integrity_key, add_fingerprint) {
         .Ok(v) => v
         .Err(_) => []
@@ -80,7 +80,7 @@ pub fn ms_encode_signed(msg: StunMsg, integrity_key: Option<[u8]>, add_fingerpri
 /// Adjusts the STUN header length to point to the end of `MESSAGE-INTEGRITY` and, per
 /// RFC 8489 §§14.5/14.7, rejects any attribute after `MESSAGE-INTEGRITY` other than a single
 /// trailing 4-byte `FINGERPRINT` (whose CRC is checked separately by `ms_verify_fingerprint`).
-pub fn ms_verify_integrity(raw: [u8], integrity_key: [u8]) -> bool {
+pub fn ms_verify_integrity(raw: [u8], integrity_key: [u8]) -> bool needs { crypto.Crypto } {
     if !ms_is_stun_packet(raw) { return false }
     if integrity_key.len() >= (1u64 << 61) { return false }
     let pos: u64 = STUN_HDR_LEN

@@ -11,8 +11,10 @@ Package {
         linux: Link { c_sources: ["udp_batch_linux.c"] }
     }
     deps: [
-        Dep { name: "crypto", source: .Blood, caps: [] }
-        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true, caps: [] }
+        Dep { name: "crypto", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/crypto" }, caps: [] }
+        Dep { name: "dtls", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/dtls" }, caps: [] }
+        Dep { name: "crypto.awslc", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/crypto/awslc" }, allow_ffi: true, caps: [.Random] }
+        Dep { name: "dtls.awslc", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/dtls/awslc" }, allow_ffi: true, caps: [.Random] }
         Dep { name: "p2p_core", caps: [.Fs] }
         Dep { name: "p2p_stun", caps: [.Fs] }
         Dep { name: "p2p_dtls", caps: [.Fs] }

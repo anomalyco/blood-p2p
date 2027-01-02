@@ -66,17 +66,17 @@ priv fn me_ws_find_head_end(buf: [u8]) -> Option<u64> {
 }
 
 /// Computes the RFC 6455 `Sec-WebSocket-Accept` value for `client_key`.
-priv fn me_ws_accept_key(client_key: str) -> str {
+priv fn me_ws_accept_key(client_key: str) -> str needs { crypto.Crypto } {
     let combined = client_key.trim()
     combined.push(ME_WS_GUID)
-    let digest: [u8; 20] = std.crypto.sha1(combined)
+    let digest: [u8; 20] = p2p_core.mc_sha1(combined)
     let out = ""
     std.enc.push_base64(mut out, digest, 20, .Standard)
     out
 }
 
 /// Builds the client upgrade request and returns `(expected_accept, request_bytes)`.
-priv fn me_ws_build_upgrade(host_header: str, target: str, nonce: [u8; 16]) -> (str, Vec<u8>) {
+priv fn me_ws_build_upgrade(host_header: str, target: str, nonce: [u8; 16]) -> (str, Vec<u8>) needs { crypto.Crypto } {
     let key = ""
     std.enc.push_base64(mut key, nonce, 16, .Standard)
     let expected = me_ws_accept_key(key)
@@ -104,7 +104,7 @@ priv fn me_ws_has_upgrade_token(val: str) -> bool {
 }
 
 /// Parses an HTTP/1.1 101 WebSocket upgrade response header block.
-priv fn me_ws_parse_upgrade(buf: [u8], expected_accept: str) -> WsUpgradeResult {
+priv fn me_ws_parse_upgrade(buf: [u8], expected_accept: str) -> WsUpgradeResult needs { crypto.Crypto } {
     let found = me_ws_find_head_end(buf)
     let .Some(hdr_end) = found else {
         if buf.len() > ME_WS_MAX_HEAD { return .ProtocolError }
