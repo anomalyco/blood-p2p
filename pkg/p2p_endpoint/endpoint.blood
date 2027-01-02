@@ -576,6 +576,7 @@ pub fn me_restart_ice(mut ep: Endpoint, conn: p2p_core.ConnId) -> bool
         if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
         return false
     }
+    me_turn_cancel_conn(mut ep.turn, conn)
     me_demux_set_ufrag(mut ep.demux, old_ufrag, ufrag, conn)
     me_dispatch(mut ep, mut entry_mut, move actions, now)
     if !entry_mut.closed {
@@ -596,7 +597,6 @@ pub fn me_on_network_change(mut ep: Endpoint)
     if ep.turn_enabled && ep.udp4 is .Some(_) {
         let old_outs = me_turn_close(mut ep.turn, now)
         me_handle_turn_outs(mut ep, move old_outs, now)
-        me_turn_wipe(mut ep.turn)
         let seed_buf = std.bytes.Bytes.with_capacity(40)
         defer seed_buf.zeroize()
         seed_buf.push_bytes(ep.seed)
@@ -605,8 +605,7 @@ pub fn me_on_network_change(mut ep: Endpoint)
         defer p2p_core.mc_wipe(mut rseed)
         let pw = std.text.from_utf8_lossy(ep.turn_password.clone())
         let tc = TurnConfig { server: ep.turn_server.clone(), username: ep.turn_username.clone(), password: pw }
-        let old_turn = std.mem.replace(mut ep.turn, me_turn_new(.Some(tc), rseed))
-        me_turn_wipe(mut old_turn)
+        me_turn_replace(mut ep.turn, move tc, rseed)
         let new_outs = me_turn_start(mut ep.turn, now)
         me_handle_turn_outs(mut ep, move new_outs, now)
     }

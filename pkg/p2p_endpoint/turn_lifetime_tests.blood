@@ -1,0 +1,128 @@
+/// In-memory regressions for the native endpoint's TURN socket lifetime.
+namespace p2p_endpoint
+
+priv fn met_cfg() -> TurnConfig {
+    TurnConfig { server: "turn.example:3478", username: "alice", password: "test-pass" }
+}
+
+priv fn met_entry(id: p2p_core.ConnId) -> ConnEntry {
+    let cfg = p2p_conn.mn_config(id, [1u8; 32], true, "abcd", "abcdefghijklmnopqrstuv", 42)
+    defer p2p_core.mc_wipe(mut cfg.ed25519_seed)
+    let conn = p2p_conn.mn_new(cfg, [2u8; 32], 1700000000, 0)
+    ConnEntry {
+        id, conn, remote_key: [3u8; 32], protocol: "", is_initiator: true, raw_datachannel: false,
+        connected: false, closed: false, close_reason: .None, close_retryable: false,
+        rx_high_water: 0, manual_rx_credit: false, max_rx_bytes: 0, rx_bytes_total: 0, rx_msgs_total: 0,
+        accept_token: 0, accept_deadline: .None, announce_on_connect: false,
+        expected_peer_key: .None, dial_pin: .None, dial_opts: .None,
+        offer_failed: false, ignore_relay_until_answer: false, pending_remote_cands: std.VecDeque.new(), streams: [],
+        udp_packets_tx: 0, udp_packets_rx: 0, relay_frames_tx: 0, relay_frames_rx: 0,
+        path_mode: .None, path_phase: .Init, path_rtt_ms: 0, path_ice_gen: 0,
+        path_peer_key: .None, path_local_addr: .None, path_remote_addr: .None, path_unacked_bytes: 0,
+        native: std.Default.default(), pace: std.Default.default(),
+    }
+}
+
+test "ep_unit_turn_permission_owner" {
+    provide { std.sys.Dns.Memory, crypto.Unaudited } {
+        std.sys.DnsTable.set("turn.example", ["203.0.113.10"])
+        let tm = me_turn_new(.Some(met_cfg()), [1u8; 32])
+        defer me_turn_wipe(mut tm)
+        let srv = p2p_relay.mr_turn_new(meut_turn_srv_cfg(), meut_turn_users())
+        defer p2p_relay.mr_turn_wipe(mut srv)
+        let client = meut_v4(192, 0, 2, 10, 51000)
+        let peer = meut_v4(192, 0, 2, 20, 5000)
+        let start = me_turn_start(mut tm, 0)
+        let (auth, _) = meut_turn_round(mut tm, mut srv, client, start, 1)
+        let _ = meut_turn_round(mut tm, mut srv, client, auth, 2)
+        let .Some(local) = tm.relayed else { assert false; return }
+        let .Some(alloc) = me_turn_live_id(tm, 3) else { assert false; return }
+        let d = me_demux_new([4u8; 16])
+        assert me_register_relay(mut d, local, alloc, false)
+        let store = me_store_new(2, [5u8; 16])
+        let .Ok((idx, cid)) = me_store_reserve_id(mut store) else { assert false; return }
+        let entry = met_entry(cid)
+        let gen = p2p_conn.mn_describe(entry.conn).ice_gen
+        me_store_insert(mut store, idx, cid, move entry)
+        let owner = MeTurnOwner { conn: cid, ice_gen: gen }
+        let dtls = [0x16u8, 0xfeu8, 0xfdu8, 0u8]
+        let (req, accepted) = me_turn_send_owned(mut tm, peer, dtls, 3, .Some(owner))
+        assert !accepted && tm.queued.is_empty()
+        let response = meut_turn_client_bytes(p2p_relay.mr_turn_on_client_packet(mut srv, client, meut_turn_send_pkts(req)[0], 4))
+        // One permission covers all packets. Remove the first transaction
+        // while keeping the connection live, then queue old and current ICE.
+        for i in 1u8..=3 {
+            let raw = p2p_stun.ms_encode(p2p_stun.ms_make_binding_req([i; 12]))
+            let stamp = if i == 2 { MeTurnOwner { conn: cid, ice_gen: gen + 1 } } else { owner }
+            let (more, admitted) = me_turn_send_owned(mut tm, peer, raw, 5, .Some(stamp))
+            assert more.is_empty() && admitted
+            me_demux_note_outbound_turn(mut d, cid, .Some(local), peer, raw)
+            if i == 1 { me_demux_remove_conn(mut d, cid) }
+        }
+        // A matching peer route cannot stand in for a removed transaction.
+        me_demux_note_selected(mut d, cid, local, peer, true)
+        let other = meut_v4(192, 0, 2, 20, 5001)
+        let reply = p2p_stun.ms_encode(p2p_stun.ms_make_binding_resp([5u8; 12], other))
+        let _ = me_turn_send_owned(mut tm, other, reply, 5, .Some(owner))
+        me_demux_note_outbound_turn(mut d, cid, .Some(local), other, reply)
+        me_demux_note_selected(mut d, p2p_core.ConnId { slot: cid.slot, gen: cid.gen + 1 }, local, other, true)
+        let stale = MeTurnOwner { conn: p2p_core.ConnId { slot: cid.slot, gen: cid.gen + 1 }, ice_gen: gen }
+        let check_stale = p2p_stun.ms_encode(p2p_stun.ms_make_binding_req([6u8; 12]))
+        let _ = me_turn_send_owned(mut tm, other, check_stale, 5, .Some(stale))
+        me_demux_note_outbound_turn(mut d, stale.conn, .Some(local), other, check_stale)
+        let retired = p2p_core.ConnId { slot: 1, gen: 1 }
+        let check = p2p_stun.ms_encode(p2p_stun.ms_make_binding_req([4u8; 12]))
+        let _ = me_turn_send_owned(mut tm, peer, check, 5, .Some(MeTurnOwner { conn: retired, ice_gen: gen }))
+        assert tm.queued.len() == 6
+        me_turn_cancel_conn(mut tm, retired)
+        assert tm.queued.len() == 5
+        let flush = me_turn_endpoint_packet(mut tm, d, store, response, 6)
+        assert tm.queued.is_empty() && meut_turn_send_pkts(flush).len() == 1
+        let (_, delivered) = meut_turn_round(mut tm, mut srv, client, flush, 7)
+        assert delivered.len() == 1 && meut_bytes_eq(delivered[0], p2p_stun.ms_encode(p2p_stun.ms_make_binding_req([3u8; 12])))
+        if me_store_take(mut store, cid) is .Some(e) { p2p_conn.mn_wipe(mut e.conn) }
+    }
+}
+
+test "ep_unit_turn_socket_channels" {
+    provide { std.sys.Dns.Memory, crypto.Unaudited } {
+        std.sys.DnsTable.set("turn.example", ["203.0.113.10"])
+        let tm = me_turn_new(.Some(met_cfg()), [1u8; 32])
+        defer me_turn_wipe(mut tm)
+        let srv = p2p_relay.mr_turn_new(meut_turn_srv_cfg(), meut_turn_users())
+        defer p2p_relay.mr_turn_wipe(mut srv)
+        let client = meut_v4(192, 0, 2, 10, 51000)
+        let dtls = [0x16u8, 0xfeu8, 0xfdu8, 0u8]
+        let delayed: Vec<u8> = []
+        let incoming: Vec<u8> = []
+        for i in 1u8..=2 {
+            let peer = meut_v4(192, 0, 2, i, 5000)
+            let t = i.to_u64() * 100
+            let start = me_turn_start(mut tm, t)
+            let (auth, _) = meut_turn_round(mut tm, mut srv, client, start, t+1)
+            let _ = meut_turn_round(mut tm, mut srv, client, auth, t+2)
+            let .Some(relay) = tm.relayed else { assert false; return }
+            let req = me_turn_send_to_peer(mut tm, peer, dtls, t+3)
+            let _ = meut_turn_round(mut tm, mut srv, client, req, t+4)
+            let bind = me_turn_send_to_peer(mut tm, peer, dtls, t+6)
+            let _ = meut_turn_round(mut tm, mut srv, client, bind, t+7)
+            let send = me_turn_send_to_peer(mut tm, peer, dtls, t+8)
+            let packet = meut_turn_send_pkts(send)[0].clone()
+            let cd = p2p_stun.ms_decode_channel_data(packet, false)?
+            assert cd.channel == 0x4000u16 + i.to_u16() - 1
+            if i == 1 {
+                delayed = move packet
+                incoming = meut_turn_client_bytes(p2p_relay.mr_turn_on_peer_packet(mut srv, relay, peer, dtls, t+9))
+                let close = me_turn_close(mut tm, t+10)
+                let _ = meut_turn_round(mut tm, mut srv, client, close, t+11)
+                me_turn_replace(mut tm, met_cfg(), [2u8; 32])
+            } else {
+                assert p2p_relay.mr_turn_on_client_packet(mut srv, client, delayed, t+12).is_empty()
+                assert me_turn_on_packet(mut tm, incoming, t+13).is_empty()
+                let current = meut_turn_client_bytes(p2p_relay.mr_turn_on_peer_packet(mut srv, relay, peer, dtls, t+14))
+                let rx = me_turn_on_packet(mut tm, current, t+15)
+                assert rx.len() == 1 && rx[0] is .PeerData { peer: pp, .. } && pp == peer
+            }
+        }
+    }
+}

@@ -239,7 +239,7 @@ pub fn me_on_udp_packet(mut ep: Endpoint, is_v6: bool, remote: p2p_core.SocketAd
         return true
     }
     if me_turn_handles(ep.turn, remote, raw) {
-        let outs = me_turn_on_packet(mut ep.turn, raw, now_ns)
+        let outs = me_turn_endpoint_packet(mut ep.turn, ep.demux, ep.store, raw, now_ns)
         me_handle_turn_outs(mut ep, move outs, now_ns)
         return true
     }
@@ -296,12 +296,13 @@ pub fn me_dispatch(mut ep: Endpoint, mut entry: ConnEntry, move actions: Vec<p2p
                 let path = me_udp_action_path(ep, from, to, now_ns)
                 if path == .Drop { continue }
                 if path == .Turn {
-                    let outs = me_turn_send_to_peer(mut ep.turn, to, buf.view_of(), now_ns)
-                    if me_turn_outs_have_send(outs.view_of()) {
+                    let owner = MeTurnOwner { conn: entry.id, ice_gen: p2p_conn.mn_describe(entry.conn).ice_gen }
+                    let (outs, admitted) = me_turn_send_owned(mut ep.turn, to, buf.view_of(), now_ns, .Some(owner))
+                    if admitted {
                         entry.udp_packets_tx = p2p_core.mc_sat_add(entry.udp_packets_tx, 1)
                         me_demux_note_outbound_turn(mut ep.demux, entry.id, from, to, buf.view_of())
-                        me_handle_turn_outs(mut ep, move outs, now_ns)
                     }
+                    if me_turn_outs_have_send(outs.view_of()) { me_handle_turn_outs(mut ep, move outs, now_ns) }
                 } else {
                     let bogus_loop = match from {
                         .Some(fa) => me_skip_loopback_source(ep.bind_v4_ip, ep.bind_v6_ip, fa, to),
@@ -442,6 +443,7 @@ priv fn me_dispatch_event(mut ep: Endpoint, mut entry: ConnEntry, move ev: p2p_c
             let protocol = entry.protocol.clone()
             me_store_push_closed(mut ep.store, ClosedSnapshot { info, protocol, path, stats, reason, retryable })
             me_store_unindex_peer(mut ep.store, entry.id, entry.remote_key)
+            me_turn_cancel_conn(mut ep.turn, entry.id)
             me_demux_remove_conn(mut ep.demux, entry.id)
             me_incoming_remove(mut ep, entry.id)
             me_store_free_slot(mut ep.store, entry.id.slot.to_u64())

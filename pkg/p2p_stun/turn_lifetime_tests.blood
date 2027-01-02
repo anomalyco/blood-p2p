@@ -1,0 +1,17 @@
+namespace p2p_stun
+
+test "turn_channel_exhaustion" {
+    let (c, key) = mst_alloc_client(0x61, 3600, 1_000)
+    defer turn_wipe(mut c)
+    defer p2p_core.mc_wipe(mut key)
+    c.next_channel = STUN_CHANNEL_MAX
+    let pa = mst_v4(192, 0, 2, 10, 6000)
+    let pb = mst_v4(192, 0, 2, 11, 6000)
+    let req = ms_decode(mst_expect_send(turn_bind_channel(mut c, pa, 1_000)))?
+    assert ms_find_channel_number(req) == .Some(STUN_CHANNEL_MAX)
+    assert turn_channel_cursor(c) == STUN_CHANNEL_MAX + 1
+    let failed = turn_bind_channel(mut c, pb, 1_001)
+    assert failed.len() == 1 && failed[0] == TurnOut.Failed { err: p2p_core.P2pErr.Full }
+    let send = ms_decode(mst_expect_send(turn_send_to_peer(mut c, pb, [1u8], 1_002)))?
+    assert send.method == .Send && send.class == .Indication
+}

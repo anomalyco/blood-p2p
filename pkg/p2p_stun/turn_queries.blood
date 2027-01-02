@@ -15,3 +15,12 @@ pub fn turn_permission_pending(c: TurnClient, ip: p2p_core.IpAddr) -> bool {
 pub fn turn_channel_pending(c: TurnClient, peer: p2p_core.SocketAddr) -> bool {
     turn_has_pending_chan(c, peer)
 }
+
+/// Save before replacing a client on the same socket, including pending
+/// binds whose replies may have been lost. MAX + 1 denotes exhaustion.
+pub fn turn_channel_cursor(c: TurnClient) -> u16 { c.next_channel }
+
+/// Reserve every previously issued channel before starting a replacement.
+pub fn turn_reserve_channels_before(mut c: TurnClient, cursor: u16) {
+    if c.state == .Idle && cursor > c.next_channel { c.next_channel = cursor }
+}

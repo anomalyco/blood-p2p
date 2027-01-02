@@ -338,11 +338,11 @@ priv fn turn_expire_channels(mut c: TurnClient, now_ns: u64) -> Vec<TurnChan> {
 }
 
 priv fn turn_alloc_channel(mut c: TurnClient, now_ns: u64) -> Option<u16> {
-    if c.next_channel < STUN_CHANNEL_MIN || c.next_channel > STUN_CHANNEL_MAX { c.next_channel = STUN_CHANNEL_MIN }
-    let span: u64 = (STUN_CHANNEL_MAX - STUN_CHANNEL_MIN + 1).to_u64()
-    for _i in 0u64..span {
+    // ChannelData carries no allocation ID. Never wrap; Send indications
+    // remain available after all channel numbers have been issued.
+    while c.next_channel <= STUN_CHANNEL_MAX {
         let cand: u16 = c.next_channel
-        c.next_channel = if cand == STUN_CHANNEL_MAX { STUN_CHANNEL_MIN } else { cand + 1 }
+        c.next_channel += 1
         let used: bool = false
         for ch in c.channels { if ch.channel == cand { used = true } }
         for h in c.holdoffs { if h.channel == cand && now_ns < h.until_ns { used = true } }
