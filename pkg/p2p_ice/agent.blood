@@ -155,7 +155,7 @@ pub fn mi_pair_validated(a: IceAgent, local: p2p_core.SocketAddr, remote: p2p_co
 /// Check the selected route at the point of use, even if the timer is late.
 pub fn mi_current(a: IceAgent, local: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, now: u64) -> bool {
     let .Some(p) = mi_selected_pair(a) else { return false }
-    mi_destination(a, remote.ip) && p.state == PairState.Succeeded && now < p2p_core.mc_sat_add(p.last_recv_ns, a.timeout)
+    mi_destination(a, remote) && p.state == PairState.Succeeded && now < p2p_core.mc_sat_add(p.last_recv_ns, a.timeout)
         && mi_from(a, p) == local && mi_to(a, p) == remote
         && !a.revoked.contains(MiRoute { local, remote })
 }
@@ -267,7 +267,7 @@ priv fn mi_emit(mut a: IceAgent, i: u64, tx: MiTx) {
     }
     let bytes = p2p_stun.ms_encode_signed(msg, .Some(a.remote_pwd.view_of()), true)
     let remote = mi_to(a, p)
-    if !mi_destination(a, remote.ip) { return }
+    if !mi_destination(a, remote) { return }
     if a.limit && !mi_is_signaled(a, remote) && !mi_spend(mut a, remote, bytes.len()) {
         if !tx.consent { a.pairs[i].tries = p.tries.saturating_add(1) }
         return
@@ -413,7 +413,7 @@ priv fn mi_trailers(msg: p2p_stun.StunMsg, raw: [u8]) -> bool {
 }
 
 pub fn mi_on_stun(mut a: IceAgent, local: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> Vec<IceOut> {
-    if a.state == IceState.Closed || remote.port == 0 || !mi_destination(a, remote.ip) || local.ip.is_v4() != remote.ip.is_v4() { return [] }
+    if a.state == IceState.Closed || !mi_destination(a, remote) || local.ip.is_v4() != remote.ip.is_v4() { return [] }
     let msg = p2p_stun.ms_decode(raw) catch { err => { let _ = err; return [] } }
     if msg.method != p2p_stun.StunMethod.Binding || !mi_trailers(msg, raw) { return [] }
     let b = mi_credit(mut a, remote, raw.len(), now_ns)

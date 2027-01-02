@@ -493,8 +493,8 @@ priv fn mn_try_send(mut c: P2pConn, stream_id: u16, bytes: [u8], now_ns: u64) ->
         if status == .Sent { c.stats.bytes_tx_direct = c.stats.bytes_tx_direct.saturating_add(bytes.len()) }
         return (status, out)
     }
-    // Every accepted envelope has to fit on the fallback path too.
-    if bytes.len() > mn_message_limit(c) - MN_HEADER { return (.InvalidFormat, []) }
+    // A relay send may need replay on the channel, and vice versa.
+    if bytes.len() > mn_relay_max_payload(c) { return (.InvalidFormat, []) }
     // Credit replenishes only after delivery of a whole frame. Waiting for
     // WINDOW_UPDATE cannot make a frame larger than the peer's window fit.
     if c.carrier.peer_init_rx_win is .Some(win) && bytes.len() > win { return (.InvalidFormat, []) }

@@ -598,18 +598,6 @@ priv fn mn_write(mut c: P2pConn, channel: bool, move bytes: Vec<u8>, now: u64, m
     status
 }
 
-priv fn mn_replay(mut c: P2pConn, move frames: Vec<Vec<u8>>, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
-    let via = c.path.via_channel
-    let blocked = false
-    for frame in mut frames {
-        if blocked || via != c.path.via_channel || c.phase == .Closed {
-            p2p_core.mc_wipe_vec(mut frame)
-            continue
-        }
-        blocked = mn_write(mut c, via, std.mem.take(mut frame), now, mut out) != .Sent
-    }
-}
-
 priv fn mn_receive(mut c: P2pConn, channel: bool, raw: [u8], now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     if !mn_car_valid(raw) { return }
     let verified = if channel { c.direct_verified } else { c.relay_verified }
@@ -643,6 +631,7 @@ priv fn mn_receive(mut c: P2pConn, channel: bool, raw: [u8], now: u64, mut out: 
         else { c.stats.bytes_rx_relay = c.stats.bytes_rx_relay.saturating_add(n) }
     }
     mn_received(mut c, channel, rx.got_pong, now, mut out)
+    if c.phase == .Closed { return }
     if rx.stream_opened is .Some(stream_id) { mn_event(mut out, .StreamOpened { stream_id }) }
     let deliv_bytes: u64 = 0
     for pair in mut rx.delivered {

@@ -1,5 +1,24 @@
 namespace p2p_ice
 
+test "restricted ports admit neither signaled candidates nor reflexive traffic" {
+    let a = mi_peer(true, .Controlling)
+    defer mi_wipe(mut a)
+    a.allow_loopback = true
+    a.allow_lan = true
+    mi_add_local_candidate(mut a, mi_c(mi_a(), .Host), 0)
+    let req = p2p_stun.ms_encode_signed(p2p_stun.ms_make_binding_req([2u8; 12]), .None, true)
+    let ports: Vec<u16> = [0, 7, 22, 53, 123, 161, 389, 5060, 6000, 6667, 10080]
+    for port in ports {
+        let remote = mi_addr("192.0.2.10", port)
+        mi_add_remote_candidate(mut a, mi_c(remote, .Host), 1)
+        assert mi_on_stun(mut a, mi_a(), remote, req, 2).is_empty()
+        assert !mi_destination(a, mi_addr("::1", port))
+    }
+    assert a.remote_candidates.is_empty() && a.signaled.is_empty() && a.budgets.is_empty()
+    mi_add_remote_candidate(mut a, mi_c(mi_addr("192.0.2.10", 3478), .Host), 3)
+    assert a.remote_candidates.len() == 1
+}
+
 test "peer destination policy blocks local aliases before signaled credit and reflexive checks" {
     let a = mi_peer(true, .Controlling)
     defer mi_wipe(mut a)
@@ -7,19 +26,19 @@ test "peer destination policy blocks local aliases before signaled credit and re
     let blocked: Vec<str> = ["127.1.2.3", "::1", "::ffff:127.0.0.1", "::ffff:192.0.2.1", "::192.0.2.1",
         "169.254.169.254", "fe80::1", "64:ff9b::7f00:1", "2002:7f00:1::1", "198.18.0.1", "0.1.2.3", "255.255.255.255", "239.0.0.1", "ff02::1"]
     let lan: Vec<str> = ["10.0.0.1", "172.16.0.1", "192.168.0.1", "100.64.0.1", "fd00::1"]
-    for addr in blocked { mi_add_remote_candidate(mut a, mi_c(mi_addr(addr, 53), .Host), 1) }
-    for addr in lan { mi_add_remote_candidate(mut a, mi_c(mi_addr(addr, 53), .Relay), 1) }
+    for addr in blocked { mi_add_remote_candidate(mut a, mi_c(mi_addr(addr, 5353), .Host), 1) }
+    for addr in lan { mi_add_remote_candidate(mut a, mi_c(mi_addr(addr, 5353), .Relay), 1) }
     assert a.remote_candidates.is_empty() && a.signaled.is_empty() && a.pairs.is_empty()
     let req = p2p_stun.ms_encode_signed(p2p_stun.ms_make_binding_req([2u8; 12]), .None, true)
-    assert mi_on_stun(mut a, mi_a(), mi_addr("127.0.0.1", 53), req, 2).is_empty()
+    assert mi_on_stun(mut a, mi_a(), mi_addr("127.0.0.1", 5353), req, 2).is_empty()
     assert a.budgets.is_empty()
     a.allow_lan = true
-    for addr in blocked { assert !mi_destination(a, mi_addr(addr, 53).ip) }
-    for addr in lan { mi_add_remote_candidate(mut a, mi_c(mi_addr(addr, 53), .Host), 3) }
+    for addr in blocked { assert !mi_destination(a, mi_addr(addr, 5353)) }
+    for addr in lan { mi_add_remote_candidate(mut a, mi_c(mi_addr(addr, 5353), .Host), 3) }
     assert a.signaled.len() == lan.len()
     a.allow_loopback = true
-    assert mi_destination(a, mi_addr("127.0.0.1", 53).ip)
-    assert !mi_destination(a, mi_addr("::ffff:127.0.0.1", 53).ip)
+    assert mi_destination(a, mi_addr("127.0.0.1", 5353))
+    assert !mi_destination(a, mi_addr("::ffff:127.0.0.1", 5353))
 }
 
 test "authenticated 403 withdraws before backup nomination in both roles" {

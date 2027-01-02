@@ -1,0 +1,57 @@
+namespace p2p_conn
+
+priv fn mn_small_peer(mut p: MnPair) needs { crypto.Crypto } {
+    mn_relay(mut p)
+    let lim = mn_relay_limits_default()
+    lim.max_relay_data_bytes = 512
+    let _ = mn_set_relay_limits(mut p.b, lim, p.now)
+}
+
+test "migration limit: lost relay frame exceeding peer SDP closes instead of stalling" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_small_peer(mut p)
+    let (status, lost) = mn_send(mut p.a, 1, [9u8; 600], p.now)
+    assert status == .Sent && !lost.is_empty()
+    let offer = mn_offer(mut p)
+    mn_exchange(mut p, offer)
+    for _ in 0u64..64 {
+        if p.left.closed is .Some(_) { break }
+        mn_advance(mut p)
+    }
+    assert p.left.closed == .Some(.Transient) && p.left.retryable
+    assert p.right.closed == .Some(.Transient) && p.right.frames.is_empty()
+    let (later, _) = mn_send(mut p.a, 1, "later", p.now)
+    assert later == .Closed
+}}
+
+test "migration limit: exact fit replays and oversized sends leave no sequence gap" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_small_peer(mut p)
+    let (status, lost) = mn_send(mut p.a, 1, [9u8; 473], p.now)
+    assert status == .Sent && !lost.is_empty()
+    mn_upgrade(mut p)
+    assert mn_relay_max_payload(p.a) == 473
+    assert p.right.frames.len() == 1 && p.right.frames[0].len() == 473
+    let (large, actions) = mn_send(mut p.a, 1, [9u8; 474], p.now)
+    assert large == .InvalidFormat && actions.is_empty()
+    let (later, sent) = mn_send(mut p.a, 1, "later", p.now)
+    assert later == .Sent
+    mn_route(mut p, true, move sent)
+    assert p.right.frames.len() == 2 && p.right.frames[1].len() == 5
+}}
+
+test "migration limit: relay admission respects negotiated ceiling and zero means unlimited" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_small_peer(mut p)
+    let offer = mn_offer(mut p)
+    mn_exchange(mut p, offer)
+    assert !mn_via_channel(p.a)
+    let (large, actions) = mn_send(mut p.a, 1, [9u8; 474], p.now)
+    assert large == .InvalidFormat && actions.is_empty() && p.a.carrier.tx_bytes == 0
+    p.a.remote_limit = 0
+    let (accepted, _) = mn_send(mut p.a, 1, [9u8; 474], p.now)
+    assert accepted == .Sent
+}}

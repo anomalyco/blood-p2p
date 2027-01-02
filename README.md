@@ -29,6 +29,9 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture and design over
 
 ## Security and migration
 
+- Native ICE rejects peer destinations on [Fetch restricted ports](https://fetch.spec.whatwg.org/#port-blocking), including DNS, NTP and SIP, even when LAN or loopback is enabled. Choose an unrestricted UDP port for peer traffic.
+- If a path upgrade negotiates a smaller message limit than an outstanding frame, the connection closes with a retryable `Transient` error. Reconnect and use application acknowledgments to decide what to retry.
+
 - The Blood raw DataChannel client keeps the first remote DTLS certificate fingerprint across renegotiation. To rotate certificates, open a new connection and authenticate it at the application layer. First contact still requires application authentication.
 
 - Native and WASM FFI callers should pass 64 bytes to `bp_conn_new`: the identity seed followed by 32 fresh cryptographically random bytes for each connection. The 32-byte shortcut separates engines within a running instance only. Never reuse a master seed across process or module restarts. Bun supplies fresh randomness automatically.

@@ -65,7 +65,10 @@ pub fn mn_relay_in_flight(c: P2pConn) -> u64 { c.pace.in_flight_bytes }
 pub fn mn_relay_paused(c: P2pConn) -> bool { c.pace.paused }
 pub fn mn_via_channel(c: P2pConn) -> bool { c.path.via_channel }
 pub fn mn_relay_max_payload(c: P2pConn) -> u64 {
-    p2p_core.mc_sat_sub(mn_message_limit(c), MN_HEADER)
+    // RFC 8841: a zero peer limit means unlimited.
+    let local = mn_message_limit(c)
+    let limit = if c.raw || c.remote_limit == 0 { local } else { std.num.min(local, c.remote_limit) }
+    p2p_core.mc_sat_sub(limit, MN_HEADER)
 }
 pub fn mn_relay_pace_stats(c: P2pConn) -> RelayPaceStats {
     RelayPaceStats {

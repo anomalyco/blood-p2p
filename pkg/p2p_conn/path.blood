@@ -197,6 +197,29 @@ priv fn mn_rtt(ps: PathState) -> u64 {
     if ps.via_channel { ps.direct_rtt_ms } else if ps.active == .Relay { ps.relay_rtt_ms } else { 0 }
 }
 
+priv fn mn_replay(mut c: P2pConn, move frames: Vec<Vec<u8>>, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+    let via = c.path.via_channel
+    // SDP can shrink after admission. Check the whole batch before writing:
+    // temporary backpressure must not hide a permanently oversized frame.
+    if via && c.remote_limit > 0 {
+        for frame in frames {
+            if frame.len() > c.remote_limit {
+                mn_emit_abort(mut c, .Transient, mut out)
+                mn_finish(mut c, .Transient, mut out)
+                break
+            }
+        }
+    }
+    let blocked = false
+    for frame in mut frames {
+        if blocked || via != c.path.via_channel || c.phase == .Closed {
+            p2p_core.mc_wipe_vec(mut frame)
+            continue
+        }
+        blocked = mn_write(mut c, via, std.mem.take(mut frame), now, mut out) != .Sent
+    }
+}
+
 priv fn mn_switched(mut c: P2pConn, mode: p2p_core.PathMode, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     if c.phase != .Draining {
         c.phase = if c.path.via_channel { .Connected } else if mode == .Relay { .RelayOnly } else { .Connecting }
