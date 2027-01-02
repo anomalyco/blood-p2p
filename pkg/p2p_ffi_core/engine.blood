@@ -4,7 +4,7 @@
 /// generation-stamped and type-tagged on both native and freestanding wasm32). Inside an
 /// engine, connections are held directly in `BmConnSlot` (rather than `ConnTable`, whose
 /// `ConnSlot.conn` field is private and does not expose signaling or candidate methods)
-/// with 16-bit engine-tag, non-wrapping 32-bit generation (`>= 1`), and 16-bit slot index.
+/// with a runtime-wide generation ticket and 16-bit local slot index.
 namespace p2p_ffi_core
 
 @derive(Eq, Copy)
@@ -27,13 +27,22 @@ priv struct BmConnSlot {
 
 priv struct BmEngine {
     slots: Vec<BmConnSlot>
+    wasm: bool
     next_gen: u32
     max_conns: u64
 }
 
-priv fn bp_make_handle(engine: u64, gen: u32, slot: u32) -> u64 {
-    let tag: u64 = (engine ^ (engine >> 16u64) ^ (engine >> 32u64) ^ (engine >> 48u64)) & 0xffffu64
-    (tag << 48u64) | (gen.to_u64() << 16u64) | (slot.to_u64() & 0xffffu64)
+// Blood 0.0.28 std.hot: [image:28 | non-wrapping generation:20 | global slot:16].
+// Mint and immediately retire a ticket so active connections don't consume the
+// host table (only 1023 usable slots on wasm32). The low 36 bits never repeat
+// within a runtime: spent slots retire, and table exhaustion fails creation.
+// Preserve 11 image bits, separate the two ABIs and keep O(1) local indexing.
+// As with engines, handles are scoped to one loaded library/module instance.
+priv fn bp_make_handle(wasm: bool, slot: u64) -> u64 {
+    let .Ok(ticket) = std.hot.try_box_new_shared<u64>(slot) else { return 0u64 }
+    std.hot.box_drop<u64>(ticket)
+    let domain = if wasm { 0x8000000000000000u64 } else { 0u64 }
+    domain | ((ticket & 0x7fffffffffffu64) << 16u64) | slot
 }
 
 priv fn bp_find_slot(eng: BmEngine, conn: u64) -> Option<u64> {
@@ -137,9 +146,9 @@ priv fn bp_slot_wipe(mut slot: BmConnSlot) {
     bp_clear_pending_sdp(mut slot)
 }
 
-pub fn bp_engine_new_impl(max_conns: u32) -> u64 {
+pub fn bp_engine_new_impl(max_conns: u32, wasm: bool) -> u64 {
     if max_conns == 0u32 || max_conns > BP_MAX_CONNS { return 0u64 }
-    let eng = BmEngine { slots: [], next_gen: 1u32, max_conns: max_conns.to_u64() }
+    let eng = BmEngine { wasm, slots: [], next_gen: 1u32, max_conns: max_conns.to_u64() }
     match std.hot.try_box_new_shared<BmEngine>(move eng) {
         .Ok(handle) => handle
         .Err(_) => 0u64

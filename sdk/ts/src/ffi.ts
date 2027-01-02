@@ -50,6 +50,8 @@ export const BP_CFG_HYSTERESIS_MS = 15
 export const BP_CFG_LAN_PREFER_MS = 16
 export const BP_CFG_PROTOCOL = 17
 export const BP_CFG_MANUAL_RX_CREDIT = 18
+export const BP_CFG_ALLOW_LAN = 19
+export const BP_CFG_ALLOW_LOOPBACK = 20
 
 export const BP_STATS_LEN = 82
 export const BP_DESCRIBE_MAX_LEN = 97
@@ -123,7 +125,29 @@ const SYMBOLS = {
   blood_thread_enter: { args: [], returns: I32 },
 } as const
 
-export type BloodP2pSymbols = ReturnType<typeof dlopen<typeof SYMBOLS>>["symbols"]
+type NativeSymbols = ReturnType<typeof dlopen<typeof SYMBOLS>>["symbols"]
+export type BloodP2pSymbols = {
+  [K in keyof NativeSymbols]: (...args: Parameters<NativeSymbols[K]>) => ReturnType<NativeSymbols[K]>
+}
+
+// Blood returns zero on a trap, including for successful-zero status APIs.
+// Read the thread-local record synchronously before exposing *any* result.
+// Callers must discard output buffers on error; raw pointers cannot safely
+// be dereferenced here (an invalid slice may itself have caused the trap).
+function checkedSymbols(native: NativeSymbols, lastTrap: () => number): BloodP2pSymbols {
+  return Object.fromEntries(
+    Object.keys(SYMBOLS).map((name) => {
+      const call = native[name as keyof NativeSymbols] as (...args: never[]) => number | bigint
+      const checked = (...args: never[]) => {
+        const result = call(...args)
+        const code = lastTrap()
+        if (code !== 0) throw new Error(`blood_p2p: ${name} trapped (code ${code})`)
+        return result
+      }
+      return [name, checked]
+    }),
+  ) as BloodP2pSymbols
+}
 
 const libCache = new Map<string, BloodP2pSymbols>()
 const require = createRequire(import.meta.url)
@@ -168,14 +192,18 @@ export function loadBloodP2p(libPath?: string): BloodP2pSymbols {
   const resolved = libPath ?? envPath ?? defaultLibPath()
   const cached = libCache.get(resolved)
   if (cached) return cached
-  const lib = dlopen(resolved, SYMBOLS)
-  lib.symbols.blood_thread_enter()
-  const ver = lib.symbols.bp_version()
+  const lib = dlopen(resolved, {
+    ...SYMBOLS,
+    blood_last_trap_code: { args: [], returns: I32 },
+  } as const)
+  const checked = checkedSymbols(lib.symbols, lib.symbols.blood_last_trap_code)
+  if (checked.blood_thread_enter() !== 0) throw new Error("blood_p2p: thread registration failed")
+  const ver = checked.bp_version()
   if (ver !== BP_VERSION) {
     throw new Error(`blood_p2p ABI mismatch: expected 0x${BP_VERSION.toString(16)}, got 0x${ver.toString(16)}`)
   }
-  libCache.set(resolved, lib.symbols)
-  return lib.symbols
+  libCache.set(resolved, checked)
+  return checked
 }
 
 /** Returns `ptr(buf)` or `null` for empty slices (`bun:ffi`'s `ptr()` throws on 0-length buffers). */
@@ -313,6 +341,10 @@ export interface ConnConfig {
   readonly drainTimeoutMs?: number
   readonly idleTimeoutMs?: number
   readonly requireDtlsCookie?: boolean
+  /** Permit ICE checks to signaled private-network destinations. Default false. */
+  readonly allowLan?: boolean
+  /** Permit ICE checks to signaled loopback destinations. Default false. */
+  readonly allowLoopback?: boolean
   readonly dtlsMtu?: number
   readonly dataChannelLabel?: string
   readonly probeIntervalMs?: number
@@ -400,6 +432,12 @@ export function encodeConnConfig(cfg?: ConnConfig): Uint8Array {
     parts.push(new Uint8Array([BP_CFG_REQUIRE_DTLS_COOKIE, 1, 0, cfg.requireDtlsCookie ? 1 : 0]))
   }
   pushU64(BP_CFG_DTLS_MTU, cfg.dtlsMtu)
+  if (cfg.allowLan !== undefined) {
+    parts.push(new Uint8Array([BP_CFG_ALLOW_LAN, 1, 0, cfg.allowLan ? 1 : 0]))
+  }
+  if (cfg.allowLoopback !== undefined) {
+    parts.push(new Uint8Array([BP_CFG_ALLOW_LOOPBACK, 1, 0, cfg.allowLoopback ? 1 : 0]))
+  }
   if (cfg.dataChannelLabel !== undefined) {
     const raw = textEncoder.encode(cfg.dataChannelLabel)
     if (raw.byteLength === 0 || raw.byteLength > 256) {

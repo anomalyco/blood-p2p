@@ -16,7 +16,7 @@ pub fn bp_version() -> u32 { p2p_ffi_core.BP_VERSION }
 /// Creates an opaque, generation-stamped engine holding up to `max_conns` (`1..=65535`)
 /// connections. Returns `0` on invalid capacity or when the host handle table is full.
 @export("bp_engine_new")
-pub fn bp_engine_new(max_conns: u32) -> u64 { p2p_ffi_core.bp_engine_new_impl(max_conns) }
+pub fn bp_engine_new(max_conns: u32) -> u64 { p2p_ffi_core.bp_engine_new_impl(max_conns, false) }
 
 /// Wipes all live connections and queued action buffers and destroys `engine`.
 /// Returns `0` on success or `-1` if the handle is invalid, stale, or busy.

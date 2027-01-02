@@ -775,10 +775,10 @@ test "ffi: IPv6 candidates, related raddr/rport, trickle ICE, replace_local_cand
     // Srflx with related base address + IPv6 host candidate.
     let v4_pub: [u8; 4] = [203u8, 0u8, 113u8, 10u8]
     let v4_base: [u8; 4] = [192u8, 168u8, 1u8, 5u8]
-    let v6_a: [u8; 16] = [0u8; 16]
-    v6_a[0u64] = 0xfdu8; v6_a[15u64] = 1u8
-    let v6_b: [u8; 16] = [0u8; 16]
-    v6_b[0u64] = 0xfdu8; v6_b[15u64] = 2u8
+    // Documentation addresses exercise trickle without opting into LAN checks.
+    let v6_a: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let v6_b = v6_a
+    v6_b[15u64] = 2u8
 
     // Mismatched related args rejected.
     assert bp_conn_add_candidate_ex(eng, a, v4_pub, 5000u16, 1u8, empty, 4000u16, 100u64) == p2p_ffi_core.BP_ERR_INVALID
@@ -807,7 +807,7 @@ test "ffi: IPv6 candidates, related raddr/rport, trickle ICE, replace_local_cand
     let _ = bp_conn_poll_batch(eng, a, mut pd0)
     let bad_utf8: [u8; 2] = [0xffu8, 0xfeu8]
     assert bp_conn_on_remote_candidate(eng, a, bad_utf8, 100u64) == p2p_ffi_core.BP_ERR_INVALID_FORMAT
-    let cand_line = "candidate:f1 1 udp 2130706431 fd00::2 6001 typ host"
+    let cand_line = "candidate:f1 1 udp 2130706431 2001:db8::2 6001 typ host"
     assert bp_conn_on_remote_candidate(eng, a, cand_line, 100_000_000u64) == p2p_ffi_core.BP_OK
 
     let pd1 = poll.slice_mut(0u64, 8192u64)
@@ -823,7 +823,7 @@ test "ffi: IPv6 candidates, related raddr/rport, trickle ICE, replace_local_cand
         if k == p2p_ffi_core.BP_ACT_SEND_UDP && raw[p] == 6u8 && l > 38u64 {
             assert t_bytes_eq(raw[p + 1u64..p + 17u64], v6_b)
             assert t_get_u16_be(raw, p + 17u64) == 6001u16
-            // `from` is A's IPv6 host candidate fd00::1:6000.
+            // `from` is A's IPv6 host candidate [2001:db8::1]:6000.
             assert raw[p + 19u64] == 6u8
             assert t_bytes_eq(raw[p + 20u64..p + 36u64], v6_a)
             assert t_get_u16_be(raw, p + 36u64) == 6000u16

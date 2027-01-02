@@ -93,6 +93,14 @@ priv fn bp_apply_cfg_tlv(mut cfg: p2p_conn.P2pConfig, tlv: [u8]) -> bool {
                 if len != 1u64 || val[0] > 1u8 { return false }
                 cfg.manual_rx_credit = val[0] == 1u8
             }
+            BP_CFG_ALLOW_LAN => {
+                if len != 1u64 || val[0] > 1u8 { return false }
+                cfg.allow_lan = val[0] == 1u8
+            }
+            BP_CFG_ALLOW_LOOPBACK => {
+                if len != 1u64 || val[0] > 1u8 { return false }
+                cfg.allow_loopback = val[0] == 1u8
+            }
             _ => return false
         }
         pos = v + len
@@ -171,8 +179,12 @@ pub fn bp_conn_new_ex_impl(
         return 0u64
     }
 
+    let handle = bp_make_handle(eng.wasm, i)
+    if handle == 0u64 {
+        p2p_conn.mn_wipe(mut conn)
+        return 0u64
+    }
     eng.next_gen = if gen == std.u32.MAX { 0u32 } else { gen + 1u32 }
-    let handle = bp_make_handle(engine, gen, i.to_u32())
     let slot = BmConnSlot {
         handle,
         conn: .Some(move conn),

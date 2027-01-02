@@ -50,6 +50,8 @@ pub const BP_CFG_HYSTERESIS_MS: u8 = 15u8
 pub const BP_CFG_LAN_PREFER_MS: u8 = 16u8
 pub const BP_CFG_PROTOCOL: u8 = 17u8
 pub const BP_CFG_MANUAL_RX_CREDIT: u8 = 18u8
+pub const BP_CFG_ALLOW_LAN: u8 = 19u8
+pub const BP_CFG_ALLOW_LOOPBACK: u8 = 20u8
 
 /// Action record kind tags emitted by `bp_conn_poll_batch`.
 /// Record layout: `[kind: u8][stream_id: u16_le][len: u32_le][payload: len bytes]`.
