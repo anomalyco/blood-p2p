@@ -1,0 +1,330 @@
+/// Sans-I/O `pair_lookup` and full `opencode-pair-token/2` joiner orchestration
+/// (`pair_start` / `pair_cancel`) for `EndpointCore`.
+namespace p2p_ffi_core
+
+@derive(Copy, Eq)
+priv enum EpPairPhase {
+    LookupOnly
+    JoinLookup
+    JoinConnecting
+    JoinAwaitingResp
+}
+
+priv struct EpPairOp {
+    id: u64
+    phase: EpPairPhase
+    lookup_id: [u8; 32]
+    lookup_sent: bool
+    deadline_ns: u64
+    overall_deadline_ns: u64
+    keys: Option<p2p_pair.TokenKeys>
+    role: str
+    name: str
+    platform: str
+    host_peer_id: [u8; 32]
+    conn_id: u64
+    stream_id: u16
+    joiner: Option<p2p_pair.TokenJoiner>
+}
+
+priv fn ep_pair_op_wipe(mut op: EpPairOp) {
+    if std.mem.take(mut op.keys) is .Some(k) { k.wipe() }
+    if std.mem.take(mut op.joiner) is .Some(j) { j.wipe() }
+}
+
+priv fn ep_pair_alloc_id(mut ep: EndpointCore) -> u64 {
+    let id = if ep.next_op_id == 0u64 { 1u64 } else { ep.next_op_id }
+    ep.next_op_id = if id == std.u64.MAX { 1u64 } else { id + 1u64 }
+    id
+}
+
+priv fn ep_pair_find_idx(ep: EndpointCore, op_id: u64) -> Option<u64> {
+    if op_id == 0u64 { return .None }
+    for i in 0u64..ep.pair_ops.len() {
+        if ep.pair_ops[i].id == op_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ep_pair_take(mut ep: EndpointCore, op_id: u64) -> Option<EpPairOp> {
+    let .Some(i) = ep_pair_find_idx(ep, op_id) else { return .None }
+    let op = ep.pair_ops.remove(i) catch { std.NotFound => return .None }
+    .Some(move op)
+}
+
+priv fn ep_pair_emit_fail(mut ep: EndpointCore, op_id: u64, err_code: u8, close_reason: u8) {
+    let _ = ep_push_ctrl(mut ep, EpAction.PairFailed { op_id, err_code, close_reason })
+}
+
+priv fn ep_pair_is_lookup(phase: EpPairPhase) -> bool {
+    phase == .LookupOnly || phase == .JoinLookup
+}
+
+priv fn ep_pair_flush_lookups(mut ep: EndpointCore, now_ns: u64) {
+    if !ep_sig_is_authed(ep.sig) { return }
+    for i in 0u64..ep.pair_ops.len() {
+        if ep_pair_is_lookup(ep.pair_ops[i].phase) && !ep.pair_ops[i].lookup_sent {
+            let lid = ep.pair_ops[i].lookup_id
+            if ep_send_ws_text(mut ep, ep_sig_build_pair_lookup(lid), now_ns) {
+                ep.pair_ops[i].lookup_sent = true
+            } else {
+                break
+            }
+        }
+    }
+}
+
+priv fn ep_pair_requeue_lookups(mut ep: EndpointCore) {
+    for i in 0u64..ep.pair_ops.len() {
+        if ep_pair_is_lookup(ep.pair_ops[i].phase) {
+            ep.pair_ops[i].lookup_sent = false
+        }
+    }
+}
+
+priv fn ep_pair_fail_lookups(mut ep: EndpointCore, err_code: u8) {
+    let old = std.mem.take(mut ep.pair_ops)
+    let keep: Vec<EpPairOp> = []
+    for op in move old {
+        if ep_pair_is_lookup(op.phase) {
+            let id = op.id
+            ep_pair_op_wipe(mut op)
+            ep_pair_emit_fail(mut ep, id, err_code, 0u8)
+        } else {
+            keep.push(move op)
+        }
+    }
+    ep.pair_ops = keep
+}
+
+priv fn ep_pair_on_sig_error(mut ep: EndpointCore, code: str) {
+    let found: Option<u64> = .None
+    for i in 0u64..ep.pair_ops.len() {
+        if ep_pair_is_lookup(ep.pair_ops[i].phase) && ep.pair_ops[i].lookup_sent {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(i) = found else { return }
+    let op = ep.pair_ops.remove(i) catch { std.NotFound => return }
+    let id = op.id
+    ep_pair_op_wipe(mut op)
+    let ec = if code == "not_found" { BP_EP_PAIR_ERR_NOT_FOUND } else { BP_EP_PAIR_ERR_PROTOCOL }
+    ep_pair_emit_fail(mut ep, id, ec, 0u8)
+}
+
+priv fn ep_pair_on_found(mut ep: EndpointCore, move rec: EpPairFoundRec, now_ns: u64) needs { crypto.Crypto, dtls.Dtls } {
+    let found: Option<u64> = .None
+    for i in 0u64..ep.pair_ops.len() {
+        if ep_pair_is_lookup(ep.pair_ops[i].phase)
+            && p2p_core.mc_ct_eq(ep.pair_ops[i].lookup_id, rec.lookup_id) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(i) = found else { return }
+    let op = ep.pair_ops.remove(i) catch { std.NotFound => return }
+    let id = op.id
+    if !ep_pair_verify_rec(rec) {
+        ep_pair_op_wipe(mut op)
+        ep_pair_emit_fail(mut ep, id, BP_EP_PAIR_ERR_AUTH, 0u8)
+        return
+    }
+    if op.phase == .LookupOnly {
+        ep_pair_op_wipe(mut op)
+        let _ = ep_push_ctrl(mut ep, EpAction.PairFound {
+            op_id: id,
+            lookup_id: rec.lookup_id,
+            host_peer_id: rec.peer_id,
+            seq: rec.seq,
+            status: rec.status,
+        })
+        return
+    }
+    if rec.status == p2p_relay.MR_PAIR_STATUS_USED {
+        ep_pair_op_wipe(mut op)
+        ep_pair_emit_fail(mut ep, id, BP_EP_PAIR_ERR_USED, 0u8)
+        return
+    }
+    if rec.status != p2p_relay.MR_PAIR_STATUS_OPEN {
+        ep_pair_op_wipe(mut op)
+        ep_pair_emit_fail(mut ep, id, BP_EP_PAIR_ERR_CLOSED, 0u8)
+        return
+    }
+    let rem_ns = p2p_core.mc_sat_sub(op.overall_deadline_ns, now_ns)
+    let rem_ms = std.num.max(rem_ns / EP_NS_PER_MS, 1u64)
+    let dial_ms = std.num.min(rem_ms, ep.cfg.connect_timeout_ms)
+    op.host_peer_id = rec.peer_id
+    op.phase = .JoinConnecting
+    op.deadline_ns = std.num.min(op.overall_deadline_ns, ep_after_ms(now_ns, dial_ms))
+    ep.pair_ops.push(move op)
+    let empty: [u8; 0] = []
+    match ep_dial_new(
+        mut ep, rec.peer_id, p2p_pair.MP_TOKEN_PAIR_ALPN, .Some(rec.peer_id),
+        false, empty, dial_ms, id, now_ns,
+    ) {
+        .Ok(cid) => {
+            if ep_pair_find_idx(ep, id) is .Some(idx) {
+                ep.pair_ops[idx].conn_id = cid
+            }
+        }
+        .Err(_) => {
+            if ep_pair_take(mut ep, id) is .Some(dead) {
+                ep_pair_op_wipe(mut dead)
+                ep_pair_emit_fail(mut ep, id, BP_EP_PAIR_ERR_CONN, bp_close_reason_code(.Transient))
+            }
+        }
+    }
+}
+
+priv fn ep_pair_on_conn_connected(
+    mut ep: EndpointCore,
+    mut entry: EpConnEntry,
+    now_ns: u64,
+) -> Vec<p2p_conn.P2pAction> needs { crypto.Crypto, dtls.Dtls } {
+    let op_id = entry.pair_op_id
+    let .Some(op) = ep_pair_take(mut ep, op_id) else {
+        return p2p_conn.mn_abort(mut entry.conn, .LocalClose)
+    }
+    if op.phase != .JoinConnecting {
+        ep_pair_op_wipe(mut op)
+        return p2p_conn.mn_abort(mut entry.conn, .LocalClose)
+    }
+    let .Some(keys) = std.mem.take(mut op.keys) else {
+        ep_pair_op_wipe(mut op)
+        ep_pair_emit_fail(mut ep, op_id, BP_EP_PAIR_ERR_PROTOCOL, 0u8)
+        return p2p_conn.mn_abort(mut entry.conn, .LocalClose)
+    }
+    defer keys.wipe()
+    let .Ok(sid) = p2p_conn.mn_open_stream(mut entry.conn) else {
+        ep_pair_op_wipe(mut op)
+        ep_pair_emit_fail(mut ep, op_id, BP_EP_PAIR_ERR_PROTOCOL, 0u8)
+        return p2p_conn.mn_abort(mut entry.conn, .LocalClose)
+    }
+    let r64: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut r64)
+    ep.prng.fill(mut r64)
+    let req = p2p_pair.EnrollReq {
+        device_sig_alg: p2p_pair.MP_SIG_ALG_ED25519,
+        device_pub: p2p_pair.mp_copy_vec(ep.pub_key),
+        role: op.role.clone(),
+        name: op.name.clone(),
+        platform: op.platform.clone(),
+    }
+    let (sess, frame) = p2p_pair.mp_token_joiner_start_keys(keys, ep.seed, req, r64) catch {
+        err => {
+            let _ = err
+            ep_pair_op_wipe(mut op)
+            ep_pair_emit_fail(mut ep, op_id, BP_EP_PAIR_ERR_PROTOCOL, 0u8)
+            return p2p_conn.mn_abort(mut entry.conn, .LocalClose)
+        }
+    }
+    defer p2p_pair.mp_wipe_vec(mut frame)
+    let (sres, acts) = p2p_conn.mn_send(mut entry.conn, sid, frame, now_ns)
+    if sres != .Sent {
+        sess.wipe()
+        for a in move acts { bp_wipe_action(move a) }
+        ep_pair_op_wipe(mut op)
+        ep_pair_emit_fail(mut ep, op_id, BP_EP_PAIR_ERR_PROTOCOL, 0u8)
+        return p2p_conn.mn_abort(mut entry.conn, .LocalClose)
+    }
+    op.phase = .JoinAwaitingResp
+    op.stream_id = sid
+    op.joiner = .Some(move sess)
+    op.deadline_ns = std.num.min(op.overall_deadline_ns, ep_after_ms(now_ns, ep.cfg.pair_step_timeout_ms))
+    ep.pair_ops.push(move op)
+    acts
+}
+
+priv fn ep_pair_on_conn_frame(
+    mut ep: EndpointCore,
+    mut entry: EpConnEntry,
+    sid: u16,
+    move bytes: Vec<u8>,
+) -> Vec<p2p_conn.P2pAction> needs { crypto.Crypto, dtls.Dtls } {
+    defer p2p_core.mc_wipe_vec(mut bytes)
+    let op_id = entry.pair_op_id
+    let .Some(idx) = ep_pair_find_idx(ep, op_id) else {
+        return p2p_conn.mn_abort(mut entry.conn, .LocalClose)
+    }
+    if ep.pair_ops[idx].phase != .JoinAwaitingResp || ep.pair_ops[idx].stream_id != sid {
+        return []
+    }
+    let .Some(op) = ep_pair_take(mut ep, op_id) else {
+        return p2p_conn.mn_abort(mut entry.conn, .LocalClose)
+    }
+    let host_pid = op.host_peer_id
+    let .Some(sess) = std.mem.take(mut op.joiner) else {
+        ep_pair_op_wipe(mut op)
+        ep_pair_emit_fail(mut ep, op_id, BP_EP_PAIR_ERR_PROTOCOL, 0u8)
+        return p2p_conn.mn_abort(mut entry.conn, .LocalClose)
+    }
+    defer sess.wipe()
+    ep_pair_op_wipe(mut op)
+    let joined = p2p_pair.mp_token_joiner_finish(mut sess, bytes) catch {
+        e => {
+            let ec = match e {
+                .BadMac | .BadSignature => BP_EP_PAIR_ERR_AUTH
+                .IdentityMismatch => BP_EP_PAIR_ERR_IDENTITY
+                _ => BP_EP_PAIR_ERR_PROTOCOL
+            }
+            ep_pair_emit_fail(mut ep, op_id, ec, 0u8)
+            return p2p_conn.mn_abort(mut entry.conn, .LocalClose)
+        }
+    }
+    defer p2p_pair.mp_wipe_vec(mut joined.resp.ext)
+    if !p2p_pair.mp_ct_eq(joined.server_peer_id, host_pid) {
+        ep_pair_emit_fail(mut ep, op_id, BP_EP_PAIR_ERR_IDENTITY, 0u8)
+        return p2p_conn.mn_abort(mut entry.conn, .IdentityMismatch)
+    }
+    let body = p2p_pair.mp_encode_enroll_resp_body(joined.resp) catch {
+        err => {
+            let _ = err
+            ep_pair_emit_fail(mut ep, op_id, BP_EP_PAIR_ERR_PROTOCOL, 0u8)
+            return p2p_conn.mn_abort(mut entry.conn, .LocalClose)
+        }
+    }
+    let _ = ep_push_ctrl(mut ep, EpAction.PairDone { op_id, host_peer_id: host_pid, body: move body })
+    p2p_conn.mn_abort(mut entry.conn, .LocalClose)
+}
+
+priv fn ep_pair_on_conn_stream_end(
+    mut ep: EndpointCore,
+    mut entry: EpConnEntry,
+    sid: u16,
+    any_stream: bool,
+) -> Vec<p2p_conn.P2pAction> needs { crypto.Crypto, dtls.Dtls } {
+    let op_id = entry.pair_op_id
+    let .Some(idx) = ep_pair_find_idx(ep, op_id) else { return [] }
+    if ep.pair_ops[idx].phase == .JoinAwaitingResp && (any_stream || ep.pair_ops[idx].stream_id == sid) {
+        if ep_pair_take(mut ep, op_id) is .Some(op) {
+            ep_pair_op_wipe(mut op)
+            ep_pair_emit_fail(mut ep, op_id, BP_EP_PAIR_ERR_PROTOCOL, 0u8)
+        }
+        return p2p_conn.mn_abort(mut entry.conn, .LocalClose)
+    }
+    []
+}
+
+priv fn ep_pair_on_conn_closed(mut ep: EndpointCore, op_id: u64, close_reason: u8, timed_out: bool) {
+    let .Some(op) = ep_pair_take(mut ep, op_id) else { return }
+    ep_pair_op_wipe(mut op)
+    let ec = if timed_out { BP_EP_PAIR_ERR_TIMEOUT } else { BP_EP_PAIR_ERR_CONN }
+    ep_pair_emit_fail(mut ep, op_id, ec, close_reason)
+}
+
+priv fn ep_pair_on_timer(mut ep: EndpointCore, now_ns: u64) needs { crypto.Crypto, dtls.Dtls } {
+    let expired: Vec<u64> = []
+    for op in ep.pair_ops {
+        if now_ns >= op.deadline_ns { expired.push(op.id) }
+    }
+    for id in expired {
+        let .Some(op) = ep_pair_take(mut ep, id) else { continue }
+        let cid = op.conn_id
+        ep_pair_op_wipe(mut op)
+        ep_pair_emit_fail(mut ep, id, BP_EP_PAIR_ERR_TIMEOUT, 0u8)
+        if cid != 0u64 {
+            let _ = ep_abort_conn_by_id(mut ep, cid, .Transient, true, now_ns)
+        }
+    }
+}

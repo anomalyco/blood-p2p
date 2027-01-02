@@ -1,0 +1,419 @@
+/// Pure sans-I/O v2 relay signaling state machine, strict JSON builders/parsers,
+/// and client-side token bucket for `EndpointCore`.
+///
+/// Invariants:
+/// - At most one active WebSocket per `(identity, relay_url)` with a generation-stamped
+///   `relay_idx` (`(gen << 8) | (url_idx & 0xff)`); stale callbacks are ignored.
+/// - `challenge` is ONLY signed in `AwaitingChallenge`, transitioning to `AwaitingAuthed`.
+/// - `authed` is ONLY accepted in `AwaitingAuthed`, strictly checking `peer_id_hex` and limits.
+/// - `duplicate_login` and `auth_failed` transition to `Fatal` and never auto-reconnect.
+namespace p2p_ffi_core
+
+priv const EP_WS_CONNECT_TIMEOUT_MS: u64 = 10_000u64
+priv const EP_WS_AUTH_TIMEOUT_MS: u64 = 15_000u64
+
+@derive(Copy, Eq)
+priv enum EpSigPhase {
+    Offline
+    Idle
+    Backoff { next_ns: u64 }
+    Connecting { deadline_ns: u64 }
+    AwaitingChallenge { deadline_ns: u64 }
+    AwaitingAuthed { deadline_ns: u64 }
+    Authed
+    Fatal
+}
+
+@derive(Eq)
+priv struct EpPairFoundRec {
+    lookup_id: [u8; 32]
+    sig_alg: u8
+    lookup_pub: Vec<u8>
+    peer_id: [u8; 32]
+    seq: u64
+    status: u8
+    sig: Vec<u8>
+}
+
+priv enum EpSigEvent {
+    None
+    SendAuth { json: str }
+    Authed { limits: p2p_relay.RelayLimits }
+    InvalidAuthed
+    Offer { from: [u8; 32], sdp: str, protocol: str }
+    Answer { from: [u8; 32], sdp: str }
+    IceRestart { from: [u8; 32], sdp: str }
+    Candidate { from: [u8; 32], candidate: str }
+    Reject { from: [u8; 32], reason: p2p_conn.CloseReason, protocol: str }
+    PairFound { rec: EpPairFoundRec }
+    Error { code: str, fatal: bool }
+}
+
+@derive(Copy)
+priv struct EpRateBucket {
+    rate_per_sec: u32
+    eff_rate: u32
+    eff_burst: u32
+    tokens: u32
+    rem_num: u64
+    last_refill_ns: u64
+    pause_until_ns: Option<u64>
+    want_wake: bool
+}
+
+priv fn ep_rb_new() -> EpRateBucket {
+    EpRateBucket {
+        rate_per_sec: 0u32,
+        eff_rate: 0u32,
+        eff_burst: 0u32,
+        tokens: 0u32,
+        rem_num: 0u64,
+        last_refill_ns: 0u64,
+        pause_until_ns: .None,
+        want_wake: false,
+    }
+}
+
+priv fn ep_rb_configure(mut rb: EpRateBucket, rate_per_sec: u32, rate_burst: u32, now_ns: u64) {
+    let r = rate_per_sec.to_u64()
+    let b = rate_burst.to_u64()
+    let er = if r >= 20u64 { (r * 9u64) / 10u64 } else if r >= 5u64 { r - 1u64 } else { r }
+    let eb = if b >= 8u64 { (b * 3u64) / 4u64 } else if b >= 1u64 { b } else { 1u64 }
+    rb.rate_per_sec = rate_per_sec
+    rb.eff_rate = er.to_u32()
+    rb.eff_burst = eb.to_u32()
+    rb.tokens = rb.eff_burst
+    rb.rem_num = 0u64
+    rb.last_refill_ns = now_ns
+    rb.pause_until_ns = .None
+    rb.want_wake = false
+}
+
+priv fn ep_rb_refill(mut rb: EpRateBucket, now_ns: u64) {
+    if rb.rate_per_sec == 0u32 || rb.eff_rate == 0u32 || now_ns <= rb.last_refill_ns { return }
+    let rate = rb.eff_rate.to_u64()
+    let burst = rb.eff_burst.to_u64()
+    let dt = p2p_core.mc_sat_sub(now_ns, rb.last_refill_ns)
+    let add_secs = (dt / EP_NS_PER_SEC).saturating_mul(rate)
+    let num = rb.rem_num.saturating_add((dt % EP_NS_PER_SEC).saturating_mul(rate))
+    let total = rb.tokens.to_u64().saturating_add(add_secs).saturating_add(num / EP_NS_PER_SEC)
+    if total >= burst {
+        rb.tokens = rb.eff_burst
+        rb.rem_num = 0u64
+    } else {
+        rb.tokens = total.to_u32()
+        rb.rem_num = num % EP_NS_PER_SEC
+    }
+    rb.last_refill_ns = now_ns
+}
+
+priv fn ep_rb_try_take(mut rb: EpRateBucket, now_ns: u64) -> bool {
+    if rb.rate_per_sec == 0u32 { return true }
+    if rb.pause_until_ns is .Some(until) {
+        if now_ns < until { rb.want_wake = true; return false }
+        rb.pause_until_ns = .None
+    }
+    ep_rb_refill(mut rb, now_ns)
+    if rb.tokens == 0u32 { rb.want_wake = true; return false }
+    rb.tokens -= 1u32
+    rb.want_wake = false
+    true
+}
+
+priv fn ep_rb_on_rate_limited(mut rb: EpRateBucket, now_ns: u64) {
+    rb.tokens = 0u32
+    rb.pause_until_ns = .Some(ep_after_ms(now_ns, 100u64))
+}
+
+priv fn ep_rb_on_timer(mut rb: EpRateBucket, now_ns: u64) {
+    if rb.pause_until_ns is .Some(dl) && now_ns >= dl { rb.pause_until_ns = .None }
+    ep_rb_refill(mut rb, now_ns)
+    if rb.pause_until_ns is .None && (rb.eff_rate == 0u32 || rb.tokens > 0u32) {
+        rb.want_wake = false
+    }
+}
+
+priv fn ep_rb_next_ready_ns(rb: EpRateBucket) -> Option<u64> {
+    if !rb.want_wake { return .None }
+    if rb.pause_until_ns is .Some(until) { return .Some(until) }
+    if rb.tokens == 0u32 && rb.eff_rate > 0u32 {
+        let rate = rb.eff_rate.to_u64()
+        let need = if rb.rem_num < EP_NS_PER_SEC { EP_NS_PER_SEC - rb.rem_num } else { 1u64 }
+        let wait_ns = (need + rate - 1u64) / rate
+        return .Some(p2p_core.mc_sat_add(rb.last_refill_ns, wait_ns))
+    }
+    .None
+}
+
+priv struct EpSignal {
+    urls: Vec<EpRelayUrl>
+    url_idx: u64
+    active_ws: u32
+    next_ws_gen: u32
+    phase: EpSigPhase
+    limits: Option<p2p_relay.RelayLimits>
+    last_authed_canon: str
+    attempt: u32
+    keepalive_ms: u64
+    min_backoff_ms: u64
+    max_backoff_ms: u64
+    reconnect: bool
+    next_ping_ns: u64
+    rb: EpRateBucket
+}
+
+priv fn ep_sig_new(keepalive_ms: u64, min_backoff_ms: u64, max_backoff_ms: u64, reconnect: bool) -> EpSignal {
+    EpSignal {
+        urls: [],
+        url_idx: 0u64,
+        active_ws: 0u32,
+        next_ws_gen: 1u32,
+        phase: .Offline,
+        limits: .None,
+        last_authed_canon: "",
+        attempt: 0u32,
+        keepalive_ms,
+        min_backoff_ms,
+        max_backoff_ms,
+        reconnect,
+        next_ping_ns: 0u64,
+        rb: ep_rb_new(),
+    }
+}
+
+priv fn ep_sig_has_ws(s: EpSignal) -> bool {
+    s.active_ws != 0u32 && (
+        s.phase is .Connecting { .. }
+        || s.phase is .AwaitingChallenge { .. }
+        || s.phase is .AwaitingAuthed { .. }
+        || s.phase is .Authed
+    )
+}
+
+priv fn ep_sig_is_authed(s: EpSignal) -> bool {
+    s.active_ws != 0u32 && s.phase is .Authed
+}
+
+priv fn ep_sig_is_usable(s: EpSignal) -> bool {
+    !(s.phase is .Offline) && !(s.phase is .Fatal) && !s.urls.is_empty()
+}
+
+priv fn ep_sig_cur_url(s: EpSignal) -> str {
+    if s.urls.is_empty() { return "" }
+    s.urls[s.url_idx % s.urls.len()].raw.clone()
+}
+
+priv fn ep_sig_cur_canon(s: EpSignal) -> str {
+    if s.urls.is_empty() { return "" }
+    s.urls[s.url_idx % s.urls.len()].canon.clone()
+}
+
+priv fn ep_sig_alloc_ws_id(mut s: EpSignal) -> u32 {
+    let g = if s.next_ws_gen == 0u32 || s.next_ws_gen > 0x00ff_ffffu32 { 1u32 } else { s.next_ws_gen }
+    s.next_ws_gen = if g >= 0x00ff_ffffu32 { 1u32 } else { g + 1u32 }
+    (g << 8u32) | ((s.url_idx & 0xffu64).to_u32())
+}
+
+priv fn ep_sig_urls_same(a: [EpRelayUrl], b: [EpRelayUrl]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].canon != b[i].canon { return false }
+    }
+    true
+}
+
+priv fn ep_sig_next_deadline_ns(s: EpSignal) -> Option<u64> {
+    let d: Option<u64> = match s.phase {
+        .Backoff { next_ns } => .Some(next_ns)
+        .Connecting { deadline_ns } => .Some(deadline_ns)
+        .AwaitingChallenge { deadline_ns } => .Some(deadline_ns)
+        .AwaitingAuthed { deadline_ns } => .Some(deadline_ns)
+        .Authed => if s.keepalive_ms > 0u64 { .Some(s.next_ping_ns) } else { .None }
+        .Offline | .Idle | .Fatal => .None
+    }
+    ep_earlier(d, ep_rb_next_ready_ns(s.rb))
+}
+
+priv fn ep_hex_to_32(hex: str) -> Option<[u8; 32]> {
+    if hex.len() != 64u64 { return .None }
+    let raw = p2p_core.mc_hex_decode(hex) catch { err => { let _ = err; return .None } }
+    if raw.len() != 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, raw)
+    .Some(out)
+}
+
+priv fn ep_hex_bounded(hex: str, max_bytes: u64) -> Option<Vec<u8>> {
+    if hex.is_empty() || (hex.len() & 1u64) != 0u64 || hex.len() > max_bytes * 2u64 { return .None }
+    let raw = p2p_core.mc_hex_decode(hex) catch { err => { let _ = err; return .None } }
+    if raw.is_empty() || raw.len() > max_bytes { return .None }
+    .Some(raw)
+}
+
+priv fn ep_pair_status_byte(s: str) -> Option<u8> {
+    if s == "open" { return .Some(p2p_relay.MR_PAIR_STATUS_OPEN) }
+    if s == "used" { return .Some(p2p_relay.MR_PAIR_STATUS_USED) }
+    if s == "closed" { return .Some(p2p_relay.MR_PAIR_STATUS_CLOSED) }
+    .None
+}
+
+priv fn ep_sig_build_auth(seed: [u8; 32], pub_key: [u8; 32], nonce: [u8; 32]) -> str needs { crypto.Crypto } {
+    let nc = nonce
+    defer p2p_core.mc_wipe(mut nc)
+    let sig = p2p_relay.mr_sig_sign_challenge(seed, nc)
+    let m = p2p_relay.mr_sig_msg("auth")
+    m.sig_alg = .Some(p2p_core.MC_SIG_ALG_ED25519.to_u64())
+    m.pub_key_hex = .Some(p2p_core.mc_hex_encode(pub_key))
+    m.sig_hex = .Some(p2p_core.mc_hex_encode(sig))
+    std.json.encode(m)
+}
+
+priv fn ep_sig_build_offer(to: [u8; 32], sdp: str, protocol: str) -> str {
+    let m = p2p_relay.mr_sig_msg("offer")
+    m.to = .Some(p2p_core.mc_hex_encode(to))
+    m.sdp = .Some(sdp.clone())
+    if !protocol.is_empty() { m.protocol = .Some(protocol.clone()) }
+    std.json.encode(m)
+}
+
+priv fn ep_sig_build_sdp(kind: str, to: [u8; 32], sdp: str) -> str {
+    let m = p2p_relay.mr_sig_msg(kind)
+    m.to = .Some(p2p_core.mc_hex_encode(to))
+    m.sdp = .Some(sdp.clone())
+    std.json.encode(m)
+}
+
+priv fn ep_sig_build_candidate(to: [u8; 32], candidate: str) -> str {
+    let m = p2p_relay.mr_sig_msg("candidate")
+    m.to = .Some(p2p_core.mc_hex_encode(to))
+    m.candidate = .Some(candidate.clone())
+    m.sdp_mid = .Some("0")
+    std.json.encode(m)
+}
+
+priv fn ep_sig_build_reject(to: [u8; 32], reason: p2p_conn.CloseReason, protocol: str) -> str {
+    let m = p2p_relay.mr_sig_msg("reject")
+    m.to = .Some(p2p_core.mc_hex_encode(to))
+    m.reason = .Some(p2p_conn.mn_close_reason_code(reason).to_u64())
+    if !protocol.is_empty() { m.protocol = .Some(protocol.clone()) }
+    std.json.encode(m)
+}
+
+priv fn ep_sig_build_pair_lookup(lookup_id: [u8; 32]) -> str {
+    let m = p2p_relay.mr_sig_msg("pair_lookup")
+    m.lookup_id_hex = .Some(p2p_core.mc_hex_encode(lookup_id))
+    std.json.encode(m)
+}
+
+priv fn ep_sig_build_ping() -> str {
+    std.json.encode(p2p_relay.mr_sig_msg("ping"))
+}
+
+/// Parses one inbound JSON text frame according to the strict `EpSigPhase`.
+priv fn ep_sig_parse_text(
+    text: str,
+    phase: EpSigPhase,
+    seed: [u8; 32],
+    pub_key: [u8; 32],
+    local_peer_id: [u8; 32],
+) -> EpSigEvent needs { crypto.Crypto } {
+    if text.len() > p2p_relay.MR_SIG_MAX_JSON_BYTES { return .None }
+    let msg: p2p_relay.SigMsg = std.json.decode<p2p_relay.SigMsg>(text) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if msg.kind == "error" {
+        let code = match msg.code { .Some(c) => c.clone(), .None => "unknown" }
+        let fatal = code == "auth_failed" || code == "duplicate_login"
+        return .Error { code, fatal }
+    }
+    if msg.kind == "challenge" {
+        // Only ever sign a challenge while strictly in AwaitingChallenge (never as a signing oracle).
+        if !(phase is .AwaitingChallenge { .. }) { return .None }
+        let .Some(nonce_hex) = msg.nonce_hex else { return .None }
+        if nonce_hex.len() != 64u64 { return .None }
+        let raw = p2p_core.mc_hex_decode(nonce_hex) catch { err => { let _ = err; return .None } }
+        defer p2p_core.mc_wipe_vec(mut raw)
+        if raw.len() != 32u64 { return .None }
+        let nc: [u8; 32] = [0u8; 32]
+        defer p2p_core.mc_wipe(mut nc)
+        let _ = std.slice.copy_bytes(mut nc, raw)
+        return .SendAuth { json: ep_sig_build_auth(seed, pub_key, nc) }
+    }
+    if msg.kind == "authed" {
+        if !(phase is .AwaitingAuthed { .. }) { return .None }
+        let .Some(pid_hex) = msg.peer_id_hex else { return .InvalidAuthed }
+        let .Some(pid) = ep_hex_to_32(pid_hex) else { return .InvalidAuthed }
+        if !p2p_core.mc_ct_eq(pid, local_peer_id) { return .InvalidAuthed }
+        match p2p_relay.mr_sig_parse_authed_limits(msg) {
+            .Ok(limits) => return .Authed { limits }
+            .Err(_) => return .InvalidAuthed
+        }
+    }
+    if !(phase is .Authed) { return .None }
+    if msg.kind == "offer" {
+        let .Some(from_hex) = msg.from_peer else { return .None }
+        let .Some(sdp) = msg.sdp else { return .None }
+        let .Some(from) = ep_hex_to_32(from_hex) else { return .None }
+        let protocol = ""
+        if msg.protocol is .Some(p) {
+            if !p2p_relay.mr_sig_valid_protocol(p) { return .None }
+            protocol = p.clone()
+        }
+        return .Offer { from, sdp: sdp.clone(), protocol }
+    }
+    if msg.kind == "answer" || msg.kind == "ice_restart" {
+        let .Some(from_hex) = msg.from_peer else { return .None }
+        let .Some(sdp) = msg.sdp else { return .None }
+        let .Some(from) = ep_hex_to_32(from_hex) else { return .None }
+        if msg.kind == "answer" { return .Answer { from, sdp: sdp.clone() } }
+        return .IceRestart { from, sdp: sdp.clone() }
+    }
+    if msg.kind == "candidate" {
+        let .Some(from_hex) = msg.from_peer else { return .None }
+        let .Some(candidate) = msg.candidate else { return .None }
+        let .Some(from) = ep_hex_to_32(from_hex) else { return .None }
+        return .Candidate { from, candidate: candidate.clone() }
+    }
+    if msg.kind == "reject" {
+        let .Some(from_hex) = msg.from_peer else { return .None }
+        let .Some(reason_raw) = msg.reason else { return .None }
+        if reason_raw > 255u64 { return .None }
+        let .Some(from) = ep_hex_to_32(from_hex) else { return .None }
+        let protocol = ""
+        if msg.protocol is .Some(p) {
+            if !p2p_relay.mr_sig_valid_protocol(p) { return .None }
+            protocol = p.clone()
+        }
+        let reason = match p2p_conn.mn_close_reason_from_code(reason_raw.to_u8()) {
+            .Some(r) => r
+            .None => p2p_conn.CloseReason.Aborted
+        }
+        return .Reject { from, reason, protocol }
+    }
+    if msg.kind == "pair_found" {
+        let .Some(li_hex) = msg.lookup_id_hex else { return .None }
+        let .Some(alg_raw) = msg.sig_alg else { return .None }
+        if alg_raw > 255u64 { return .None }
+        let .Some(lp_hex) = msg.lookup_pub_hex else { return .None }
+        let .Some(peer_hex) = msg.peer_id_hex else { return .None }
+        let .Some(sig_hex) = msg.sig_hex else { return .None }
+        let .Some(seq) = msg.seq else { return .None }
+        let .Some(status_str) = msg.status else { return .None }
+        let .Some(lookup_id) = ep_hex_to_32(li_hex) else { return .None }
+        let .Some(lookup_pub) = ep_hex_bounded(lp_hex, p2p_core.MC_MAX_PUBKEY_BYTES) else { return .None }
+        let .Some(peer_id) = ep_hex_to_32(peer_hex) else { return .None }
+        let .Some(sig) = ep_hex_bounded(sig_hex, p2p_core.MC_MAX_SIG_BYTES) else { return .None }
+        let .Some(status) = ep_pair_status_byte(status_str) else { return .None }
+        return .PairFound {
+            rec: EpPairFoundRec { lookup_id, sig_alg: alg_raw.to_u8(), lookup_pub, peer_id, seq, status, sig },
+        }
+    }
+    .None
+}
+
+priv fn ep_pair_verify_rec(rec: EpPairFoundRec) -> bool needs { crypto.Crypto } {
+    if !p2p_core.mc_sig_alg_supported(rec.sig_alg) { return false }
+    let derived = p2p_core.mc_peer_id(rec.sig_alg, rec.lookup_pub)
+    if !p2p_core.mc_ct_eq(derived, rec.lookup_id) { return false }
+    p2p_relay.mr_pair_verify(rec.sig_alg, rec.lookup_pub, rec.seq, rec.status, rec.peer_id, rec.sig)
+}

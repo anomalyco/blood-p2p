@@ -1,0 +1,385 @@
+/// Exported native C11 ABI entrypoints for the pure sans-I/O `bp_ep_*` endpoint core,
+/// backed by `crypto.awslc.Live` and `dtls.awslc.WithStore`.
+namespace p2p_ffi
+
+priv struct BpNativeEndpoint {
+    core: u64
+    dtls: dtls.awslc.Store
+}
+
+/// Creates a sans-I/O P2P endpoint from a 32-byte `ed25519_seed`, 32-byte OS `rand_seed`,
+/// and optional `cfg_tlv` (`BP_CFG_*` `1..=18` and `BP_EP_CFG_*` `100..=115`).
+/// Returns an opaque generation-stamped handle, or `0` on error.
+@export("bp_ep_new")
+pub fn bp_ep_new(
+    ed25519_seed: [u8], rand_seed: [u8], cfg_tlv: [u8], now_secs: u64, now_ns: u64,
+) -> u64 {
+    let core = provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        p2p_ffi_core.bp_ep_new_impl(ed25519_seed, rand_seed, cfg_tlv, now_secs, now_ns)
+    }
+    if core == 0u64 { return 0u64 }
+    let w = BpNativeEndpoint { core, dtls: dtls.awslc.Store.new() }
+    match std.hot.try_box_new_shared<BpNativeEndpoint>(move w) {
+        .Ok(h) => h
+        .Err(unboxed) => {
+            let BpNativeEndpoint { core: c, dtls: s } = move unboxed
+            let _ = provide { dtls.awslc.Sys, dtls.awslc.WithStore(s) } { p2p_ffi_core.bp_ep_free_impl(c) }
+            provide { dtls.awslc.Sys } { dtls.awslc.Store.close(move s) }
+            0u64
+        }
+    }
+}
+
+/// Wipes all secrets, connections, pairing sessions, and queued actions and destroys `ep`.
+@export("bp_ep_free")
+pub fn bp_ep_free(ep: u64) -> i32 {
+    let .Some(w) = std.hot.try_box_into_inner<BpNativeEndpoint>(ep) else { return p2p_ffi_core.BP_ERR_INVALID }
+    let BpNativeEndpoint { core, dtls: s } = move w
+    let rc = provide { dtls.awslc.Sys, dtls.awslc.WithStore(s) } { p2p_ffi_core.bp_ep_free_impl(core) }
+    provide { dtls.awslc.Sys } { dtls.awslc.Store.close(move s) }
+    rc
+}
+
+/// Writes `[pub_key: 32][peer_id: 32]` (64 bytes) into `out`. Returns `64` or negative error.
+@export("bp_ep_identity")
+pub fn bp_ep_identity(ep: u64, mut out: [u8]) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    p2p_ffi_core.bp_ep_identity_impl(w.core, mut out)
+}
+
+/// Mixes `16..=256` bytes of fresh OS entropy into the endpoint's internal PRNG.
+@export("bp_ep_reseed")
+pub fn bp_ep_reseed(ep: u64, entropy: [u8]) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live } { p2p_ffi_core.bp_ep_reseed_impl(w.core, entropy) }
+}
+
+/// Replaces configured relay URLs from packed `[len: u16_le][utf8_url]*` (`ws://` or `wss://`
+/// only, max 16 unique, empty = offline). Keeps the active WS if its canonical URL remains.
+@export("bp_ep_set_relays")
+pub fn bp_ep_set_relays(ep: u64, urls: [u8], now_ns: u64) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.WithStore(w.dtls) } {
+        p2p_ffi_core.bp_ep_set_relays_impl(w.core, urls, now_ns)
+    }
+}
+
+/// Sets local bound UDP interface addresses (`sockaddr*`) and optional resolved `stun_addr`
+/// (empty disables STUN). Kicks a STUN binding probe when a new target is configured.
+@export("bp_ep_set_local_addrs")
+pub fn bp_ep_set_local_addrs(ep: u64, addrs: [u8], stun_addr: [u8], now_ns: u64) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        p2p_ffi_core.bp_ep_set_local_addrs_impl(w.core, addrs, stun_addr, now_ns)
+    }
+}
+
+/// Clears cached `srflx`, re-probes STUN, restarts ICE on all live connections, and resumes
+/// relay backoff immediately (or bounces the active WS when `reconnect_relay != 0`).
+@export("bp_ep_refresh_network")
+pub fn bp_ep_refresh_network(ep: u64, reconnect_relay: u32, now_ns: u64) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.WithStore(w.dtls) } {
+        p2p_ffi_core.bp_ep_refresh_network_impl(w.core, reconnect_relay, now_ns)
+    }
+}
+
+/// Feeds an inbound UDP datagram from `from_addr` (`sockaddr`).
+@export("bp_ep_on_udp")
+pub fn bp_ep_on_udp(ep: u64, from_addr: [u8], data: [u8], now_ns: u64) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.WithStore(w.dtls) } {
+        p2p_ffi_core.bp_ep_on_udp_impl(w.core, from_addr, data, now_ns)
+    }
+}
+
+/// Notifies `ep` that WebSocket `relay_idx` finished opening. Stale IDs are ignored.
+@export("bp_ep_on_ws_open")
+pub fn bp_ep_on_ws_open(ep: u64, relay_idx: u32, now_ns: u64) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    p2p_ffi_core.bp_ep_on_ws_open_impl(w.core, relay_idx, now_ns)
+}
+
+/// Feeds an inbound WebSocket text frame (UTF-8 JSON) for `relay_idx`.
+@export("bp_ep_on_ws_text")
+pub fn bp_ep_on_ws_text(ep: u64, relay_idx: u32, text: [u8], now_ns: u64) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.WithStore(w.dtls) } {
+        p2p_ffi_core.bp_ep_on_ws_text_impl(w.core, relay_idx, text, now_ns)
+    }
+}
+
+/// Feeds an inbound WebSocket binary frame (`relay_data` / `relay_bp`) for `relay_idx`.
+@export("bp_ep_on_ws_bin")
+pub fn bp_ep_on_ws_bin(ep: u64, relay_idx: u32, data: [u8], now_ns: u64) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.WithStore(w.dtls) } {
+        p2p_ffi_core.bp_ep_on_ws_bin_impl(w.core, relay_idx, data, now_ns)
+    }
+}
+
+/// Notifies `ep` that WebSocket `relay_idx` closed with RFC 6455 `code` and UTF-8 `reason`.
+@export("bp_ep_on_ws_closed")
+pub fn bp_ep_on_ws_closed(ep: u64, relay_idx: u32, code: u16, reason: [u8], now_ns: u64) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.WithStore(w.dtls) } {
+        p2p_ffi_core.bp_ep_on_ws_closed_impl(w.core, relay_idx, code, reason, now_ns)
+    }
+}
+
+/// Dials or reuses a connection to 32-byte `peer_id` for `protocol`, writing `[conn_id: u64_le]`
+/// to `out_conn_id`. Empty `expected_peer_id` pins to `peer_id`. Returns `0` (in-flight),
+/// `1` (`BP_EP_ALREADY_CONNECTED`), or a negative `BP_ERR_*` code.
+@export("bp_ep_connect")
+pub fn bp_ep_connect(
+    ep: u64, peer_id: [u8], protocol: [u8], expected_peer_id: [u8], cfg_tlv: [u8],
+    timeout_ms: u64, now_secs: u64, now_ns: u64, mut out_conn_id: [u8],
+) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.WithStore(w.dtls) } {
+        p2p_ffi_core.bp_ep_connect_impl(
+            w.core, peer_id, protocol, expected_peer_id, cfg_tlv, timeout_ms, now_secs, now_ns, mut out_conn_id,
+        )
+    }
+}
+
+/// Gracefully closes (`abort == 0` when connected) or immediately aborts/cancels `conn_id`
+/// with `reason_code` (`0..=14`).
+@export("bp_ep_disconnect")
+pub fn bp_ep_disconnect(ep: u64, conn_id: u64, reason_code: u8, abort: u32, now_ns: u64) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.WithStore(w.dtls) } {
+        p2p_ffi_core.bp_ep_disconnect_impl(w.core, conn_id, reason_code, abort, now_ns)
+    }
+}
+
+/// Writes the encoded `PathInfo` snapshot (`29..=97` bytes, same as `bp_conn_describe`) into `out`.
+@export("bp_ep_conn_describe")
+pub fn bp_ep_conn_describe(ep: u64, conn_id: u64, mut out: [u8]) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    p2p_ffi_core.bp_ep_conn_describe_impl(w.core, conn_id, mut out)
+}
+
+/// Opens a 0-RTT bidirectional stream on `conn_id`. Returns `stream_id` (`0..=65535`) or negative error.
+@export("bp_ep_stream_open")
+pub fn bp_ep_stream_open(ep: u64, conn_id: u64) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    p2p_ffi_core.bp_ep_stream_open_impl(w.core, conn_id)
+}
+
+/// Sends one frame on `(conn_id, stream_id)`. Returns `0`, `-4` (`Full`), `-5` (`WouldBlock`),
+/// `-6` (`Closed`), or another negative error code.
+@export("bp_ep_stream_send")
+pub fn bp_ep_stream_send(ep: u64, conn_id: u64, stream_id: u16, data: [u8], now_ns: u64) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.WithStore(w.dtls) } {
+        p2p_ffi_core.bp_ep_stream_send_impl(w.core, conn_id, stream_id, data, now_ns)
+    }
+}
+
+/// Half-closes the local send side of `(conn_id, stream_id)`, evicting state once both sides close.
+@export("bp_ep_stream_close")
+pub fn bp_ep_stream_close(ep: u64, conn_id: u64, stream_id: u16, now_ns: u64) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.WithStore(w.dtls) } {
+        p2p_ffi_core.bp_ep_stream_close_impl(w.core, conn_id, stream_id, now_ns)
+    }
+}
+
+/// Abruptly resets `(conn_id, stream_id)` with `code` and evicts its local stream state.
+@export("bp_ep_stream_reset")
+pub fn bp_ep_stream_reset(ep: u64, conn_id: u64, stream_id: u16, code: u16, now_ns: u64) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.WithStore(w.dtls) } {
+        p2p_ffi_core.bp_ep_stream_reset_impl(w.core, conn_id, stream_id, code, now_ns)
+    }
+}
+
+/// Reports `bytes` of consumed RX payload on `(conn_id, stream_id)` (for `BP_CFG_MANUAL_RX_CREDIT = 1`).
+@export("bp_ep_stream_credit")
+pub fn bp_ep_stream_credit(ep: u64, conn_id: u64, stream_id: u16, bytes: u64, now_ns: u64) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.WithStore(w.dtls) } {
+        p2p_ffi_core.bp_ep_stream_credit_impl(w.core, conn_id, stream_id, bytes, now_ns)
+    }
+}
+
+/// Starts a verified `pair_lookup` for 32-byte `lookup_id`, writing `[op_id: u64_le]` to `out_op_id`.
+@export("bp_ep_pair_lookup")
+pub fn bp_ep_pair_lookup(
+    ep: u64, lookup_id: [u8], timeout_ms: u64, now_ns: u64, mut out_op_id: [u8],
+) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    p2p_ffi_core.bp_ep_pair_lookup_impl(w.core, lookup_id, timeout_ms, now_ns, mut out_op_id)
+}
+
+/// Starts full `opencode-pair-token/2` joiner orchestration (`pair_lookup` + dial + 1-RTT
+/// `TokenReq`/`TokenResp`), writing `[op_id: u64_le]` to `out_op_id`.
+@export("bp_ep_pair_start")
+pub fn bp_ep_pair_start(
+    ep: u64, token: [u8], role: [u8], name: [u8], platform: [u8],
+    timeout_ms: u64, now_secs: u64, now_ns: u64, mut out_op_id: [u8],
+) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        p2p_ffi_core.bp_ep_pair_start_impl(
+            w.core, token, role, name, platform, timeout_ms, now_secs, now_ns, mut out_op_id,
+        )
+    }
+}
+
+/// Cancels a pending `pair_lookup` or `pair_start` operation and aborts its internal connection.
+@export("bp_ep_pair_cancel")
+pub fn bp_ep_pair_cancel(ep: u64, op_id: u64, now_ns: u64) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.WithStore(w.dtls) } {
+        p2p_ffi_core.bp_ep_pair_cancel_impl(w.core, op_id, now_ns)
+    }
+}
+
+/// Advances all signaling, STUN, dial-timeout, pairing, and connection timers to `now_ns`.
+@export("bp_ep_tick")
+pub fn bp_ep_tick(ep: u64, now_ns: u64) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.WithStore(w.dtls) } {
+        p2p_ffi_core.bp_ep_tick_impl(w.core, now_ns)
+    }
+}
+
+/// Drains queued actions/events into `out` as `[kind: u8][len: u32_le][payload]*`, appending
+/// `BP_EP_ACT_NEXT_WAKE` when the deadline changed and fits. Returns bytes written, `0`, or `-2`.
+@export("bp_ep_poll")
+pub fn bp_ep_poll(ep: u64, mut out: [u8]) -> i32 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy => return p2p_ffi_core.BP_ERR_BUSY
+        .Invalid => return p2p_ffi_core.BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { dtls.awslc.Sys, dtls.awslc.WithStore(w.dtls) } {
+        p2p_ffi_core.bp_ep_poll_impl(w.core, mut out)
+    }
+}
+
+/// Returns the earliest monotonic deadline in nanoseconds, or `UINT64_MAX` if none or invalid.
+@export("bp_ep_next_deadline_ns")
+pub fn bp_ep_next_deadline_ns(ep: u64) -> u64 {
+    let w = match std.hot.try_box_claim<BpNativeEndpoint>(ep) {
+        .Claimed { value } => value
+        .Busy | .Invalid => return p2p_ffi_core.BP_NO_DEADLINE
+    }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { dtls.awslc.Sys, dtls.awslc.WithStore(w.dtls) } {
+        p2p_ffi_core.bp_ep_next_deadline_ns_impl(w.core)
+    }
+}

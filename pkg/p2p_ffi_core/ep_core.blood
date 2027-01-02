@@ -1,0 +1,389 @@
+/// Pure sans-I/O `EndpointCore`: configuration, generation-stamped connection slots,
+/// `(peer_id, conn_id)` routing, bounded action queue, stream lifecycle (`remote_eof`
+/// before `rx_error` + clean eviction), action dispatch, ICE restart, and timers.
+namespace p2p_ffi_core
+
+priv struct EpConfig {
+    max_conns: u64
+    connect_timeout_ms: u64
+    stun_timeout_ms: u64
+    stun_refresh_ms: u64
+    keepalive_ms: u64
+    min_backoff_ms: u64
+    max_backoff_ms: u64
+    allow_inbound: bool
+    raw_dc: bool
+    reconnect: bool
+    max_out_queue_bytes: u64
+    max_out_queue_items: u64
+    pair_lookup_timeout_ms: u64
+    pair_step_timeout_ms: u64
+    conn_tlv: Vec<u8>
+    accept_cfg: Option<p2p_conn.AcceptConfig>
+}
+
+priv fn ep_config_default() -> EpConfig {
+    EpConfig {
+        max_conns: 256u64,
+        connect_timeout_ms: 15_000u64,
+        stun_timeout_ms: 1_500u64,
+        stun_refresh_ms: 25_000u64,
+        keepalive_ms: 30_000u64,
+        min_backoff_ms: 250u64,
+        max_backoff_ms: 30_000u64,
+        allow_inbound: false,
+        raw_dc: false,
+        reconnect: true,
+        max_out_queue_bytes: 8_388_608u64,
+        max_out_queue_items: 4096u64,
+        pair_lookup_timeout_ms: 10_000u64,
+        pair_step_timeout_ms: 10_000u64,
+        conn_tlv: [],
+        accept_cfg: .None,
+    }
+}
+
+priv fn ep_parse_cfg_tlv(tlv: [u8]) -> Option<EpConfig> {
+    let cfg = ep_config_default()
+    let n = tlv.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        if n - pos < 3u64 { return .None }
+        let tag = tlv[pos]
+        let len = bp_get_u16_le(tlv, pos + 1u64).to_u64()
+        let v = pos + 3u64
+        if len > n - v { return .None }
+        let val = tlv[v..v + len]
+        if tag >= BP_CFG_MAX_TX_BYTES && tag <= BP_CFG_MANUAL_RX_CREDIT {
+            cfg.conn_tlv.push_bytes(tlv[pos..v + len])
+            pos = v + len
+            continue
+        }
+        match tag {
+            BP_EP_CFG_MAX_CONNS => {
+                if len != 4u64 { return .None }
+                let mc = bp_get_u32_le(val, 0u64)
+                if mc == 0u32 || mc > BP_MAX_CONNS { return .None }
+                cfg.max_conns = mc.to_u64()
+            }
+            BP_EP_CFG_CONNECT_TIMEOUT_MS => {
+                if len != 8u64 { return .None }
+                let ms = bp_get_u64_le(val, 0u64)
+                if ms == 0u64 { return .None }
+                cfg.connect_timeout_ms = ms
+            }
+            BP_EP_CFG_STUN_TIMEOUT_MS => {
+                if len != 8u64 { return .None }
+                cfg.stun_timeout_ms = bp_get_u64_le(val, 0u64)
+            }
+            BP_EP_CFG_STUN_REFRESH_MS => {
+                if len != 8u64 { return .None }
+                cfg.stun_refresh_ms = bp_get_u64_le(val, 0u64)
+            }
+            BP_EP_CFG_KEEPALIVE_MS => {
+                if len != 8u64 { return .None }
+                cfg.keepalive_ms = bp_get_u64_le(val, 0u64)
+            }
+            BP_EP_CFG_MIN_BACKOFF_MS => {
+                if len != 8u64 { return .None }
+                cfg.min_backoff_ms = bp_get_u64_le(val, 0u64)
+            }
+            BP_EP_CFG_MAX_BACKOFF_MS => {
+                if len != 8u64 { return .None }
+                cfg.max_backoff_ms = bp_get_u64_le(val, 0u64)
+            }
+            BP_EP_CFG_ALLOW_INBOUND => {
+                if len != 1u64 || val[0] > 1u8 { return .None }
+                cfg.allow_inbound = val[0] == 1u8
+            }
+            BP_EP_CFG_MAX_OUT_QUEUE_BYTES => {
+                if len != 8u64 { return .None }
+                cfg.max_out_queue_bytes = std.num.max(bp_get_u64_le(val, 0u64), EP_MIN_OUT_QUEUE_BYTES)
+            }
+            BP_EP_CFG_MAX_OUT_QUEUE_ITEMS => {
+                if len != 4u64 { return .None }
+                cfg.max_out_queue_items = std.num.max(bp_get_u32_le(val, 0u64).to_u64(), EP_MIN_OUT_QUEUE_ITEMS)
+            }
+            BP_EP_CFG_PAIR_LOOKUP_TIMEOUT_MS => {
+                if len != 8u64 { return .None }
+                let ms = bp_get_u64_le(val, 0u64)
+                if ms == 0u64 { return .None }
+                cfg.pair_lookup_timeout_ms = ms
+            }
+            BP_EP_CFG_PAIR_STEP_TIMEOUT_MS => {
+                if len != 8u64 { return .None }
+                let ms = bp_get_u64_le(val, 0u64)
+                if ms == 0u64 { return .None }
+                cfg.pair_step_timeout_ms = ms
+            }
+            BP_EP_CFG_RAW_DC => {
+                if len != 1u64 || val[0] > 1u8 { return .None }
+                cfg.raw_dc = val[0] == 1u8
+            }
+            BP_EP_CFG_ACCEPT_CFG => {
+                if val.is_empty() {
+                    cfg.accept_cfg = .Some(p2p_conn.mn_accept_opencode_defaults())
+                } else {
+                    let .Some(ac) = bp_decode_accept_cfg(val) else { return .None }
+                    cfg.accept_cfg = .Some(ac)
+                }
+            }
+            BP_EP_CFG_RECONNECT => {
+                if len != 1u64 || val[0] > 1u8 { return .None }
+                cfg.reconnect = val[0] == 1u8
+            }
+            _ => return .None
+        }
+        pos = v + len
+    }
+    if cfg.max_backoff_ms < cfg.min_backoff_ms { cfg.max_backoff_ms = cfg.min_backoff_ms }
+    if !cfg.conn_tlv.is_empty() {
+        let z: [u8; 32] = [0u8; 32]
+        let probe = p2p_conn.mn_config(p2p_core.ConnId { slot: 0u32, gen: 1u64 }, z, true, "u", "p", 1u64)
+        if !bp_apply_cfg_tlv(mut probe, cfg.conn_tlv) { return .None }
+    }
+    .Some(cfg)
+}
+
+@derive(Copy, Eq)
+priv struct EpStreamState {
+    id: u16
+    local_fin: bool
+    remote_eof: bool
+}
+
+priv struct EpConnEntry {
+    id: u64
+    slot: u32
+    gen: u32
+    conn: p2p_conn.P2pConn
+    peer_id: [u8; 32]
+    expected_peer_id: Option<[u8; 32]>
+    protocol: str
+    cfg_tlv: Vec<u8>
+    is_initiator: bool
+    raw_dc: bool
+    offer_sent: bool
+    connected: bool
+    closed: bool
+    timed_out: bool
+    ignore_relay_until_answer: bool
+    remote_ufrag: str
+    accept_token: u64
+    pair_op_id: u64
+    dial_deadline_ns: Option<u64>
+    pending_remote_cands: std.VecDeque<str>
+    streams: Vec<EpStreamState>
+}
+
+pub struct EndpointCore {
+    priv seed: [u8; 32]
+    priv pub_key: [u8; 32]
+    priv peer_id: [u8; 32]
+    priv self_tag: u64
+    priv prng: p2p_core.McPrng
+    priv base_secs: u64
+    priv base_ns: u64
+    priv cfg: EpConfig
+    priv sig: EpSignal
+    priv relay_swapping: bool
+    priv local_v4: Vec<p2p_core.SocketAddr>
+    priv local_v6: Vec<p2p_core.SocketAddr>
+    priv stun: EpStun
+    priv demux: EpUdpDemux
+    priv accept_pool: Option<p2p_conn.AcceptPool>
+    priv slots: Vec<Option<EpConnEntry>>
+    priv next_conn_gen: u32
+    priv live_conns: u64
+    priv restarts: std.VecDeque<u64>
+    priv pair_ops: Vec<EpPairOp>
+    priv next_op_id: u64
+    priv out_q: std.VecDeque<EpAction>
+    priv out_bytes: u64
+    priv last_wake_ns: u64
+}
+
+priv fn ep_wall_secs(ep: EndpointCore, now_ns: u64) -> u64 {
+    p2p_core.mc_sat_add(ep.base_secs, p2p_core.mc_sat_sub(now_ns, ep.base_ns) / EP_NS_PER_SEC)
+}
+
+priv fn ep_note_wall(mut ep: EndpointCore, now_secs: u64, now_ns: u64) {
+    if now_secs > 0u64 {
+        ep.base_secs = now_secs
+        ep.base_ns = now_ns
+    }
+}
+
+priv fn ep_can_send_stun(ep: EndpointCore) -> bool {
+    let .Some(t) = ep.stun.target else { return false }
+    if t.ip.is_v6() { !ep.local_v6.is_empty() } else { !ep.local_v4.is_empty() }
+}
+
+priv fn ep_drop_one_discardable(mut ep: EndpointCore) -> bool {
+    let n = ep.out_q.len()
+    let dropped = false
+    for _ in 0u64..n {
+        let .Some(item) = ep.out_q.pop_front() else { break }
+        if !dropped && ep_action_is_discardable(item) {
+            ep.out_bytes = p2p_core.mc_sat_sub(ep.out_bytes, ep_action_weight(item))
+            ep_wipe_action(move item)
+            dropped = true
+        } else {
+            ep.out_q.push_back(move item)
+        }
+    }
+    dropped
+}
+
+/// Pushes a data action (`UdpSend`, `WsSendBin`, `StreamData`) bounded by `max_out_queue_*`.
+priv fn ep_push_data(mut ep: EndpointCore, move a: EpAction) -> bool {
+    let w = ep_action_weight(a)
+    if ep.out_q.len() >= ep.cfg.max_out_queue_items
+        || p2p_core.mc_sat_add(ep.out_bytes, w) > ep.cfg.max_out_queue_bytes {
+        ep_wipe_action(move a)
+        return false
+    }
+    ep.out_bytes = p2p_core.mc_sat_add(ep.out_bytes, w)
+    ep.out_q.push_back(move a)
+    true
+}
+
+/// Pushes a control/lifecycle action with dedicated headroom, shedding discardable data first.
+priv fn ep_push_ctrl(mut ep: EndpointCore, move a: EpAction) -> bool {
+    let w = ep_action_weight(a)
+    let hard_bytes = p2p_core.mc_sat_add(ep.cfg.max_out_queue_bytes, EP_CTRL_HEADROOM_BYTES)
+    let hard_items = p2p_core.mc_sat_add(ep.cfg.max_out_queue_items, EP_CTRL_HEADROOM_ITEMS)
+    while ep.out_q.len() >= hard_items || p2p_core.mc_sat_add(ep.out_bytes, w) > hard_bytes {
+        if !ep_drop_one_discardable(mut ep) {
+            ep_wipe_action(move a)
+            return false
+        }
+    }
+    ep.out_bytes = p2p_core.mc_sat_add(ep.out_bytes, w)
+    ep.out_q.push_back(move a)
+    true
+}
+
+priv fn ep_send_ws_text(mut ep: EndpointCore, json: str, now_ns: u64) -> bool {
+    if !ep_sig_is_authed(ep.sig) { return false }
+    if !ep_rb_try_take(mut ep.sig.rb, now_ns) { return false }
+    let ws = ep.sig.active_ws
+    ep_push_ctrl(mut ep, EpAction.WsSendText { relay_idx: ws, json: json.clone() })
+}
+
+priv fn ep_send_ws_text_unmetered(mut ep: EndpointCore, json: str) -> bool {
+    if !ep_sig_has_ws(ep.sig) { return false }
+    let ws = ep.sig.active_ws
+    ep_push_ctrl(mut ep, EpAction.WsSendText { relay_idx: ws, json: json.clone() })
+}
+
+priv fn ep_send_reject(mut ep: EndpointCore, to: [u8; 32], reason: p2p_conn.CloseReason, protocol: str, now_ns: u64) {
+    let _ = ep_send_ws_text(mut ep, ep_sig_build_reject(to, reason, protocol), now_ns)
+}
+
+priv fn ep_send_relay_bin(mut ep: EndpointCore, to: [u8; 32], payload: [u8]) {
+    if !ep_sig_is_authed(ep.sig) { return }
+    let max_d = match ep.sig.limits {
+        .Some(l) => l.max_relay_data_bytes
+        .None => p2p_relay.MR_SIG_MAX_RELAY_DATA
+    }
+    if payload.len() > max_d { return }
+    let frame = p2p_relay.mr_sig_encode_relay_bin(to, payload)
+    let ws = ep.sig.active_ws
+    let _ = ep_push_data(mut ep, EpAction.WsSendBin { relay_idx: ws, bytes: move frame })
+}
+
+priv fn ep_release_accept(mut ep: EndpointCore, token: u64) {
+    if token == 0u64 { return }
+    if std.mem.take(mut ep.accept_pool) is .Some(pool) {
+        let _ = p2p_conn.mn_accept_release(mut pool, token)
+        ep.accept_pool = .Some(move pool)
+    }
+}
+
+priv fn ep_slot_idx(ep: EndpointCore, conn_id: u64) -> Option<u64> {
+    if conn_id == 0u64 { return .None }
+    let idx = conn_id & 0xffffu64
+    if idx < ep.slots.len() && ep.slots[idx] is .Some(e) && e.id == conn_id && !e.closed {
+        return .Some(idx)
+    }
+    .None
+}
+
+priv fn ep_take_conn(mut ep: EndpointCore, conn_id: u64) -> Option<EpConnEntry> {
+    let .Some(idx) = ep_slot_idx(ep, conn_id) else { return .None }
+    std.mem.take(mut ep.slots[idx])
+}
+
+priv fn ep_put_conn(mut ep: EndpointCore, move entry: EpConnEntry) {
+    let idx = entry.slot.to_u64()
+    if idx < ep.slots.len() { ep.slots[idx] = .Some(move entry) }
+}
+
+priv fn ep_collect_conn_ids(ep: EndpointCore) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in ep.slots {
+        if s is .Some(e) && !e.closed { out.push(e.id) }
+    }
+    out
+}
+
+priv fn ep_alloc_slot(mut ep: EndpointCore) -> Option<(u32, u32, u64)> {
+    if ep.live_conns >= ep.cfg.max_conns || ep.next_conn_gen == 0u32 { return .None }
+    let idx: u64 = 0u64
+    while idx < ep.slots.len() && ep.slots[idx] is .Some(_) { idx += 1u64 }
+    if idx >= ep.cfg.max_conns { return .None }
+    if idx == ep.slots.len() { ep.slots.push(.None) }
+    let gen = ep.next_conn_gen
+    ep.next_conn_gen = if gen == std.u32.MAX { 0u32 } else { gen + 1u32 }
+    let id = bp_make_handle(ep.self_tag, gen, idx.to_u32())
+    .Some((idx.to_u32(), gen, id))
+}
+
+priv fn ep_build_p2p_conn(
+    mut ep: EndpointCore,
+    slot: u32,
+    gen: u32,
+    is_initiator: bool,
+    raw_dc: bool,
+    protocol: str,
+    expected_peer_id: Option<[u8; 32]>,
+    extra_tlv: [u8],
+    now_ns: u64,
+) -> Option<p2p_conn.P2pConn> needs { crypto.Crypto, dtls.Dtls } {
+    let ice_mat: [u8; 32] = [0u8; 32]
+    let conn_rng: [u8; 32] = [0u8; 32]
+    defer p2p_core.mc_wipe(mut ice_mat)
+    defer p2p_core.mc_wipe(mut conn_rng)
+    ep.prng.fill(mut ice_mat)
+    ep.prng.fill(mut conn_rng)
+    let ufrag = p2p_core.mc_hex_encode(ice_mat[0u64..8u64])
+    let pwd = p2p_core.mc_hex_encode(ice_mat[8u64..24u64])
+    let tie = std.bytes.load_u64_le(ice_mat, 24u64)
+    let cid = p2p_core.ConnId { slot, gen: gen.to_u64() }
+    let cfg = p2p_conn.mn_config(cid, ep.seed, is_initiator, ufrag, pwd, tie)
+    defer p2p_core.mc_wipe(mut cfg.ed25519_seed)
+    cfg.raw_datachannel_mode = raw_dc
+    cfg.expected_peer_id = if raw_dc { .None } else { expected_peer_id }
+    if !ep.cfg.conn_tlv.is_empty() && !bp_apply_cfg_tlv(mut cfg, ep.cfg.conn_tlv) { return .None }
+    if !extra_tlv.is_empty() && !bp_apply_cfg_tlv(mut cfg, extra_tlv) { return .None }
+    cfg.protocol = protocol.clone()
+    let c = p2p_conn.mn_new(cfg, conn_rng, ep_wall_secs(ep, now_ns), now_ns)
+    if p2p_conn.mn_phase(c) == .Closed {
+        p2p_conn.mn_wipe(mut c)
+        return .None
+    }
+    .Some(move c)
+}
+
+priv fn ep_attach_candidates(ep: EndpointCore, mut c: p2p_conn.P2pConn, gen: u32, now_ns: u64) {
+    let cands = ep_build_candidates(ep.local_v4, ep.local_v6, ep.stun.srflx, gen)
+    for cand in cands { p2p_conn.mn_add_local_candidate(mut c, cand, now_ns) }
+}
+
+priv fn ep_append_acts(mut dst: Vec<p2p_conn.P2pAction>, mut src: Vec<p2p_conn.P2pAction>) {
+    for a in mut src {
+        let item = std.mem.replace(mut a, p2p_conn.P2pAction.SendRelay { bytes: [] })
+        dst.push(move item)
+    }
+}

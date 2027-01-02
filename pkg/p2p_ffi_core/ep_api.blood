@@ -1,0 +1,388 @@
+/// Backend-agnostic `std.hot`-backed `bp_ep_*_impl` entrypoints for `EndpointCore`.
+namespace p2p_ffi_core
+
+pub fn bp_ep_new_impl(
+    ed25519_seed: [u8],
+    rand_seed: [u8],
+    cfg_tlv: [u8],
+    now_secs: u64,
+    now_ns: u64,
+) -> u64 needs { crypto.Crypto } {
+    if ed25519_seed.len() != 32u64 || rand_seed.len() != 32u64 { return 0u64 }
+    let .Some(cfg) = ep_parse_cfg_tlv(cfg_tlv) else { return 0u64 }
+    let seed: [u8; 32] = [0u8; 32]
+    let rseed: [u8; 32] = [0u8; 32]
+    defer p2p_core.mc_wipe(mut rseed)
+    let _ = std.slice.copy_bytes(mut seed, ed25519_seed)
+    let _ = std.slice.copy_bytes(mut rseed, rand_seed)
+    let pub_key = p2p_core.mc_ed25519_public(seed)
+    let peer_id = p2p_core.mc_ed25519_peer_id(pub_key)
+    let prng = p2p_core.mc_prng(rseed)
+    let sip_seed: [u8; 16] = [0u8; 16]
+    defer p2p_core.mc_wipe(mut sip_seed)
+    prng.fill(mut sip_seed)
+    let self_tag = prng.next_u64() | 1u64
+    let sig = ep_sig_new(cfg.keepalive_ms, cfg.min_backoff_ms, cfg.max_backoff_ms, cfg.reconnect)
+    let stun = ep_stun_new(cfg.stun_timeout_ms, cfg.stun_refresh_ms)
+    let accept_pool: Option<p2p_conn.AcceptPool> = match cfg.accept_cfg {
+        .Some(ac) => .Some(p2p_conn.mn_accept_new(ac))
+        .None => .None
+    }
+    let ep = EndpointCore {
+        seed,
+        pub_key,
+        peer_id,
+        self_tag,
+        prng: move prng,
+        base_secs: now_secs,
+        base_ns: now_ns,
+        cfg: move cfg,
+        sig: move sig,
+        relay_swapping: false,
+        local_v4: [],
+        local_v6: [],
+        stun: move stun,
+        demux: ep_demux_new(sip_seed),
+        accept_pool: move accept_pool,
+        slots: [],
+        next_conn_gen: 1u32,
+        live_conns: 0u64,
+        restarts: std.VecDeque.new(),
+        pair_ops: [],
+        next_op_id: 1u64,
+        out_q: std.VecDeque.new(),
+        out_bytes: 0u64,
+        last_wake_ns: BP_NO_DEADLINE,
+    }
+    match std.hot.try_box_new_shared<EndpointCore>(move ep) {
+        .Ok(h) => h
+        .Err(unboxed) => {
+            p2p_core.mc_wipe(mut unboxed.seed)
+            unboxed.prng.wipe()
+            0u64
+        }
+    }
+}
+
+pub fn bp_ep_free_impl(ep_h: u64) -> i32 needs { dtls.Dtls } {
+    let .Some(ep) = std.hot.try_box_into_inner<EndpointCore>(ep_h) else { return BP_ERR_INVALID }
+    ep_wipe(mut ep)
+    BP_OK
+}
+
+pub fn bp_ep_identity_impl(ep_h: u64, mut out: [u8]) -> i32 {
+    if out.len() < BP_EP_IDENTITY_LEN { return BP_ERR_BUF_TOO_SMALL }
+    let ep = match std.hot.try_box_claim<EndpointCore>(ep_h) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<EndpointCore>(ep_h, move ep) }
+    bp_copy_bytes_at(mut out, 0u64, ep.pub_key)
+    bp_copy_bytes_at(mut out, 32u64, ep.peer_id)
+    BP_EP_IDENTITY_LEN.to_i32()
+}
+
+pub fn bp_ep_reseed_impl(ep_h: u64, entropy: [u8]) -> i32 needs { crypto.Crypto } {
+    if entropy.len() < 16u64 || entropy.len() > 256u64 { return BP_ERR_INVALID }
+    let ep = match std.hot.try_box_claim<EndpointCore>(ep_h) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<EndpointCore>(ep_h, move ep) }
+    let prev: [u8; 32] = [0u8; 32]
+    defer p2p_core.mc_wipe(mut prev)
+    ep.prng.fill(mut prev)
+    let buf = std.bytes.Bytes.with_capacity(32u64 + entropy.len())
+    defer buf.zeroize()
+    buf.push_bytes(prev)
+    buf.push_bytes(entropy)
+    let next_seed = std.hash.blake3_derive_key("blood-p2p.ep.reseed.v1", buf.view_of())
+    defer p2p_core.mc_wipe(mut next_seed)
+    ep.prng.wipe()
+    ep.prng = p2p_core.mc_prng(next_seed)
+    BP_OK
+}
+
+pub fn bp_ep_set_relays_impl(ep_h: u64, urls: [u8], now_ns: u64) -> i32 needs { crypto.Crypto, dtls.Dtls } {
+    let .Some(parsed) = ep_decode_relay_urls(urls) else { return BP_ERR_INVALID_FORMAT }
+    let ep = match std.hot.try_box_claim<EndpointCore>(ep_h) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<EndpointCore>(ep_h, move ep) }
+    ep_set_relays(mut ep, move parsed, now_ns)
+    BP_OK
+}
+
+pub fn bp_ep_set_local_addrs_impl(
+    ep_h: u64,
+    addrs: [u8],
+    stun_addr: [u8],
+    now_ns: u64,
+) -> i32 needs { crypto.Crypto } {
+    let .Some(raw_addrs) = ep_decode_sockaddrs(addrs) else { return BP_ERR_INVALID_FORMAT }
+    let .Some(stun_opt) = ep_decode_opt_sockaddr(stun_addr) else { return BP_ERR_INVALID_FORMAT }
+    let ep = match std.hot.try_box_claim<EndpointCore>(ep_h) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<EndpointCore>(ep_h, move ep) }
+    let (v4, v6) = ep_split_local_addrs(raw_addrs)
+    ep.local_v4 = v4
+    ep.local_v6 = v6
+    let target_changed = ep.stun.target != stun_opt
+    ep.stun.target = stun_opt
+    if stun_opt is .None {
+        ep.stun.inflight = false
+        ep.stun.attempts = 0u64
+        ep.stun.srflx = .None
+        ep.stun.next_refresh_ns = .None
+    } else if target_changed || (!ep.stun.inflight && ep.stun.srflx is .None) {
+        ep_kick_stun(mut ep, now_ns)
+    }
+    BP_OK
+}
+
+pub fn bp_ep_refresh_network_impl(
+    ep_h: u64,
+    reconnect_relay: u32,
+    now_ns: u64,
+) -> i32 needs { crypto.Crypto, dtls.Dtls } {
+    let ep = match std.hot.try_box_claim<EndpointCore>(ep_h) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<EndpointCore>(ep_h, move ep) }
+    ep.stun.srflx = .None
+    ep.stun.inflight = false
+    ep.stun.attempts = 0u64
+    ep_kick_stun(mut ep, now_ns)
+    if !(ep.sig.phase is .Fatal) && !ep.sig.urls.is_empty() {
+        if reconnect_relay != 0u32 && ep_sig_has_ws(ep.sig) {
+            let old_ws = ep.sig.active_ws
+            let was_authed = ep.sig.phase is .Authed
+            ep.sig.active_ws = 0u32
+            ep.sig.limits = .None
+            ep.sig.attempt = 0u32
+            let _ = ep_push_ctrl(mut ep, EpAction.WsClose { relay_idx: old_ws, code: 1000u16 })
+            if was_authed { ep_relay_ready_all(mut ep, false, now_ns) }
+            ep_pair_requeue_lookups(mut ep)
+            ep.sig.phase = .Idle
+            ep_sig_start_connect(mut ep, now_ns)
+        } else if ep.sig.phase is .Backoff { .. } || ep.sig.phase is .Idle {
+            ep.sig.attempt = 0u32
+            ep_sig_start_connect(mut ep, now_ns)
+        }
+    }
+    let ids = ep_collect_conn_ids(ep)
+    for cid in ids { ep_restart_ice_one(mut ep, cid, now_ns) }
+    BP_OK
+}
+
+pub fn bp_ep_on_udp_impl(
+    ep_h: u64,
+    from_addr: [u8],
+    data: [u8],
+    now_ns: u64,
+) -> i32 needs { crypto.Crypto, dtls.Dtls } {
+    if data.is_empty() { return BP_OK }
+    if data.len() > EP_MAX_UDP_BYTES { return BP_ERR_INVALID_FORMAT }
+    let .Some((remote, used)) = bp_read_sockaddr(from_addr, 0u64) else { return BP_ERR_INVALID_FORMAT }
+    if used != from_addr.len() || remote.port == 0u16 { return BP_ERR_INVALID_FORMAT }
+    let ep = match std.hot.try_box_claim<EndpointCore>(ep_h) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<EndpointCore>(ep_h, move ep) }
+    if ep_stun_on_packet(mut ep.stun, remote, data, now_ns) is .Discovered { addr, changed } {
+        if changed {
+            let _ = ep_push_ctrl(mut ep, EpAction.SrflxChanged { addr })
+            ep_trickle_srflx(mut ep, addr, now_ns)
+        }
+        return BP_OK
+    }
+    let .Some((cid, routed_local)) = ep_demux_lookup(ep.demux, remote, data) else { return BP_OK }
+    let local_opt = if routed_local is .Some(_) {
+        routed_local
+    } else {
+        ep_match_local_addr(ep.local_v4, ep.local_v6, remote)
+    }
+    let .Some(local) = local_opt else { return BP_OK }
+    let .Some(entry) = ep_take_conn(mut ep, cid) else { return BP_OK }
+    let acts = p2p_conn.mn_on_udp(mut entry.conn, local, remote, data, now_ns)
+    ep_dispatch(mut ep, mut entry, move acts, now_ns)
+    if !entry.closed { ep_put_conn(mut ep, move entry) }
+    BP_OK
+}
+
+pub fn bp_ep_on_ws_open_impl(ep_h: u64, relay_idx: u32, now_ns: u64) -> i32 {
+    let ep = match std.hot.try_box_claim<EndpointCore>(ep_h) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<EndpointCore>(ep_h, move ep) }
+    if relay_idx == 0u32 || relay_idx != ep.sig.active_ws { return BP_OK }
+    if ep.sig.phase is .Connecting { .. } {
+        ep.sig.phase = .AwaitingChallenge { deadline_ns: ep_after_ms(now_ns, EP_WS_AUTH_TIMEOUT_MS) }
+    }
+    BP_OK
+}
+
+pub fn bp_ep_on_ws_text_impl(
+    ep_h: u64,
+    relay_idx: u32,
+    text: [u8],
+    now_ns: u64,
+) -> i32 needs { crypto.Crypto, dtls.Dtls } {
+    let ep = match std.hot.try_box_claim<EndpointCore>(ep_h) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<EndpointCore>(ep_h, move ep) }
+    if relay_idx == 0u32 || relay_idx != ep.sig.active_ws || !ep_sig_has_ws(ep.sig) { return BP_OK }
+    if text.len() > p2p_relay.MR_SIG_MAX_JSON_BYTES {
+        ep_sig_drop_ws(mut ep, true, 1009u16, false, BP_EP_RELAY_ERR_PROTOCOL, now_ns)
+        return BP_ERR_INVALID_FORMAT
+    }
+    let s = std.bytes.to_str(text) catch {
+        std.Malformed { .. } => {
+            ep_sig_drop_ws(mut ep, true, 1007u16, false, BP_EP_RELAY_ERR_PROTOCOL, now_ns)
+            return BP_ERR_INVALID_FORMAT
+        }
+    }
+    let ev = ep_sig_parse_text(s, ep.sig.phase, ep.seed, ep.pub_key, ep.peer_id)
+    ep_handle_sig_event(mut ep, move ev, now_ns)
+    BP_OK
+}
+
+pub fn bp_ep_on_ws_bin_impl(
+    ep_h: u64,
+    relay_idx: u32,
+    data: [u8],
+    now_ns: u64,
+) -> i32 needs { crypto.Crypto, dtls.Dtls } {
+    if data.is_empty() { return BP_OK }
+    let ep = match std.hot.try_box_claim<EndpointCore>(ep_h) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<EndpointCore>(ep_h, move ep) }
+    if relay_idx == 0u32 || relay_idx != ep.sig.active_ws || !ep_sig_is_authed(ep.sig) { return BP_OK }
+    if data.len() > p2p_relay.MR_SIG_MAX_BIN_BYTES {
+        ep_sig_drop_ws(mut ep, true, 1009u16, false, BP_EP_RELAY_ERR_PROTOCOL, now_ns)
+        return BP_ERR_INVALID_FORMAT
+    }
+    if data[0] == p2p_relay.MR_SIG_BIN_TAG_RELAY_DATA {
+        let .Ok((from, payload)) = p2p_relay.mr_sig_decode_relay_bin(data) else { return BP_OK }
+        defer p2p_core.mc_wipe_vec(mut payload)
+        let .Some(cid) = ep_find_for_relay_data(ep, from) else { return BP_OK }
+        let .Some(entry) = ep_take_conn(mut ep, cid) else { return BP_OK }
+        let acts = p2p_conn.mn_on_relay_data(mut entry.conn, payload, now_ns)
+        ep_dispatch(mut ep, mut entry, move acts, now_ns)
+        if !entry.closed { ep_put_conn(mut ep, move entry) }
+    } else if data[0] == p2p_relay.MR_SIG_BIN_TAG_RELAY_BP {
+        let .Ok(bp) = p2p_relay.mr_sig_decode_relay_bp(data) else { return BP_OK }
+        let ids = ep_collect_conn_ids(ep)
+        for cid in ids {
+            let .Some(entry) = ep_take_conn(mut ep, cid) else { continue }
+            if !entry.raw_dc && p2p_core.mc_ct_eq(entry.peer_id, bp.peer_id) {
+                let acts = p2p_conn.mn_on_relay_backpressure(mut entry.conn, bp.flags, bp.avail_bytes, now_ns)
+                ep_dispatch(mut ep, mut entry, move acts, now_ns)
+            }
+            if !entry.closed { ep_put_conn(mut ep, move entry) }
+        }
+    }
+    BP_OK
+}
+
+pub fn bp_ep_on_ws_closed_impl(
+    ep_h: u64,
+    relay_idx: u32,
+    _code: u16,
+    reason: [u8],
+    now_ns: u64,
+) -> i32 needs { crypto.Crypto, dtls.Dtls } {
+    let ep = match std.hot.try_box_claim<EndpointCore>(ep_h) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<EndpointCore>(ep_h, move ep) }
+    if relay_idx == 0u32 || relay_idx != ep.sig.active_ws || !ep_sig_has_ws(ep.sig) { return BP_OK }
+    let rstr = std.bytes.to_str(reason) catch { std.Malformed { .. } => "invalid_utf8" }
+    if rstr == "duplicate_login" {
+        ep_sig_drop_ws(mut ep, false, 0u16, true, BP_EP_RELAY_ERR_DUPLICATE_LOGIN, now_ns)
+    } else if rstr == "auth_failed" {
+        ep_sig_drop_ws(mut ep, false, 0u16, true, BP_EP_RELAY_ERR_AUTH_FAILED, now_ns)
+    } else {
+        ep_sig_drop_ws(mut ep, false, 0u16, false, BP_EP_RELAY_ERR_DISCONNECTED, now_ns)
+    }
+    BP_OK
+}
+
+pub fn bp_ep_tick_impl(ep_h: u64, now_ns: u64) -> i32 needs { crypto.Crypto, dtls.Dtls } {
+    let ep = match std.hot.try_box_claim<EndpointCore>(ep_h) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<EndpointCore>(ep_h, move ep) }
+    ep_tick(mut ep, now_ns)
+    BP_OK
+}
+
+pub fn bp_ep_poll_impl(ep_h: u64, mut out: [u8]) -> i32 needs { dtls.Dtls } {
+    let ep = match std.hot.try_box_claim<EndpointCore>(ep_h) {
+        .Claimed { value } => value
+        .Busy => return BP_ERR_BUSY
+        .Invalid => return BP_ERR_INVALID
+    }
+    defer { std.hot.box_put<EndpointCore>(ep_h, move ep) }
+    let max_ret = std.i32.MAX.to_u64()
+    let max_payload = max_ret - BP_EP_POLL_HDR_LEN
+    let cap = std.num.min(out.len(), max_ret)
+    let written: u64 = 0u64
+    while ep.out_q.front() is .Some(front) {
+        let plen = ep_action_payload_len(front)
+        if plen > max_payload {
+            if written > 0u64 { return written.to_i32() }
+            return BP_ERR_OVERFLOW
+        }
+        let rec_len = BP_EP_POLL_HDR_LEN + plen
+        if rec_len > cap - written {
+            if written == 0u64 { return BP_ERR_BUF_TOO_SMALL }
+            return written.to_i32()
+        }
+        let .Some(item) = ep.out_q.pop_front() else { break }
+        ep.out_bytes = p2p_core.mc_sat_sub(ep.out_bytes, rec_len)
+        ep_encode_action_at(mut out, written, move item, plen.to_u32())
+        written += rec_len
+    }
+    let wake = ep_compute_next_deadline(ep)
+    let wake_len = BP_EP_POLL_HDR_LEN + 8u64
+    if wake != ep.last_wake_ns && wake_len <= cap - written {
+        ep_put_hdr(mut out, written, BP_EP_ACT_NEXT_WAKE, 8u32)
+        bp_put_u64_le(mut out, written + BP_EP_POLL_HDR_LEN, wake)
+        ep.last_wake_ns = wake
+        written += wake_len
+    }
+    written.to_i32()
+}
+
+pub fn bp_ep_next_deadline_ns_impl(ep_h: u64) -> u64 needs { dtls.Dtls } {
+    let ep = match std.hot.try_box_claim<EndpointCore>(ep_h) {
+        .Claimed { value } => value
+        .Busy | .Invalid => return BP_NO_DEADLINE
+    }
+    defer { std.hot.box_put<EndpointCore>(ep_h, move ep) }
+    ep_compute_next_deadline(ep)
+}

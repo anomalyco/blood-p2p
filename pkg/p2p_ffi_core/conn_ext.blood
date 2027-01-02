@@ -462,7 +462,10 @@ pub fn bp_conn_describe_impl(engine: u64, conn: u64, mut out: [u8]) -> i32 {
     let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BP_ERR_INVALID }
     let info = p2p_conn.mn_describe(c)
     eng.slots[idx].conn = .Some(move c)
+    bp_encode_describe(info, mut out)
+}
 
+priv fn bp_encode_describe(info: p2p_conn.PathInfo, mut out: [u8]) -> i32 {
     let pk_len: u64 = if info.peer_id is .Some(_) { 33u64 } else { 1u64 }
     let need: u64 = 26u64 + pk_len + bp_opt_sockaddr_len(info.local_addr) + bp_opt_sockaddr_len(info.remote_addr)
     if out.len() < need { return BP_ERR_BUF_TOO_SMALL }

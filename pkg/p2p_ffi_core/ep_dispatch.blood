@@ -1,0 +1,421 @@
+/// Stream lifecycle (`remote_eof` before `rx_error` + clean eviction), action dispatch,
+/// outbound dial/abort, STUN trickle, ICE restart, deadline computation, and wipe for `EndpointCore`.
+namespace p2p_ffi_core
+
+priv fn ep_stream_find(entry: EpConnEntry, sid: u16) -> Option<u64> {
+    for i in 0u64..entry.streams.len() {
+        if entry.streams[i].id == sid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ep_stream_remove(mut entry: EpConnEntry, sid: u16) {
+    if ep_stream_find(entry, sid) is .Some(i) {
+        let _ = entry.streams.swap_remove(i) catch { std.NotFound => return }
+    }
+}
+
+priv fn ep_stream_ensure(mut entry: EpConnEntry, sid: u16) -> Option<u64> {
+    if ep_stream_find(entry, sid) is .Some(i) { return .Some(i) }
+    if entry.streams.len() >= EP_MAX_STREAMS_PER_CONN { return .None }
+    entry.streams.push(EpStreamState { id: sid, local_fin: false, remote_eof: false })
+    .Some(entry.streams.len() - 1u64)
+}
+
+priv fn ep_note_selected(mut ep: EndpointCore, entry: EpConnEntry) {
+    if p2p_conn.mn_selected_local_addr(entry.conn) is .Some(la)
+        && p2p_conn.mn_selected_remote_addr(entry.conn) is .Some(ra) {
+        ep_demux_note_selected(mut ep.demux, entry.id, la, ra)
+    }
+}
+
+priv fn ep_queue_restart(mut ep: EndpointCore, conn_id: u64) {
+    for i in 0u64..ep.restarts.len() {
+        if ep.restarts.get(i) is .Some(x) && x == conn_id { return }
+    }
+    ep.restarts.push_back(conn_id)
+}
+
+priv fn ep_finalize_closed(mut ep: EndpointCore, mut entry: EpConnEntry, reason: p2p_conn.CloseReason, retryable: bool) needs { dtls.Dtls } {
+    if entry.closed { return }
+    entry.closed = true
+    ep_release_accept(mut ep, entry.accept_token)
+    entry.accept_token = 0u64
+    ep_demux_remove_conn(mut ep.demux, entry.id)
+    ep.live_conns = p2p_core.mc_sat_sub(ep.live_conns, 1u64)
+    entry.pending_remote_cands = std.VecDeque.new()
+    entry.streams = []
+    let rcode = bp_close_reason_code(reason)
+    if entry.pair_op_id != 0u64 {
+        ep_pair_on_conn_closed(mut ep, entry.pair_op_id, rcode, entry.timed_out)
+    } else {
+        let _ = ep_push_ctrl(mut ep, EpAction.Disconnected {
+            conn_id: entry.id,
+            peer_id: entry.peer_id,
+            reason: rcode,
+            retryable,
+            timed_out: entry.timed_out,
+        })
+    }
+    p2p_conn.mn_wipe(mut entry.conn)
+}
+
+priv fn ep_dispatch_event(
+    mut ep: EndpointCore,
+    mut entry: EpConnEntry,
+    move ev: p2p_conn.ConnEvent,
+    now_ns: u64,
+) -> Vec<p2p_conn.P2pAction> needs { crypto.Crypto, dtls.Dtls } {
+    let extra: Vec<p2p_conn.P2pAction> = []
+    match move ev {
+        .Connected { mode, peer_id } => {
+            if !entry.raw_dc && entry.expected_peer_id is .Some(exp) {
+                let ok = peer_id is .Some(pk) && p2p_core.mc_ct_eq(pk, exp)
+                if !ok { return p2p_conn.mn_abort(mut entry.conn, .IdentityMismatch) }
+            }
+            ep_release_accept(mut ep, entry.accept_token)
+            entry.accept_token = 0u64
+            entry.connected = true
+            entry.dial_deadline_ns = .None
+            if entry.pair_op_id != 0u64 {
+                return ep_pair_on_conn_connected(mut ep, mut entry, now_ns)
+            }
+            let _ = ep_push_ctrl(mut ep, EpAction.Connected {
+                conn_id: entry.id,
+                peer_id: entry.peer_id,
+                mode,
+                is_initiator: entry.is_initiator,
+                protocol: entry.protocol.clone(),
+            })
+        }
+        .PathChanged { mode, rtt_ms } => {
+            if entry.pair_op_id == 0u64 {
+                let _ = ep_push_ctrl(mut ep, EpAction.PathChanged { conn_id: entry.id, mode, rtt_ms })
+            }
+        }
+        .StreamOpened { stream_id } => {
+            let sid = if entry.raw_dc { 0u16 } else { stream_id }
+            if entry.pair_op_id != 0u64 { return extra }
+            ep_stream_remove(mut entry, sid)
+            if ep_stream_ensure(mut entry, sid) is .None {
+                return p2p_conn.mn_reset_stream(mut entry.conn, sid, p2p_conn.MN_RST_FLOW_CONTROL, now_ns)
+            }
+            let _ = ep_push_ctrl(mut ep, EpAction.StreamOpened { conn_id: entry.id, stream_id: sid })
+        }
+        .Frame { stream_id, bytes } => {
+            let sid = if entry.raw_dc { 0u16 } else { stream_id }
+            if entry.pair_op_id != 0u64 {
+                return ep_pair_on_conn_frame(mut ep, mut entry, sid, move bytes)
+            }
+            let .Some(idx) = ep_stream_ensure(mut entry, sid) else {
+                p2p_core.mc_wipe_vec(mut bytes)
+                return p2p_conn.mn_reset_stream(mut entry.conn, sid, p2p_conn.MN_RST_FLOW_CONTROL, now_ns)
+            }
+            if entry.streams[idx].remote_eof {
+                p2p_core.mc_wipe_vec(mut bytes)
+                return extra
+            }
+            if !ep_push_data(mut ep, EpAction.StreamData { conn_id: entry.id, stream_id: sid, bytes: move bytes }) {
+                if entry.raw_dc { return p2p_conn.mn_abort(mut entry.conn, .Aborted) }
+                ep_stream_remove(mut entry, sid)
+                let _ = ep_push_ctrl(mut ep, EpAction.StreamReset {
+                    conn_id: entry.id, stream_id: sid, code: p2p_conn.MN_RST_FLOW_CONTROL,
+                })
+                return p2p_conn.mn_reset_stream(mut entry.conn, sid, p2p_conn.MN_RST_FLOW_CONTROL, now_ns)
+            }
+        }
+        .StreamHalfClosed { stream_id } => {
+            let sid = if entry.raw_dc { 0u16 } else { stream_id }
+            if entry.pair_op_id != 0u64 {
+                return ep_pair_on_conn_stream_end(mut ep, mut entry, sid, false)
+            }
+            if ep_stream_find(entry, sid) is .Some(idx) {
+                if !entry.streams[idx].remote_eof {
+                    entry.streams[idx].remote_eof = true
+                    let _ = ep_push_ctrl(mut ep, EpAction.StreamEof { conn_id: entry.id, stream_id: sid })
+                }
+                if entry.streams[idx].local_fin && entry.streams[idx].remote_eof {
+                    ep_stream_remove(mut entry, sid)
+                }
+            }
+        }
+        .StreamReset { stream_id, code } => {
+            let sid = if entry.raw_dc { 0u16 } else { stream_id }
+            if entry.pair_op_id != 0u64 {
+                return ep_pair_on_conn_stream_end(mut ep, mut entry, sid, false)
+            }
+            // Check remote_eof before rx_error so a late reset never masks a clean EOF.
+            let already_eof = if ep_stream_find(entry, sid) is .Some(idx) {
+                entry.streams[idx].remote_eof
+            } else {
+                true
+            }
+            ep_stream_remove(mut entry, sid)
+            if !already_eof {
+                let _ = ep_push_ctrl(mut ep, EpAction.StreamReset { conn_id: entry.id, stream_id: sid, code })
+            }
+        }
+        .HalfClosed => {
+            if entry.pair_op_id != 0u64 {
+                return ep_pair_on_conn_stream_end(mut ep, mut entry, 0u16, true)
+            }
+            let keep: Vec<EpStreamState> = []
+            for st in entry.streams {
+                let cur = st
+                if !cur.remote_eof {
+                    cur.remote_eof = true
+                    let _ = ep_push_ctrl(mut ep, EpAction.StreamEof { conn_id: entry.id, stream_id: cur.id })
+                }
+                if !cur.local_fin { keep.push(cur) }
+            }
+            entry.streams = keep
+        }
+        .Closed { reason, retryable } => {
+            ep_finalize_closed(mut ep, mut entry, reason, retryable)
+        }
+        .NeedIceRestart => {
+            if !entry.closed { ep_queue_restart(mut ep, entry.id) }
+        }
+    }
+    extra
+}
+
+priv fn ep_dispatch(
+    mut ep: EndpointCore,
+    mut entry: EpConnEntry,
+    move actions: Vec<p2p_conn.P2pAction>,
+    now_ns: u64,
+) needs { crypto.Crypto, dtls.Dtls } {
+    let acts = actions
+    let i: u64 = 0u64
+    while i < acts.len() {
+        let a = std.mem.replace(mut acts[i], p2p_conn.P2pAction.SendRelay { bytes: [] })
+        i += 1u64
+        match move a {
+            .SendUdp { from, to, bytes } => {
+                let have = if to.ip.is_v6() { !ep.local_v6.is_empty() } else { !ep.local_v4.is_empty() }
+                let bogus_loop = match from {
+                    .Some(fa) => fa.ip.is_loopback() && !to.ip.is_loopback()
+                    .None => false
+                }
+                if have && !bogus_loop {
+                    ep_demux_note_outbound(mut ep.demux, entry.id, from, to, bytes)
+                    let _ = ep_push_data(mut ep, EpAction.UdpSend { to, from, bytes: move bytes })
+                } else {
+                    p2p_core.mc_wipe_vec(mut bytes)
+                }
+            }
+            .SendRelay { bytes } => {
+                ep_send_relay_bin(mut ep, entry.peer_id, bytes)
+                p2p_core.mc_wipe_vec(mut bytes)
+            }
+            .SendSignal { kind, sdp_or_cand } => {
+                if kind == "offer" {
+                    let json = ep_sig_build_offer(entry.peer_id, sdp_or_cand, entry.protocol)
+                    if ep_send_ws_text(mut ep, json, now_ns) { entry.offer_sent = true }
+                } else if kind == "answer" || kind == "ice_restart" {
+                    let _ = ep_send_ws_text(mut ep, ep_sig_build_sdp(kind, entry.peer_id, sdp_or_cand), now_ns)
+                } else if kind == "candidate" && !sdp_or_cand.is_empty() {
+                    let _ = ep_send_ws_text(mut ep, ep_sig_build_candidate(entry.peer_id, sdp_or_cand), now_ns)
+                }
+            }
+            .Event { ev } => {
+                let more = ep_dispatch_event(mut ep, mut entry, move ev, now_ns)
+                for x in move more { acts.push(move x) }
+            }
+        }
+    }
+    if !entry.closed { ep_note_selected(mut ep, entry) }
+}
+
+/// Sends the initial SDP offer for a newly created or queued outbound dial entry.
+priv fn ep_launch_offer(mut ep: EndpointCore, mut entry: EpConnEntry, now_ns: u64) needs { crypto.Crypto, dtls.Dtls } {
+    if entry.closed || entry.offer_sent || !entry.is_initiator || !ep_sig_is_authed(ep.sig) { return }
+    let acts: Vec<p2p_conn.P2pAction> = []
+    if !entry.raw_dc && ep.sig.limits is .Some(lim) {
+        let a1 = p2p_conn.mn_set_relay_limits(mut entry.conn, lim, now_ns)
+        ep_append_acts(mut acts, mut a1)
+    }
+    let (sdp, a2) = p2p_conn.mn_create_offer(mut entry.conn, now_ns)
+    if sdp.is_empty() {
+        for x in move acts { bp_wipe_action(move x) }
+        for x in move a2 { bp_wipe_action(move x) }
+        ep_finalize_closed(mut ep, mut entry, .Aborted, false)
+        return
+    }
+    ep_append_acts(mut acts, mut a2)
+    if !entry.raw_dc {
+        let a3 = p2p_conn.mn_set_relay_ready(mut entry.conn, true, now_ns)
+        ep_append_acts(mut acts, mut a3)
+    }
+    ep_dispatch(mut ep, mut entry, move acts, now_ns)
+}
+
+/// Allocates and starts (or queues until relay auth) a new outbound connection.
+/// Never overwrites or removes any existing connection for `peer_id`.
+priv fn ep_dial_new(
+    mut ep: EndpointCore,
+    peer_id: [u8; 32],
+    protocol: str,
+    expected_peer_id: Option<[u8; 32]>,
+    raw_dc: bool,
+    extra_tlv: [u8],
+    timeout_ms: u64,
+    pair_op_id: u64,
+    now_ns: u64,
+) -> Result<u64, i32> needs { crypto.Crypto, dtls.Dtls } {
+    if !ep_sig_is_usable(ep.sig) { return .Err(BP_ERR_BAD_STATE) }
+    let .Some((slot, gen, id)) = ep_alloc_slot(mut ep) else { return .Err(BP_ERR_FULL) }
+    let .Some(conn) = ep_build_p2p_conn(
+        mut ep, slot, gen, true, raw_dc, protocol, expected_peer_id, extra_tlv, now_ns,
+    ) else {
+        return .Err(BP_ERR_INVALID)
+    }
+    let tlv_copy: Vec<u8> = []
+    if !extra_tlv.is_empty() { tlv_copy.push_bytes(extra_tlv) }
+    let eff_ms = if timeout_ms == 0u64 { ep.cfg.connect_timeout_ms } else { timeout_ms }
+    let entry = EpConnEntry {
+        id,
+        slot,
+        gen,
+        conn: move conn,
+        peer_id,
+        expected_peer_id: if raw_dc { .None } else { expected_peer_id },
+        protocol: protocol.clone(),
+        cfg_tlv: tlv_copy,
+        is_initiator: true,
+        raw_dc,
+        offer_sent: false,
+        connected: false,
+        closed: false,
+        timed_out: false,
+        ignore_relay_until_answer: false,
+        remote_ufrag: "",
+        accept_token: 0u64,
+        pair_op_id,
+        dial_deadline_ns: .Some(ep_after_ms(now_ns, eff_ms)),
+        pending_remote_cands: std.VecDeque.new(),
+        streams: [],
+    }
+    ep.live_conns += 1u64
+    ep_demux_set_ufrag(mut ep.demux, "", p2p_conn.mn_local_ufrag(entry.conn), id)
+    ep_attach_candidates(ep, mut entry.conn, 0u32, now_ns)
+    if ep_sig_is_authed(ep.sig) {
+        ep_launch_offer(mut ep, mut entry, now_ns)
+    }
+    if !entry.closed { ep_put_conn(mut ep, move entry) }
+    .Ok(id)
+}
+
+priv fn ep_abort_conn_by_id(
+    mut ep: EndpointCore,
+    conn_id: u64,
+    reason: p2p_conn.CloseReason,
+    timed_out: bool,
+    now_ns: u64,
+) -> bool needs { crypto.Crypto, dtls.Dtls } {
+    let .Some(entry) = ep_take_conn(mut ep, conn_id) else { return false }
+    if timed_out { entry.timed_out = true }
+    if !entry.connected && entry.offer_sent {
+        ep_send_reject(mut ep, entry.peer_id, reason, entry.protocol, now_ns)
+    }
+    let acts = p2p_conn.mn_abort(mut entry.conn, reason)
+    ep_dispatch(mut ep, mut entry, move acts, now_ns)
+    if !entry.closed {
+        ep_finalize_closed(mut ep, mut entry, reason, p2p_conn.mn_close_reason_retryable(reason))
+    }
+    true
+}
+
+priv fn ep_kick_stun(mut ep: EndpointCore, now_ns: u64) needs { crypto.Crypto } {
+    if !ep_can_send_stun(ep) { return }
+    if ep_stun_start(mut ep.stun, mut ep.prng, now_ns) is .Some((to, pkt)) {
+        let _ = ep_push_data(mut ep, EpAction.UdpSend { to, from: .None, bytes: move pkt })
+    }
+}
+
+priv fn ep_trickle_srflx(mut ep: EndpointCore, addr: p2p_core.SocketAddr, now_ns: u64) {
+    let is_local = if addr.ip.is_v6() { ep.local_v6.contains(addr) } else { ep.local_v4.contains(addr) }
+    if is_local { return }
+    let base: Option<p2p_core.SocketAddr> = if addr.ip.is_v6() {
+        if ep.local_v6.is_empty() { .None } else { .Some(ep.local_v6[0u64]) }
+    } else {
+        if ep.local_v4.is_empty() { .None } else { .Some(ep.local_v4[0u64]) }
+    }
+    let .Some(b) = base else { return }
+    let ids = ep_collect_conn_ids(ep)
+    for cid in ids {
+        let .Some(entry) = ep_take_conn(mut ep, cid) else { continue }
+        let gen = p2p_conn.mn_describe(entry.conn).ice_gen.to_u32()
+        let cand = ep_make_cand("s1", .Srflx, addr, .Some(b), gen)
+        let line = p2p_ice.mi_candidate_encode(cand)
+        p2p_conn.mn_add_local_candidate(mut entry.conn, cand, now_ns)
+        let peer = entry.peer_id
+        let sent = entry.offer_sent
+        ep_put_conn(mut ep, move entry)
+        if sent && !line.is_empty() {
+            let _ = ep_send_ws_text(mut ep, ep_sig_build_candidate(peer, line), now_ns)
+        }
+    }
+}
+
+priv fn ep_restart_ice_one(mut ep: EndpointCore, conn_id: u64, now_ns: u64) needs { crypto.Crypto, dtls.Dtls } {
+    let .Some(entry) = ep_take_conn(mut ep, conn_id) else { return }
+    if !entry.offer_sent {
+        let cands = ep_build_candidates(ep.local_v4, ep.local_v6, ep.stun.srflx, 0u32)
+        let acts = p2p_conn.mn_replace_local_candidates(mut entry.conn, cands, now_ns)
+        ep_dispatch(mut ep, mut entry, move acts, now_ns)
+        if !entry.closed { ep_put_conn(mut ep, move entry) }
+        return
+    }
+    let old_ufrag = p2p_conn.mn_local_ufrag(entry.conn)
+    let old_gen = p2p_conn.mn_describe(entry.conn).ice_gen
+    let rr: [u8; 32] = [0u8; 32]
+    defer p2p_core.mc_wipe(mut rr)
+    ep.prng.fill(mut rr)
+    let ufrag = p2p_core.mc_hex_encode(rr[0u64..8u64])
+    let pwd = p2p_core.mc_hex_encode(rr[8u64..24u64])
+    let tie = std.bytes.load_u64_le(rr, 24u64)
+    let next_gen = p2p_core.mc_sat_add(old_gen, 1u64).to_u32()
+    let cands = ep_build_candidates(ep.local_v4, ep.local_v6, ep.stun.srflx, next_gen)
+    entry.pending_remote_cands = std.VecDeque.new()
+    let (sdp, acts) = p2p_conn.mn_restart_ice_with_candidates(mut entry.conn, ufrag, pwd, tie, cands, now_ns)
+    if !sdp.is_empty() {
+        ep_demux_set_ufrag(mut ep.demux, old_ufrag, ufrag, entry.id)
+    }
+    ep_dispatch(mut ep, mut entry, move acts, now_ns)
+    if !entry.closed { ep_put_conn(mut ep, move entry) }
+}
+
+priv fn ep_compute_next_deadline(ep: EndpointCore) -> u64 needs { dtls.Dtls } {
+    let next = ep_earlier(ep_sig_next_deadline_ns(ep.sig), ep_stun_next_deadline_ns(ep.stun, ep_can_send_stun(ep)))
+    for s in ep.slots {
+        if s is .Some(e) && !e.closed {
+            next = ep_earlier(next, e.dial_deadline_ns)
+            next = ep_earlier(next, p2p_conn.mn_next_deadline_ns(e.conn))
+        }
+    }
+    for op in ep.pair_ops {
+        next = ep_earlier(next, .Some(op.deadline_ns))
+    }
+    match next {
+        .Some(ns) => ns
+        .None => BP_NO_DEADLINE
+    }
+}
+
+priv fn ep_wipe(mut ep: EndpointCore) needs { dtls.Dtls } {
+    p2p_core.mc_wipe(mut ep.seed)
+    ep.prng.wipe()
+    for s in mut ep.slots {
+        if std.mem.take(mut s) is .Some(e) {
+            p2p_conn.mn_wipe(mut e.conn)
+        }
+    }
+    ep.slots = []
+    ep.live_conns = 0u64
+    for op in mut ep.pair_ops { ep_pair_op_wipe(mut op) }
+    ep.pair_ops = []
+    while ep.out_q.pop_front() is .Some(a) { ep_wipe_action(move a) }
+    ep.out_bytes = 0u64
+}
