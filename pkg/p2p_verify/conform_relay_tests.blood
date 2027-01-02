@@ -19,7 +19,7 @@ priv struct MVRelaySecSut {
     now: u64 = 1
 }
 
-priv fn mv_relay_sec_start() -> MVRelaySecSut needs { crypto.Crypto } {
+priv fn mv_relay_sec_start() -> MVRelaySecSut needs { crypto.Crypto, dtls.Dtls } {
     let ta = mv_conn(true)
     let tb = mv_conn(false)
     let wc = mv_cfg(false)
@@ -32,7 +32,7 @@ priv fn mv_relay_sec_start() -> MVRelaySecSut needs { crypto.Crypto } {
     }
 }
 
-priv fn mv_relay_sec_wipe(mut t: MVRelaySecSut) {
+priv fn mv_relay_sec_wipe(mut t: MVRelaySecSut) needs { dtls.Dtls } {
     p2p_conn.mn_wipe(mut t.a)
     p2p_conn.mn_wipe(mut t.b)
     p2p_conn.mn_wipe(mut t.tpl_a)
@@ -42,8 +42,10 @@ priv fn mv_relay_sec_wipe(mut t: MVRelaySecSut) {
 
 impl verify.Sut<MVRelayState, MVRelayAct> for MVRelaySecSut {
     fn reset(mut t: Self) {
-        p2p_conn.mn_wipe(mut t.a)
-        p2p_conn.mn_wipe(mut t.b)
+        provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
+            p2p_conn.mn_wipe(mut t.a)
+            p2p_conn.mn_wipe(mut t.b)
+        }
         t.a = t.tpl_a.clone()
         t.b = t.tpl_b.clone()
         t.phase = .Idle
@@ -65,7 +67,7 @@ impl verify.Sut<MVRelayState, MVRelayAct> for MVRelaySecSut {
             auth_seen: t.auth_seen, have_e1_auth: !t.auth_epoch1.is_empty(), seq_mask: t.seq_mask,
         }
     }
-    fn apply(mut t: Self, act: MVRelayAct) fails { verify.Refused } { provide { crypto.Unaudited } {
+    fn apply(mut t: Self, act: MVRelayAct) fails { verify.Refused } { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
         t.now += 1
         match act {
             .Wait => ()
@@ -189,7 +191,7 @@ test "mv_conform_dtls_session_replay" { provide { crypto.awslc.Sys, crypto.awslc
     }
 }}
 
-test "mv_conform_relay_sec" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
+test "mv_conform_relay_sec" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.Live } {
     let spec = RelaySecModel {}
     let g = verify.spec<RelaySecModel, MVRelayState, MVRelayAct>(spec).try_explore(verify.ExploreOptions { name: "relay_sec" })
     let t = mv_relay_sec_start()

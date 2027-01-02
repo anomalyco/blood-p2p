@@ -1,10 +1,21 @@
 import { identityFromSeed, verifyEd25519, type Identity } from "./signal.ts"
-import { toHex, type EnrollReq, type EnrollResp } from "./types.ts"
+import {
+  AeadAlg,
+  KexSuite,
+  MAX_KEX_BYTES,
+  MAX_PUBKEY_BYTES,
+  MAX_SIG_BYTES,
+  SigAlg,
+  computePeerId,
+  toHex,
+  type EnrollReq,
+  type EnrollResp,
+} from "./types.ts"
 
 export type { EnrollReq, EnrollResp }
 
-/** ALPN / protocol identifier for `opencode-pair-token/1`. */
-export const TOKEN_PAIR_PROTOCOL = "opencode-pair-token/1"
+/** ALPN / protocol identifier for `opencode-pair-token/2`. */
+export const TOKEN_PAIR_PROTOCOL = "opencode-pair-token/2"
 /** Raw pairing token entropy length in bytes (128 bits). */
 export const PAIR_TOKEN_BYTES = 16
 /** Canonical unpadded base64url pairing token length in ASCII characters. */
@@ -14,13 +25,12 @@ export const TOKEN_PAIR_DEFAULT_TTL_MS = 300_000
 /** Default maximum number of concurrently active pending tokens on a host. */
 export const TOKEN_PAIR_DEFAULT_MAX_ACTIVE = 8
 
-const WIRE_VERSION = 1
+const WIRE_VERSION = 2
 const MSG_REQ = 1
 const MSG_RESP = 2
-const REQ_AAD_LEN = 98
-const RESP_AAD_LEN = 66
+const REQ_HDR_LEN = 70
+const RESP_HDR_LEN = 38
 const TAG_LEN = 16
-const SIG_LEN = 64
 
 const MAX_ROLE_LEN = 64
 const MAX_NAME_LEN = 128
@@ -31,11 +41,13 @@ const MAX_RELAY_URL_LEN = 512
 const MAX_SERVER_NAME_LEN = 128
 const MAX_EXT_LEN = 1024
 
-const MIN_ENROLL_REQ_BODY = 32 + 6 + 1
-const MAX_ENROLL_REQ_BODY = 32 + 6 + MAX_ROLE_LEN + MAX_NAME_LEN + MAX_PLATFORM_LEN
-const MIN_ENROLL_RESP_BODY = 32 + 6 + 1
+const MIN_ENROLL_REQ_BODY = 1 + 2 + 1 + 6 + 1
+const MAX_ENROLL_REQ_BODY = 1 + 2 + MAX_PUBKEY_BYTES + 6 + MAX_ROLE_LEN + MAX_NAME_LEN + MAX_PLATFORM_LEN
+const MIN_ENROLL_RESP_BODY = 1 + 2 + 1 + 6 + 1 + 4
 const MAX_ENROLL_RESP_BODY =
-  32 +
+  1 +
+  2 +
+  MAX_PUBKEY_BYTES +
   6 +
   MAX_DEVICE_ID_LEN +
   MAX_NAME_LEN +
@@ -43,23 +55,22 @@ const MAX_ENROLL_RESP_BODY =
   (2 + MAX_SERVER_NAME_LEN) +
   (2 + MAX_EXT_LEN)
 
-const REQ_MIN_LEN = REQ_AAD_LEN + MIN_ENROLL_REQ_BODY + SIG_LEN + TAG_LEN
-const REQ_MAX_LEN = REQ_AAD_LEN + MAX_ENROLL_REQ_BODY + SIG_LEN + TAG_LEN
-const RESP_MIN_LEN = RESP_AAD_LEN + MIN_ENROLL_RESP_BODY + SIG_LEN + TAG_LEN
-const RESP_MAX_LEN = RESP_AAD_LEN + MAX_ENROLL_RESP_BODY + SIG_LEN + TAG_LEN
+const REQ_MIN_LEN = REQ_HDR_LEN + 1 + MIN_ENROLL_REQ_BODY + 3 + TAG_LEN
+const REQ_MAX_LEN = REQ_HDR_LEN + MAX_KEX_BYTES + MAX_ENROLL_REQ_BODY + 2 + MAX_SIG_BYTES + TAG_LEN
+const RESP_MIN_LEN = RESP_HDR_LEN + 1 + MIN_ENROLL_RESP_BODY + 3 + TAG_LEN
+const RESP_MAX_LEN = RESP_HDR_LEN + MAX_KEX_BYTES + MAX_ENROLL_RESP_BODY + 2 + MAX_SIG_BYTES + TAG_LEN
 
 const enc = new TextEncoder()
 const strictDec = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
 
-const SALT_BYTES = enc.encode("opencode-pair-token.v1.salt")
-const LOOKUP_INFO_BYTES = enc.encode("opencode-pair-token.v1.lookup")
-const LOOKUP_HASH_DOMAIN_BYTES = enc.encode("opencode-pair-token.v1.lookup-hash")
-const PSK_INFO_BYTES = enc.encode("opencode-pair-token.v1.psk")
-const REQ_INFO_BYTES = enc.encode("opencode-pair-token.v1.req")
-const RESP_INFO_BYTES = enc.encode("opencode-pair-token.v1.resp")
-const TRANSCRIPT_DOMAIN_BYTES = enc.encode("opencode-pair-token.v1.transcript")
-const JOINER_SIG_DOMAIN_BYTES = enc.encode("opencode-pair-token.v1.joiner-sig")
-const HOST_SIG_DOMAIN_BYTES = enc.encode("opencode-pair-token.v1.host-sig")
+const SALT_BYTES = enc.encode("opencode-pair-token.v2.salt")
+const LOOKUP_INFO_BYTES = enc.encode("opencode-pair-token.v2.lookup")
+const PSK_INFO_BYTES = enc.encode("opencode-pair-token.v2.psk")
+const REQ_INFO_BYTES = enc.encode("opencode-pair-token.v2.req")
+const RESP_INFO_BYTES = enc.encode("opencode-pair-token.v2.resp")
+const TRANSCRIPT_DOMAIN_BYTES = enc.encode("opencode-pair-token.v2.transcript")
+const JOINER_SIG_DOMAIN_BYTES = enc.encode("opencode-pair-token.v2.joiner-sig")
+const HOST_SIG_DOMAIN_BYTES = enc.encode("opencode-pair-token.v2.host-sig")
 const ZERO_NONCE_12 = new Uint8Array(12)
 const ZERO_32 = new Uint8Array(32)
 const X25519_PROBE_SEED = new Uint8Array(32).fill(1)
@@ -78,6 +89,7 @@ export type TokenPairErrorCode =
   | "non_ascii"
   | "invalid_token"
   | "invalid_params"
+  | "unsupported_alg"
   | "invalid_point"
   | "invalid_frame"
   | "too_large"
@@ -115,16 +127,32 @@ export interface TokenLookupKey {
   readonly lookupSeed: Uint8Array
   /** WebCrypto Ed25519 `Identity` derived from `lookupSeed` (pass to `SignalClient.pairPublish`). */
   readonly lookupIdentity: Identity
-  /** 32-byte Ed25519 lookup public key (pass to `SignalClient.pairLookup`). */
+  /** 32-byte raw Ed25519 lookup public key. */
   readonly lookupPub: Uint8Array
-  /** Lowercase 64-char hex Ed25519 lookup public key. */
+  /** Lowercase 64-char hex raw Ed25519 lookup public key. */
   readonly lookupPubHex: string
-  /** 32-byte `SHA-256("opencode-pair-token.v1.lookup-hash" || 0x00 || lookupPub)`. */
-  readonly lookupHash: Uint8Array
-  /** Independent secret 32-byte PSK used to authenticate/encrypt `opencode-pair-token/1`. */
+  /** Canonical 32-byte hashed `lookup_id` (pass to `SignalClient.pairLookup`). */
+  readonly lookupId: Uint8Array
+  /** Lowercase 64-char hex canonical `lookup_id` (pass to `SignalClient.pairLookup`). */
+  readonly lookupIdHex: string
+  /** Independent secret 32-byte PSK used to authenticate/encrypt `opencode-pair-token/2`. */
   readonly psk: Uint8Array
   /** Zeroes `lookupSeed` and `psk` in place. */
   wipe(): void
+}
+
+/** Verified joiner-side completion result carrying the derived 32-byte `serverPeerId`. */
+export interface TokenJoinResult extends EnrollResp {
+  readonly serverPeerId: Uint8Array
+  readonly serverPeerIdHex: string
+}
+
+/** Verified host-side claim result carrying the derived 32-byte `devicePeerId`. */
+export interface TokenClaimResult {
+  readonly id: TokenPairId
+  readonly req: EnrollReq
+  readonly devicePeerId: Uint8Array
+  readonly devicePeerIdHex: string
 }
 
 export interface TokenJoinerStartOptions {
@@ -331,16 +359,7 @@ async function hkdfExpand32(prk: Uint8Array, info: Uint8Array): Promise<Uint8Arr
   }
 }
 
-async function hkdfExpand16(prk: Uint8Array, info: Uint8Array): Promise<Uint8Array> {
-  const full = await hkdfExpand32(prk, info)
-  try {
-    return full.slice(0, 16)
-  } finally {
-    full.fill(0)
-  }
-}
-
-async function aes128GcmSeal(key: Uint8Array, aad: Uint8Array, plain: Uint8Array): Promise<Uint8Array> {
+async function aes256GcmSeal(key: Uint8Array, aad: Uint8Array, plain: Uint8Array): Promise<Uint8Array> {
   const ck = await crypto.subtle.importKey("raw", key as BufferSource, { name: "AES-GCM" }, false, ["encrypt"])
   const ct = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv: ZERO_NONCE_12, additionalData: aad as BufferSource, tagLength: 128 },
@@ -350,7 +369,7 @@ async function aes128GcmSeal(key: Uint8Array, aad: Uint8Array, plain: Uint8Array
   return new Uint8Array(ct)
 }
 
-async function aes128GcmOpen(key: Uint8Array, aad: Uint8Array, sealed: Uint8Array): Promise<Uint8Array> {
+async function aes256GcmOpen(key: Uint8Array, aad: Uint8Array, sealed: Uint8Array): Promise<Uint8Array> {
   const ck = await crypto.subtle.importKey("raw", key as BufferSource, { name: "AES-GCM" }, false, ["decrypt"])
   try {
     const pt = await crypto.subtle.decrypt(
@@ -360,7 +379,7 @@ async function aes128GcmOpen(key: Uint8Array, aad: Uint8Array, sealed: Uint8Arra
     )
     return new Uint8Array(pt)
   } catch {
-    throw new TokenPairError("bad_mac", "AES-128-GCM authentication failed")
+    throw new TokenPairError("bad_mac", "AES-256-GCM authentication failed")
   }
 }
 
@@ -451,11 +470,13 @@ function isCanonicalEd25519Scalar(sig: Uint8Array): boolean {
   return s0 < 0x5812_631a_5cf5_d3edn
 }
 
-async function verifyEd25519Strict(pub: Uint8Array, msg: Uint8Array, sig: Uint8Array): Promise<boolean> {
-  if (pub.byteLength !== 32 || sig.byteLength !== 64) return false
-  if (!isCanonicalEd25519Scalar(sig)) return false
-  if (!isStrictEd25519Point(pub, 0) || !isStrictEd25519Point(sig, 0)) return false
-  return verifyEd25519(pub, msg, sig)
+async function verifyIdSigStrict(sigAlg: number, pub: Uint8Array, msg: Uint8Array, sig: Uint8Array): Promise<void> {
+  if (sigAlg !== SigAlg.Ed25519) throw new TokenPairError("unsupported_alg", `unsupported sig_alg ${sigAlg}`)
+  if (pub.byteLength !== 32 || sig.byteLength !== 64) throw new TokenPairError("bad_signature", "invalid Ed25519 length")
+  if (!isCanonicalEd25519Scalar(sig) || !isStrictEd25519Point(pub, 0) || !isStrictEd25519Point(sig, 0)) {
+    throw new TokenPairError("bad_signature", "non-canonical or small-order Ed25519 key/signature")
+  }
+  if (!(await verifyEd25519(pub, msg, sig))) throw new TokenPairError("bad_signature", "invalid signature")
 }
 
 function isTokenLookupKey(v: string | Uint8Array | TokenLookupKey): v is TokenLookupKey {
@@ -464,7 +485,7 @@ function isTokenLookupKey(v: string | Uint8Array | TokenLookupKey): v is TokenLo
 
 async function resolveKeys(token: string | Uint8Array | TokenLookupKey): Promise<{ keys: TokenLookupKey; owned: boolean }> {
   if (isTokenLookupKey(token)) {
-    if (token.lookupHash.byteLength !== 32 || token.psk.byteLength !== 32) {
+    if (token.lookupId.byteLength !== 32 || token.psk.byteLength !== 32) {
       throw new TokenPairError("invalid_params", "invalid TokenLookupKey")
     }
     return { keys: token, owned: false }
@@ -503,7 +524,7 @@ export async function deriveTokenLookupKey(token: string | Uint8Array): Promise<
     lookupSeed = await hkdfExpand32(prk, LOOKUP_INFO_BYTES)
     const lookupIdentity = await identityFromSeed(lookupSeed)
     const lookupPub = lookupIdentity.publicKey.slice()
-    const lookupHash = await sha256(concatBytes(LOOKUP_HASH_DOMAIN_BYTES, new Uint8Array([0]), lookupPub))
+    const lookupId = lookupIdentity.peerId.slice()
     const psk = await hkdfExpand32(prk, PSK_INFO_BYTES)
     const seedRef = lookupSeed
     lookupSeed = undefined
@@ -512,7 +533,8 @@ export async function deriveTokenLookupKey(token: string | Uint8Array): Promise<
       lookupIdentity,
       lookupPub,
       lookupPubHex: toHex(lookupPub),
-      lookupHash,
+      lookupId,
+      lookupIdHex: toHex(lookupId),
       psk,
       wipe() {
         seedRef.fill(0)
@@ -557,35 +579,55 @@ function readU16StrBe(src: Uint8Array, view: DataView, pos: number, minLen: numb
   return [str, pos + n]
 }
 
+function readU16BytesBe(src: Uint8Array, view: DataView, pos: number, minLen: number, maxLen: number): [Uint8Array, number] {
+  if (pos > src.byteLength || src.byteLength - pos < 2) {
+    throw new TokenPairError("invalid_frame", "truncated u16 length")
+  }
+  const n = view.getUint16(pos, false)
+  pos += 2
+  if (n < minLen) throw new TokenPairError("invalid_frame", "bytes field below minimum length")
+  if (n > maxLen) throw new TokenPairError("too_large", "bytes field exceeds maximum length")
+  if (src.byteLength - pos < n) throw new TokenPairError("invalid_frame", "truncated bytes field")
+  return [src.slice(pos, pos + n), pos + n]
+}
+
+function u16Prefix(b: Uint8Array): Uint8Array {
+  const out = new Uint8Array(2 + b.byteLength)
+  new DataView(out.buffer).setUint16(0, b.byteLength, false)
+  out.set(b, 2)
+  return out
+}
+
 function encodeEnrollReqBody(req: EnrollReq): Uint8Array {
-  if (req.ed25519Pub.byteLength !== 32) throw new TokenPairError("invalid_params", "ed25519Pub must be 32 bytes")
+  if (req.devicePub.byteLength < 1) throw new TokenPairError("invalid_frame", "devicePub is empty")
+  if (req.devicePub.byteLength > MAX_PUBKEY_BYTES) throw new TokenPairError("too_large", "devicePub too large")
   const role = encodeU16StrBytes(req.role, 1, MAX_ROLE_LEN)
   const name = encodeU16StrBytes(req.name, 0, MAX_NAME_LEN)
   const platform = encodeU16StrBytes(req.platform, 0, MAX_PLATFORM_LEN)
-  const out = new Uint8Array(32 + 6 + role.byteLength + name.byteLength + platform.byteLength)
+  const out = new Uint8Array(3 + req.devicePub.byteLength + 6 + role.byteLength + name.byteLength + platform.byteLength)
   const view = new DataView(out.buffer)
-  out.set(req.ed25519Pub, 0)
-  let pos = 32
+  out[0] = req.deviceSigAlg
+  let pos = writeU16Bytes(out, view, 1, req.devicePub)
   pos = writeU16Bytes(out, view, pos, role)
   pos = writeU16Bytes(out, view, pos, name)
   writeU16Bytes(out, view, pos, platform)
   return out
 }
 
-function decodeEnrollReqBody(body: Uint8Array): EnrollReq {
-  if (body.byteLength < MIN_ENROLL_REQ_BODY) throw new TokenPairError("invalid_frame", "truncated EnrollReq")
-  if (body.byteLength > MAX_ENROLL_REQ_BODY) throw new TokenPairError("too_large", "oversized EnrollReq")
-  const view = new DataView(body.buffer, body.byteOffset, body.byteLength)
-  const ed25519Pub = body.slice(0, 32)
-  const [role, p1] = readU16StrBe(body, view, 32, 1, MAX_ROLE_LEN)
-  const [name, p2] = readU16StrBe(body, view, p1, 0, MAX_NAME_LEN)
-  const [platform, p3] = readU16StrBe(body, view, p2, 0, MAX_PLATFORM_LEN)
-  if (p3 !== body.byteLength) throw new TokenPairError("invalid_frame", "trailing bytes in EnrollReq")
-  return { ed25519Pub, role, name, platform }
+function decodeEnrollReqPrefix(src: Uint8Array): [EnrollReq, number] {
+  if (src.byteLength < MIN_ENROLL_REQ_BODY) throw new TokenPairError("invalid_frame", "truncated EnrollReq")
+  const view = new DataView(src.buffer, src.byteOffset, src.byteLength)
+  const deviceSigAlg = src[0]!
+  const [devicePub, p0] = readU16BytesBe(src, view, 1, 1, MAX_PUBKEY_BYTES)
+  const [role, p1] = readU16StrBe(src, view, p0, 1, MAX_ROLE_LEN)
+  const [name, p2] = readU16StrBe(src, view, p1, 0, MAX_NAME_LEN)
+  const [platform, p3] = readU16StrBe(src, view, p2, 0, MAX_PLATFORM_LEN)
+  return [{ deviceSigAlg, devicePub, role, name, platform }, p3]
 }
 
 function encodeEnrollRespBody(resp: EnrollResp): Uint8Array {
-  if (resp.serverPub.byteLength !== 32) throw new TokenPairError("invalid_params", "serverPub must be 32 bytes")
+  if (resp.serverPub.byteLength < 1) throw new TokenPairError("invalid_frame", "serverPub is empty")
+  if (resp.serverPub.byteLength > MAX_PUBKEY_BYTES) throw new TokenPairError("too_large", "serverPub too large")
   if (resp.relayUrls.length > MAX_RELAY_URLS) throw new TokenPairError("too_large", "too many relayUrls")
   const deviceId = encodeU16StrBytes(resp.deviceId, 1, MAX_DEVICE_ID_LEN)
   const assignedName = encodeU16StrBytes(resp.assignedName, 0, MAX_NAME_LEN)
@@ -593,75 +635,68 @@ function encodeEnrollRespBody(resp: EnrollResp): Uint8Array {
   const serverName = encodeU16StrBytes(resp.serverName ?? "", 0, MAX_SERVER_NAME_LEN)
   const ext = resp.ext ?? new Uint8Array(0)
   if (ext.byteLength > MAX_EXT_LEN) throw new TokenPairError("too_large", "ext exceeds maximum length")
-  const hasExt = ext.byteLength > 0
-  const hasTail = serverName.byteLength > 0 || hasExt
   let urlBytes = 0
   for (const u of urls) urlBytes += 2 + u.byteLength
-  const tailBytes = hasTail ? 2 + serverName.byteLength + (hasExt ? 2 + ext.byteLength : 0) : 0
-  const out = new Uint8Array(32 + 6 + deviceId.byteLength + assignedName.byteLength + urlBytes + tailBytes)
+  const out = new Uint8Array(
+    3 + resp.serverPub.byteLength + 6 + deviceId.byteLength + assignedName.byteLength +
+      urlBytes + 2 + serverName.byteLength + 2 + ext.byteLength,
+  )
   const view = new DataView(out.buffer)
-  out.set(resp.serverPub, 0)
-  let pos = 32
+  out[0] = resp.serverSigAlg
+  let pos = writeU16Bytes(out, view, 1, resp.serverPub)
   pos = writeU16Bytes(out, view, pos, deviceId)
   pos = writeU16Bytes(out, view, pos, assignedName)
   view.setUint16(pos, urls.length, false)
   pos += 2
   for (const u of urls) pos = writeU16Bytes(out, view, pos, u)
-  if (hasTail) {
-    pos = writeU16Bytes(out, view, pos, serverName)
-    if (hasExt) writeU16Bytes(out, view, pos, ext)
-  }
+  pos = writeU16Bytes(out, view, pos, serverName)
+  writeU16Bytes(out, view, pos, ext)
   return out
 }
 
-function decodeEnrollRespBody(body: Uint8Array): EnrollResp {
-  if (body.byteLength < MIN_ENROLL_RESP_BODY) throw new TokenPairError("invalid_frame", "truncated EnrollResp")
-  if (body.byteLength > MAX_ENROLL_RESP_BODY) throw new TokenPairError("too_large", "oversized EnrollResp")
-  const view = new DataView(body.buffer, body.byteOffset, body.byteLength)
-  const serverPub = body.slice(0, 32)
-  const [deviceId, p1] = readU16StrBe(body, view, 32, 1, MAX_DEVICE_ID_LEN)
-  const [assignedName, p2] = readU16StrBe(body, view, p1, 0, MAX_NAME_LEN)
-  if (body.byteLength - p2 < 2) throw new TokenPairError("invalid_frame", "truncated relayUrls count")
+function decodeEnrollRespPrefix(src: Uint8Array): [EnrollResp, number] {
+  if (src.byteLength < MIN_ENROLL_RESP_BODY) throw new TokenPairError("invalid_frame", "truncated EnrollResp")
+  const view = new DataView(src.buffer, src.byteOffset, src.byteLength)
+  const serverSigAlg = src[0]!
+  const [serverPub, p0] = readU16BytesBe(src, view, 1, 1, MAX_PUBKEY_BYTES)
+  const [deviceId, p1] = readU16StrBe(src, view, p0, 1, MAX_DEVICE_ID_LEN)
+  const [assignedName, p2] = readU16StrBe(src, view, p1, 0, MAX_NAME_LEN)
+  if (src.byteLength - p2 < 2) throw new TokenPairError("invalid_frame", "truncated relayUrls count")
   const count = view.getUint16(p2, false)
   let pos = p2 + 2
   if (count > MAX_RELAY_URLS) throw new TokenPairError("too_large", "too many relayUrls")
   const relayUrls: string[] = []
   for (let i = 0; i < count; i++) {
-    const [u, next] = readU16StrBe(body, view, pos, 1, MAX_RELAY_URL_LEN)
+    const [u, next] = readU16StrBe(src, view, pos, 1, MAX_RELAY_URL_LEN)
     relayUrls.push(u)
     pos = next
   }
-  let serverName: string | undefined
-  let ext: Uint8Array | undefined
-  if (pos < body.byteLength) {
-    const [sn, next] = readU16StrBe(body, view, pos, 0, MAX_SERVER_NAME_LEN)
-    if (sn.length > 0) serverName = sn
-    pos = next
-  }
-  if (pos < body.byteLength) {
-    if (body.byteLength - pos < 2) throw new TokenPairError("invalid_frame", "truncated ext length")
-    const elen = view.getUint16(pos, false)
-    pos += 2
-    if (elen > MAX_EXT_LEN) throw new TokenPairError("too_large", "ext exceeds maximum length")
-    if (body.byteLength - pos < elen) throw new TokenPairError("invalid_frame", "truncated ext body")
-    if (elen > 0) ext = body.slice(pos, pos + elen)
-    pos += elen
-  }
-  if (pos !== body.byteLength) throw new TokenPairError("invalid_frame", "trailing bytes in EnrollResp")
-  return {
-    serverPub,
-    deviceId,
-    assignedName,
-    relayUrls,
-    ...(serverName !== undefined ? { serverName } : {}),
-    ...(ext !== undefined ? { ext } : {}),
-  }
+  const [sn, p3] = readU16StrBe(src, view, pos, 0, MAX_SERVER_NAME_LEN)
+  const [extBytes, p4] = readU16BytesBe(src, view, p3, 0, MAX_EXT_LEN)
+  return [
+    {
+      serverSigAlg,
+      serverPub,
+      deviceId,
+      assignedName,
+      relayUrls,
+      ...(sn.length > 0 ? { serverName: sn } : {}),
+      ...(extBytes.byteLength > 0 ? { ext: extBytes } : {}),
+    },
+    p4,
+  ]
 }
 
-async function deriveReqKey(psk: Uint8Array, nonceJ: Uint8Array, ephJ: Uint8Array): Promise<Uint8Array> {
-  const info = concatBytes(REQ_INFO_BYTES, nonceJ, ephJ)
+async function deriveReqKey(
+  psk: Uint8Array,
+  kexSuite: number,
+  aeadAlg: number,
+  nonceJ: Uint8Array,
+  ephJ: Uint8Array,
+): Promise<Uint8Array> {
+  const info = concatBytes(REQ_INFO_BYTES, new Uint8Array([kexSuite, aeadAlg]), nonceJ, ephJ)
   try {
-    return await hkdfExpand16(psk, info)
+    return await hkdfExpand32(psk, info)
   } finally {
     info.fill(0)
   }
@@ -671,7 +706,7 @@ async function deriveRespKey(psk: Uint8Array, dh: Uint8Array, th: Uint8Array): P
   const prk = await hmacSha256(psk, dh)
   const info = concatBytes(RESP_INFO_BYTES, th)
   try {
-    return await hkdfExpand16(prk, info)
+    return await hkdfExpand32(prk, info)
   } finally {
     prk.fill(0)
     info.fill(0)
@@ -697,23 +732,38 @@ async function hostSigMsg(th: Uint8Array, body: Uint8Array): Promise<Uint8Array>
   return concatBytes(HOST_SIG_DOMAIN_BYTES, new Uint8Array([0]), th, digest)
 }
 
-function peekReqLookupHash(reqFrame: Uint8Array): Uint8Array {
+function peekReqHeader(reqFrame: Uint8Array): { lookupId: Uint8Array; kexSuite: number; aeadAlg: number; ephLen: number } {
   if (reqFrame.byteLength > REQ_MAX_LEN) throw new TokenPairError("too_large", "TokenReq exceeds max size")
   if (reqFrame.byteLength < REQ_MIN_LEN) throw new TokenPairError("invalid_frame", "TokenReq too short")
   if (reqFrame[0] !== WIRE_VERSION || reqFrame[1] !== MSG_REQ) {
     throw new TokenPairError("invalid_frame", "invalid TokenReq version or kind")
   }
-  return reqFrame.subarray(2, 34)
+  const kexSuite = reqFrame[2]!
+  const aeadAlg = reqFrame[3]!
+  if (kexSuite !== KexSuite.X25519 || aeadAlg !== AeadAlg.Aes256Gcm) {
+    throw new TokenPairError("unsupported_alg", "unsupported TokenReq kex_suite or aead_alg")
+  }
+  const ephLen = new DataView(reqFrame.buffer, reqFrame.byteOffset, reqFrame.byteLength).getUint16(68, false)
+  if (ephLen === 0) throw new TokenPairError("invalid_frame", "empty eph_j")
+  if (ephLen > MAX_KEX_BYTES) throw new TokenPairError("too_large", "eph_j exceeds max size")
+  if (reqFrame.byteLength < REQ_HDR_LEN + ephLen + MIN_ENROLL_REQ_BODY + 3 + TAG_LEN) {
+    throw new TokenPairError("invalid_frame", "truncated TokenReq")
+  }
+  return { lookupId: reqFrame.subarray(4, 36), kexSuite, aeadAlg, ephLen }
 }
 
-/** Joiner-side single-use `opencode-pair-token/1` session (pure WebCrypto). */
+/** Joiner-side single-use `opencode-pair-token/2` session (pure WebCrypto). */
 export class TokenPairJoiner {
   #state: TokenJoinerState = "awaiting-resp"
+  #kexSuite: number
+  #aeadAlg: number
   #psk: Uint8Array
   #ephJPriv: CryptoKey | null
   #reqFrame: Uint8Array
 
-  private constructor(psk: Uint8Array, ephJPriv: CryptoKey, reqFrame: Uint8Array) {
+  private constructor(kexSuite: number, aeadAlg: number, psk: Uint8Array, ephJPriv: CryptoKey, reqFrame: Uint8Array) {
+    this.#kexSuite = kexSuite
+    this.#aeadAlg = aeadAlg
     this.#psk = psk
     this.#ephJPriv = ephJPriv
     this.#reqFrame = reqFrame
@@ -732,10 +782,15 @@ export class TokenPairJoiner {
 
   /** Creates a `TokenPairJoiner` and its encrypted, signed `TokenReq` frame. */
   static async start(options: TokenJoinerStartOptions): Promise<{ joiner: TokenPairJoiner; request: Uint8Array }> {
-    const joinerId = await resolveIdentity(options.joinerKey)
-    if (!ctEq(options.req.ed25519Pub, joinerId.publicKey)) {
-      throw new TokenPairError("identity_mismatch", "req.ed25519Pub does not match joinerKey")
+    if (options.req.deviceSigAlg !== SigAlg.Ed25519) {
+      throw new TokenPairError("unsupported_alg", `unsupported deviceSigAlg ${options.req.deviceSigAlg}`)
     }
+    const joinerId = await resolveIdentity(options.joinerKey)
+    if (joinerId.sigAlg !== options.req.deviceSigAlg || !ctEq(options.req.devicePub, joinerId.publicKey)) {
+      throw new TokenPairError("identity_mismatch", "req.devicePub does not match joinerKey")
+    }
+    const kexSuite = KexSuite.X25519
+    const aeadAlg = AeadAlg.Aes256Gcm
     const { keys, owned } = await resolveKeys(options.token)
     const nonceJ = checkNonce32(options.nonceJ)
     let kReq: Uint8Array | undefined
@@ -743,23 +798,26 @@ export class TokenPairJoiner {
     let pt: Uint8Array | undefined
     try {
       const eph = await x25519KeyPair(options.ephJSeed)
-      const reqAad = new Uint8Array(REQ_AAD_LEN)
+      const reqAad = new Uint8Array(REQ_HDR_LEN + eph.publicKey.byteLength)
       reqAad[0] = WIRE_VERSION
       reqAad[1] = MSG_REQ
-      reqAad.set(keys.lookupHash, 2)
-      reqAad.set(nonceJ, 34)
-      reqAad.set(eph.publicKey, 66)
+      reqAad[2] = kexSuite
+      reqAad[3] = aeadAlg
+      reqAad.set(keys.lookupId, 4)
+      reqAad.set(nonceJ, 36)
+      new DataView(reqAad.buffer).setUint16(68, eph.publicKey.byteLength, false)
+      reqAad.set(eph.publicKey, REQ_HDR_LEN)
 
-      kReq = await deriveReqKey(keys.psk, nonceJ, eph.publicKey)
+      kReq = await deriveReqKey(keys.psk, kexSuite, aeadAlg, nonceJ, eph.publicKey)
       body = encodeEnrollReqBody(options.req)
       const sigMsg = await joinerSigMsg(reqAad, body)
       const sig = await joinerId.sign(sigMsg)
       sigMsg.fill(0)
 
-      pt = concatBytes(body, sig)
-      const ct = await aes128GcmSeal(kReq, reqAad, pt)
+      pt = concatBytes(body, u16Prefix(sig))
+      const ct = await aes256GcmSeal(kReq, reqAad, pt)
       const request = concatBytes(reqAad, ct)
-      const joiner = new TokenPairJoiner(keys.psk.slice(), eph.privateKey, request.slice())
+      const joiner = new TokenPairJoiner(kexSuite, aeadAlg, keys.psk.slice(), eph.privateKey, request.slice())
       return { joiner, request }
     } finally {
       nonceJ.fill(0)
@@ -774,11 +832,12 @@ export class TokenPairJoiner {
    * Verifies and decrypts `TokenResp`, checks `host_sig` against `resp.serverPub`,
    * wipes secrets, and marks the session complete (or failed on error).
    */
-  async finish(respBytes: Uint8Array): Promise<EnrollResp> {
+  async finish(respBytes: Uint8Array): Promise<TokenJoinResult> {
     if (this.#state !== "awaiting-resp" || this.#ephJPriv === null) {
       throw new TokenPairError("bad_state", `cannot finish in state ${this.#state}`)
     }
-    // Claim the single-use session immediately before awaiting to prevent concurrent double-finish.
+    const wantKex = this.#kexSuite
+    const wantAead = this.#aeadAlg
     const ephJPriv = this.#ephJPriv
     const psk = this.#psk.slice()
     const reqFrame = this.#reqFrame.slice()
@@ -794,27 +853,43 @@ export class TokenPairJoiner {
       if (respBytes[0] !== WIRE_VERSION || respBytes[1] !== MSG_RESP) {
         throw new TokenPairError("invalid_frame", "invalid TokenResp version or kind")
       }
-      const respAad = respBytes.subarray(0, RESP_AAD_LEN)
-      const respCt = respBytes.subarray(RESP_AAD_LEN)
-      const ephH = respAad.subarray(34, 66)
+      const kexSuite = respBytes[2]!
+      const aeadAlg = respBytes[3]!
+      if (kexSuite !== wantKex || aeadAlg !== wantAead) {
+        throw new TokenPairError("unsupported_alg", "TokenResp suite mismatch")
+      }
+      const ephLen = new DataView(respBytes.buffer, respBytes.byteOffset, respBytes.byteLength).getUint16(36, false)
+      if (ephLen === 0) throw new TokenPairError("invalid_frame", "empty eph_h")
+      if (ephLen > MAX_KEX_BYTES) throw new TokenPairError("too_large", "eph_h exceeds max size")
+      if (kexSuite === KexSuite.X25519 && ephLen !== 32) {
+        throw new TokenPairError("invalid_frame", "invalid X25519 eph_h length")
+      }
+      const aadLen = RESP_HDR_LEN + ephLen
+      if (respBytes.byteLength < aadLen + MIN_ENROLL_RESP_BODY + 3 + TAG_LEN) {
+        throw new TokenPairError("invalid_frame", "truncated TokenResp")
+      }
+      const respAad = respBytes.subarray(0, aadLen)
+      const respCt = respBytes.subarray(aadLen)
+      const ephH = respAad.subarray(RESP_HDR_LEN, aadLen)
 
       dh = await x25519Shared(ephJPriv, ephH)
       const th = await transcriptHash(reqFrame, respAad)
       kResp = await deriveRespKey(psk, dh, th)
-      pt = await aes128GcmOpen(kResp, respAad, respCt)
-      if (pt.byteLength < MIN_ENROLL_RESP_BODY + SIG_LEN) {
-        throw new TokenPairError("invalid_frame", "truncated TokenResp plaintext")
-      }
-      const bodyEnd = pt.byteLength - SIG_LEN
+      pt = await aes256GcmOpen(kResp, respAad, respCt)
+      const [resp, bodyEnd] = decodeEnrollRespPrefix(pt)
+      const ptView = new DataView(pt.buffer, pt.byteOffset, pt.byteLength)
+      const [sig, endPos] = readU16BytesBe(pt, ptView, bodyEnd, 1, MAX_SIG_BYTES)
+      if (endPos !== pt.byteLength) throw new TokenPairError("invalid_frame", "trailing bytes in TokenResp")
       const body = pt.subarray(0, bodyEnd)
-      const sig = pt.subarray(bodyEnd)
-      const resp = decodeEnrollRespBody(body)
       const sigMsg = await hostSigMsg(th, body)
-      const ok = await verifyEd25519Strict(resp.serverPub, sigMsg, sig)
-      sigMsg.fill(0)
-      if (!ok) throw new TokenPairError("bad_signature", "invalid host_sig")
+      try {
+        await verifyIdSigStrict(resp.serverSigAlg, resp.serverPub, sigMsg, sig)
+      } finally {
+        sigMsg.fill(0)
+      }
+      const serverPeerId = await computePeerId(resp.serverSigAlg, resp.serverPub)
       this.#state = "completed"
-      return resp
+      return { ...resp, serverPeerId, serverPeerIdHex: toHex(serverPeerId) }
     } finally {
       psk.fill(0)
       reqFrame.fill(0)
@@ -829,8 +904,10 @@ interface TokenSlot {
   occupied: boolean
   gen: number
   state: TokenHostState
-  lookupHash: Uint8Array
+  lookupId: Uint8Array
   psk: Uint8Array
+  kexSuite: number
+  aeadAlg: number
   ephJ: Uint8Array
   reqFrame: Uint8Array
   expiresMs: number
@@ -878,7 +955,7 @@ export class TokenPairTable {
     for (const s of this.#slots) {
       if (s.occupied && (isTerminal(s.state) || nowMs >= s.expiresMs)) {
         wipeSlot(s)
-        s.lookupHash.fill(0)
+        s.lookupId.fill(0)
         s.occupied = false
         s.gen = 0
         freed++
@@ -913,7 +990,7 @@ export class TokenPairTable {
     }
     this.prune(nowMs)
     for (const s of this.#slots) {
-      if (s.occupied && ctEq(s.lookupHash, keys.lookupHash)) {
+      if (s.occupied && ctEq(s.lookupId, keys.lookupId)) {
         if (owned) keys.wipe()
         throw new TokenPairError("already_claimed", "token already present in table")
       }
@@ -928,8 +1005,10 @@ export class TokenPairTable {
       occupied: true,
       gen,
       state: "pending",
-      lookupHash: keys.lookupHash.slice(),
+      lookupId: keys.lookupId.slice(),
       psk: keys.psk.slice(),
+      kexSuite: KexSuite.X25519,
+      aeadAlg: AeadAlg.Aes256Gcm,
       ephJ: new Uint8Array(32),
       reqFrame: new Uint8Array(0),
       expiresMs,
@@ -949,14 +1028,14 @@ export class TokenPairTable {
    * Verifies a `TokenReq` and claims the matching pending token only after decrypt + sig succeed.
    * Failed attempts do NOT burn the pending token. Replays fail with `already_claimed`.
    */
-  async claim(reqBytes: Uint8Array, nowMs = Date.now()): Promise<{ id: TokenPairId; req: EnrollReq }> {
-    const lookupHash = peekReqLookupHash(reqBytes)
+  async claim(reqBytes: Uint8Array, nowMs = Date.now()): Promise<TokenClaimResult> {
+    const { lookupId, kexSuite, aeadAlg, ephLen } = peekReqHeader(reqBytes)
     let foundIdx = -1
     for (let i = 0; i < this.#slots.length; i++) {
       const s = this.#slots[i]!
-      if (s.occupied && ctEq(s.lookupHash, lookupHash)) foundIdx = i
+      if (s.occupied && ctEq(s.lookupId, lookupId)) foundIdx = i
     }
-    if (foundIdx < 0) throw new TokenPairError("not_found", "unknown lookup_hash")
+    if (foundIdx < 0) throw new TokenPairError("not_found", "unknown lookup_id")
     const slot = this.#slots[foundIdx]!
     const gen = slot.gen
     if (nowMs >= slot.expiresMs) {
@@ -968,32 +1047,36 @@ export class TokenPairTable {
       throw new TokenPairError("already_claimed", "pairing token already claimed")
     }
     if (slot.state === "expired") throw new TokenPairError("expired", "pairing token expired")
+    if (kexSuite === KexSuite.X25519 && ephLen !== 32) {
+      throw new TokenPairError("invalid_frame", "invalid X25519 eph_j length")
+    }
 
     const reqCopy = reqBytes.slice()
-    const reqAad = reqCopy.subarray(0, REQ_AAD_LEN)
-    const reqCt = reqCopy.subarray(REQ_AAD_LEN)
-    const nonceJ = reqAad.subarray(34, 66)
-    const ephJ = reqAad.subarray(66, 98)
+    const aadLen = REQ_HDR_LEN + ephLen
+    const reqAad = reqCopy.subarray(0, aadLen)
+    const reqCt = reqCopy.subarray(aadLen)
+    const nonceJ = reqAad.subarray(36, 68)
+    const ephJ = reqAad.subarray(REQ_HDR_LEN, aadLen)
     const psk = slot.psk.slice()
     let kReq: Uint8Array | undefined
     let pt: Uint8Array | undefined
     try {
-      kReq = await deriveReqKey(psk, nonceJ, ephJ)
-      pt = await aes128GcmOpen(kReq, reqAad, reqCt)
-      if (pt.byteLength < MIN_ENROLL_REQ_BODY + SIG_LEN) {
-        throw new TokenPairError("invalid_frame", "truncated TokenReq plaintext")
-      }
-      const bodyEnd = pt.byteLength - SIG_LEN
+      kReq = await deriveReqKey(psk, kexSuite, aeadAlg, nonceJ, ephJ)
+      pt = await aes256GcmOpen(kReq, reqAad, reqCt)
+      const [req, bodyEnd] = decodeEnrollReqPrefix(pt)
+      const ptView = new DataView(pt.buffer, pt.byteOffset, pt.byteLength)
+      const [sig, endPos] = readU16BytesBe(pt, ptView, bodyEnd, 1, MAX_SIG_BYTES)
+      if (endPos !== pt.byteLength) throw new TokenPairError("invalid_frame", "trailing bytes in TokenReq")
       const body = pt.subarray(0, bodyEnd)
-      const sig = pt.subarray(bodyEnd)
-      const req = decodeEnrollReqBody(body)
       const sigMsg = await joinerSigMsg(reqAad, body)
-      const ok = await verifyEd25519Strict(req.ed25519Pub, sigMsg, sig)
-      sigMsg.fill(0)
-      if (!ok) throw new TokenPairError("bad_signature", "invalid joiner_sig")
+      try {
+        await verifyIdSigStrict(req.deviceSigAlg, req.devicePub, sigMsg, sig)
+      } finally {
+        sigMsg.fill(0)
+      }
       await x25519CheckPeer(ephJ)
+      const devicePeerId = await computePeerId(req.deviceSigAlg, req.devicePub)
 
-      // Re-check slot state after async WebCrypto awaits to prevent concurrent double-claim.
       const cur = this.#slots[foundIdx]
       if (!cur || !cur.occupied || cur.gen !== gen) {
         throw new TokenPairError("not_found", "pairing token removed during verification")
@@ -1006,10 +1089,12 @@ export class TokenPairTable {
       if (cur.state !== "pending") {
         throw new TokenPairError("already_claimed", "pairing token already claimed")
       }
+      cur.kexSuite = kexSuite
+      cur.aeadAlg = aeadAlg
       cur.ephJ.set(ephJ)
       cur.reqFrame = reqCopy
       cur.state = "claimed"
-      return { id: { slot: foundIdx, gen }, req }
+      return { id: { slot: foundIdx, gen }, req, devicePeerId, devicePeerIdHex: toHex(devicePeerId) }
     } finally {
       psk.fill(0)
       kReq?.fill(0)
@@ -1035,10 +1120,15 @@ export class TokenPairTable {
     if (slot.state !== "claimed") {
       throw new TokenPairError("bad_state", `cannot respond in state ${slot.state}`)
     }
+    if (resp.serverSigAlg !== SigAlg.Ed25519) {
+      throw new TokenPairError("unsupported_alg", `unsupported serverSigAlg ${resp.serverSigAlg}`)
+    }
     const serverId = await resolveIdentity(serverKey)
-    if (!ctEq(resp.serverPub, serverId.publicKey)) {
+    if (serverId.sigAlg !== resp.serverSigAlg || !ctEq(resp.serverPub, serverId.publicKey)) {
       throw new TokenPairError("identity_mismatch", "resp.serverPub does not match serverKey")
     }
+    const kexSuite = slot.kexSuite
+    const aeadAlg = slot.aeadAlg
     const nonceH = checkNonce32(options?.nonceH)
     const psk = slot.psk.slice()
     const ephJ = slot.ephJ.slice()
@@ -1050,11 +1140,14 @@ export class TokenPairTable {
     try {
       const eph = await x25519KeyPair(options?.ephHSeed)
       dh = await x25519Shared(eph.privateKey, ephJ)
-      const respAad = new Uint8Array(RESP_AAD_LEN)
+      const respAad = new Uint8Array(RESP_HDR_LEN + eph.publicKey.byteLength)
       respAad[0] = WIRE_VERSION
       respAad[1] = MSG_RESP
-      respAad.set(nonceH, 2)
-      respAad.set(eph.publicKey, 34)
+      respAad[2] = kexSuite
+      respAad[3] = aeadAlg
+      respAad.set(nonceH, 4)
+      new DataView(respAad.buffer).setUint16(36, eph.publicKey.byteLength, false)
+      respAad.set(eph.publicKey, RESP_HDR_LEN)
 
       const th = await transcriptHash(reqFrame, respAad)
       kResp = await deriveRespKey(psk, dh, th)
@@ -1063,8 +1156,8 @@ export class TokenPairTable {
       const sig = await serverId.sign(sigMsg)
       sigMsg.fill(0)
 
-      pt = concatBytes(body, sig)
-      const ct = await aes128GcmSeal(kResp, respAad, pt)
+      pt = concatBytes(body, u16Prefix(sig))
+      const ct = await aes256GcmSeal(kResp, respAad, pt)
 
       const cur = this.#validSlot(id)
       if (!cur || cur.state !== "claimed") {
@@ -1090,7 +1183,7 @@ export class TokenPairTable {
     const s = this.#validSlot(id)
     if (!s) return false
     wipeSlot(s)
-    s.lookupHash.fill(0)
+    s.lookupId.fill(0)
     s.occupied = false
     s.gen = 0
     return true
@@ -1101,7 +1194,7 @@ export class TokenPairTable {
     for (const s of this.#slots) {
       if (s.occupied) {
         wipeSlot(s)
-        s.lookupHash.fill(0)
+        s.lookupId.fill(0)
         s.occupied = false
         s.gen = 0
       }

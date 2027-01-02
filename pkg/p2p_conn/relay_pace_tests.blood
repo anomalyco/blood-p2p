@@ -63,7 +63,7 @@ priv fn rp_test_config(a: bool) -> P2pConfig needs { crypto.Crypto } {
     let cfg = mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, seed, a,
         if a { "left" } else { "right" }, if a { "localAlicePassword123455" } else { "localBobPassword1234567" },
         if a { 9 } else { 5 })
-    cfg.expected_peer_key = .Some(p2p_core.mc_ed25519_public(other))
+    cfg.expected_peer_id = .Some(p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public(other)))
     cfg.idle_timeout_ms = 0
     cfg.path.idle_timeout_ms = 0
     cfg.path.probe_interval_ms = 0
@@ -91,7 +91,7 @@ priv fn rp_setup_push(mut q: std.VecDeque<(bool, Vec<u8>)>, left: bool, move act
     }
 }
 
-priv fn rp_setup_route(mut a: P2pConn, mut b: P2pConn, left: bool, move actions: Vec<P2pAction>, now_ns: u64) needs { crypto.Crypto } {
+priv fn rp_setup_route(mut a: P2pConn, mut b: P2pConn, left: bool, move actions: Vec<P2pAction>, now_ns: u64) needs { crypto.Crypto, dtls.Dtls } {
     let q: std.VecDeque<(bool, Vec<u8>)> = std.VecDeque.new()
     rp_setup_push(mut q, left, move actions)
     while !q.is_empty() {
@@ -190,7 +190,7 @@ priv fn rp_handle_a_actions(mut s: RpSim, move actions: Vec<P2pAction>, now_ms: 
     }
 }
 
-priv fn rp_deliver_due_b(mut s: RpSim, now_ms: u64) needs { crypto.Crypto } {
+priv fn rp_deliver_due_b(mut s: RpSim, now_ms: u64) needs { crypto.Crypto, dtls.Dtls } {
     while !s.to_b.is_empty() {
         let .Some(front) = s.to_b.front() else { break }
         if front.due_ms > now_ms { break }
@@ -202,7 +202,7 @@ priv fn rp_deliver_due_b(mut s: RpSim, now_ms: u64) needs { crypto.Crypto } {
     }
 }
 
-priv fn rp_deliver_due_a(mut s: RpSim, now_ms: u64) needs { crypto.Crypto } {
+priv fn rp_deliver_due_a(mut s: RpSim, now_ms: u64) needs { crypto.Crypto, dtls.Dtls } {
     while !s.to_a.is_empty() {
         let .Some(front) = s.to_a.front() else { break }
         if front.due_ms > now_ms { break }
@@ -214,7 +214,7 @@ priv fn rp_deliver_due_a(mut s: RpSim, now_ms: u64) needs { crypto.Crypto } {
     }
 }
 
-priv fn rp_timers(mut s: RpSim, now_ms: u64) needs { crypto.Crypto } {
+priv fn rp_timers(mut s: RpSim, now_ms: u64) needs { crypto.Crypto, dtls.Dtls } {
     let now_ns = now_ms.saturating_mul(RPT_NS_PER_MS)
     let a_actions = mn_on_timer(mut s.a, now_ns)
     rp_handle_a_actions(mut s, move a_actions, now_ms)
@@ -222,7 +222,7 @@ priv fn rp_timers(mut s: RpSim, now_ms: u64) needs { crypto.Crypto } {
     rp_handle_b_actions(mut s, move b_actions, now_ms)
 }
 
-priv fn rp_try_send(mut s: RpSim, chunk: [u8], now_ms: u64) needs { crypto.Crypto } {
+priv fn rp_try_send(mut s: RpSim, chunk: [u8], now_ms: u64) needs { crypto.Crypto, dtls.Dtls } {
     if s.a_closed || s.b_closed { return }
     let now_ns = now_ms.saturating_mul(RPT_NS_PER_MS)
     while s.app_sent < s.total_bytes {
@@ -267,7 +267,7 @@ priv fn rp_limits(rate_enabled: bool, max_tx_buf: u64) -> p2p_relay.RelayLimits 
     }
 }
 
-priv fn rp_run_lim(total_bytes: u64, rtt_ms: u64, drain_bps: u64, rate_enabled: bool, max_ms: u64, max_tx_buf: u64) -> RpResult needs { crypto.Crypto } {
+priv fn rp_run_lim(total_bytes: u64, rtt_ms: u64, drain_bps: u64, rate_enabled: bool, max_ms: u64, max_tx_buf: u64) -> RpResult needs { crypto.Crypto, dtls.Dtls } {
     let start_ms: u64 = 1
     let start_ns = start_ms.saturating_mul(RPT_NS_PER_MS)
     let mut_a = mn_new(rp_test_config(true), [7u8; 32], 1797700000, start_ns)
@@ -344,7 +344,7 @@ priv fn rp_run_lim(total_bytes: u64, rtt_ms: u64, drain_bps: u64, rate_enabled: 
     result
 }
 
-priv fn rp_run(total_bytes: u64, rtt_ms: u64, drain_bps: u64, rate_enabled: bool, max_ms: u64) -> RpResult needs { crypto.Crypto } {
+priv fn rp_run(total_bytes: u64, rtt_ms: u64, drain_bps: u64, rate_enabled: bool, max_ms: u64) -> RpResult needs { crypto.Crypto, dtls.Dtls } {
     rp_run_lim(total_bytes, rtt_ms, drain_bps, rate_enabled, max_ms, p2p_relay.MR_SIG_DEFAULT_MAX_TX_BUF)
 }
 
@@ -358,7 +358,7 @@ priv fn rp_retransmit_ratio_milli(r: RpResult) -> u64 {
     (r.bytes_tx_relay.saturating_mul(1000)) / r.delivered_bytes
 }
 
-test "drop_tail: 448 KiB relay queue pacing across 4 MiB and 10 MiB transfers" { provide { crypto.Unaudited } {
+test "drop_tail: 448 KiB relay queue pacing across 4 MiB and 10 MiB transfers" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let r1 = rp_run(4_194_304, 20, 10_000_000, false, 30_000)
     let r2 = rp_run(4_194_304, 50, 5_000_000, false, 30_000)
     let r3 = rp_run(10_485_760, 20, 10_000_000, true, 60_000)
@@ -368,7 +368,7 @@ test "drop_tail: 448 KiB relay queue pacing across 4 MiB and 10 MiB transfers" {
     assert r1.elapsed_ms < 2000
     assert r1.bytes_tx_relay == 4_194_304 && r3.bytes_tx_relay == 10_485_760
 }}
-priv fn rp_run_preauth(total_bytes: u64, max_ms: u64) -> RpResult needs { crypto.Crypto } {
+priv fn rp_run_preauth(total_bytes: u64, max_ms: u64) -> RpResult needs { crypto.Crypto, dtls.Dtls } {
     let start_ms: u64 = 1
     let start_ns = start_ms.saturating_mul(RPT_NS_PER_MS)
     let a = mn_new(rp_test_config(true), [7u8; 32], 1797700000, start_ns)
@@ -452,7 +452,7 @@ priv fn rp_run_preauth(total_bytes: u64, max_ms: u64) -> RpResult needs { crypto
     result
 }
 
-test "relay limits adapt cwnd for 128 KiB and 2 MiB TX buffers with zero drops" { provide { crypto.Unaudited } {
+test "relay limits adapt cwnd for 128 KiB and 2 MiB TX buffers with zero drops" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     assert MN_RELAY_WIRE_OVERHEAD == 82
     assert mn_relay_wire_len(65_511) == 65_579
     let def = mn_relay_limits_default()
@@ -467,14 +467,14 @@ test "relay limits adapt cwnd for 128 KiB and 2 MiB TX buffers with zero drops" 
     assert r128.bytes_tx_relay == 4_194_304 && r2m.bytes_tx_relay == 4_194_304
 }}
 
-test "pre-auth 4 MiB buffered burst drains over 448 KiB drop-tail relay with zero drops" { provide { crypto.Unaudited } {
+test "pre-auth 4 MiB buffered burst drains over 448 KiB drop-tail relay with zero drops" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let r = rp_run_preauth(4_194_304, 30_000)
     assert r.completed && r.dropped_frames == 0 && r.rate_dropped_frames == 0
     assert r.delivered_bytes == 4_194_304 && r.bytes_tx_relay == 4_194_304
     assert r.elapsed_ms < 3000
 }}
 
-test "relay bp: PAUSE stops send, 2s safety unpause, PAUSE|DROPPED halves cwnd and repairs quickly" { provide { crypto.Unaudited } {
+test "relay bp: PAUSE stops send, 2s safety unpause, PAUSE|DROPPED halves cwnd and repairs quickly" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -521,7 +521,7 @@ test "relay bp: PAUSE stops send, 2s safety unpause, PAUSE|DROPPED halves cwnd a
     assert q.right.frames.len() == 1 && q.right.frames[0].len() == 16 && q.right.frames[0][0] == 7u8
 }}
 
-test "relay bp: RESUME pumps queued unsent frames" { provide { crypto.Unaudited } {
+test "relay bp: RESUME pumps queued unsent frames" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     let lim = p2p_relay.RelayLimits { max_relay_data_bytes: 65_536, max_tx_buf_bytes: 131_072, rate_per_sec: 0, rate_burst: 0 }
@@ -555,7 +555,7 @@ test "relay bp: RESUME pumps queued unsent frames" { provide { crypto.Unaudited 
     assert p.right.frames.len() == 3 && !mn_car_has_unacked(p.a.carrier)
 }}
 
-test "relay fast retransmit repairs one dropped middle frame on third duplicate ACK" { provide { crypto.Unaudited } {
+test "relay fast retransmit repairs one dropped middle frame on third duplicate ACK" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -588,7 +588,7 @@ test "relay fast retransmit repairs one dropped middle frame on third duplicate 
     assert mn_relay_pace_stats(p.a).fast_rtx == 1
 }}
 
-test "restart ice with candidates embeds fresh host and srflx in offer from relayed state" { provide { crypto.Unaudited } {
+test "restart ice with candidates embeds fresh host and srflx in offer from relayed state" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -629,7 +629,7 @@ test "restart ice with candidates embeds fresh host and srflx in offer from rela
     assert has_signal
 }}
 
-test "direct path is not throttled by tiny relay limits or relay PAUSE" { provide { crypto.Unaudited } {
+test "direct path is not throttled by tiny relay limits or relay PAUSE" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -645,7 +645,7 @@ test "direct path is not throttled by tiny relay limits or relay PAUSE" { provid
     assert mn_relay_paused(p.a)
 }}
 
-test "expired relay pacing deadlines clear on timer for direct and relay paths" { provide { crypto.Unaudited } {
+test "expired relay pacing deadlines clear on timer for direct and relay paths" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -694,7 +694,7 @@ test "expired relay pacing deadlines clear on timer for direct and relay paths" 
     }
 }}
 
-test "relay RTO resends only head frame on delayed ACK burst without spurious fast_rtx" { provide { crypto.Unaudited } {
+test "relay RTO resends only head frame on delayed ACK burst without spurious fast_rtx" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -773,7 +773,7 @@ test "relay RTO resends only head frame on delayed ACK burst without spurious fa
     assert extra <= RP_CHUNK_BYTES
 }}
 
-test "shrinking relay payload limit aborts oversize queued frame instead of blocking" { provide { crypto.Unaudited } {
+test "shrinking relay payload limit aborts oversize queued frame instead of blocking" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -876,13 +876,13 @@ priv fn rp_discard_actions(move actions: Vec<P2pAction>) {
     }
 }
 
-priv fn rp_pump_pace(mut c: P2pConn, now: u64) needs { crypto.Crypto } {
+priv fn rp_pump_pace(mut c: P2pConn, now: u64) needs { crypto.Crypto, dtls.Dtls } {
     let out: Vec<P2pAction> = []
     mn_relay_pump(mut c, now, mut out)
     rp_discard_actions(move out)
 }
 
-priv fn rp_ack_frame(mut p: P2pConn, sid: u16, ack: u32, now: u64) needs { crypto.Crypto } {
+priv fn rp_ack_frame(mut p: P2pConn, sid: u16, ack: u32, now: u64) needs { crypto.Crypto, dtls.Dtls } {
     let raw = mn_car_header(2, sid, 0, ack, 0).into_vec()
     let _ = mn_car_on_frame(mut p.carrier, raw, now)
     let out: Vec<P2pAction> = []
@@ -949,7 +949,7 @@ priv fn rp_hot_bump_epoch(mut p: P2pConn) -> bool {
         && !mn_st_is_sent_at(p.carrier.streams[0], epoch, 0)
 }
 
-test "relay pace cursor: 4096-frame tracking and rewinds allocate zero heap bytes" { provide { crypto.Unaudited } {
+test "relay pace cursor: 4096-frame tracking and rewinds allocate zero heap bytes" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_test_peer(mn_test_config(true))
     defer mn_wipe(mut p)
     p.carrier.max_tx_msgs = 4096
@@ -999,7 +999,7 @@ test "relay pace cursor: 4096-frame tracking and rewinds allocate zero heap byte
     assert p.carrier.streams[0].sent_epoch != p.carrier.relay_epoch
 }}
 
-test "relay pace cursor: differential invariants across ACK, rewind, rollback, reset and epoch bump" { provide { crypto.Unaudited } {
+test "relay pace cursor: differential invariants across ACK, rewind, rollback, reset and epoch bump" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -1105,7 +1105,7 @@ test "relay pace cursor: differential invariants across ACK, rewind, rollback, r
     assert rp_check_cursor(p.a) == 0
 }}
 
-priv fn rp_route_big(mut p: MnPair, left: bool, move actions: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn rp_route_big(mut p: MnPair, left: bool, move actions: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let q: std.VecDeque<(bool, P2pAction)> = std.VecDeque.new()
     for act in mut actions {
         let action = std.mem.replace(mut act, P2pAction.SendRelay { bytes: [] })
@@ -1141,7 +1141,7 @@ priv fn rp_route_big(mut p: MnPair, left: bool, move actions: Vec<P2pAction>) ne
     }
 }
 
-test "relay pace: first-RTO head repair on a later stream is not blocked by an earlier unsent tail" { provide { crypto.Unaudited } {
+test "relay pace: first-RTO head repair on a later stream is not blocked by an earlier unsent tail" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -1176,7 +1176,7 @@ test "relay pace: first-RTO head repair on a later stream is not blocked by an e
     let _ = rp_check_cursor(p.a)
 }}
 
-test "relay pace: retransmission head exemption clears on send and ACK so fresh DATA stays congestion-controlled" { provide { crypto.Unaudited } {
+test "relay pace: retransmission head exemption clears on send and ACK so fresh DATA stays congestion-controlled" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -1212,7 +1212,7 @@ test "relay pace: retransmission head exemption clears on send and ACK so fresh 
     let _ = rp_check_cursor(p.a)
 }}
 
-test "relay pace cursor: epoch-mismatched ACK clears stale sent cursor" { provide { crypto.Unaudited } {
+test "relay pace cursor: epoch-mismatched ACK clears stale sent cursor" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -1236,7 +1236,7 @@ test "relay pace cursor: epoch-mismatched ACK clears stale sent cursor" { provid
     let _ = rp_check_cursor(p.a)
 }}
 
-test "relay pace cursor: 4096 pre-auth buffered frames pump end-to-end in order" { provide { crypto.Unaudited } {
+test "relay pace cursor: 4096 pre-auth buffered frames pump end-to-end in order" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     p.a.carrier.max_tx_msgs = 4096

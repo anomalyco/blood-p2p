@@ -1,0 +1,141 @@
+/// Canonical 22-character unpadded base64url encoding and URL-aware parsing for 16-byte (128-bit)
+/// pairing tokens.
+namespace p2p_pair
+
+/// Raw pairing token entropy length in bytes (128 bits).
+pub const MP_TOKEN_BYTES: u64 = 16
+
+/// Canonical unpadded base64url pairing token length in ASCII characters.
+pub const MP_TOKEN_LEN: u64 = 22
+
+priv const MP_B64URL_ALPHA: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+@inline
+priv fn mp_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+@inline
+priv fn mp_b64url_val(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { (b - 'A').to_i32() }
+    else if b >= 'a' && b <= 'z' { (b - 'a' + 26u8).to_i32() }
+    else if b >= '0' && b <= '9' { (b - '0' + 52u8).to_i32() }
+    else if b == '-' { 62i32 }
+    else if b == '_' { 63i32 }
+    else { -1i32 }
+}
+
+/// Encodes a 16-byte (128-bit) token as a canonical 22-character unpadded base64url string.
+pub fn mp_encode_token(token: [u8; 16]) -> str {
+    let out: str = ""
+    for g in 0u64..5 {
+        let off: u64 = g * 3
+        let b0: u32 = token[off].to_u32()
+        let b1: u32 = token[off + 1].to_u32()
+        let b2: u32 = token[off + 2].to_u32()
+        let v: u32 = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(MP_B64URL_ALPHA.byte(((v >> 18) & 0x3fu32).to_u64()) & 0x7fu8)
+        out.push_byte(MP_B64URL_ALPHA.byte(((v >> 12) & 0x3fu32).to_u64()) & 0x7fu8)
+        out.push_byte(MP_B64URL_ALPHA.byte(((v >> 6) & 0x3fu32).to_u64()) & 0x7fu8)
+        out.push_byte(MP_B64URL_ALPHA.byte((v & 0x3fu32).to_u64()) & 0x7fu8)
+    }
+    let last: u32 = token[15].to_u32()
+    out.push_byte(MP_B64URL_ALPHA.byte(((last >> 2) & 0x3fu32).to_u64()) & 0x7fu8)
+    out.push_byte(MP_B64URL_ALPHA.byte(((last & 0x03u32) << 4).to_u64()) & 0x7fu8)
+    out
+}
+
+/// Extracts the `[start, end)` candidate token span from a trimmed ASCII string.
+/// For URLs/paths (containing `'/'`), prefers a non-empty `#fragment`; otherwise strips
+/// `?query` and `#fragment`, strips trailing `'/'`, and takes the final path segment.
+/// Rejects scheme-only URLs without a path or non-empty fragment (e.g. `https://<token>`).
+priv fn mp_extract_token_span(input: str, lo: u64, hi: u64) -> (u64, u64) fails { PairErr } {
+    let has_slash: bool = false
+    let has_scheme: bool = false
+    let scheme_end: u64 = 0
+    let hash_pos: Option<u64> = .None
+    let i: u64 = lo
+    while i < hi {
+        let b: u8 = input.byte(i)
+        if b == '/' { has_slash = true }
+        if b == '#' && hash_pos is .None { hash_pos = .Some(i) }
+        if !has_scheme && i + 2 < hi
+            && b == ':' && input.byte(i + 1) == '/' && input.byte(i + 2) == '/' {
+            has_scheme = true
+            scheme_end = i + 3
+        }
+        i += 1
+    }
+    if !has_slash { return (lo, hi) }
+    if hash_pos is .Some(hp) {
+        if hp + 1 < hi { return (hp + 1, hi) }
+    }
+    let end: u64 = hi
+    let j: u64 = lo
+    while j < end {
+        let b: u8 = input.byte(j)
+        if b == '?' || b == '#' {
+            end = j
+            break
+        }
+        j += 1
+    }
+    let min_end: u64 = if has_scheme && scheme_end <= end { scheme_end } else { lo }
+    while end > min_end && input.byte(end - 1) == '/' { end -= 1 }
+    let last_slash: u64 = lo
+    let found_slash: bool = false
+    let k: u64 = lo
+    while k < end {
+        if input.byte(k) == '/' {
+            last_slash = k
+            found_slash = true
+        }
+        k += 1
+    }
+    if !found_slash { fail .InvalidToken }
+    if has_scheme && last_slash < scheme_end { fail .InvalidToken }
+    (last_slash + 1, end)
+}
+
+/// Parses and strictly validates a 22-character canonical unpadded base64url pairing token
+/// (or a URL such as `https://opencode.ai/pair#<token>` or `https://host/auth/connect/<token>?x=1`).
+/// Rejects non-ASCII bytes, wrong lengths, padding, invalid characters, and non-zero trailing 4 bits.
+pub fn mp_parse_token(input: str) -> [u8; 16] fails { PairErr } {
+    let n: u64 = input.len()
+    for i in 0u64..n {
+        if input.byte(i) >= 0x80 { fail .NonAscii }
+    }
+    let lo: u64 = 0
+    while lo < n && mp_is_ascii_ws(input.byte(lo)) { lo += 1 }
+    let hi: u64 = n
+    while hi > lo && mp_is_ascii_ws(input.byte(hi - 1)) { hi -= 1 }
+    if lo >= hi { fail .InvalidToken }
+
+    let (seg_lo, seg_hi) = mp_extract_token_span(input, lo, hi)?
+    if seg_hi - seg_lo != MP_TOKEN_LEN { fail .InvalidToken }
+
+    let vals: [u8; 22] = [0u8; 22]
+    defer std.mem.volatile_zero(mut vals)
+    for i in 0u64..MP_TOKEN_LEN {
+        let v: i32 = mp_b64url_val(input.byte(seg_lo + i))
+        if v < 0i32 { fail .InvalidToken }
+        vals[i] = v.to_u8()
+    }
+    // 22 * 6 = 132 bits for 128-bit token: the low 4 bits of char 21 must be zero.
+    if (vals[21] & 0x0fu8) != 0u8 { fail .InvalidToken }
+
+    let out: [u8; 16] = [0u8; 16]
+    for g in 0u64..5 {
+        let ci: u64 = g * 4
+        let bi: u64 = g * 3
+        let v: u32 = (vals[ci].to_u32() << 18)
+            | (vals[ci + 1].to_u32() << 12)
+            | (vals[ci + 2].to_u32() << 6)
+            | vals[ci + 3].to_u32()
+        out[bi] = ((v >> 16) & 0xffu32).to_u8()
+        out[bi + 1] = ((v >> 8) & 0xffu32).to_u8()
+        out[bi + 2] = (v & 0xffu32).to_u8()
+    }
+    out[15] = ((vals[20] << 2) | (vals[21] >> 4))
+    out
+}

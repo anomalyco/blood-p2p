@@ -234,12 +234,12 @@ test "ep_unit_types_defaults_and_names" {
     assert me_pair_status_byte(.Closed) == 3
 
     let rec = PairFound {
-        lookup_pub: [1u8; 32], peer_key: [2u8; 32], seq: 77, status: .Used, sig: [3u8; 64],
+        lookup_id: [1u8; 32], sig_alg: 1u8, lookup_pub: [1u8, 2u8], peer_id: [2u8; 32], seq: 77, status: .Used, sig: [3u8, 4u8],
     }
     let cloned = me_pair_found_clone(rec)
     assert cloned == rec
-    assert cloned.lookup_pub == [1u8; 32] && cloned.peer_key == [2u8; 32]
-    assert cloned.seq == 77 && cloned.status == .Used && cloned.sig == [3u8; 64]
+    assert cloned.lookup_id == [1u8; 32] && cloned.peer_id == [2u8; 32]
+    assert cloned.seq == 77 && cloned.status == .Used && cloned.sig == [3u8, 4u8]
 }
 
 test "ep_unit_types_jitter_tag_key_time" {
@@ -483,7 +483,7 @@ test "ep_unit_url_resolve_addrs" {
     }
 }
 
-test "ep_unit_ws_accept_build_parse_upgrade" {
+test "ep_unit_ws_accept_build_parse_upgrade" { provide { crypto.Unaudited } {
     assert me_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
     let nonce: [u8; 16] = [0u8; 16]
     let (expected, req) = me_ws_build_upgrade("relay.example", "/ws?x=1", nonce)
@@ -537,7 +537,7 @@ test "ep_unit_ws_accept_build_parse_upgrade" {
     assert me_ws_parse_upgrade(rconn, expected) == WsUpgradeResult.ProtocolError
     let (rup, _) = meut_ws_resp_bytes("HTTP/1.1 101 Switching Protocols", ["Upgrade: h2c", "Connection: Upgrade", "Sec-WebSocket-Accept: ${expected}"], [])
     assert me_ws_parse_upgrade(rup, expected) == WsUpgradeResult.ProtocolError
-}
+}}
 
 test "ep_unit_ws_encode_frame_and_close" {
     let mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
@@ -1178,7 +1178,7 @@ priv fn meut_turn_srv_cfg() -> p2p_relay.TurnSrvConfig {
     }
 }
 
-priv fn meut_turn_users() -> Vec<p2p_relay.TurnUser> {
+priv fn meut_turn_users() -> Vec<p2p_relay.TurnUser> needs { crypto.Crypto } {
     [p2p_relay.TurnUser { username: "alice", key: p2p_stun.ms_long_term_key("alice", "turn.example", "test-pass") }]
 }
 
@@ -1507,8 +1507,10 @@ priv fn meut_expect_error(act: SigTextAction, want_code: str, want_msg: str, wan
     }
 }
 
-priv fn meut_authed_json(data: Option<u64>, tx: Option<u64>, rate: Option<u32>, burst: Option<u32>) -> str {
+priv fn meut_authed_json(data: Option<u64>, tx: Option<u64>, rate: Option<u32>, burst: Option<u32>) -> str needs { crypto.Crypto } {
     let m = p2p_relay.mr_sig_msg("authed")
+    let pid = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x10u8; 32]))
+    m.peer_id_hex = .Some(p2p_core.mc_hex_encode(pid))
     m.max_relay_data_bytes = data
     m.max_tx_buf_bytes = tx
     m.rate_per_sec = rate
@@ -1531,7 +1533,8 @@ test "ep_unit_sig_challenge_and_authed_limits" {
                 let .Some(auth) = meut_sig_decode(json) else { assert false; return }
                 let want_sig = p2p_relay.mr_sig_sign_challenge(seed, nonce)
                 assert auth.kind == "auth"
-                assert auth.peer_key_hex == .Some(p2p_core.mc_hex_encode(pub_key))
+                assert auth.sig_alg == .Some(1u64)
+                assert auth.pub_key_hex == .Some(p2p_core.mc_hex_encode(pub_key))
                 assert auth.sig_hex == .Some(p2p_core.mc_hex_encode(want_sig))
             }
             _ => assert false
@@ -1572,7 +1575,7 @@ test "ep_unit_sig_challenge_and_authed_limits" {
         assert meut_expect_invalid_authed(meut_parse_sig(missing_rate, seed, pub_key, false))
         let missing_burst = meut_authed_json(.Some(65536), .Some(458752), .Some(60u32), .None)
         assert meut_expect_invalid_authed(meut_parse_sig(missing_burst, seed, pub_key, false))
-        let low_data = meut_authed_json(.Some(134), .Some(458752), .Some(60u32), .Some(120u32))
+        let low_data = meut_authed_json(.Some(16383), .Some(458752), .Some(60u32), .Some(120u32))
         assert meut_expect_invalid_authed(meut_parse_sig(low_data, seed, pub_key, false))
         let high_data = meut_authed_json(.Some(65537), .Some(458752), .Some(60u32), .Some(120u32))
         assert meut_expect_invalid_authed(meut_parse_sig(high_data, seed, pub_key, false))
@@ -1727,24 +1730,25 @@ test "ep_unit_sig_pairing" {
         let pub_key = p2p_core.mc_ed25519_public(seed)
         let lookup_seed: [u8; 32] = [0x61u8; 32]
         let host_seed: [u8; 32] = [0x62u8; 32]
-        let host_pub = p2p_core.mc_ed25519_public(host_seed)
-        let (lookup_pub, p_json) = me_sig_build_pair_publish(lookup_seed, host_pub, 5, PairStatus.Open, 0)
-        assert lookup_pub == p2p_core.mc_ed25519_public(lookup_seed)
+        let host_id = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public(host_seed))
+        let raw_lpub = p2p_core.mc_ed25519_public(lookup_seed)
+        let (lookup_id, p_json) = me_sig_build_pair_publish(lookup_seed, host_id, 5, PairStatus.Open, 0)
+        assert lookup_id == p2p_core.mc_ed25519_peer_id(raw_lpub)
         let .Some(pm) = meut_sig_decode(p_json) else { assert false; return }
-        assert pm.kind == "pair_publish"
-        assert pm.lookup_pub_hex == .Some(meut_hex32(lookup_pub))
-        assert pm.peer_key_hex == .Some(meut_hex32(host_pub))
+        assert pm.kind == "pair_publish" && pm.sig_alg == .Some(1u64)
+        assert pm.lookup_pub_hex == .Some(meut_hex32(raw_lpub))
         assert pm.seq == .Some(5u64) && pm.status == .Some("open") && pm.ttl_secs == .Some(1u64)
-        let .Some(lookup_hex) = pm.lookup_pub_hex else { assert false; return }
-        let .Some(peer_hex) = pm.peer_key_hex else { assert false; return }
+        let .Some(lpub_hex) = pm.lookup_pub_hex else { assert false; return }
+        let lid_hex = meut_hex32(lookup_id)
+        let peer_hex = meut_hex32(host_id)
         let .Some(sig_hex) = pm.sig_hex else { assert false; return }
 
-        let (_, p_json2) = me_sig_build_pair_publish(lookup_seed, host_pub, 6, PairStatus.Closed, 999)
+        let (_, p_json2) = me_sig_build_pair_publish(lookup_seed, host_id, 6, PairStatus.Closed, 999)
         let .Some(pm2) = meut_sig_decode(p_json2) else { assert false; return }
         assert pm2.ttl_secs == .Some(300u64) && pm2.status == .Some("closed")
 
         let pp = p2p_relay.mr_sig_msg("pair_published")
-        pp.lookup_pub_hex = .Some(lookup_hex.clone())
+        pp.lookup_id_hex = .Some(lid_hex.clone())
         pp.seq = .Some(5u64)
         pp.status = .Some("open")
         pp.ttl_secs = .Some(300u64)
@@ -1752,7 +1756,7 @@ test "ep_unit_sig_pairing" {
         match pp_act {
             SigTextAction.Event { ev } => match ev {
                 SigEvent.PairPublished { record } => {
-                    assert record.lookup_pub == lookup_pub
+                    assert record.lookup_id == lookup_id
                     assert record.seq == 5u64 && record.status == PairStatus.Open && record.ttl_secs == 300u64
                 }
                 _ => assert false
@@ -1766,12 +1770,14 @@ test "ep_unit_sig_pairing" {
         pp.status = .Some("bogus")
         assert meut_sig_none(meut_parse_sig(std.json.encode(pp), seed, pub_key, true))
         pp.status = .Some("open")
-        pp.lookup_pub_hex = .Some("bad")
+        pp.lookup_id_hex = .Some("bad")
         assert meut_sig_none(meut_parse_sig(std.json.encode(pp), seed, pub_key, true))
 
         let pf = p2p_relay.mr_sig_msg("pair_found")
-        pf.lookup_pub_hex = .Some(lookup_hex.clone())
-        pf.peer_key_hex = .Some(peer_hex.clone())
+        pf.lookup_id_hex = .Some(lid_hex.clone())
+        pf.sig_alg = .Some(1u64)
+        pf.lookup_pub_hex = .Some(lpub_hex.clone())
+        pf.peer_id_hex = .Some(peer_hex.clone())
         pf.sig_hex = .Some(sig_hex.clone())
         pf.seq = .Some(5u64)
         pf.status = .Some("open")
@@ -1779,7 +1785,7 @@ test "ep_unit_sig_pairing" {
         match pf_act {
             SigTextAction.Event { ev } => match ev {
                 SigEvent.PairFound { record } => {
-                    assert record.lookup_pub == lookup_pub && record.peer_key == host_pub
+                    assert record.lookup_id == lookup_id && record.peer_id == host_id
                     assert record.seq == 5u64 && record.status == PairStatus.Open
                     assert me_pair_verify_found(record)
                     let t1 = me_pair_found_clone(record)
@@ -1789,7 +1795,7 @@ test "ep_unit_sig_pairing" {
                     t2.status = PairStatus.Used
                     assert !me_pair_verify_found(t2)
                     let t3 = me_pair_found_clone(record)
-                    t3.peer_key[0] = t3.peer_key[0] ^ 1u8
+                    t3.peer_id[0] = t3.peer_id[0] ^ 1u8
                     assert !me_pair_verify_found(t3)
                     let t4 = me_pair_found_clone(record)
                     t4.sig[0] = t4.sig[0] ^ 1u8
@@ -1797,6 +1803,9 @@ test "ep_unit_sig_pairing" {
                     let t5 = me_pair_found_clone(record)
                     t5.lookup_pub[0] = t5.lookup_pub[0] ^ 1u8
                     assert !me_pair_verify_found(t5)
+                    let t6 = me_pair_found_clone(record)
+                    t6.lookup_id[0] = t6.lookup_id[0] ^ 1u8
+                    assert !me_pair_verify_found(t6)
                 }
                 _ => assert false
             }
@@ -1821,7 +1830,7 @@ test "ep_unit_sig_parse_binary" {
     let bp_frame = p2p_relay.mr_sig_encode_relay_bp(peer, p2p_relay.MR_SIG_BP_FLAG_PAUSE, 12345u32)
     match me_sig_parse_binary(bp_frame) {
         .Some(SigEvent.RelayBp { bp }) => {
-            assert bp.peer_key == peer && bp.flags == p2p_relay.MR_SIG_BP_FLAG_PAUSE
+            assert bp.peer_id == peer && bp.flags == p2p_relay.MR_SIG_BP_FLAG_PAUSE
             assert bp.avail_bytes == 12345u32
         }
         _ => assert false
@@ -2048,21 +2057,21 @@ test "ep_unit_rate_bucket_timer_clears_wake" {
     assert !u.want_wake && u.tokens > 0
 }
 
-test "ep_unit_pair_pending_seq_correlation" {
+test "ep_unit_pair_pending_seq_correlation" { provide { crypto.Unaudited } {
     let lp: [u8; 32] = [0x11u8; 32]
     let lp2: [u8; 32] = [0x22u8; 32]
     let pairs: Vec<PendingPair> = [
-        PendingPair { kind: .Publish, lookup_pub: lp, seq: 1u64, deadline_ns: .None, token: 1u64, sync_wait: true },
-        PendingPair { kind: .Publish, lookup_pub: lp, seq: 2u64, deadline_ns: .None, token: 2u64, sync_wait: true },
+        PendingPair { kind: .Publish, lookup_id: lp, seq: 1u64, deadline_ns: .None, token: 1u64, sync_wait: true },
+        PendingPair { kind: .Publish, lookup_id: lp, seq: 2u64, deadline_ns: .None, token: 2u64, sync_wait: true },
     ]
     assert me_find_pending_pub_seq(pairs.view_of(), lp, 1u64) == .Some(0u64)
     assert me_find_pending_pub_seq(pairs.view_of(), lp, 2u64) == .Some(1u64)
     assert me_find_pending_pub_seq(pairs.view_of(), lp, 3u64) is .None
     assert me_find_pending_pub_seq(pairs.view_of(), lp2, 1u64) is .None
-}
+}}
 
 test "ep_unit_sig_ws_tx_cap" {
-    provide { std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Net.Live, std.sys.Poll.Live } {
+    provide { std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Net.Live, std.sys.Poll.Live, crypto.Unaudited, tls.Disabled } {
         let made = me_sig_new([0x31u8; 32], [0x32u8; 32], ["ws://127.0.0.1:1/ws"], 0u64, 10u64, 10u64, true, .None)
         let .Ok(sc) = made else { assert false; return }
         let poller = std.sys.Poll.open() catch {

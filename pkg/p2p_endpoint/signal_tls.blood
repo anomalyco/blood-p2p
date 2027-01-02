@@ -17,11 +17,11 @@ priv enum SigTlsOpen {
     Err
 }
 
-/// Owns the reused trust store reference plus at most one handshake or session.
+/// Owns the reused trust store reference plus at most one linear `tls.Conn` handle.
 priv struct SigTls {
     roots: Option<std.sync.Shared<tls.TrustStore>>
-    hs: Option<tls.TlsHandshake>
-    session: Option<tls.Session>
+    conn: Option<tls.Conn>
+    established: bool
 }
 
 /// Parses PEM roots or lazily loads system roots only when a TLS URL needs them.
@@ -31,16 +31,16 @@ priv fn me_stls_new(pem_opts: Option<Vec<u8>>, need_system: bool) -> Result<SigT
             _ => return .Err(.Tls { msg: "invalid tls_roots_pem" })
         }
         let roots = std.sync.Shared.new<tls.TrustStore>(move store)
-        return .Ok(SigTls { roots: .Some(move roots), hs: .None, session: .None })
+        return .Ok(SigTls { roots: .Some(move roots), conn: .None, established: false })
     }
     if need_system {
         let store = tls.TrustStore.system() catch {
             _ => return .Err(.Tls { msg: "system trust roots unavailable" })
         }
         let roots = std.sync.Shared.new<tls.TrustStore>(move store)
-        return .Ok(SigTls { roots: .Some(move roots), hs: .None, session: .None })
+        return .Ok(SigTls { roots: .Some(move roots), conn: .None, established: false })
     }
-    .Ok(SigTls { roots: .None, hs: .None, session: .None })
+    .Ok(SigTls { roots: .None, conn: .None, established: false })
 }
 
 /// Lazily loads system trust roots when switching to a `wss://` relay URL without a PEM override.
@@ -59,7 +59,7 @@ priv fn me_stls_ensure_system_roots(mut t: SigTls) -> Result<(), EndpointErr> ne
 }
 
 priv fn me_stls_is_open(t: SigTls) -> bool {
-    t.session is .Some(_)
+    t.established && t.conn is .Some(_)
 }
 
 priv fn me_stls_take_roots(t: SigTls) -> Option<std.sync.Shared<tls.TrustStore>> {
@@ -67,39 +67,39 @@ priv fn me_stls_take_roots(t: SigTls) -> Option<std.sync.Shared<tls.TrustStore>>
     .Some(std.sync.Shared.share<tls.TrustStore>(shared))
 }
 
-/// Aborts any in-flight handshake or session without sending a close_notify.
-priv fn me_stls_abort(mut t: SigTls) {
-    let old_hs = std.mem.take(mut t.hs)
-    match move old_hs {
-        .Some(h) => { let _ = tls.TlsHandshake.abort(move h) }
-        .None => ()
-    }
-    let old_sess = std.mem.take(mut t.session)
-    match move old_sess {
-        .Some(s) => tls.Session.abort(move s)
+/// Aborts any in-flight handshake or established connection without sending a close_notify.
+priv fn me_stls_abort(mut t: SigTls) needs { tls.Tls } {
+    t.established = false
+    let old = std.mem.take(mut t.conn)
+    match move old {
+        .Some(c) => tls.Tls.close(move c)
         .None => ()
     }
 }
 
-/// Closes any session cleanly with close_notify appended to `wire_tx`, aborting a handshake.
-priv fn me_stls_close_clean(mut t: SigTls, mut wire_tx: std.bytes.Bytes) -> bool {
-    let old_hs = std.mem.take(mut t.hs)
-    match move old_hs {
-        .Some(h) => { let _ = tls.TlsHandshake.abort(move h) }
-        .None => ()
-    }
-    let old_sess = std.mem.take(mut t.session)
-    match move old_sess {
-        .Some(s) => {
-            tls.Session.close_notify(move s, mut wire_tx)
-            true
+/// Closes an established connection cleanly with close_notify appended to `wire_tx`, or closes an
+/// in-flight handshake without sending close_notify.
+priv fn me_stls_close_clean(mut t: SigTls, mut wire_tx: std.bytes.Bytes) -> bool needs { tls.Tls } {
+    let was_open = t.established
+    t.established = false
+    let old = std.mem.take(mut t.conn)
+    match move old {
+        .Some(c) => {
+            if !was_open {
+                tls.Tls.close(move c)
+                return false
+            }
+            let tx = std.bytes.Bytes.into_vec(std.mem.replace(mut wire_tx, std.bytes.Bytes.new()))
+            let sent = tls.Tls.close_notify(move c, mut tx)
+            wire_tx = std.bytes.Bytes.from_vec(move tx)
+            sent
         }
         .None => false
     }
 }
 
 /// Releases the shared trust store and aborts any live TLS state.
-priv fn me_stls_release(mut t: SigTls) {
+priv fn me_stls_release(mut t: SigTls) needs { tls.Tls } {
     me_stls_abort(mut t)
     let old_roots = std.mem.take(mut t.roots)
     match move old_roots {
@@ -109,15 +109,14 @@ priv fn me_stls_release(mut t: SigTls) {
 }
 
 /// Consumes the TLS state container and releases any remaining linear field.
-priv fn me_stls_free(move t: SigTls) {
-    let SigTls { roots, hs, session } = move t
-    match move hs { .Some(h) => { let _ = tls.TlsHandshake.abort(move h) }, .None => () }
-    match move session { .Some(s) => tls.Session.abort(move s), .None => () }
+priv fn me_stls_free(move t: SigTls) needs { tls.Tls } {
+    let SigTls { roots, conn, established: _ } = move t
+    match move conn { .Some(c) => tls.Tls.close(move c), .None => () }
     match move roots { .Some(r) => std.sync.Shared.release<tls.TrustStore>(move r), .None => () }
 }
 
-/// Starts a fresh TLS 1.3 client handshake for `host`; caller flushes after the first step.
-priv fn me_stls_start_handshake(mut t: SigTls, host: str) -> Result<(), EndpointErr> needs { std.sys.Random, std.sys.Clock } {
+/// Starts a fresh TLS 1.3 client handshake for `host` via `tls.Tls`; caller flushes after the first step.
+priv fn me_stls_start_handshake(mut t: SigTls, host: str) -> Result<(), EndpointErr> needs { std.sys.Random, std.sys.Clock, tls.Tls } {
     me_stls_abort(mut t)
     let roots_opt = me_stls_take_roots(t)
     let .Some(root_ref) = roots_opt else { return .Err(.Tls { msg: "tls roots released" }) }
@@ -127,54 +126,59 @@ priv fn me_stls_start_handshake(mut t: SigTls, host: str) -> Result<(), Endpoint
             return .Err(.Tls { msg: "invalid tls server name" })
         }
     }
-    let alpn: Vec<str> = []
-    let schemes: Vec<tls.SigScheme> = []
-    let client = tls.Client.from_shared(move server_name, move root_ref, move alpn, move schemes)
     let seed = me_rand_bytes_32() catch {
         e => {
-            tls.Client.close(move client)
+            std.sync.Shared.release<tls.TrustStore>(move root_ref)
             return .Err(e)
         }
     }
     defer p2p_core.mc_wipe(mut seed)
     let now = std.sys.Clock.wall()
-    let hs = client.handshake(seed, now)
-    tls.Client.close(move client)
-    let old_hs = std.mem.replace(mut t.hs, .Some(move hs))
-    match move old_hs {
-        .Some(h) => { let _ = tls.TlsHandshake.abort(move h) }
+    let alpn: [str] = []
+    let schemes: [tls.SigScheme] = []
+    let groups: [tls.Group] = []
+    let opened = try tls.Tls.open_client(server_name, root_ref, alpn, schemes, groups, seed, now)
+    std.sync.Shared.release<tls.TrustStore>(move root_ref)
+    let conn = match move opened {
+        .Ok(c) => c
+        .Err(_) => return .Err(.Tls { msg: "tls client open failed" })
+    }
+    let old = std.mem.replace(mut t.conn, .Some(move conn))
+    match move old {
+        .Some(c) => tls.Tls.close(move c)
         .None => ()
     }
+    t.established = false
     .Ok(())
 }
 
-/// Advances the handshake by exactly one sans-IO step.
-priv fn me_stls_step_once(mut t: SigTls, mut wire_rx: std.bytes.Bytes, mut wire_tx: std.bytes.Bytes) -> SigTlsStep {
-    let old_hs = std.mem.take(mut t.hs)
-    let hs = match move old_hs {
-        .Some(h) => h
+/// Advances the handshake by exactly one sans-IO step via `tls.Tls`.
+priv fn me_stls_step_once(mut t: SigTls, mut wire_rx: std.bytes.Bytes, mut wire_tx: std.bytes.Bytes) -> SigTlsStep needs { tls.Tls } {
+    if t.established { return .Err }
+    let old = std.mem.take(mut t.conn)
+    let conn = match move old {
+        .Some(c) => c
         .None => return .Err
     }
-    let progress = tls.TlsHandshake.step(move hs, mut wire_rx, mut wire_tx) catch {
-        _ => return .Err
-    }
-    match move progress {
-        .NeedMore { hs: next } => {
-            let old_hs = std.mem.replace(mut t.hs, .Some(move next))
-            match move old_hs {
-                .Some(h) => { let _ = tls.TlsHandshake.abort(move h) }
-                .None => ()
-            }
+    let rx = std.bytes.Bytes.into_vec(std.mem.replace(mut wire_rx, std.bytes.Bytes.new()))
+    let tx = std.bytes.Bytes.into_vec(std.mem.replace(mut wire_tx, std.bytes.Bytes.new()))
+    let res = try tls.Tls.step(conn, mut rx, mut tx)
+    wire_rx = std.bytes.Bytes.from_vec(move rx)
+    wire_tx = std.bytes.Bytes.from_vec(move tx)
+    match res {
+        .Ok(.NeedMore) => {
+            if std.mem.replace(mut t.conn, .Some(move conn)) is .Some(prev) { tls.Tls.close(move prev) }
             .NeedMore
         }
-        .Established { session, peer } => {
-            let _ = peer
-            let old_sess = std.mem.replace(mut t.session, .Some(move session))
-            match move old_sess {
-                .Some(s) => tls.Session.abort(move s)
-                .None => ()
-            }
+        .Ok(.Established { peer: _ }) => {
+            if std.mem.replace(mut t.conn, .Some(move conn)) is .Some(prev) { tls.Tls.close(move prev) }
+            t.established = true
             .Established
+        }
+        .Ok(.ServerEstablished { peer: _ }) | .Err(_) => {
+            tls.Tls.close(move conn)
+            t.established = false
+            .Err
         }
     }
 }
@@ -182,15 +186,19 @@ priv fn me_stls_step_once(mut t: SigTls, mut wire_rx: std.bytes.Bytes, mut wire_
 /// Drains all complete TLS records from `wire_rx` into `plain_rx` and appends replies to `wire_tx`.
 priv fn me_stls_open(
     mut t: SigTls, mut wire_rx: std.bytes.Bytes, mut plain_rx: std.bytes.Bytes, mut wire_tx: std.bytes.Bytes,
-) -> SigTlsOpen {
-    let old_sess = std.mem.take(mut t.session)
-    let sess = match move old_sess {
-        .Some(s) => s
+) -> SigTlsOpen needs { tls.Tls } {
+    if !t.established { return .Err }
+    let old = std.mem.take(mut t.conn)
+    let conn = match move old {
+        .Some(c) => c
         .None => return .Err
     }
+    let rx = std.bytes.Bytes.into_vec(std.mem.replace(mut wire_rx, std.bytes.Bytes.new()))
+    let plain = std.bytes.Bytes.into_vec(std.mem.replace(mut plain_rx, std.bytes.Bytes.new()))
+    let tx = std.bytes.Bytes.into_vec(std.mem.replace(mut wire_tx, std.bytes.Bytes.new()))
     let outcome = .Ok
-    while wire_rx.len() > 0 {
-        let opened = tls.Session.open(mut sess, mut wire_rx, mut plain_rx, mut wire_tx) catch {
+    while rx.len() > 0 {
+        let opened = tls.Tls.open_record(conn, mut rx, mut plain, mut tx) catch {
             _ => { outcome = .Err; break }
         }
         match opened {
@@ -200,45 +208,43 @@ priv fn me_stls_open(
             .PeerClosed => { outcome = .PeerClosed; break }
         }
     }
+    wire_rx = std.bytes.Bytes.from_vec(move rx)
+    plain_rx = std.bytes.Bytes.from_vec(move plain)
+    wire_tx = std.bytes.Bytes.from_vec(move tx)
     if outcome == .Err {
-        tls.Session.abort(move sess)
-    } else {
-        let old_sess = std.mem.replace(mut t.session, .Some(move sess))
-        match move old_sess {
-            .Some(s) => tls.Session.abort(move s)
-            .None => ()
-        }
+        tls.Tls.close(move conn)
+        t.established = false
+    } else if std.mem.replace(mut t.conn, .Some(move conn)) is .Some(prev) {
+        tls.Tls.close(move prev)
     }
     outcome
 }
 
-/// Seals plaintext application data in <= 16 KiB records, reserving exact sealed room first.
-priv fn me_stls_seal(mut t: SigTls, plain: [u8], mut wire_tx: std.bytes.Bytes) -> bool {
-    let old_sess = std.mem.take(mut t.session)
-    let sess = match move old_sess {
-        .Some(s) => s
+/// Seals plaintext application data in <= 16 KiB records via `tls.Tls`.
+priv fn me_stls_seal(mut t: SigTls, plain: [u8], mut wire_tx: std.bytes.Bytes) -> bool needs { tls.Tls } {
+    if !t.established { return false }
+    let old = std.mem.take(mut t.conn)
+    let conn = match move old {
+        .Some(c) => c
         .None => return false
     }
+    let tx = std.bytes.Bytes.into_vec(std.mem.replace(mut wire_tx, std.bytes.Bytes.new()))
     let ok = true
     let off: u64 = 0
     let total = plain.len()
     while off < total {
         let chunk = std.num.min(16_384u64, total - off)
-        let need = tls.sealed_len(chunk)
-        wire_tx.reserve(need)
-        match tls.Session.seal(mut sess, plain[off..off + chunk], mut wire_tx) {
-            .Ok(_) => { off += chunk }
+        match try tls.Tls.seal(conn, plain[off..off + chunk], mut tx) {
+            .Ok(()) => { off += chunk }
             .Err(_) => { ok = false; break }
         }
     }
+    wire_tx = std.bytes.Bytes.from_vec(move tx)
     if !ok {
-        tls.Session.abort(move sess)
-    } else {
-        let old_sess = std.mem.replace(mut t.session, .Some(move sess))
-        match move old_sess {
-            .Some(s) => tls.Session.abort(move s)
-            .None => ()
-        }
+        tls.Tls.close(move conn)
+        t.established = false
+    } else if std.mem.replace(mut t.conn, .Some(move conn)) is .Some(prev) {
+        tls.Tls.close(move prev)
     }
     ok
 }
@@ -314,7 +320,7 @@ priv fn me_sig_flush_raw(mut sc: SignalClient, mut poller: std.sys.Poller) -> bo
 priv fn me_sig_teardown(
     mut sc: SignalClient, mut poller: std.sys.Poller,
     send_ws_close: bool, ws_code: u16, ws_reason: str, clean_tls: bool,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, crypto.Crypto, tls.Tls } {
     let ws_open = sc.phase is .Authenticating { .. } || sc.phase is .Open
     if send_ws_close && ws_open && sc.fd is .Some(_) {
         sc.frame_tx.clear()
@@ -347,7 +353,7 @@ priv fn me_sig_teardown(
     sc.want_writable = false
 }
 
-priv fn me_sig_begin_ws_upgrade(mut sc: SignalClient) -> bool {
+priv fn me_sig_begin_ws_upgrade(mut sc: SignalClient) -> bool needs { crypto.Crypto, tls.Tls } {
     if sc.urls.len() == 0 { return false }
     let url = match me_parse_relay_url(sc.urls[sc.url_idx]) {
         .Ok(u) => u
@@ -367,7 +373,7 @@ priv fn me_sig_begin_ws_upgrade(mut sc: SignalClient) -> bool {
 
 priv fn me_sig_drive_tls(
     mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64, mut out: Vec<SigEvent>,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls, crypto.Crypto } {
     while true {
         let before = sc.wire_rx.len()
         let res = me_stls_step_once(mut sc.tls, mut sc.wire_rx, mut sc.wire_tx)
@@ -397,7 +403,7 @@ priv fn me_sig_drive_tls(
 
 priv fn me_sig_after_tcp(
     mut sc: SignalClient, url: RelayUrl, mut poller: std.sys.Poller, now_ns: u64, mut out: Vec<SigEvent>,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, tls.Tls, crypto.Crypto } {
     sc.wire_tx.clear()
     sc.wire_rx.clear()
     sc.plain_rx.clear()
@@ -432,7 +438,7 @@ priv fn me_sig_after_tcp(
 
 priv fn me_sig_try_addrs(
     mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64, mut out: Vec<SigEvent>,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, crypto.Crypto, tls.Tls } {
     if sc.urls.len() == 0 { sc.phase = .Offline; return false }
     let url = match me_parse_relay_url(sc.urls[sc.url_idx]) {
         .Ok(u) => u
@@ -482,7 +488,7 @@ priv fn me_sig_try_addrs(
 
 priv fn me_sig_start_attempt(
     mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64, mut out: Vec<SigEvent>,
-) -> bool needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+) -> bool needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, crypto.Crypto, tls.Tls } {
     if sc.closed || sc.fatal || sc.urls.len() == 0 {
         if sc.urls.len() == 0 { sc.phase = .Offline }
         return false
@@ -521,7 +527,7 @@ priv fn me_sig_start_attempt(
 
 priv fn me_sig_on_connect_event(
     mut sc: SignalClient, mut poller: std.sys.Poller, now_ns: u64, mut out: Vec<SigEvent>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, crypto.Crypto, tls.Tls } {
     let old = std.mem.take(mut sc.fd)
     let fd = match move old {
         .Some(f) => f

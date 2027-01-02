@@ -88,13 +88,13 @@ priv fn sc_note_tsn(mut rx: ScRx, tsn: u32, n: u64) -> bool {
     } else {
         rx.cum_tsn_ack = tsn
         let drop_n: u64 = 0
-        let slen2 = rx.seen.len()
-        while drop_n < slen2 && rx.seen[drop_n] == rx.cum_tsn_ack.wrapping_add(1) {
+        let seen_len = rx.seen.len()
+        while drop_n < seen_len && rx.seen[drop_n] == rx.cum_tsn_ack.wrapping_add(1) {
             rx.cum_tsn_ack = rx.seen[drop_n]
             drop_n += 1
         }
         if drop_n > 0 {
-            let keep = slen2 - drop_n
+            let keep = seen_len - drop_n
             for i in 0u64..keep { rx.seen[i] = rx.seen[i + drop_n] }
             while rx.seen.len() > keep { try { let _ = rx.seen.pop()? } catch { std.NotFound {} => break } }
         }

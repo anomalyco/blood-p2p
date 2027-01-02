@@ -1,0 +1,66 @@
+/// Exported pure sans-I/O `opencode-pair-token/2` (`p2p_pair`) and rendezvous
+/// verification entrypoints for `p2p_ffi_wasm`, backed by `crypto.Unaudited`.
+namespace p2p_ffi_wasm
+
+/// Parses and strictly validates a 22-character canonical unpadded base64url pairing
+/// token (or URL/path) and writes the 16-byte raw token into `out`.
+/// Returns `16`, `-2` (`BP_ERR_BUF_TOO_SMALL`), or `-8` (`BP_ERR_INVALID_FORMAT`).
+@export("bp_pair_token_parse")
+pub fn bp_pair_token_parse(input: [u8], mut out: [u8]) -> i32 {
+    p2p_ffi_core.bp_pair_token_parse_impl(input, mut out)
+}
+
+/// Derives `opencode-pair-token/2` keys from a 16-byte raw `token` and writes
+/// `[lookup_pub: 32][lookup_id: 32][psk: 32]` (96 bytes) into `out`.
+/// Returns `96`, `-1` (`BP_ERR_INVALID`), or `-2` (`BP_ERR_BUF_TOO_SMALL`).
+@export("bp_pair_token_derive")
+pub fn bp_pair_token_derive(token: [u8], mut out: [u8]) -> i32 {
+    provide { crypto.Unaudited } {
+        p2p_ffi_core.bp_pair_token_derive_impl(token, mut out)
+    }
+}
+
+/// Strictly verifies the Ed25519 signature on a `pair_found` / `pair_publish` rendezvous
+/// record (`status`: `1=open, 2=used, 3=closed`).
+/// Returns `0` (`BP_OK`), `-1` (`BP_ERR_INVALID`), or `-12` (`BP_ERR_AUTH`).
+@export("bp_pair_record_verify")
+pub fn bp_pair_record_verify(
+    sig_alg: u8, lookup_pub: [u8], seq: u64, status: u8, host_peer_id: [u8], sig: [u8],
+) -> i32 {
+    provide { crypto.Unaudited } {
+        p2p_ffi_core.bp_pair_record_verify_impl(sig_alg, lookup_pub, seq, status, host_peer_id, sig)
+    }
+}
+
+/// Starts a single-use `opencode-pair-token/2` joiner session and writes
+/// `[handle: u64_le][token_req_frame: 217..=536 B]` (at most 544 bytes) into `out`.
+/// Returns total bytes written or a negative `BP_ERR_*` code.
+@export("bp_pair_joiner_start")
+pub fn bp_pair_joiner_start(
+    keys: [u8], client_seed: [u8], role: [u8], name: [u8], platform: [u8],
+    rand64: [u8], mut out: [u8],
+) -> i32 {
+    provide { crypto.Unaudited } {
+        p2p_ffi_core.bp_pair_joiner_start_impl(keys, client_seed, role, name, platform, rand64, mut out)
+    }
+}
+
+/// Decrypts and verifies a `TokenResp` wire frame for `joiner`, checks
+/// `server_peer_id == expected_host_peer_id` (32 B), wipes session secrets, and writes the
+/// canonical unframed `EnrollResp` body (`39..=9674` B) into `out`.
+/// Returns bytes written or a negative `BP_ERR_*` code.
+@export("bp_pair_joiner_finish")
+pub fn bp_pair_joiner_finish(
+    joiner: u64, resp_frame: [u8], expected_host_peer_id: [u8], mut out: [u8],
+) -> i32 {
+    provide { crypto.Unaudited } {
+        p2p_ffi_core.bp_pair_joiner_finish_impl(joiner, resp_frame, expected_host_peer_id, mut out)
+    }
+}
+
+/// Wipes and destroys a joiner session handle created by `bp_pair_joiner_start`.
+/// Returns `0` (`BP_OK`) on success or `-1` (`BP_ERR_INVALID`) if invalid, stale, or busy.
+@export("bp_pair_joiner_free")
+pub fn bp_pair_joiner_free(joiner: u64) -> i32 {
+    p2p_ffi_core.bp_pair_joiner_free_impl(joiner)
+}

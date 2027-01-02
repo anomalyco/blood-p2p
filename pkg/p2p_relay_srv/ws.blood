@@ -86,10 +86,10 @@ priv fn ws_ascii_lower(s: str) -> str {
 }
 
 /// Computes the RFC 6455 `Sec-WebSocket-Accept` header value for `client_key`.
-pub fn ws_accept_key(client_key: str) -> str {
+pub fn ws_accept_key(client_key: str) -> str needs { crypto.Crypto } {
     let combined = client_key.trim()
     combined.push(WS_GUID)
-    let digest: [u8; 20] = std.crypto.sha1(combined)
+    let digest: [u8; 20] = p2p_core.mc_sha1(combined)
     let out = ""
     std.enc.push_base64(mut out, digest, 20, .Standard)
     out
@@ -101,7 +101,7 @@ priv fn ws_strip_query(target: str) -> str {
 }
 
 /// Parses an HTTP/1.1 request header block (up to `\r\n\r\n`) into an `HttpAction`.
-pub fn ws_parse_http_request(head: str) -> HttpAction {
+pub fn ws_parse_http_request(head: str) -> HttpAction needs { crypto.Crypto } {
     let lines = head.split("\r\n")
     if lines.is_empty() { return .BadRequest }
     let req_parts = lines[0].split(" ")

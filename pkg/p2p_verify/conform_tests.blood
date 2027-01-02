@@ -23,26 +23,36 @@ priv struct MVPathSut {
     closed_reason: Option<p2p_conn.CloseReason> = .None
     close_unacked: bool = false
     flap: bool = false
+    dtls_store: u64 = 0u64
 }
 
-priv fn mv_path_start() -> MVPathSut needs { crypto.Crypto } {
+priv fn mv_path_start() -> MVPathSut needs { crypto.Crypto, dtls.Dtls } {
     let ca = mv_path_cfg(true)
     let cb = mv_path_cfg(false)
     defer p2p_core.mc_wipe(mut ca.ed25519_seed)
     defer p2p_core.mc_wipe(mut cb.ed25519_seed)
     let ta = p2p_conn.mn_new(ca, [7u8; 32], 1797700000, 1)
     let tb = p2p_conn.mn_new(cb, [13u8; 32], 1797700000, 1)
+    let ds = match std.hot.try_box_new_shared<p2p_dtls.Store>(p2p_dtls.Store.new()) {
+        .Ok(h) => h
+        .Err(s) => { p2p_dtls.Store.close(move s); 0u64 }
+    }
     MVPathSut {
         tpl_a: ta.clone(), tpl_b: tb.clone(), a: move ta, b: move tb,
-        wire: [[], []],
+        wire: [[], []], dtls_store: ds,
     }
 }
 
-priv fn mv_path_wipe(mut t: MVPathSut) {
+priv fn mv_path_wipe(mut t: MVPathSut) needs { dtls.Dtls } {
     p2p_conn.mn_wipe(mut t.a)
     p2p_conn.mn_wipe(mut t.b)
     p2p_conn.mn_wipe(mut t.tpl_a)
     p2p_conn.mn_wipe(mut t.tpl_b)
+    if t.dtls_store != 0u64 {
+        let h = t.dtls_store
+        t.dtls_store = 0u64
+        if std.hot.try_box_into_inner<p2p_dtls.Store>(h) is .Some(s) { p2p_dtls.Store.close(move s) }
+    }
 }
 
 priv fn mv_active_of(m: p2p_core.PathMode) -> MVActive {
@@ -92,8 +102,14 @@ priv fn mv_first_ack(actions: Vec<p2p_conn.P2pAction>) -> Option<Vec<u8>> {
 
 impl verify.Sut<MVPath, MVPathAct> for MVPathSut {
     fn reset(mut t: Self) {
-        p2p_conn.mn_wipe(mut t.a)
-        p2p_conn.mn_wipe(mut t.b)
+        let dh = t.dtls_store
+        if std.hot.try_box_claim<p2p_dtls.Store>(dh) is .Claimed { value: ds } {
+            provide { p2p_core.McTestCrypto, p2p_dtls.WithStore(ds) } {
+                p2p_conn.mn_wipe(mut t.a)
+                p2p_conn.mn_wipe(mut t.b)
+            }
+            std.hot.box_put<p2p_dtls.Store>(dh, move ds)
+        }
         t.a = t.tpl_a.clone()
         t.b = t.tpl_b.clone()
         t.now = 1
@@ -141,7 +157,11 @@ impl verify.Sut<MVPath, MVPathAct> for MVPathSut {
             flap: t.flap,
         }
     }
-    fn apply(mut t: Self, a: MVPathAct) fails { verify.Refused } { provide { crypto.Unaudited } {
+    fn apply(mut t: Self, a: MVPathAct) fails { verify.Refused } {
+        let dh = t.dtls_store
+        let .Claimed { value: ds } = std.hot.try_box_claim<p2p_dtls.Store>(dh) else { fail verify.Refused {} }
+        defer { std.hot.box_put<p2p_dtls.Store>(dh, move ds) }
+        provide { p2p_core.McTestCrypto, p2p_dtls.WithStore(ds) } {
         match a {
             .Wait => ()
             .RelayToggle => {
@@ -308,7 +328,7 @@ priv fn mv_live(t: p2p_conn.ConnTable, slot: u32) -> u64 {
     0
 }
 
-priv fn mv_ready_template() -> p2p_conn.P2pConn needs { crypto.Crypto } {
+priv fn mv_ready_template() -> p2p_conn.P2pConn needs { crypto.Crypto, dtls.Dtls } {
     let a = mv_conn(true)
     let b = mv_conn(false)
     defer p2p_conn.mn_wipe(mut b)
@@ -318,14 +338,14 @@ priv fn mv_ready_template() -> p2p_conn.P2pConn needs { crypto.Crypto } {
 
 impl verify.Sut<MVSlots, MVSlotAct> for MVSlotSut {
     fn reset(mut t: Self) {
-        p2p_conn.mn_table_wipe(mut t.table)
+        provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } { p2p_conn.mn_table_wipe(mut t.table) }
         t.table = p2p_conn.mn_table_new(2)
         t.stale_ok = false
     }
     fn observe(t: Self) -> MVSlots {
         MVSlots { a: mv_live(t.table, 0), b: mv_live(t.table, 1), issued: t.table.next_gen - 1, stale_ok: t.stale_ok }
     }
-    fn apply(mut t: Self, a: MVSlotAct) fails { verify.Refused } { provide { crypto.Unaudited } {
+    fn apply(mut t: Self, a: MVSlotAct) fails { verify.Refused } { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
         match a {
             .Insert => {
                 let c = t.template.clone()
@@ -403,7 +423,7 @@ priv struct MVSctpSut {
     now: u64 = 10
 }
 
-priv fn mv_sctp_start() -> MVSctpSut {
+priv fn mv_sctp_start() -> MVSctpSut needs { crypto.Crypto } {
     MVSctpSut {
         a: p2p_sctp.sc_new(true, [11u8; 32]),
         b: p2p_sctp.sc_new(false, [22u8; 32]),
@@ -426,10 +446,10 @@ priv fn mv_first_sctp(out: Vec<p2p_sctp.SctpOut>) -> Vec<u8> fails { verify.Refu
 }
 
 impl verify.Sut<MVLife, MVLifeAct> for MVSctpSut {
-    fn reset(mut t: Self) {
+    fn reset(mut t: Self) { provide { p2p_core.McTestCrypto } {
         mv_sctp_wipe(mut t)
         t = mv_sctp_start()
-    }
+    }}
     fn observe(t: Self) -> MVLife {
         MVLife {
             phase: mv_assoc_of(p2p_sctp.sc_state(t.a)),
@@ -438,7 +458,7 @@ impl verify.Sut<MVLife, MVLifeAct> for MVSctpSut {
             finished: t.a.finished,
         }
     }
-    fn apply(mut t: Self, act: MVLifeAct) fails { verify.Refused } { provide { crypto.Unaudited } {
+    fn apply(mut t: Self, act: MVLifeAct) fails { verify.Refused } { provide { p2p_core.McTestCrypto } {
         t.now += 1
         match act {
             .Wait => ()
@@ -510,7 +530,7 @@ impl verify.Sut<MVLife, MVLifeAct> for MVSctpSut {
     }}
 }
 
-test "mv_conform_path_and_carrier" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
+test "mv_conform_path_and_carrier" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.Live } {
     let spec = PathConnModel {}
     let g = verify.spec<PathConnModel, MVPath, MVPathAct>(spec).try_explore(verify.ExploreOptions { name: "path" })
     let t = mv_path_start()
@@ -521,7 +541,7 @@ test "mv_conform_path_and_carrier" { provide { crypto.awslc.Sys, crypto.awslc.Li
     mv_counts(proof, g.space.states_len(), g.space.generated_edges())
 }}
 
-test "mv_conform_conn_table" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
+test "mv_conform_conn_table" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys, dtls.awslc.Live } {
     let spec = SlotAbaModel {}
     let g = verify.spec<SlotAbaModel, MVSlots, MVSlotAct>(spec).try_explore(verify.ExploreOptions { name: "slots" })
     let t = MVSlotSut { table: p2p_conn.mn_table_new(2), template: mv_ready_template() }
@@ -549,7 +569,7 @@ test "mv_conform_replay_window" {
     mv_counts(proof, g.space.states_len(), g.space.generated_edges())
 }
 
-test "mv_conform_sctp_lifecycle" {
+test "mv_conform_sctp_lifecycle" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
     let spec = SctpLifecycleModel {}
     let g = verify.spec<SctpLifecycleModel, MVLife, MVLifeAct>(spec).try_explore(verify.ExploreOptions { name: "sctp" })
     let t = mv_sctp_start()
@@ -558,5 +578,5 @@ test "mv_conform_sctp_lifecycle" {
         g.space, mut t, verify.ConformOptions { name: "sctp", mode: .FirstFailure })
     assert proof is .Proved { .. }
     mv_counts(proof, g.space.states_len(), g.space.generated_edges())
-}
+}}
 

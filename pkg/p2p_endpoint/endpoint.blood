@@ -5,6 +5,7 @@ namespace p2p_endpoint
 pub struct Endpoint {
     seed: [u8; 32]
     pub_key: [u8; 32]
+    peer_id: [u8; 32]
     peer_hex: str
     closed: bool
     poller: std.sys.Poller
@@ -147,7 +148,7 @@ priv fn me_make_entry(
     manual_credit: bool,
     accept_token: u64,
     now_ns: u64,
-) -> Result<ConnEntry, EndpointErr> needs { std.sys.Clock, std.sys.Random } {
+) -> Result<ConnEntry, EndpointErr> needs { std.sys.Clock, std.sys.Random, crypto.Crypto, dtls.Dtls } {
     let conn_seed = me_rand_bytes_32() catch { e => return .Err(e) }
     defer p2p_core.mc_wipe(mut conn_seed)
     let ice_mat = me_rand_bytes_32() catch { e => return .Err(e) }
@@ -176,7 +177,7 @@ priv fn me_make_entry(
     cfg.dtls_mtu = co.dtls_mtu
     cfg.data_channel_label = co.data_channel_label.clone()
     cfg.path = co.path
-    cfg.expected_peer_key = expected
+    cfg.expected_peer_id = expected
     cfg.raw_datachannel_mode = raw_dc
     cfg.protocol = protocol.clone()
     cfg.manual_rx_credit = if raw_dc { false } else { co.manual_rx_credit }
@@ -225,9 +226,10 @@ priv fn me_kick_stun(mut ep: Endpoint, now_ns: u64, re_resolve: bool) -> bool ne
 
 /// Binds UDP sockets, connects signaling, and starts STUN/TURN discovery.
 pub fn me_bind(cfg: EndpointConfig) -> Result<Endpoint, EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let pub_key = p2p_core.mc_ed25519_public(cfg.secret_key)
-    let peer_hex = p2p_core.mc_hex_encode(pub_key)
+    let peer_id = p2p_core.mc_ed25519_peer_id(pub_key)
+    let peer_hex = p2p_core.mc_hex_encode(peer_id)
     let demux_full = me_rand_bytes_32() catch { e => return .Err(e) }
     defer p2p_core.mc_wipe(mut demux_full)
     let demux_seed: [u8; 16] = [0u8; 16]
@@ -301,7 +303,7 @@ pub fn me_bind(cfg: EndpointConfig) -> Result<Endpoint, EndpointErr>
     let stun = me_stun_new(cfg.stun, cfg.relay_urls.view_of(), cfg.stun_timeout_ms, cfg.stun_refresh_ms)
     let turn = me_turn_new(cfg.turn, turn_seed)
     let ep = Endpoint {
-        seed: cfg.secret_key, pub_key, peer_hex, closed: false, poller, sig, udp4, udp6,
+        seed: cfg.secret_key, pub_key, peer_id, peer_hex, closed: false, poller, sig, udp4, udp6,
         udp4_port, udp6_port, bind_v4_ip: cfg.bind_v4.ip, bind_v6_ip: cfg.bind_v6.ip,
         preferred_v4: .None, preferred_v6: .None, ifaces_v4: iv4, primary_v4: primary, ifaces_v6,
         demux: me_demux_new(demux_seed), stun, turn, turn_enabled, turn_server, turn_username,
@@ -318,7 +320,7 @@ pub fn me_bind(cfg: EndpointConfig) -> Result<Endpoint, EndpointErr>
     .Ok(move ep)
 }
 
-priv fn me_startup(mut ep: Endpoint) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+priv fn me_startup(mut ep: Endpoint) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let now = std.sys.Clock.now()
     let evs = me_sig_start(mut ep.sig, mut ep.poller, now)
     if !evs.is_empty() { me_handle_sig_events(mut ep, move evs, now) }
@@ -333,7 +335,7 @@ priv fn me_startup(mut ep: Endpoint) needs { std.sys.Net, std.sys.Poll, std.sys.
 
 /// Closes the endpoint, optionally sending abort frames and lingering for delivery.
 pub fn me_close(move ep_in: Endpoint, reason: Option<p2p_conn.CloseReason>, linger_ms: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let ep = move ep_in
     if !ep.closed {
         let now = std.sys.Clock.now()
@@ -409,7 +411,7 @@ pub fn me_poll_event(mut ep: Endpoint) -> Option<EndpointEvent> { ep.events.pop_
 
 /// Runs one reactor step: signaling events, poll wait, UDP drain, timers, and deferred restarts.
 pub fn me_step(mut ep: Endpoint, max_wait_ms: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let did = false
     let now = std.sys.Clock.now()
     if me_evict_pending_auth(mut ep, now) { did = true }
@@ -533,7 +535,7 @@ pub fn me_probe_stun(mut ep: Endpoint, re_resolve: bool) -> bool
 
 /// Restarts ICE on one connection with fresh credentials and current local candidates.
 pub fn me_restart_ice(mut ep: Endpoint, conn: p2p_core.ConnId) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let now = std.sys.Clock.now()
     me_refresh_ifaces(mut ep)
     if !me_stun_in_flight(ep.stun) {
@@ -577,7 +579,7 @@ pub fn me_restart_ice(mut ep: Endpoint, conn: p2p_core.ConnId) -> bool
 
 /// Refreshes interfaces/STUN/TURN and restarts ICE on every live connection.
 pub fn me_on_network_change(mut ep: Endpoint)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let now = std.sys.Clock.now()
     me_refresh_ifaces(mut ep)
     if ep.udp4 is .Some(_) {
@@ -606,7 +608,7 @@ pub fn me_on_network_change(mut ep: Endpoint)
 
 /// Replaces relay URLs, resets relay sessions on live carrier connections, and restarts signaling.
 pub fn me_update_relays(mut ep: Endpoint, urls: Vec<str>) -> Result<(), EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let now = std.sys.Clock.now()
     let evs_res = me_sig_update_urls(mut ep.sig, urls, mut ep.poller, now)
     let evs = match evs_res {

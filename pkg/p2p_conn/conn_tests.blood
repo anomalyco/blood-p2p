@@ -61,15 +61,15 @@ priv fn mn_test_config(a: bool) -> P2pConfig needs { crypto.Crypto } {
     let cfg = mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, seed, a,
         if a { "left" } else { "right" }, if a { "localAlicePassword123455" } else { "localBobPassword1234567" },
         if a { 9 } else { 5 })
-    cfg.expected_peer_key = .Some(p2p_core.mc_ed25519_public(other))
+    cfg.expected_peer_id = .Some(p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public(other)))
     cfg
 }
 
-priv fn mn_test_peer(cfg: P2pConfig) -> P2pConn {
+priv fn mn_test_peer(cfg: P2pConfig) -> P2pConn needs { crypto.Crypto, dtls.Dtls } {
     mn_new(cfg, if cfg.is_initiator { [7u8; 32] } else { [13u8; 32] }, 1797700000, 1)
 }
 
-test "connection table: stale handles cannot send, close or remove a reused slot" { provide { crypto.Unaudited } {
+test "connection table: stale handles cannot send, close or remove a reused slot" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let t = mn_table_new(1)
     defer mn_table_wipe(mut t)
     let a = mn_test_peer(mn_test_config(true))
@@ -126,14 +126,14 @@ priv struct MnPair {
     drop_relay_acks: bool
 }
 
-priv fn mn_pair(left: P2pConfig, right: P2pConfig) -> MnPair {
+priv fn mn_pair(left: P2pConfig, right: P2pConfig) -> MnPair needs { crypto.Crypto, dtls.Dtls } {
     MnPair {
         a: mn_test_peer(left), b: mn_test_peer(right), left: std.Default.default(),
         right: std.Default.default(), now: 1, udp: true, drop_relay_acks: false,
     }
 }
 
-priv fn mn_test_wipe(mut p: MnPair) {
+priv fn mn_test_wipe(mut p: MnPair) needs { dtls.Dtls } {
     mn_wipe(mut p.a)
     mn_wipe(mut p.b)
 }
@@ -175,7 +175,7 @@ priv fn mn_tally(mut log: MnTrace, data: [u8]) {
     }
 }
 
-priv fn mn_route(mut p: MnPair, left: bool, move actions: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_route(mut p: MnPair, left: bool, move actions: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let q: Vec<(bool, P2pAction)> = []
     mn_queue(mut q, left, move actions)
     let count: u64 = 0
@@ -216,7 +216,7 @@ priv fn mn_route(mut p: MnPair, left: bool, move actions: Vec<P2pAction>) needs 
     }
 }
 
-priv fn mn_relay(mut p: MnPair) needs { crypto.Crypto } {
+priv fn mn_relay(mut p: MnPair) needs { crypto.Crypto, dtls.Dtls } {
     let x = mn_set_relay_ready(mut p.a, true, p.now)
     let y = mn_set_relay_ready(mut p.b, true, p.now)
     mn_route(mut p, true, move x)
@@ -224,11 +224,11 @@ priv fn mn_relay(mut p: MnPair) needs { crypto.Crypto } {
     assert mn_phase(p.a) == .RelayOnly && mn_phase(p.b) == .RelayOnly
     assert p.left.connected.len() == 1 && p.left.connected[0] == .Relay
     assert p.right.connected.len() == 1 && p.right.connected[0] == .Relay
-    assert mn_describe(p.a).peer_key == p.a.expected_peer_key
-    assert mn_describe(p.b).peer_key == p.b.expected_peer_key
+    assert mn_describe(p.a).peer_id == p.a.expected_peer_id
+    assert mn_describe(p.b).peer_id == p.b.expected_peer_id
 }
 
-priv fn mn_tick(mut p: MnPair, now: u64) needs { crypto.Crypto } {
+priv fn mn_tick(mut p: MnPair, now: u64) needs { crypto.Crypto, dtls.Dtls } {
     p.now = now
     let x = mn_on_timer(mut p.a, now)
     let y = mn_on_timer(mut p.b, now)
@@ -236,7 +236,7 @@ priv fn mn_tick(mut p: MnPair, now: u64) needs { crypto.Crypto } {
     mn_route(mut p, false, move y)
 }
 
-priv fn mn_advance(mut p: MnPair) needs { crypto.Crypto } {
+priv fn mn_advance(mut p: MnPair) needs { crypto.Crypto, dtls.Dtls } {
     let .Some(at) = mn_earlier(mn_next_deadline_ns(p.a), mn_next_deadline_ns(p.b)) else { assert false; return }
     let now = std.num.max(at, p2p_core.mc_sat_add(p.now, 1000000))
     mn_tick(mut p, now)
@@ -254,7 +254,7 @@ priv fn mn_cand(addr: p2p_core.SocketAddr, generation: u32) -> p2p_ice.Candidate
     }
 }
 
-priv fn mn_exchange(mut p: MnPair, offer: str) needs { crypto.Crypto } {
+priv fn mn_exchange(mut p: MnPair, offer: str) needs { crypto.Crypto, dtls.Dtls } {
     assert offer.contains("a=setup:actpass") && offer.contains("a=fingerprint:sha-256")
     let .Ok((answer, b)) = mn_on_offer(mut p.b, offer, p.now) else { assert false; return }
     assert answer.contains("a=setup:active") && answer.contains("a=candidate:")
@@ -272,7 +272,7 @@ priv fn mn_offer(mut p: MnPair) -> str {
     offer
 }
 
-priv fn mn_wait_direct(mut p: MnPair) needs { crypto.Crypto } {
+priv fn mn_wait_direct(mut p: MnPair) needs { crypto.Crypto, dtls.Dtls } {
     for _ in 0u64..64 {
         if mn_phase(p.a) == .Connected && mn_phase(p.b) == .Connected { break }
         if p.left.closed is .Some(_) || p.right.closed is .Some(_) { break }
@@ -282,18 +282,18 @@ priv fn mn_wait_direct(mut p: MnPair) needs { crypto.Crypto } {
     assert mn_phase(p.a) == .Connected && mn_phase(p.b) == .Connected
     assert mn_describe(p.a).mode == .DirectLan && mn_describe(p.b).mode == .DirectLan
     assert p.left.stun > 0 && p.right.stun > 0 && p.left.dtls > 0 && p.right.dtls > 0
-    assert p.a.dtls is .Some(d) && p2p_dtls.md_state(d) == .Established
+    assert p.a.dtls != 0u64 && mn_dtls_state(p.a.dtls) == .Connected
     assert p.b.sctp is .Some(s) && p2p_sctp.sc_state(s) == .Established
     assert p.a.channel is .Some(_) && p.a.channel == p.b.channel
 }
 
-priv fn mn_upgrade(mut p: MnPair) needs { crypto.Crypto } {
+priv fn mn_upgrade(mut p: MnPair) needs { crypto.Crypto, dtls.Dtls } {
     let offer = mn_offer(mut p)
     mn_exchange(mut p, offer)
     mn_wait_direct(mut p)
 }
 
-priv fn mn_number(mut p: MnPair, n: u8) needs { crypto.Crypto } {
+priv fn mn_number(mut p: MnPair, n: u8) needs { crypto.Crypto, dtls.Dtls } {
     let (status, sent) = mn_send(mut p.a, n.to_u16() + 10, [n], p.now)
     assert status == .Sent
     mn_route(mut p, true, move sent)
@@ -307,7 +307,7 @@ priv fn mn_ordered(log: MnTrace, count: u64) {
     }
 }
 
-test "relay first, then ICE DTLS SCTP DCEP: ten ordered frames across overlapping paths" { provide { crypto.Unaudited } {
+test "relay first, then ICE DTLS SCTP DCEP: ten ordered frames across overlapping paths" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -336,7 +336,7 @@ test "relay first, then ICE DTLS SCTP DCEP: ten ordered frames across overlappin
     assert mn_describe(p.a).unacked_bytes == 0
 }}
 
-test "UDP blackhole: unacknowledged direct traffic and new writes fail over to relay" { provide { crypto.Unaudited } {
+test "UDP blackhole: unacknowledged direct traffic and new writes fail over to relay" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -360,7 +360,7 @@ test "UDP blackhole: unacknowledged direct traffic and new writes fail over to r
     assert p.left.closed is .None && p.right.closed is .None
 }}
 
-test "WiFi to cell ICE restart retires old port, drains via relay and resumes DataChannel" { provide { crypto.Unaudited } {
+test "WiFi to cell ICE restart retires old port, drains via relay and resumes DataChannel" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -395,7 +395,7 @@ test "WiFi to cell ICE restart retires old port, drains via relay and resumes Da
     assert p.left.changes.len() == 3 && p.left.changes[1] == .Relay
 }}
 
-test "clock freeze: a 120 second iOS wake schedules restart before stale ICE or idle timers" { provide { crypto.Unaudited } {
+test "clock freeze: a 120 second iOS wake schedules restart before stale ICE or idle timers" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -411,9 +411,9 @@ test "clock freeze: a 120 second iOS wake schedules restart before stale ICE or 
     mn_ordered(p.right, 1)
 }}
 
-test "identity mismatch: wrong relay Ed25519 pin closes once and wipes pending TX" { provide { crypto.Unaudited } {
+test "identity mismatch: wrong relay Ed25519 pin closes once and wipes pending TX" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let left = mn_test_config(true)
-    left.expected_peer_key = .Some([17u8; 32])
+    left.expected_peer_id = .Some([17u8; 32])
     let p = mn_pair(left, mn_test_config(false))
     defer mn_test_wipe(mut p)
     let first = mn_set_relay_ready(mut p.a, true, 1)
@@ -429,16 +429,16 @@ test "identity mismatch: wrong relay Ed25519 pin closes once and wipes pending T
     assert mn_on_timer(mut p.a, 4).is_empty()
 }}
 
-test "identity swap: an unpinned connection remembers the first verified public key" { provide { crypto.Unaudited } {
+test "identity swap: an unpinned connection remembers the first verified public key" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let left = mn_test_config(true)
-    left.expected_peer_key = .None
+    left.expected_peer_id = .None
     let p = mn_pair(left, mn_test_config(false))
     defer mn_test_wipe(mut p)
     let first = mn_set_relay_ready(mut p.a, true, 1)
     let hello = mn_set_relay_ready(mut p.b, true, 1)
     mn_route(mut p, true, move first)
     mn_route(mut p, false, move hello)
-    let first_key = p.a.peer_key
+    let first_key = p.a.peer_id
     assert first_key is .Some(_) && p.left.closed is .None
     let other = mn_test_config(false)
     other.ed25519_seed = [77u8; 32]
@@ -447,7 +447,7 @@ test "identity swap: an unpinned connection remembers the first verified public 
     // While the relay is already verified, a different key's staged rekey is discarded without killing A.
     let second = mn_set_relay_ready(mut p.b, true, 2)
     mn_route(mut p, false, move second)
-    assert p.left.closed is .None && p.a.relay_verified && p.a.relay_pending is .None && p.a.peer_key == first_key
+    assert p.left.closed is .None && p.a.relay_verified && p.a.relay_pending is .None && p.a.peer_id == first_key
     // On a fresh unverified relay handshake, the remembered first key still rejects the swapped identity.
     let _ = mn_set_relay_ready(mut p.a, false, 3)
     let re_a = mn_set_relay_ready(mut p.a, true, 4)
@@ -458,7 +458,7 @@ test "identity swap: an unpinned connection remembers the first verified public 
     assert p.left.closed == .Some(.IdentityMismatch) && !p.left.retryable
 }}
 
-test "bad SDP certificate fingerprint fails DTLS before SCTP or direct promotion" { provide { crypto.Unaudited } {
+test "bad SDP certificate fingerprint fails DTLS before SCTP or direct promotion" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     let offer = mn_offer(mut p)
@@ -476,7 +476,7 @@ test "bad SDP certificate fingerprint fails DTLS before SCTP or direct promotion
     assert p.a.sctp is .None && p.b.sctp is .None
 }}
 
-test "half-close fences missing data, preserves reverse TX and always has a drain deadline" { provide { crypto.Unaudited } {
+test "half-close fences missing data, preserves reverse TX and always has a drain deadline" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let cfg = mn_test_config(false)
     cfg.idle_timeout_ms = 0
     cfg.drain_timeout_ms = 1100
@@ -516,7 +516,7 @@ test "half-close fences missing data, preserves reverse TX and always has a drai
     assert mn_next_deadline_ns(p.b) is .None
 }}
 
-test "backpressure: Full leaves no sequence hole and ACK releases credit" { provide { crypto.Unaudited } {
+test "backpressure: Full leaves no sequence hole and ACK releases credit" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let cfg = mn_test_config(true)
     cfg.max_tx_bytes = 4
     let p = mn_pair(cfg, mn_test_config(false))
@@ -536,7 +536,7 @@ test "backpressure: Full leaves no sequence hole and ACK releases credit" { prov
     assert p.a.carrier.tx_bytes == 0 && !mn_car_has_unacked(p.a.carrier)
 }}
 
-test "raw browser DataChannel exchanges binary and empty messages without carrier or identity" { provide { crypto.Unaudited } {
+test "raw browser DataChannel exchanges binary and empty messages without carrier or identity" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let (left, right) = (mn_test_config(true), mn_test_config(false))
     left.raw_datachannel_mode = true
     right.raw_datachannel_mode = true
@@ -546,7 +546,7 @@ test "raw browser DataChannel exchanges binary and empty messages without carrie
     assert mn_set_relay_ready(mut p.a, true, 1).is_empty()
     mn_upgrade(mut p)
     assert p.a.label == "p2p" && !p.a.direct_verified && !p.b.direct_verified
-    assert mn_describe(p.a).peer_key is .None && mn_describe(p.b).peer_key is .None
+    assert mn_describe(p.a).peer_id is .None && mn_describe(p.b).peer_id is .None
     let bytes: [u8; 5] = [0x4d, 0x43, 0, 0xff, 7]
     let (status, first) = mn_send(mut p.a, 55, bytes, p.now)
     assert status == .Sent && first.len() == 1 && first[0] is .SendUdp { .. }
@@ -570,7 +570,7 @@ test "raw browser DataChannel exchanges binary and empty messages without carrie
     assert p.a.carrier.streams.is_empty() && p.b.carrier.streams.is_empty()
 }}
 
-test "bounded reorder buffer and message credits survive duplicate and future ACKs" {
+test "bounded reorder buffer and message credits survive duplicate and future ACKs" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let a = mn_car_new(8, 8)
     let b = mn_car_new(8, 1)
     a.max_tx_msgs = 3
@@ -594,9 +594,9 @@ test "bounded reorder buffer and message credits survive duplicate and future AC
     assert retry.len() == 2 && a.rto_ms == 1000 && p2p_core.mc_ct_eq(y, retry[0])
     assert mn_car_on_frame(mut b, retry[0], 500000007).delivered.len() == 2
     assert b.rx_bytes == 0 && mn_car_expected_rx_seq(b, 1) == 3
-}
+}}
 
-test "one sided relay reconnect renews proofs and flushes pending DATA" { provide { crypto.Unaudited } {
+test "one sided relay reconnect renews proofs and flushes pending DATA" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -612,7 +612,7 @@ test "one sided relay reconnect renews proofs and flushes pending DATA" { provid
     mn_ordered(p.right, 1)
 }}
 
-test "ICE consent expiration bypasses dwell even with carrier probes and idle disabled" { provide { crypto.Unaudited } {
+test "ICE consent expiration bypasses dwell even with carrier probes and idle disabled" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let left = mn_test_config(true)
     left.idle_timeout_ms = 0
     left.path.probe_interval_ms = 0
@@ -646,9 +646,9 @@ test "ICE consent expiration bypasses dwell even with carrier probes and idle di
     assert mn_stats(p.a).ice_restarts == 1 && mn_stats(p.b).ice_restarts == 1
 }}
 
-test "direct channel requires the pinned Ed25519 proof even with a valid DTLS certificate" { provide { crypto.Unaudited } {
+test "direct channel requires the pinned Ed25519 proof even with a valid DTLS certificate" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let left = mn_test_config(true)
-    left.expected_peer_key = .Some([11u8; 32])
+    left.expected_peer_id = .Some([11u8; 32])
     let p = mn_pair(left, mn_test_config(false))
     defer mn_test_wipe(mut p)
     let offer = mn_offer(mut p)
@@ -661,7 +661,7 @@ test "direct channel requires the pinned Ed25519 proof even with a valid DTLS ce
     assert p.left.connected.is_empty() && p.left.frames.is_empty()
 }}
 
-test "trickled candidate and SCTP backpressure preserve carrier sequence and bytes" { provide { crypto.Unaudited } {
+test "trickled candidate and SCTP backpressure preserve carrier sequence and bytes" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_add_local_candidate(mut p.b, mn_cand(mn_test_addr(false, 44002), 0), p.now)
@@ -685,7 +685,7 @@ test "trickled candidate and SCTP backpressure preserve carrier sequence and byt
     mn_ordered(p.right, 1)
 }}
 
-test "deadline conversion and addition both saturate near the end of monotonic time" { provide { crypto.Unaudited } {
+test "deadline conversion and addition both saturate near the end of monotonic time" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let cfg = mn_test_config(true)
     cfg.drain_timeout_ms = std.u64.MAX
     let start = std.u64.MAX - 1
@@ -706,21 +706,21 @@ priv fn mn_wire(actions: Vec<P2pAction>, tag: u8) -> Vec<u8> {
     []
 }
 
-test "relay: first data waits for authenticated keys, and a captured Auth cannot cross sessions" { provide { crypto.Unaudited } {
+test "relay: first data waits for authenticated keys, and a captured Auth cannot cross sessions" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     let a = mn_set_relay_ready(mut p.a, true, 1)
     let b = mn_set_relay_ready(mut p.b, true, 1)
     let ai = mn_wire(a, 1)
     let bi = mn_wire(b, 1)
-    assert a.len() == 1 && b.len() == 1 && ai.len() == 65 && bi.len() == 65
+    assert a.len() == 1 && b.len() == 1 && ai.len() == 72 && bi.len() == 72
     assert mn_describe(p.a).mode == .None && mn_stats(p.a).first_connected_ns is .None
     let (status, empty) = mn_send(mut p.a, 1, "private", 2)
     assert status == .Sent && empty.is_empty() && p.a.carrier.tx_bytes == 7
     let ax = mn_on_relay_data(mut p.a, bi, 3)
     let bx = mn_on_relay_data(mut p.b, ai, 3)
     let auth = mn_wire(bx, 2)
-    assert auth.len() == 113 && ax.len() == 1 && bx.len() == 1
+    assert auth.len() == 119 && ax.len() == 1 && bx.len() == 1
     assert p.a.relay.secret == [0u8; 32] && p.b.relay.secret == [0u8; 32]
     assert mn_on_relay_data(mut p.a, bi, 3).is_empty()
     assert !p.a.relay_verified && !p.a.path.relay_up && mn_stats(p.a).bytes_tx_relay == 0
@@ -748,7 +748,7 @@ test "relay: first data waits for authenticated keys, and a captured Auth cannot
     assert p.a.relay_verified
 }}
 
-test "relay data: authentication precedes replay commit, valid reorder and duplicates count once" { provide { crypto.Unaudited } {
+test "relay data: authentication precedes replay commit, valid reorder and duplicates count once" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -771,7 +771,7 @@ test "relay data: authentication precedes replay commit, valid reorder and dupli
     assert mn_stats(p.a).bytes_tx_relay == 2 && p.a.carrier.tx_bytes == 0
 }}
 
-test "relay auth failure disables only the relay when direct is verified" { provide { crypto.Unaudited } {
+test "relay auth failure disables only the relay when direct is verified" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -812,7 +812,7 @@ test "relay auth failure disables only the relay when direct is verified" { prov
     assert stats.bytes_tx_direct == 1 && mn_stats(p.b).bytes_rx_direct == 1
 }}
 
-test "half close without pending data retries after loss and needs an explicit acknowledgement" { provide { crypto.Unaudited } {
+test "half close without pending data retries after loss and needs an explicit acknowledgement" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -831,7 +831,7 @@ test "half close without pending data retries after loss and needs an explicit a
     assert p.right.half == 1 && p.left.closed == .Some(.LocalClose)
 }}
 
-test "raw close drains through shutdown acknowledgement and retries a lost shutdown" { provide { crypto.Unaudited } {
+test "raw close drains through shutdown acknowledgement and retries a lost shutdown" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let (left, right) = (mn_test_config(true), mn_test_config(false))
     left.raw_datachannel_mode = true
     right.raw_datachannel_mode = true
@@ -852,7 +852,7 @@ test "raw close drains through shutdown acknowledgement and retries a lost shutd
     assert p.left.closed == .Some(.LocalClose) && p.right.closed == .Some(.RemoteClose)
 }}
 
-test "abort discards pre-auth data and wipes handshake secrets immediately" { provide { crypto.Unaudited } {
+test "abort discards pre-auth data and wipes handshake secrets immediately" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let cfg = mn_test_config(true)
     cfg.max_tx_bytes = 1
     let a = mn_test_peer(cfg)
@@ -864,12 +864,12 @@ test "abort discards pre-auth data and wipes handshake secrets immediately" { pr
     let actions = mn_abort(mut a, .Aborted)
     assert actions.len() == 1 && actions[0] is .Event { ev: .Closed { reason: .Aborted, .. } }
     assert a.phase == .Closed && !mn_car_has_unacked(a.carrier) && a.carrier.streams.is_empty() && mn_next_deadline_ns(a) is .None
-    assert a.relay.secret == [0u8; 32] && a.relay.local == [0u8; 64]
+    assert a.relay.secret == [0u8; 32] && a.relay.local.is_empty()
     assert mn_stats(a).tx_full_count == 1 && mn_stats(a).bytes_tx_relay == 0
     assert mn_abort(mut a, .Aborted).is_empty()
 }}
 
-test "default MTU bounds every UDP datagram of a 16 KiB transfer" { provide { crypto.Unaudited } {
+test "default MTU bounds every UDP datagram of a 16 KiB transfer" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_upgrade(mut p)
@@ -895,7 +895,7 @@ test "zero clock origin participates in idle and jump checks and zero jump thres
     assert mn_path_on_tick(mut other, 15000000000) == .ClockJumpRestart
 }
 
-test "SDP rejects undersized identity proof limits and accepts unlimited messages" { provide { crypto.Unaudited } {
+test "SDP rejects undersized identity proof limits and accepts unlimited messages" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     let offer = mn_offer(mut p)
@@ -908,21 +908,21 @@ test "SDP rejects undersized identity proof limits and accepts unlimited message
     assert mn_on_answer(mut p.a, answer.replace("size:65511", "size:110"), 1) is .Ok(_)
 }}
 
-test "relay survives DTLS sealing failure and carries pending data" { provide { crypto.Unaudited } {
+test "relay survives DTLS sealing failure and carries pending data" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
     mn_upgrade(mut p)
-    let .Some(d) = std.mem.take(mut p.a.dtls) else { assert false; return }
-    p2p_dtls.md_wipe(mut d)
-    p.a.dtls = .Some(move d)
+    assert p.a.dtls != 0u64
+    mn_dtls_close_handle(mut p.a.dtls)
+    p.a.dtls = mn_dtls_store(dtls.Conn.mint(dtls.Conn.Issuer.next(), 0u32, 1u32))
     mn_number(mut p, 0)
-    assert p.a.phase == .RelayOnly && p.a.dtls is .None && p.a.sctp is .None
+    assert p.a.phase == .RelayOnly && p.a.dtls == 0u64 && p.a.sctp is .None
     assert mn_stats(p.a).relay_failovers == 1 && p.a.carrier.tx_bytes == 0
     mn_ordered(p.right, 1)
 }}
 
-test "relay retry recovers a lost Init and Auth without duplicate replies or identity events" { provide { crypto.Unaudited } {
+test "relay retry recovers a lost Init and Auth without duplicate replies or identity events" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     let _ = mn_set_relay_ready(mut p.a, true, 1)
@@ -944,7 +944,7 @@ test "relay retry recovers a lost Init and Auth without duplicate replies or ide
     assert mn_on_relay_data(mut p.b, auth, 3000000001).is_empty()
 }}
 
-test "relay boundaries: reject a low-order Init, enforce the migratable cap and never wrap sequence numbers" { provide { crypto.Unaudited } {
+test "relay boundaries: reject a low-order Init, enforce the migratable cap and never wrap sequence numbers" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -967,7 +967,7 @@ test "relay boundaries: reject a low-order Init, enforce the migratable cap and 
     assert p.a.relay_pending is .None
 }}
 
-test "restart retires a selected reflexive socket by base and keeps a staged replacement" { provide { crypto.Unaudited } {
+test "restart retires a selected reflexive socket by base and keeps a staged replacement" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_upgrade(mut p)
@@ -991,7 +991,7 @@ test "restart retires a selected reflexive socket by base and keeps a staged rep
     assert p.a.ice.local_candidates[0].addr == next
 }}
 
-test "asymmetric hairpin accepts DTLS on secondary validated ICE pair and rejects unvalidated or detached" { provide { crypto.Unaudited } {
+test "asymmetric hairpin accepts DTLS on secondary validated ICE pair and rejects unvalidated or detached" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_upgrade(mut p)
@@ -1045,7 +1045,7 @@ test "asymmetric hairpin accepts DTLS on secondary validated ICE pair and reject
     }
 }}
 
-test "carrier defers duplicate retransmit while SCTP TX queue is in flight" { provide { crypto.Unaudited } {
+test "carrier defers duplicate retransmit while SCTP TX queue is in flight" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_upgrade(mut p)

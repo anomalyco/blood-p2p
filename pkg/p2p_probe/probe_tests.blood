@@ -325,7 +325,7 @@ test "payload chunk generator is deterministic and stamps stream id and offset" 
     assert pp_stream_len(9, 3, 2) == 3 && pp_stream_len(0, 4, 0) == 0
     assert pp_stream_len(10, 3, 3) == 0 && pp_stream_len(10, 0, 0) == 0
 }
-test "SHA-256 helpers and chunked payload hash are deterministic" {
+test "SHA-256 helpers and chunked payload hash are deterministic" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
     assert pp_sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     assert pp_sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     let d1 = ppt_hash_stream(1u16, 1000u64, 64u64)
@@ -351,5 +351,5 @@ test "SHA-256 helpers and chunked payload hash are deterministic" {
     let combined = pp_sha256_hex(cat.view_range(0, cat.len()))
     assert pp_combine_digests_hex([h1, h3.clone()]) == combined
     assert pp_combine_digests_hex([]) == pp_sha256_hex("")
-}
+}}
 

@@ -122,7 +122,7 @@ priv fn wan_track_a(mut s: WanSim) {
     if s.a.tx.cc.cwnd > s.peak_cwnd { s.peak_cwnd = s.a.tx.cc.cwnd }
 }
 
-priv fn wan_forward(mut s: WanSim, move p: Vec<u8>, now_ns: u64) {
+priv fn wan_forward(mut s: WanSim, move p: Vec<u8>, now_ns: u64) needs { crypto.Crypto } {
     let len = p.len()
     s.pkts_sent += 1
     s.bytes_sent_wire += len
@@ -171,12 +171,12 @@ priv fn wan_forward(mut s: WanSim, move p: Vec<u8>, now_ns: u64) {
     s.fwd.push_back(WanPacket { due_ns: due, bytes: move p })
 }
 
-priv fn wan_handle_packets(mut s: WanSim, move packets: Vec<Vec<u8>>, now_ns: u64) {
+priv fn wan_handle_packets(mut s: WanSim, move packets: Vec<Vec<u8>>, now_ns: u64) needs { crypto.Crypto } {
     for p in move packets { wan_forward(mut s, move p, now_ns) }
     wan_track_a(mut s)
 }
 
-priv fn wan_handle_a(mut s: WanSim, move out: Vec<SctpOut>, now_ns: u64) {
+priv fn wan_handle_a(mut s: WanSim, move out: Vec<SctpOut>, now_ns: u64) needs { crypto.Crypto } {
     for e in move out {
         match move e {
             .SendPacket { bytes } => wan_forward(mut s, move bytes, now_ns),
@@ -229,7 +229,7 @@ priv fn wan_due(a: ScAssoc, now_ns: u64) -> bool {
     false
 }
 
-priv fn wan_fire_timers(mut s: WanSim, now_ns: u64) {
+priv fn wan_fire_timers(mut s: WanSim, now_ns: u64) needs { crypto.Crypto } {
     if wan_due(s.a, now_ns) {
         let out = sc_on_timer(mut s.a, now_ns)
         wan_handle_a(mut s, move out, now_ns)
@@ -240,7 +240,7 @@ priv fn wan_fire_timers(mut s: WanSim, now_ns: u64) {
     }
 }
 
-priv fn wan_topup(mut s: WanSim, chunk: [u8], now_ns: u64) {
+priv fn wan_topup(mut s: WanSim, chunk: [u8], now_ns: u64) needs { crypto.Crypto } {
     if s.a_closed || s.b_closed { return }
     while s.app_sent < s.total_bytes {
         let rem = s.total_bytes - s.app_sent

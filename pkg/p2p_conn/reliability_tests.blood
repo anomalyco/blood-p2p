@@ -2,23 +2,25 @@
 /// direct-path re-probe after failover, and SDP glare / stale o= rejection.
 namespace p2p_conn
 
-test "relay: unauthenticated low-order Init and bad-tag Auth are dropped without breaking handshake or live session" { provide { crypto.Unaudited } {
+test "relay: unauthenticated low-order Init and bad-tag Auth are dropped without breaking handshake or live session" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     let ai = mn_wire(mn_set_relay_ready(mut p.a, true, 1), 1)
     let bi = mn_wire(mn_set_relay_ready(mut p.b, true, 1), 1)
 
-    // Low-order Init during initial handshake must not wipe secret or close.
-    let low = [0u8; 65]
-    low[0] = 1
+    // Low-order Init and unknown-suite Init during initial handshake must not wipe secret or close.
+    let low = mn_relay_encode_init(p2p_core.MC_KEX_X25519, p2p_core.MC_AEAD_CHACHA20_POLY1305, [0u8; 32], [0u8; 32])
     assert mn_on_relay_data(mut p.a, low, 2).is_empty()
+    let unk = mn_relay_encode_init(p2p_core.MC_KEX_X25519_ML_KEM_768, p2p_core.MC_AEAD_CHACHA20_POLY1305, [0u8; 32], [0u8; 32])
+    assert mn_on_relay_data(mut p.a, unk, 2).is_empty()
     assert mn_phase(p.a) != .Closed && p.a.relay.tx_seq == 0 && p.a.relay.secret != [0u8; 32]
 
     // Real Init proceeds, then forged Auth is silently dropped.
     let ax = mn_on_relay_data(mut p.a, bi, 3)
     let bx = mn_on_relay_data(mut p.b, ai, 3)
-    let forged = [0u8; 113]
+    let forged = [0u8; 119]
     forged[0] = 2
+    forged[1] = 2
     forged[17] = 0xa5
     assert mn_on_relay_data(mut p.a, forged, 4).is_empty()
     assert !p.a.relay_verified && mn_phase(p.a) != .Closed
@@ -36,17 +38,15 @@ test "relay: unauthenticated low-order Init and bad-tag Auth are dropped without
     mn_ordered(p.right, 1)
 }}
 
-test "relay: differing Init stages in pending slot without wiping verified keys, promotes on valid Auth" { provide { crypto.Unaudited } {
+test "relay: differing Init stages in pending slot without wiping verified keys, promotes on valid Auth" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
     let old_tx = p.a.relay.tx.key
 
     // Inject a spoofed Init with a valid X25519 pubkey into A.
-    let spoof = [0u8; 65]
-    spoof[0] = 1
     let spk = p2p_core.mc_x25519_public([61u8; 32])
-    for i in 0u64..32 { spoof[1 + i] = spk[i]; spoof[33 + i] = 7u8 }
+    let spoof = mn_relay_encode_init(p2p_core.MC_KEX_X25519, p2p_core.MC_AEAD_CHACHA20_POLY1305, [7u8; 32], spk)
     let rep = mn_on_relay_data(mut p.a, spoof, 10)
     assert !rep.is_empty() && p.a.relay_verified && p.a.relay_pending is .Some(_)
     assert p2p_core.mc_ct_eq(p.a.relay.tx.key, old_tx)
@@ -58,10 +58,8 @@ test "relay: differing Init stages in pending slot without wiping verified keys,
     assert p2p_core.mc_ct_eq(p.a.relay.tx.key, old_tx)
 
     // A second differing Init inside the rate-limit window is ignored.
-    let spoof2 = [0u8; 65]
-    spoof2[0] = 1
     let spk2 = p2p_core.mc_x25519_public([62u8; 32])
-    for i in 0u64..32 { spoof2[1 + i] = spk2[i]; spoof2[33 + i] = 8u8 }
+    let spoof2 = mn_relay_encode_init(p2p_core.MC_KEX_X25519, p2p_core.MC_AEAD_CHACHA20_POLY1305, [8u8; 32], spk2)
     assert mn_on_relay_data(mut p.a, spoof2, 20).is_empty()
 
     // Active verified relay keys still carry traffic cleanly.
@@ -79,16 +77,16 @@ test "relay: differing Init stages in pending slot without wiping verified keys,
     mn_ordered(p.right, 2)
 }}
 
-test "relay: pending rekey with WrongKey discards only pending slot and preserves verified session" { provide { crypto.Unaudited } {
+test "relay: pending rekey with WrongKey discards only pending slot and preserves verified session" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
     let old_tx = p.a.relay.tx.key
-    let old_peer = p.a.peer_key
+    let old_peer = p.a.peer_id
 
     // Mallory is a valid responder with a different Ed25519 identity than B.
     let m_cfg = mn_config(p2p_core.ConnId { slot: 0, gen: 2 }, [99u8; 32], false, "mal", "localMalloryPassword1234", 3)
-    m_cfg.expected_peer_key = .Some(p2p_core.mc_ed25519_public([21u8; 32]))
+    m_cfg.expected_peer_id = .Some(p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([21u8; 32])))
     let mallory = mn_new(m_cfg, [77u8; 32], 1797700000, 10)
     defer mn_wipe(mut mallory)
     let m_init = mn_wire(mn_set_relay_ready(mut mallory, true, 10), 1)
@@ -104,7 +102,7 @@ test "relay: pending rekey with WrongKey discards only pending slot and preserve
     let after = mn_on_relay_data(mut p.a, m_auth, 12)
     assert after.is_empty()
     assert p.a.relay_verified && p.a.relay_pending is .None && mn_phase(p.a) != .Closed
-    assert p.a.peer_key == old_peer && p2p_core.mc_ct_eq(p.a.relay.tx.key, old_tx)
+    assert p.a.peer_id == old_peer && p2p_core.mc_ct_eq(p.a.relay.tx.key, old_tx)
 
     // Active verified session with B still carries traffic.
     mn_number(mut p, 0)
@@ -114,7 +112,7 @@ test "relay: pending rekey with WrongKey discards only pending slot and preserve
     let a2 = mn_test_peer(mn_test_config(true))
     defer mn_wipe(mut a2)
     let m2_cfg = mn_config(p2p_core.ConnId { slot: 0, gen: 3 }, [99u8; 32], false, "mal2", "localMalloryPassword1234", 3)
-    m2_cfg.expected_peer_key = .Some(p2p_core.mc_ed25519_public([21u8; 32]))
+    m2_cfg.expected_peer_id = .Some(p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([21u8; 32])))
     let m2 = mn_new(m2_cfg, [78u8; 32], 1797700000, 1)
     defer mn_wipe(mut m2)
     let a2_init = mn_wire(mn_set_relay_ready(mut a2, true, 1), 1)
@@ -126,7 +124,7 @@ test "relay: pending rekey with WrongKey discards only pending slot and preserve
 }}
 
 
-test "flow: receiver enforces rx_max_data on in-order and OOO data and resets stream on overrun" { provide { crypto.Unaudited } {
+test "flow: receiver enforces rx_max_data on in-order and OOO data and resets stream on overrun" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let ca = mn_test_config(true)
     ca.manual_rx_credit = true
     ca.max_stream_rx_bytes = 256
@@ -170,7 +168,7 @@ test "flow: receiver enforces rx_max_data on in-order and OOO data and resets st
     assert p.right.frames.len() == 2
 }}
 
-test "abort: direct-path ABORT is delivered even when SCTP cwnd and tx buffer are full" { provide { crypto.Unaudited } {
+test "abort: direct-path ABORT is delivered even when SCTP cwnd and tx buffer are full" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_upgrade(mut p)
@@ -192,7 +190,7 @@ test "abort: direct-path ABORT is delivered even when SCTP cwnd and tx buffer ar
     assert p.right.closed == .Some(.Revoked) && !p.right.retryable
 }}
 
-test "path: direct failover to relay schedules backed-off re-probe and initiator-only NeedIceRestart" { provide { crypto.Unaudited } {
+test "path: direct failover to relay schedules backed-off re-probe and initiator-only NeedIceRestart" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -224,7 +222,7 @@ test "path: direct failover to relay schedules backed-off re-probe and initiator
     assert p.left.restarts == 2 && p.right.restarts == 0
 }}
 
-test "path: initial ICE failure while relayed schedules backed-off initiator-only NeedIceRestart" { provide { crypto.Unaudited } {
+test "path: initial ICE failure while relayed schedules backed-off initiator-only NeedIceRestart" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     // Relay-only connection with local UDP candidates that never achieved direct (had_failover == false).
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
@@ -256,7 +254,7 @@ test "path: initial ICE failure while relayed schedules backed-off initiator-onl
     assert q.left.restarts == 0 && q.right.restarts == 0
 }}
 
-test "path: initial ICE failure before relay auth still arms NeedIceRestart after RelayOnly" { provide { crypto.Unaudited } {
+test "path: initial ICE failure before relay auth still arms NeedIceRestart after RelayOnly" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_add_local_candidate(mut p.a, mn_cand(mn_test_addr(true, 44201), 0), p.now)
@@ -279,7 +277,7 @@ test "path: initial ICE failure before relay auth still arms NeedIceRestart afte
     assert p.left.restarts == 1 && p.right.restarts == 0
 }}
 
-test "path: relay disconnect and reconnect preserves initial-failure reprobe eligibility" { provide { crypto.Unaudited } {
+test "path: relay disconnect and reconnect preserves initial-failure reprobe eligibility" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_add_local_candidate(mut p.a, mn_cand(mn_test_addr(true, 44301), 0), p.now)
@@ -306,7 +304,7 @@ test "path: relay disconnect and reconnect preserves initial-failure reprobe eli
     assert p.left.restarts == 1 && p.right.restarts == 0
 }}
 
-test "path: removing all local candidates cancels initial-failure NeedIceRestart" { provide { crypto.Unaudited } {
+test "path: removing all local candidates cancels initial-failure NeedIceRestart" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_add_local_candidate(mut p.a, mn_cand(mn_test_addr(true, 44401), 0), p.now)
@@ -324,7 +322,7 @@ test "path: removing all local candidates cancels initial-failure NeedIceRestart
     assert p.a.direct_reprobe is .None
 }}
 
-test "signaling: simultaneous offer glare resolves cleanly and stale SDP o= versions are rejected" { provide { crypto.Unaudited } {
+test "signaling: simultaneous offer glare resolves cleanly and stale SDP o= versions are rejected" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_add_local_candidate(mut p.a, mn_cand(mn_test_addr(true, 44001), 0), p.now)

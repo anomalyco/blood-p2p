@@ -1,12 +1,12 @@
-/// `p2p_pair`: pure sans-I/O 128-bit token pairing (`opencode-pair-token/1`) using
+/// `p2p_pair`: pure sans-I/O 128-bit token pairing (`opencode-pair-token/2`) using
 /// 22-char canonical unpadded base64url tokens, RFC 5869 HKDF-SHA256, ephemeral X25519,
-/// AES-128-GCM, and strict Ed25519 proof-of-possession signatures.
+/// AES-256-GCM, and strict Ed25519 proof-of-possession signatures.
 /// Zero caps, zero test_caps, zero unsafe, zero FFI (depends only on pure `crypto`).
 Package {
     name: "p2p_pair"
     caps: []
     test_caps: []
-    deps: [Dep { name: "crypto", source: .Blood, caps: [] }]
+    deps: [Dep { name: "crypto", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/crypto" }, caps: [] }]
     batches: [
         Batch { name: "p2p_pair", include: ["pkg/p2p_pair/*.blood"], exclude: ["pkg/p2p_pair/*_tests.blood"] }
         Batch { name: "p2p_pair-tests", marks: [.Leaf], include: ["pkg/p2p_pair/*_tests.blood"] }

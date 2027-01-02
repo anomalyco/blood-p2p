@@ -50,7 +50,7 @@ pub struct ScAssoc {
     reconfig: bool
 }
 
-pub fn sc_new(client: bool, seed: [u8; 32]) -> ScAssoc {
+pub fn sc_new(client: bool, seed: [u8; 32]) -> ScAssoc needs { crypto.Crypto } {
     let prng = p2p_core.mc_prng(seed)
     defer prng.wipe()
     let tag = std.num.max(1u32, prng.next_u32())

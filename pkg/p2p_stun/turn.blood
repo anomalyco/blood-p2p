@@ -209,13 +209,13 @@ pub fn turn_wipe(mut c: TurnClient) {
     turn_clear_tables(mut c)
 }
 
-priv fn turn_next_tx_id(mut c: TurnClient) -> [u8; 12] {
+priv fn turn_next_tx_id(mut c: TurnClient) -> [u8; 12] needs { crypto.Crypto } {
     let tx: [u8; 12] = [0u8; 12]
     c.rng.fill(mut tx)
     tx
 }
 
-priv fn turn_enqueue(mut c: TurnClient, kind: TurnTxKind, now_ns: u64, auth_retries: u8, mut out: Vec<TurnOut>) -> bool {
+priv fn turn_enqueue(mut c: TurnClient, kind: TurnTxKind, now_ns: u64, auth_retries: u8, mut out: Vec<TurnOut>) -> bool needs { crypto.Crypto } {
     if c.pending.len() >= TURN_MAX_PENDING {
         out.push(TurnOut.Failed { err: p2p_core.P2pErr.Full })
         return false
@@ -351,7 +351,7 @@ priv fn turn_alloc_channel(mut c: TurnClient, now_ns: u64) -> Option<u16> {
 }
 
 /// Begins a TURN `Allocate` request when `c` is idle.
-pub fn turn_start(mut c: TurnClient, now_ns: u64) -> Vec<TurnOut> {
+pub fn turn_start(mut c: TurnClient, now_ns: u64) -> Vec<TurnOut> needs { crypto.Crypto } {
     let out: Vec<TurnOut> = []
     if c.state != TurnState.Idle { return out }
     if turn_enqueue(mut c, TurnTxKind.Allocate, now_ns, 0, mut out) { c.state = TurnState.Allocating }
@@ -359,7 +359,7 @@ pub fn turn_start(mut c: TurnClient, now_ns: u64) -> Vec<TurnOut> {
 }
 
 /// Ensures an active TURN permission exists for `peer.ip`, sending `CreatePermission` if needed.
-pub fn turn_ensure_permission(mut c: TurnClient, peer: p2p_core.SocketAddr, now_ns: u64) -> Vec<TurnOut> {
+pub fn turn_ensure_permission(mut c: TurnClient, peer: p2p_core.SocketAddr, now_ns: u64) -> Vec<TurnOut> needs { crypto.Crypto } {
     let out: Vec<TurnOut> = []
     if !turn_is_active(c.state) { return out }
     let exists: bool = false
@@ -377,7 +377,7 @@ pub fn turn_ensure_permission(mut c: TurnClient, peer: p2p_core.SocketAddr, now_
 }
 
 /// Binds or refreshes a TURN channel number (`0x4000..=0x4FFF`) for `peer`.
-pub fn turn_bind_channel(mut c: TurnClient, peer: p2p_core.SocketAddr, now_ns: u64) -> Vec<TurnOut> {
+pub fn turn_bind_channel(mut c: TurnClient, peer: p2p_core.SocketAddr, now_ns: u64) -> Vec<TurnOut> needs { crypto.Crypto } {
     let out: Vec<TurnOut> = []
     if !turn_is_active(c.state) { return out }
     let _ = turn_expire_channels(mut c, now_ns)
@@ -410,7 +410,7 @@ pub fn turn_bind_channel(mut c: TurnClient, peer: p2p_core.SocketAddr, now_ns: u
 }
 
 /// Sends `data` to `peer` via `ChannelData` when a live channel is bound, else a `Send` indication.
-pub fn turn_send_to_peer(mut c: TurnClient, peer: p2p_core.SocketAddr, data: [u8], now_ns: u64) -> Vec<TurnOut> {
+pub fn turn_send_to_peer(mut c: TurnClient, peer: p2p_core.SocketAddr, data: [u8], now_ns: u64) -> Vec<TurnOut> needs { crypto.Crypto } {
     let out: Vec<TurnOut> = []
     if !turn_is_active(c.state) { return out }
     for ch in c.channels {
@@ -437,7 +437,7 @@ pub fn turn_send_to_peer(mut c: TurnClient, peer: p2p_core.SocketAddr, data: [u8
     out
 }
 
-priv fn turn_find_pending_idx(c: TurnClient, tx_id: [u8; 12]) -> Option<u64> {
+priv fn turn_find_pending_idx(c: TurnClient, tx_id: [u8; 12]) -> Option<u64> needs { crypto.Crypto } {
     for i in 0u64..c.pending.len() { if p2p_core.mc_ct_eq(c.pending[i].tx_id, tx_id) { return .Some(i) } }
     .None
 }
@@ -455,7 +455,7 @@ priv fn turn_fail_tx(mut c: TurnClient, kind: TurnTxKind, err: p2p_core.P2pErr, 
     out.push(TurnOut.Failed { err })
 }
 
-priv fn turn_handle_auth(mut c: TurnClient, msg: StunMsg, code: u16, pend: TurnPending, now_ns: u64, mut out: Vec<TurnOut>) {
+priv fn turn_handle_auth(mut c: TurnClient, msg: StunMsg, code: u16, pend: TurnPending, now_ns: u64, mut out: Vec<TurnOut>) needs { crypto.Crypto } {
     if pend.auth_retries >= TURN_MAX_AUTH_RETRIES {
         turn_fail_tx(mut c, pend.kind, p2p_core.P2pErr.BadAuth, mut out); return
     }
@@ -521,7 +521,7 @@ priv fn turn_handle_success(mut c: TurnClient, msg: StunMsg, kind: TurnTxKind, n
 }
 
 /// Processes an inbound datagram from the TURN server (STUN response, `Data` indication, or `ChannelData`).
-pub fn turn_on_packet(mut c: TurnClient, raw: [u8], now_ns: u64) -> Vec<TurnOut> {
+pub fn turn_on_packet(mut c: TurnClient, raw: [u8], now_ns: u64) -> Vec<TurnOut> needs { crypto.Crypto } {
     let out: Vec<TurnOut> = []
     if turn_is_stopped(c.state) { return out }
     let dm = p2p_core.mc_demux(raw)
@@ -598,7 +598,7 @@ priv fn turn_tick_pending(mut c: TurnClient, now_ns: u64, mut out: Vec<TurnOut>)
 }
 
 /// Advances retransmission timers, allocation refresh (`lifetime * 3 / 4`), and permission/channel refreshes.
-pub fn turn_on_timer(mut c: TurnClient, now_ns: u64) -> Vec<TurnOut> {
+pub fn turn_on_timer(mut c: TurnClient, now_ns: u64) -> Vec<TurnOut> needs { crypto.Crypto } {
     let out: Vec<TurnOut> = []
     if turn_is_stopped(c.state) { return out }
     turn_tick_pending(mut c, now_ns, mut out)
@@ -633,7 +633,7 @@ pub fn turn_on_timer(mut c: TurnClient, now_ns: u64) -> Vec<TurnOut> {
 }
 
 /// Closes the allocation via `Refresh(lifetime = 0)`, keeping secrets until close completes for 438 retries.
-pub fn turn_close(mut c: TurnClient, now_ns: u64) -> Vec<TurnOut> {
+pub fn turn_close(mut c: TurnClient, now_ns: u64) -> Vec<TurnOut> needs { crypto.Crypto } {
     let out: Vec<TurnOut> = []
     if turn_is_active(c.state) {
         c.pending = []

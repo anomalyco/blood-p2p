@@ -1,10 +1,10 @@
 /// Constant-time comparison, volatile zeroization, hex, base64, and DTLS fingerprint codecs.
 namespace p2p_core
 
-/// Constant-time byte slice equality (delegates to `std.crypto.ct_eq`).
+/// Constant-time byte slice equality via `crypto.Crypto`.
 /// Pass untrusted input as `a`; compare equal-length MACs or digests to hide length strictly.
 @inline
-pub fn mc_ct_eq(a: [u8], b: [u8]) -> bool { std.crypto.ct_eq(a, b) }
+pub fn mc_ct_eq(a: [u8], b: [u8]) -> bool needs { crypto.Crypto } { crypto.ct_eq(a, b) }
 
 /// Overwrites `buf` with zeros using a DSE-proof volatile store.
 @inline

@@ -204,7 +204,7 @@ priv fn mio_random_u64(src: [u8], off: u64) -> u64 {
     v
 }
 
-priv fn mio_init_conn(args: PeerArgs, now_ns: u64) -> p2p_conn.P2pConn needs { std.sys.Clock, std.sys.Random } fails { p2p_core.P2pErr } {
+priv fn mio_init_conn(args: PeerArgs, now_ns: u64) -> p2p_conn.P2pConn needs { std.sys.Clock, std.sys.Random, crypto.Crypto, dtls.Dtls } fails { p2p_core.P2pErr } {
     let entropy = std.sys.Random.bytes(96) catch { std.os.Errno { .. } => fail .Crypto }
     defer p2p_core.mc_wipe_vec(mut entropy)
     if entropy.len() < 96 { fail .Crypto }
@@ -257,7 +257,7 @@ priv fn mio_exchange_sdp(
     is_offer: bool,
     deadline_ns: u64,
     mut events: Vec<p2p_conn.ConnEvent>,
-) needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, StdinProbe, crypto.Crypto } fails { p2p_core.P2pErr } {
+) needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, StdinProbe, crypto.Crypto, dtls.Dtls } fails { p2p_core.P2pErr } {
     if is_offer {
         let t0 = std.sys.Clock.now()
         let (offer_sdp, offer_acts) = p2p_conn.mn_create_offer(mut conn, t0)
@@ -323,7 +323,7 @@ priv fn mio_drain_echoes(
     mut out_q: UdpOutQueue,
     mut st: PeerState,
     now_ns: u64,
-) needs { std.sys.Net, UdpBatch, crypto.Crypto } fails { p2p_core.P2pErr } {
+) needs { std.sys.Net, UdpBatch, crypto.Crypto, dtls.Dtls } fails { p2p_core.P2pErr } {
     while st.echo_queue.pop_front() is .Some(frame) {
         let (res, acts) = p2p_conn.mn_send(mut conn, 0, frame, now_ns)
         mio_batch_stage_actions(sock, mut ub, mut out_q, move acts, mut st.pending_events)?
@@ -348,7 +348,7 @@ priv fn mio_try_send_burst(
     mut out_q: UdpOutQueue,
     mut st: PeerState,
     now_ns: u64,
-) needs { std.sys.Net, UdpBatch, crypto.Crypto } fails { p2p_core.P2pErr } {
+) needs { std.sys.Net, UdpBatch, crypto.Crypto, dtls.Dtls } fails { p2p_core.P2pErr } {
     if !st.is_offer || st.done || !st.ready { return }
     while st.sent_count < 3 {
         let payload = mio_burst_payload(st.sent_count)
@@ -368,7 +368,7 @@ priv fn mio_handle_events(
     move batch: Vec<p2p_conn.ConnEvent>,
     mut st: PeerState,
     now_ns: u64,
-) needs { std.sys.Stdio, std.sys.Net, UdpBatch, crypto.Crypto } fails { p2p_core.P2pErr } {
+) needs { std.sys.Stdio, std.sys.Net, UdpBatch, crypto.Crypto, dtls.Dtls } fails { p2p_core.P2pErr } {
     for item in mut batch {
         let ev = std.mem.replace(mut item, p2p_conn.ConnEvent.HalfClosed)
         match move ev {
@@ -427,7 +427,7 @@ priv fn mio_run_loop(
     mut out_q: UdpOutQueue,
     mut st: PeerState,
     deadline_ns: u64,
-) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, UdpBatch, crypto.Crypto } fails { p2p_core.P2pErr } {
+) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, UdpBatch, crypto.Crypto, dtls.Dtls } fails { p2p_core.P2pErr } {
     let poller = std.sys.Poll.open() catch { e => fail mio_map_io_err(e) }
     defer mio_close_poller(mut poller)
     let tok = std.sys.Token { raw: MIO_SOCK_TOKEN }
@@ -501,7 +501,7 @@ priv fn mio_run_loop(
     0
 }
 
-priv fn mio_run_peer(args: PeerArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, StdinProbe, UdpBatch, crypto.Crypto } fails { p2p_core.P2pErr } {
+priv fn mio_run_peer(args: PeerArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, StdinProbe, UdpBatch, crypto.Crypto, dtls.Dtls } fails { p2p_core.P2pErr } {
     let sock = mio_bind_udp(args.bind)?
     let ub = mio_batch_new()
     mio_batch_init_sock(sock, mut ub)
@@ -547,7 +547,7 @@ priv fn mio_run_peer(args: PeerArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock,
     mio_run_loop(mut conn, sock, mut ub, mut out_q, mut st, deadline_ns)?
 }
 
-priv fn mio_dispatch_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, StdinProbe, UdpBatch, crypto.Crypto } {
+priv fn mio_dispatch_main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, StdinProbe, UdpBatch, crypto.Crypto, dtls.Dtls } {
     let raw_args = std.os.args()
     if raw_args.len() > 0 && raw_args[0] == "control" { return ctl_entry(raw_args) }
     if raw_args.len() > 0 && raw_args[0] == "doctor" { return doc_entry(raw_args) }
@@ -578,6 +578,8 @@ pub fn main() -> u8 {
         std.os.Libc,
         crypto.awslc.Sys,
         crypto.awslc.Live,
+        dtls.awslc.Sys,
+        dtls.awslc.Live,
     } {
         if std.os.target() is .Windows {
             provide { WinStdinSys, UdpBatch.Fallback } {

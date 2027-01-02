@@ -37,7 +37,7 @@ priv fn sc_test_packets(events: [SctpOut]) -> Vec<Vec<u8>> {
     result
 }
 
-priv fn sc_test_message(events: [SctpOut], ppid: u32, expected: [u8]) -> bool {
+priv fn sc_test_message(events: [SctpOut], ppid: u32, expected: [u8]) -> bool needs { crypto.Crypto } {
     for e in events {
         if e is .Message { ppid: p, bytes, .. } {
             if p == ppid && p2p_core.mc_ct_eq(bytes, expected) { return true }
@@ -381,12 +381,12 @@ test "RFC 6525 bidirectional reset, duplicate request and stream reuse" { provid
     assert opened.len() > 1
 }}
 
-priv fn sc_test_bad_chunk(mut r: ScChunkReasm, raw: [u8]) -> bool {
+priv fn sc_test_bad_chunk(mut r: ScChunkReasm, raw: [u8]) -> bool needs { crypto.Crypto } {
     let _ = sc_chunk_push(mut r, raw, 4) ?? return true
     false
 }
 
-test "Safari 60 KiB application framing: 200 KiB reorder, replay, bounds and expiry" {
+test "Safari 60 KiB application framing: 200 KiB reorder, replay, bounds and expiry" { provide { crypto.Unaudited } {
     let data = sc_test_data(204800)
     let chunks = sc_chunk_message(data, 0)
     assert chunks.len() == 4 && chunks[0].len() == 61440
@@ -412,7 +412,7 @@ test "Safari 60 KiB application framing: 200 KiB reorder, replay, bounds and exp
     let _ = sc_chunk_push(mut rx, chunks[2], 6) ?? .None
     sc_chunk_expire(mut rx, SC_FRAME_TTL_NS + 6)
     assert rx.partials.len() == 0 && rx.buffered == 0
-}
+}}
 
 test "malformed lengths, short fixed chunks and packet chunk cap" { provide { crypto.Unaudited } {
     let a = sc_new(true, [7u8; 32])
@@ -439,7 +439,7 @@ test "malformed lengths, short fixed chunks and packet chunk cap" { provide { cr
 }}
 
 
-test "control chunk codec, parameter padding, mixed SACK, final omitted padding" {
+test "control chunk codec, parameter padding, mixed SACK, final omitted padding" { provide { crypto.Unaudited } {
     let h = ScHeader { src_port: 5000, dst_port: 5000, vtag: 10 }
     let chunks: Vec<ScChunk> = []
     chunks.push(.Heartbeat { ack: false, info: [1, 2, 3] })
@@ -470,7 +470,7 @@ test "control chunk codec, parameter padding, mixed SACK, final omitted padding"
         assert !sc_valid(init)
         init[offset] = old
     }
-}
+}}
 
 test "full receive window can withdraw a late gap and admit the missing TSN" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
@@ -487,7 +487,7 @@ test "full receive window can withdraw a late gap and admit the missing TSN" { p
     assert sc_test_message(sc_on_packet(mut b, resend, 16), 53, "efgh")
 }}
 
-test "first and second RTT samples, slow start growth, saturating handshake timer" {
+test "first and second RTT samples, slow start growth, saturating handshake timer" { provide { crypto.Unaudited } {
     let cc = sc_cong(1160, 262144)
     assert cc.cwnd == 11600 && cc.ssthresh == 262144
     sc_increase(mut cc, 3480, true, 1000)
@@ -501,7 +501,7 @@ test "first and second RTT samples, slow start growth, saturating handshake time
     let .Some(deadline) = sc_next_deadline_ns(a) else { assert false; return }
     assert deadline == std.u64.MAX
     assert p2p_core.mc_ct_eq(sc_test_packet(sc_on_timer(mut a, deadline)), init[0])
-}
+}}
 
 test "lost SHUTDOWN COMPLETE uses reflected verification tag and ABORT validates T" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
@@ -654,7 +654,7 @@ test "sc_open_channel respects peer.out_streams and DCEP ACK waits for TX space"
     assert confirmed.len() == 1 && confirmed[0] is .ChannelOpen { stream_id: 0, .. }
 }}
 
-test "ScChunkReasm stores pieces lazily without exhausting slots on bogus count" {
+test "ScChunkReasm stores pieces lazily without exhausting slots on bogus count" { provide { crypto.Unaudited } {
     let tiny: Vec<u8> = [0, 0, 0, 99, 0, 0, 255, 255, 0, 7]
     let rx = sc_chunk_reasm(0)
     assert sc_test_bad_chunk(mut rx, tiny) && rx.slots == 0 && rx.partials.len() == 0
@@ -680,7 +680,7 @@ test "ScChunkReasm stores pieces lazily without exhausting slots on bogus count"
     assert rx2.partials.len() == 16 && rx2.partials[0].id == 2
     let .Some(msg) = (sc_chunk_push(mut rx2, last[1], 21) ?? .None) else { assert false; return }
     assert p2p_core.mc_ct_eq(msg, "ok") && rx2.partials.len() == 15
-}
+}}
 
 test "INIT-ACK initializes ssthresh, CookieWait rejects T=1 ABORT and P3 guards" { provide { crypto.Unaudited } {
     let a = sc_new(true, [71u8; 32])

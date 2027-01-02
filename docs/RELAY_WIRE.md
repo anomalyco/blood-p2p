@@ -11,32 +11,47 @@
   `relay_bp` backpressure notifications (fragmented frames are reassembled before dispatch):
 
 ```
-client -> server:  tag: u8 (0x01) || dst_pub: [u8; 32] || payload: [u8; 0..=65536]
-server -> client:  tag: u8 (0x01) || src_pub: [u8; 32] || payload: [u8; 0..=65536]
-server -> client:  tag: u8 (0x02) || peer_key: [u8; 32] || flags: u8 || avail_bytes: u32_be
+client -> server:  tag: u8 (0x01) || dst_id: [u8; 32] || payload: [u8; 0..=65536]
+server -> client:  tag: u8 (0x01) || src_id: [u8; 32] || payload: [u8; 0..=65536]
+server -> client:  tag: u8 (0x02) || peer_id: [u8; 32] || flags: u8 || avail_bytes: u32_be
 ```
+
+Every 32-byte peer address is the canonical hashed
+`peer_id = SHA-256("blood-p2p.v2.peer-id" || 0x00 || sig_alg:u8 || pubkey_bytes)`.
 
 The server rejects unauthenticated binary frames (`error` `unauthenticated` + close), applies the
 per-peer token-bucket rate limit, enforces the configured payload cap
-(`max_relay_data_bytes`, clamped to `135..=65_536`, default `MR_SIG_MAX_RELAY_DATA = 65_536`,
-total frame `<= 65_569` bytes), and always stamps `src_pub` from the sender's verified Ed25519 key.
+(`max_relay_data_bytes`, clamped to `16_384..=65_536`, default `MR_SIG_MAX_RELAY_DATA = 65_536`,
+total frame `<= 65_569` bytes), and always stamps `src_id` from the sender's verified `peer_id`.
 Client-originated `0x02` (`relay_bp`) frames are rejected with `error` `unknown_type`.
+
+### Authentication (`challenge` / `auth` / `authed`)
+
+- `challenge` (server -> client): `{ type: "challenge", nonce_hex }` (32 B).
+- `auth` (client -> server): `{ type: "auth", sig_alg, pub_key_hex, sig_hex }` (`sig_alg = 1` for
+  Ed25519; `pub_key <= 4096` B, `sig <= 8192` B). Signature covers the 55-byte preimage
+  `"blood-p2p.v2.sig-auth" || 0x00 || sig_alg:u8 || nonce[32]`. After verification, `SigServer`
+  derives and stores **only** the 32-byte `peer_id` (discarding the raw `pub_key` so idle RSS
+  stays constant for future multi-KB PQ keys).
+- `authed` (server -> client): `{ type: "authed", peer_id_hex, max_relay_data_bytes, max_tx_buf_bytes, rate_per_sec, rate_burst }`.
 
 #### Backpressure frames (`relay_bp`, `0x02`)
 
 Server-to-client `relay_bp` is 38 bytes (`MR_SIG_BP_FRAME_BYTES`):
-`tag(0x02) || peer_key[32] || flags[1] || avail_bytes[4 be]`. `peer_key` is the congested
-destination peer key; flags are `PAUSE = 0x01`, `RESUME = 0x02`, `DROPPED = 0x04`
+`tag(0x02) || peer_id[32] || flags[1] || avail_bytes[4 be]`. `peer_id` is the congested
+destination peer ID; flags are `PAUSE = 0x01`, `RESUME = 0x02`, `DROPPED = 0x04`
 (`flags` must be a non-zero subset of `0x07`, never both `PAUSE` and `RESUME`).
 `avail_bytes` is the destination's remaining writable data budget in bytes.
 
 ### Negotiated authed limits
 
-Every `authed` JSON reply always populates all four limit fields (and clients must strictly
-reject an `authed` message missing any field or carrying an out-of-range value):
+Every `authed` JSON reply always populates `peer_id_hex` and all four limit fields (and clients
+must strictly reject an `authed` message missing any field, carrying a mismatched `peer_id_hex`,
+or carrying an out-of-range value):
 
-- `max_relay_data_bytes`: max `relay_data` payload in bytes, `135..=65_536` (minimum
-  `MR_SIG_MIN_RELAY_DATA = 135` = 25 B relay AEAD + 14 B carrier header + 96 B identity proof).
+- `max_relay_data_bytes`: max `relay_data` payload in bytes, `16_384..=65_536` (minimum
+  `MR_SIG_MIN_RELAY_DATA = 16_384` so `MC_MAX_ID_PROOF_BYTES` = 12,293 B and future `ML-DSA-87` +
+  `SecP384r1MLKEM1024` handshake frames always fit).
 - `max_tx_buf_bytes`: per-connection TX buffer budget, `>= max_relay_data_bytes`
   (default `MR_SIG_DEFAULT_MAX_TX_BUF = 458_752`).
 - `rate_per_sec`: per-peer signaling token-bucket refill rate (tokens/s, default `60`).
@@ -48,7 +63,7 @@ reject an `authed` message missing any field or carrying an out-of-range value):
   non-whitespace ASCII bytes (`0x21..=0x7e`, `MR_SIG_MAX_PROTOCOL_BYTES = 64`). Invalid values return
   `error` (`code: "invalid_message"`). Forwarded verbatim (with `from`/`to` stamped) both locally
   and across cluster `FwdJson`. Note that `p2p_conn` also binds a non-empty `protocol` into both
-  the relay (`blood-p2p.v1.relay-id`) and direct DTLS (`blood-p2p.v1.dtls-bind`) Ed25519 identity
+  the relay (`blood-p2p.v2.relay-id`) and direct DTLS (`blood-p2p.v2.dtls-bind`) Ed25519 identity
   signatures (`|| 0x00 || len:u8 || protocol`), so a relay rewriting `offer.protocol` fails closed
   with `CloseReason.IdentityMismatch` (`7`, non-retryable).
 - **`reject`**: `{ type: "reject", to, reason, protocol? }` — lets a peer refuse an inbound `offer`
@@ -62,22 +77,24 @@ reject an `authed` message missing any field or carrying an out-of-range value):
 Two authenticated JSON signaling messages (see `docs/PAIRING.md` §5), sharing the per-peer
 token-bucket rate limit:
 
-- **`pair_publish`** (host -> relay): `{ type: "pair_publish", lookup_pub_hex, seq, status, peer_key_hex, ttl_secs, sig_hex }`
+- **`pair_publish`** (host -> relay): `{ type: "pair_publish", sig_alg, lookup_pub_hex, seq, status, ttl_secs, sig_hex }`
+  - `sig_alg`: signature algorithm ID (`1` = Ed25519; `lookup_pub <= 4096` B, `sig <= 8192` B).
   - `status`: `"open"` (`0x01`), `"used"` (`0x02`), or `"closed"` (`0x03`).
   - `ttl_secs`: `>= 1`, clamped to `300` (`MR_PAIR_MAX_TTL_SECS`). `0` returns `error` (`invalid_message`).
-  - `peer_key_hex` must match the authenticated sender (else `peer_mismatch`).
-  - `sig_hex`: Ed25519 signature under `LookupKey.seed` over the 63-byte message
-    `"blood-p2p.v1.pair-pub" || 0x00 || u64_be(seq) || status_byte || host_pub(32)`, strictly verified
-    against `lookup_pub` (else `invalid_signature`).
+  - `sig_hex`: signature under `lookup_pub` over the 64-byte message
+    `"blood-p2p.v2.pair-pub" || 0x00 || sig_alg:u8 || u64_be(seq) || status_byte || peer_id(32)`
+    (using the authenticated sender's `peer_id`), strictly verified (else `invalid_signature`).
+  - Keyed by `lookup_id = SHA-256("blood-p2p.v2.peer-id" || 0x00 || sig_alg:u8 || lookup_pub)`.
   - Updates to a live record require `seq > prev_seq` (else `stale_seq`).
-  - Bounded to `16_384` total records (`table_full`) and `16` per host peer key (`quota_exceeded`);
+  - Bounded to `16_384` total records (`MR_PAIR_MAX_RECORDS`), `8 MiB` total `lookup_pub + sig`
+    bytes (`MR_PAIR_MAX_BYTES`, `table_full`), and `16` per host `peer_id` (`quota_exceeded`);
     expired entries are pruned lazily, on cap pressure, and every 10 s on timer ticks. Records
     survive host disconnect/reconnect until `ttl_secs` expires.
-  - Replies `pair_published`: `{ type: "pair_published", lookup_pub_hex, seq, status, ttl_secs }`.
-- **`pair_lookup`** (joiner -> relay): `{ type: "pair_lookup", lookup_pub_hex }`
-  - Replies `pair_found`: `{ type: "pair_found", lookup_pub_hex, peer_key_hex, status, seq, sig_hex }`
-    (preserving the host's signature for joiner verification), or `error` (`code: "not_found"`)
-    when absent or expired.
+  - Replies `pair_published`: `{ type: "pair_published", lookup_id_hex, seq, status, ttl_secs }`.
+- **`pair_lookup`** (joiner -> relay): `{ type: "pair_lookup", lookup_id_hex }`
+  - Replies `pair_found`: `{ type: "pair_found", lookup_id_hex, sig_alg, lookup_pub_hex, peer_id_hex, seq, status, sig_hex }`
+    (joiner checks `mc_peer_id(sig_alg, lookup_pub) == lookup_id` and verifies `sig`), or `error`
+    (`code: "not_found"`) when absent or expired.
 
 ### Close frames & limits
 
@@ -147,7 +164,7 @@ body: [u8; len - 1]
 
 | Tag | Name | Body |
 | --- | --- | --- |
-| `0x01` | `Hello` | `version: u8 (1) \|\| node_id: [u8; 16] \|\| nonce: [u8; 32] \|\| adv_len: u8 (<= 64) \|\| adv: [u8; adv_len]` |
+| `0x01` | `Hello` | `version: u8 (2) \|\| node_id: [u8; 16] \|\| nonce: [u8; 32] \|\| adv_len: u8 (<= 64) \|\| adv: [u8; adv_len]` |
 | `0x02` | `Auth` | `mac: [u8; 32]` |
 | `0x03` | `Presence` | `present: u8 (0\|1) \|\| peer_key: [u8; 32] \|\| epoch: u64_be` |
 | `0x04` | `Snapshot` | `count: u32_be (<= 4096) \|\| (peer_key: [u8; 32] \|\| epoch: u64_be) * count` |
@@ -155,7 +172,7 @@ body: [u8; len - 1]
 | `0x06` | `FwdBin` | `from_key: [u8; 32] \|\| to_key: [u8; 32] \|\| payload: [u8; 0..=65_536]` |
 | `0x07` | `Ping` | empty |
 | `0x08` | `Pong` | empty |
-| `0x09` | `PairPub` | `lookup_pub: [u8; 32] \|\| host_pub: [u8; 32] \|\| seq: u64_be \|\| status: u8 (1..=3) \|\| ttl_secs: u16_be (>= 1) \|\| sig: [u8; 64]` (139 B) |
+| `0x09` | `PairPub` | `sig_alg: u8 \|\| peer_id: [u8; 32] \|\| seq: u64_be \|\| status: u8 (1..=3) \|\| ttl_secs: u16_be (>= 1) \|\| pk_len: u16_be (1..=4096) \|\| lookup_pub \|\| sig_len: u16_be (1..=8192) \|\| sig` (144 B for Ed25519) |
 | `0x0A` | `RelayBp` | `from_key: [u8; 32] \|\| to_key: [u8; 32] \|\| flags: u8 \|\| avail_bytes: u32_be` (69 B) |
 
 ### Mutual authentication & tie-breaking
@@ -204,7 +221,7 @@ nodes are deterministically broken by keeping the link initiated by the lexicogr
   locally connected the node emits `SigOut.SendBinary` with
   `mr_sig_encode_relay_bp(from_key, flags, avail_bytes)` to that peer; non-local `to_key` is
   dropped and never re-forwarded.
-- **Buffers & keepalives:** 256 KiB RX cap and 10 MiB TX cap per link (data frames capped at 2 MiB
+- **Buffers & keepalives:** 256 KiB RX cap and 16 MiB TX cap per link (data frames capped at 2 MiB
   and dropped on overflow; remaining headroom covers control frames and full 131k-peer + 16k-pair
   snapshots, closing the link on control overflow; drained buffers shrink above 64 KiB). `Ping` every
   15 s of TX idleness; 45 s RX idle timeout.

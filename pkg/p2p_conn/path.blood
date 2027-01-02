@@ -176,7 +176,7 @@ priv fn mn_reprobe_arm(mut c: P2pConn, now: u64) {
     c.direct_reprobe = .Some(mn_after_ms(now, c.direct_reprobe_ms))
 }
 
-priv fn mn_reprobe_step(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_reprobe_step(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let .Some(at) = c.direct_reprobe else { return }
     if c.raw || c.phase != .RelayOnly || !mn_reprobe_eligible(c) || c.path.direct_up || !c.path.relay_up || c.path.cfg.probe_interval_ms == 0 {
         c.direct_reprobe = .None
@@ -201,7 +201,7 @@ priv fn mn_rtt(ps: PathState) -> u64 {
     if ps.via_channel { ps.direct_rtt_ms } else if ps.active == .Relay { ps.relay_rtt_ms } else { 0 }
 }
 
-priv fn mn_switched(mut c: P2pConn, mode: p2p_core.PathMode, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_switched(mut c: P2pConn, mode: p2p_core.PathMode, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     if c.phase != .Draining {
         c.phase = if c.path.via_channel { .Connected } else if mode == .Relay { .RelayOnly } else { .Connecting }
     }
@@ -226,7 +226,7 @@ priv fn mn_switched(mut c: P2pConn, mode: p2p_core.PathMode, now: u64, mut out: 
     if !c.announced && mode != .None {
         c.stats.first_connected_ns = .Some(now)
         c.announced = true
-        mn_event(mut out, .Connected { mode, peer_key: c.peer_key })
+        mn_event(mut out, .Connected { mode, peer_id: c.peer_id })
     } else {
         mn_event(mut out, .PathChanged { mode, rtt_ms: mn_rtt(c.path) })
     }
@@ -268,25 +268,25 @@ priv fn mn_switched(mut c: P2pConn, mode: p2p_core.PathMode, now: u64, mut out: 
     }
 }
 
-priv fn mn_choose(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_choose(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     if mn_path_select(mut c.path, now) is .Switch { to } { mn_switched(mut c, to, now, mut out) }
 }
 
-priv fn mn_promote(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_promote(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let mode = c.path.direct_mode
     let rtt = c.path.direct_rtt_ms
     mn_path_set_direct(mut c.path, true, mode, rtt)
     mn_choose(mut c, now, mut out)
 }
 
-priv fn mn_channel_ready(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_channel_ready(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     if !c.raw { mn_prove(mut c, now, mut out) }
     if c.raw || c.direct_verified { mn_promote(mut c, now, mut out) }
 }
 
 /// Suspend UDP immediately. An established DTLS/SCTP association can
 /// continue on a newly nominated tuple with the same remote fingerprint.
-priv fn mn_detach(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_detach(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     c.local_addr = .None
     c.remote_addr = .None
     c.direct_probe = .None
@@ -295,7 +295,7 @@ priv fn mn_detach(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { cry
     mn_choose(mut c, now, mut out)
 }
 
-priv fn mn_transport_failed(mut c: P2pConn, reason: CloseReason, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_transport_failed(mut c: P2pConn, reason: CloseReason, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     if c.phase == .Closed { return }
     let recoverable = !c.raw && (c.phase == .Draining || (c.announced && (reason == .SctpFailed || reason == .IceFailed)))
     if !c.relay.ready && !recoverable {
@@ -312,7 +312,7 @@ priv fn mn_transport_failed(mut c: P2pConn, reason: CloseReason, now: u64, mut o
     }
 }
 
-priv fn mn_received(mut c: P2pConn, channel: bool, pong: bool, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_received(mut c: P2pConn, channel: bool, pong: bool, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     if channel {
         let mode = c.path.direct_mode
         mn_path_on_rx(mut c.path, mode, now)
@@ -330,7 +330,7 @@ priv fn mn_received(mut c: P2pConn, channel: bool, pong: bool, now: u64, mut out
     }
 }
 
-priv fn mn_probe(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_probe(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     if c.raw { return }
     if c.direct_probe is .Some(_) {
         c.direct_probe = .None
@@ -351,7 +351,7 @@ priv fn mn_probe(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { cryp
 }
 
 /// Handle suspend/idle before advancing timers in the underlying transports.
-priv fn mn_path_step(mut c: P2pConn, now_ns: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
+priv fn mn_path_step(mut c: P2pConn, now_ns: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let decision = mn_path_on_tick(mut c.path, now_ns)
     match decision {
         .ClockJumpRestart => {
