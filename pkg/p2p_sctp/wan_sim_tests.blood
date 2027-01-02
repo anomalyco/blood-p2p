@@ -360,14 +360,19 @@ priv fn wan_new_sim(total_bytes: u64, rtt_ns: u64, bw: u64, queue_bytes: u64, dr
     }
 }
 
-priv fn wan_run(total_bytes: u64, rtt_ns: u64, bw: u64, queue_bytes: u64, drop_pkt_idx: u64, loss_ppm: u64, ack_bunch_ns: u64, max_ns: u64) -> WanResult needs { crypto.Crypto } {
+priv fn wan_run_seeded(total_bytes: u64, rtt_ns: u64, bw: u64, queue_bytes: u64, drop_pkt_idx: u64, loss_ppm: u64, ack_bunch_ns: u64, max_ns: u64, seed: [u8; 32]) -> WanResult needs { crypto.Crypto } {
     let sim = wan_new_sim(total_bytes, rtt_ns, bw, queue_bytes, drop_pkt_idx, loss_ppm, ack_bunch_ns)
+    sim.prng = p2p_core.mc_prng(seed)
     let start_ns: u64 = 10
     let chunk = std.bytes.Bytes.zeroed(WAN_CHUNK_BYTES).into_vec()
     let (completed, t) = wan_loop(mut sim, chunk.view_of(), start_ns, max_ns, true)
     let result = wan_finish(mut sim, completed, t, start_ns, max_ns)
     p2p_core.mc_wipe_vec(mut chunk)
     result
+}
+
+priv fn wan_run(total_bytes: u64, rtt_ns: u64, bw: u64, queue_bytes: u64, drop_pkt_idx: u64, loss_ppm: u64, ack_bunch_ns: u64, max_ns: u64) -> WanResult needs { crypto.Crypto } {
+    wan_run_seeded(total_bytes, rtt_ns, bw, queue_bytes, drop_pkt_idx, loss_ppm, ack_bunch_ns, max_ns, [99u8; 32])
 }
 
 /// Warms srtt to 170 ms with 20 steady RTT samples (two-packet messages so
@@ -462,7 +467,11 @@ test "wan_170ms_bdp_q_32m" { provide { crypto.Unaudited } {
 }}
 
 test "wan_170ms_loss_0p01pct_16m" { provide { crypto.Unaudited } {
-    let r = wan_run(16_777_216, 170_000_000, 12_500_000, 1_048_576, 0, 100, 0, 60_000_000_000)
+    // PR #49 switched McPrng from ChaCha20 (where [99; 32] dropped packets 2090 and
+    // 12064) to HKDF-SHA256 (where [99; 32] only hit packet 9720 inside the 1 MiB
+    // queue-overflow burst, leaving a 2-packet EOF tail loss with gap=2 < 3).
+    // [5; 32] reproduces the 2-drop mid-ramp + late profile (packets 2976 and 15144).
+    let r = wan_run_seeded(16_777_216, 170_000_000, 12_500_000, 1_048_576, 0, 100, 0, 60_000_000_000, [5u8; 32])
     assert r.completed
     assert r.rand_drops >= 1
     assert r.mb_milli >= 5000
