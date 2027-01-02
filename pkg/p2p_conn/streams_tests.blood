@@ -473,3 +473,78 @@ test "streams: disjoint full table and FIN fence do not churn tombstones on RESE
     assert cs.completed.len() == 3071 && mn_st_retired(cs, 0)
     assert mn_st_find(cs, 3071) == .Some(0u64)
 }
+
+test "streams: migration recovers lost DATA and FIN ACKs after eviction" { provide { crypto.Unaudited } {
+    let ca = mn_test_config(true)
+    ca.max_streams = 1
+    let cb = mn_test_config(false)
+    cb.max_streams = 1
+    let p = mn_pair(ca, cb)
+    defer mn_test_wipe(mut p)
+    mn_relay(mut p)
+    let .Ok(s) = mn_open_stream(mut p.a) else { assert false; return }
+    let (_, first) = mn_send(mut p.a, s, "a", p.now)
+    mn_route(mut p, true, move first)
+    let back = mn_close_stream(mut p.b, s, p.now)
+    mn_route(mut p, false, move back)
+    p.drop_relay_acks = true
+    let (_, last) = mn_send(mut p.a, s, "b", p.now)
+    mn_route(mut p, true, move last)
+    let fin = mn_close_stream(mut p.a, s, p.now)
+    mn_route(mut p, true, move fin)
+    p.drop_relay_acks = false
+    assert p.right.frames.len() == 2 && mn_stream_count(p.b) == 0
+    for _ in 0u64..66 {
+        let .Ok(t) = mn_open_stream(mut p.b) else { assert false; return }
+        let r = mn_reset_stream(mut p.b, t, 1, p.now)
+        mn_route(mut p, false, move r)
+    }
+    assert p.a.carrier.tx_bytes == 1 && mn_stream_count(p.a) == 1
+    assert mn_st_retired(p.b.carrier, s)
+    mn_upgrade(mut p)
+    for n in 1u64..5 {
+        mn_tick(mut p, n * 1000000000)
+    }
+    assert p.right.frames.len() == 2 && p.a.carrier.tx_bytes == 0 && p.a.carrier.tx_msgs == 0
+    assert mn_open_stream(mut p.a) is .Ok(_)
+}}
+
+test "streams: connection FIN waits for an unseen empty stream FIN" { provide { crypto.Unaudited } {
+    let p = mn_st_pair_relay()
+    defer mn_test_wipe(mut p)
+    let .Ok(s) = mn_open_stream(mut p.a) else { assert false; return }
+    let sf = mn_close_stream(mut p.a, s, p.now)
+    let cf = mn_close(mut p.a, p.now)
+    mn_route(mut p, true, move cf)
+    assert p.right.half == 0 && p.a.phase == .Draining
+    mn_route(mut p, true, move sf)
+    assert p.right.half == 1 && p.left.closed == .Some(.LocalClose)
+    assert p.right.opened == [s] && p.right.stream_half == [s]
+}}
+
+test "streams: retired FIN replays wrapped zero but early reset never ACKs DATA" {
+    let cs = mn_car_new(256, 256)
+    let sid = 65535u16
+    let .Some(i) = mn_st_create(mut cs, sid, false) else { assert false; return }
+    cs.streams[i].expected_rx_seq = 0xffffffffu32
+    let data = mn_car_header(1, sid, 0xffffffffu32, 0, 0).into_vec()
+    assert mn_car_on_frame(mut cs, data, 1).delivered.len() == 1
+    cs.streams[i].local_fin = true
+    cs.streams[i].fin_acked = true
+    let fin = mn_car_header(7, sid, 0, 0, 0).into_vec()
+    assert mn_car_on_frame(mut cs, fin, 2).stream_half_closed == .Some(sid)
+    assert mn_st_evict_done(mut cs)
+    for frame in [data, fin] {
+        let rx = mn_car_on_frame(mut cs, frame, 3)
+        let .Some(ack) = rx.ack_bytes else { assert false; return }
+        assert ack[3] == MN_HALF_ACK && std.bytes.load_u32_be(ack, 10) == 0
+        assert rx.delivered.is_empty() && rx.stream_opened is .None && rx.stream_half_closed is .None
+    }
+    let reset = mn_car_header(8, 65534, 1, 0, 0).into_vec()
+    let _ = mn_car_on_frame(mut cs, reset, 4)
+    let late = mn_car_header(7, 65534, 42, 0, 0).into_vec()
+    let .Some(ack) = mn_car_on_frame(mut cs, late, 5).ack_bytes else { assert false; return }
+    assert (ack[3] & MN_NO_STREAM_ACK) != 0 && cs.streams.is_empty()
+    mn_car_wipe(mut cs)
+    assert cs.final_bits.is_empty() && cs.final_pages.is_empty()
+}

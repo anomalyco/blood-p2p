@@ -140,6 +140,53 @@ priv fn mn_st_retire(mut cs: CarrierState, sid: u16) {
     cs.retired[n / 64] = cs.retired[n / 64] | (1u64 << (n % 64))
 }
 
+// Each graceful retirement needs all 32 sequence bits (including wrapped
+// zero). Allocate 1 KiB pages on demand, at most 256 pages + 8 KiB of bits.
+// Early resets and unknown post-close FINs only need the retired bitmap.
+priv fn mn_st_save_final(mut cs: CarrierState, sid: u16, seq: u32) {
+    if cs.final_bits.is_empty() {
+        cs.final_bits = Vec.filled(1024, 0u64)
+        for _ in 0u64..256 { cs.final_pages.push([]) }
+    }
+    let n = sid.to_u64()
+    let page = n / 256
+    if cs.final_pages[page].is_empty() { cs.final_pages[page] = Vec.filled(256, 0u32) }
+    cs.final_pages[page][n % 256] = seq
+    cs.final_bits[n / 64] = cs.final_bits[n / 64] | (1u64 << (n % 64))
+}
+
+priv fn mn_st_final(cs: CarrierState, sid: u16) -> Option<u32> {
+    let n = sid.to_u64()
+    if cs.final_bits.is_empty() || (cs.final_bits[n / 64] & (1u64 << (n % 64))) == 0 { return .None }
+    .Some(cs.final_pages[n / 256][n % 256])
+}
+
+// An empty stream has no DATA to announce it. Fence its pending FIN so
+// reordered connection close cannot retire it before StreamOpened.
+priv fn mn_car_encode_conn_fin(cs: CarrierState) -> Vec<u8> {
+    let n: u64 = 0
+    for st in cs.streams {
+        if !st.unacked.is_empty() && !st.local_reset { n += 1 }
+    }
+    let b = mn_car_header(3, 0, 0, 0, n * 6)
+    for st in cs.streams {
+        if !st.unacked.is_empty() && !st.local_reset {
+            b.push_u16_be(st.id)
+            b.push_u32_be(st.next_tx_seq)
+        }
+    }
+    for st in cs.streams {
+        if n >= MN_MAX_FENCE_ENTRIES { break }
+        if st.local_opened && st.local_fin && !st.fin_acked && !st.remote_reset
+            && !st.local_reset && st.next_tx_seq == 0 && st.unacked.is_empty() {
+            b.push_u16_be(st.id)
+            b.push_u32_be(0)
+            n += 1
+        }
+    }
+    b.into_vec()
+}
+
 // A FIN can be retried after the full tombstone was evicted and its ACK
 // lost. Acknowledge closure without inventing a cumulative DATA sequence.
 priv fn mn_car_ack_retired(cs: CarrierState, sid: u16) -> Vec<u8> {
@@ -168,6 +215,10 @@ priv fn mn_st_evict_done(mut cs: CarrierState) -> bool {
     let .Some(sid) = cs.completed.pop_front() else { return false }
     let .Some(i) = mn_st_find(cs, sid) else { return false }
     mn_st_retire(mut cs, sid)
+    if cs.streams[i].remote_fin && !cs.streams[i].remote_reset {
+        let seq = cs.streams[i].expected_rx_seq
+        mn_st_save_final(mut cs, sid, seq)
+    }
     mn_st_remove(mut cs, i)
     true
 }
@@ -341,6 +392,8 @@ priv fn mn_car_apply_fence(mut cs: CarrierState, raw: [u8]) {
             fin = cs.streams[i].remote_fin
             if !reset && cs.streams[i].remote_end is .Some(limit) && end != limit { return }
         }
+        // An unseen zero-length fence waits for the announcing stream FIN.
+        if !reset && end == 0 && mn_st_find(cs, sid) is .None { continue }
         if reset || p2p_core.mc_seq32_le(end, cur) {
             let _ = parsed.remove(sid)
         } else if fin || !p2p_core.mc_seq32_le(cur, end) { return }

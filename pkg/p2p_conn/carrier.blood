@@ -32,6 +32,8 @@ pub struct CarrierState {
     priv remote_end_set: bool
     priv remote_fence: Map<u16, u32>
     priv retired: Vec<u64> = []
+    priv final_bits: Vec<u64> = []
+    priv final_pages: Vec<Vec<u32>> = []
     priv completed: std.VecDeque<u16> = std.VecDeque.new()
     priv local_candidates: u64 = 32768
     priv next_local_stream: u16
@@ -104,6 +106,11 @@ pub fn mn_car_encode_stream_ack(cs: CarrierState, stream_id: u16) -> Vec<u8> {
     let conn_flag: u8 = if cs.remote_half_closed { MN_CONN_HALF_ACK } else { 0u8 }
     match mn_st_find(cs, stream_id) {
         .None => {
+            if mn_st_final(cs, stream_id) is .Some(seq) {
+                let ack = mn_car_header(2, stream_id, 0, seq, 0).into_vec()
+                ack[3] = MN_HALF_ACK | conn_flag
+                return ack
+            }
             let ack = mn_car_header(2, stream_id, 0, 0, 0).into_vec()
             ack[3] = MN_NO_STREAM_ACK | conn_flag
             ack
@@ -118,21 +125,6 @@ pub fn mn_car_encode_stream_ack(cs: CarrierState, stream_id: u16) -> Vec<u8> {
             ack
         }
     }
-}
-
-priv fn mn_car_encode_conn_fin(cs: CarrierState) -> Vec<u8> {
-    let n: u64 = 0
-    for st in cs.streams {
-        if !st.unacked.is_empty() && !st.local_reset { n += 1 }
-    }
-    let b = mn_car_header(3, 0, 0, 0, n * 6)
-    for st in cs.streams {
-        if !st.unacked.is_empty() && !st.local_reset {
-            b.push_u16_be(st.id)
-            b.push_u32_be(st.next_tx_seq)
-        }
-    }
-    b.into_vec()
 }
 
 /// A connection half-close fences every currently unacked stream's `next_tx_seq`.
@@ -403,6 +395,10 @@ pub fn mn_car_on_frame(mut cs: CarrierState, raw: [u8], now_ns: u64) -> CarrierR
         let seq = std.bytes.load_u32_be(raw, 6)
         let should_ack = true
         let post_close_fin = false
+        if mn_st_final(cs, sid) is .Some(_) {
+            rx.ack_bytes = .Some(mn_car_encode_stream_ack(cs, sid))
+            return rx
+        }
         if kind == 1 {
             should_ack = mn_car_data(mut cs, sid, raw, seq, mut rx)
         } else {
@@ -539,6 +535,8 @@ priv fn mn_car_wipe(mut cs: CarrierState) {
     cs.stream_index = Map.new()
     cs.remote_fence = Map.new()
     cs.retired = []
+    cs.final_bits = []
+    cs.final_pages = []
     cs.completed = std.VecDeque.new()
     cs.active_streams = 0
     cs.local_active = 0
