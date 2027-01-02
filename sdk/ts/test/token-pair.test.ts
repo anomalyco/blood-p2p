@@ -19,7 +19,7 @@ import { startMockRelay } from "../src/testing.ts"
 import { fromHex, toHex } from "../src/types.ts"
 
 const vectors = JSON.parse(
-  readFileSync(resolve(import.meta.dir, "../../../vectors/token-pair-v1.json"), "utf8"),
+  readFileSync(resolve(import.meta.dir, "../../../vectors/token-pair-v2.json"), "utf8"),
 )
 
 async function expectCode(p: Promise<unknown> | (() => unknown), code: TokenPairErrorCode) {
@@ -34,9 +34,9 @@ async function expectCode(p: Promise<unknown> | (() => unknown), code: TokenPair
   throw new Error(`expected TokenPairError(${code})`)
 }
 
-describe("opencode-pair-token/1 (pure WebCrypto)", () => {
-  test("encode, generate, and URL parsing match vectors/token-pair-v1.json", async () => {
-    expect(TOKEN_PAIR_PROTOCOL).toBe("opencode-pair-token/1")
+describe("opencode-pair-token/2 (pure WebCrypto)", () => {
+  test("encode, generate, and URL parsing match vectors/token-pair-v2.json", async () => {
+    expect(TOKEN_PAIR_PROTOCOL).toBe("opencode-pair-token/2")
     expect(PAIR_TOKEN_BYTES).toBe(16)
     expect(PAIR_TOKEN_LENGTH).toBe(22)
 
@@ -57,13 +57,14 @@ describe("opencode-pair-token/1 (pure WebCrypto)", () => {
     await expectCode(() => encodePairToken(new Uint8Array(15)), "invalid_token")
   })
 
-  test("full and minimal sessions match vectors/token-pair-v1.json byte-for-byte", async () => {
+  test("full and minimal sessions match vectors/token-pair-v2.json byte-for-byte", async () => {
     const s = vectors.session
     const keys = await deriveTokenLookupKey(s.token)
     expect(toHex(keys.lookupSeed)).toBe(s.lookup_seed_hex)
     expect(toHex(keys.lookupPub)).toBe(s.lookup_pub_hex)
     expect(keys.lookupPubHex).toBe(s.lookup_pub_hex)
-    expect(toHex(keys.lookupHash)).toBe(s.lookup_hash_hex)
+    expect(toHex(keys.lookupId)).toBe(s.lookup_id_hex)
+    expect(keys.lookupIdHex).toBe(s.lookup_id_hex)
     expect(toHex(keys.psk)).toBe(s.psk_hex)
 
     const joinerSk = fromHex(s.joiner_sk_hex)
@@ -79,7 +80,7 @@ describe("opencode-pair-token/1 (pure WebCrypto)", () => {
       token: keys,
       joinerKey: joinerSk,
       req: {
-        ed25519Pub: joinerPub,
+        deviceSigAlg: 1, devicePub: joinerPub,
         role: s.enroll_req.role,
         name: s.enroll_req.name,
         platform: s.enroll_req.platform,
@@ -96,6 +97,7 @@ describe("opencode-pair-token/1 (pure WebCrypto)", () => {
 
     const claimed = await table.claim(request, 2_000)
     expect(claimed.id).toEqual(id)
+    expect(claimed.devicePeerIdHex).toBe(s.joiner_peer_id_hex)
     expect(claimed.req.role).toBe(s.enroll_req.role)
     expect(claimed.req.name).toBe(s.enroll_req.name)
     expect(claimed.req.platform).toBe(s.enroll_req.platform)
@@ -108,6 +110,7 @@ describe("opencode-pair-token/1 (pure WebCrypto)", () => {
       id,
       serverSk,
       {
+        serverSigAlg: 1,
         serverPub,
         deviceId: s.enroll_resp.device_id,
         assignedName: s.enroll_resp.assigned_name,
@@ -129,6 +132,7 @@ describe("opencode-pair-token/1 (pure WebCrypto)", () => {
     const got = await joiner.finish(response)
     expect(joiner.state).toBe("completed")
     expect(toHex(got.serverPub)).toBe(s.server_pub_hex)
+    expect(got.serverPeerIdHex).toBe(s.server_peer_id_hex)
     expect(got.deviceId).toBe("dev_01")
     expect(got.assignedName).toBe("web-browser-1")
     expect(got.relayUrls).toEqual(s.enroll_resp.relay_urls)
@@ -143,7 +147,7 @@ describe("opencode-pair-token/1 (pure WebCrypto)", () => {
     const { joiner: j2, request: req2 } = await TokenPairJoiner.start({
       token: m.token,
       joinerKey: joinerSk,
-      req: { ed25519Pub: joinerPub, role: "worker", name: "", platform: "" },
+      req: { deviceSigAlg: 1, devicePub: joinerPub, role: "worker", name: "", platform: "" },
       nonceJ,
       ephJSeed,
     })
@@ -156,7 +160,7 @@ describe("opencode-pair-token/1 (pure WebCrypto)", () => {
     const resp2 = await table.respond(
       c2.id,
       serverSk,
-      { serverPub, deviceId: "w1", assignedName: "", relayUrls: [] },
+      { serverSigAlg: 1, serverPub, deviceId: "w1", assignedName: "", relayUrls: [] },
       { nonceH, ephHSeed, nowMs: 5_200 },
     )
     expect(toHex(resp2)).toBe(m.token_resp_hex)
@@ -179,7 +183,7 @@ describe("opencode-pair-token/1 (pure WebCrypto)", () => {
     const serverPub = fromHex(s.server_pub_hex)
     const nonceJ = fromHex(s.nonce_j_hex)
     const ephJSeed = fromHex(s.eph_j_sk_hex)
-    const req = { ed25519Pub: joinerPub, role: "client", name: "web-browser", platform: "browser-webrtc" }
+    const req = { deviceSigAlg: 1, devicePub: joinerPub, role: "client", name: "web-browser", platform: "browser-webrtc" }
 
     const table = new TokenPairTable(1)
     const { id, keys } = await table.insert(s.token, { ttlMs: 1_000, nowMs: 100 })
@@ -199,7 +203,7 @@ describe("opencode-pair-token/1 (pure WebCrypto)", () => {
 
     await expectCode(table.claim(wrongReq, 200), "not_found")
     const spoof = wrongReq.slice()
-    spoof.set(validReq.subarray(2, 34), 2)
+    spoof.set(validReq.subarray(4, 36), 4)
     await expectCode(table.claim(spoof, 200), "bad_mac")
 
     const badCt = validReq.slice()
@@ -207,12 +211,12 @@ describe("opencode-pair-token/1 (pure WebCrypto)", () => {
     await expectCode(table.claim(badCt, 200), "bad_mac")
 
     const badAad = validReq.slice()
-    badAad[34]! ^= 1
+    badAad[36]! ^= 1
     await expectCode(table.claim(badAad, 200), "bad_mac")
 
     await expectCode(table.claim(fromHex(neg.bad_joiner_sig_req_hex), 200), "bad_signature")
     await expectCode(table.claim(fromHex(neg.low_order_eph_j_req_hex), 200), "invalid_point")
-    await expectCode(table.claim(new Uint8Array(600), 200), "too_large")
+    await expectCode(table.claim(new Uint8Array(20_000), 200), "too_large")
     await expectCode(table.claim(new Uint8Array(10), 200), "invalid_frame")
 
     // Still pending after all invalid attempts; concurrent double-claim lets exactly one win.
@@ -224,7 +228,7 @@ describe("opencode-pair-token/1 (pure WebCrypto)", () => {
     expect((failed.reason as TokenPairError).code).toBe("already_claimed")
 
     await expectCode(
-      table.respond(id, serverSk, { serverPub: joinerPub, deviceId: "d", assignedName: "", relayUrls: [] }, { nowMs: 400 }),
+      table.respond(id, serverSk, { serverSigAlg: 1, serverPub: joinerPub, deviceId: "d", assignedName: "", relayUrls: [] }, { nowMs: 400 }),
       "identity_mismatch",
     )
     expect(table.cancel(id)).toBe(true)
@@ -257,7 +261,7 @@ describe("opencode-pair-token/1 (pure WebCrypto)", () => {
       TokenPairJoiner.start({
         token: s.token,
         joinerKey: joinerSk,
-        req: { ed25519Pub: serverPub, role: "client", name: "", platform: "" },
+        req: { deviceSigAlg: 1, devicePub: serverPub, role: "client", name: "", platform: "" },
       }),
       "identity_mismatch",
     )
@@ -275,9 +279,9 @@ describe("opencode-pair-token/1 (pure WebCrypto)", () => {
       const token = generatePairToken()
       const lk = await deriveTokenLookupKey(token)
       await hostSig.pairPublish({ lookupKey: lk.lookupIdentity, seq: 1, status: "open", ttlSecs: 300 })
-      const found = await joinerSig.pairLookup(lk.lookupPub)
+      const found = await joinerSig.pairLookup(lk.lookupId)
       expect(found).not.toBeNull()
-      expect(found!.peerKeyHex).toBe(hostId.id)
+      expect(found!.peerIdHex).toBe(hostId.id)
       expect(found!.status).toBe("open")
       lk.wipe()
     } finally {

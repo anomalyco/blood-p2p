@@ -2,7 +2,7 @@
 
 Standalone, pure-Blood P2P transport replacing `iroh` with first-class browser WebRTC peers
 (STUN/TURN, ICE + Trickle + Restart + Consent, DTLS 1.2, SCTP + DCEP + 60 KiB chunking,
-relay-first -> direct path migration, Ed25519 identity pinning, 128-bit token pairing,
+relay-first -> direct path migration, algorithm-agile hashed `peer_id` identity pinning, 128-bit token pairing (`opencode-pair-token/2`),
 `Link.Carrier` contract).
 
 ## Hard invariants

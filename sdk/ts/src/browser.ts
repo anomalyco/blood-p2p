@@ -14,7 +14,7 @@ import {
   MAX_RELAY_DATA_BYTES,
   isRetryableCloseReason,
   isValidProtocol,
-  normalizePeerKey,
+  normalizePeerId,
   toHex,
   type Carrier,
   type CarrierDescription,
@@ -473,7 +473,9 @@ export class BrowserConn implements Carrier {
 /** Browser endpoint managing `SignalClient` and `RTCPeerConnection` peers. */
 export class BrowserEndpoint {
   readonly id: string
+  readonly sigAlg: number
   readonly publicKey: Uint8Array
+  readonly peerId: Uint8Array
 
   private readonly signal: SignalClient
   private readonly iceServers: readonly RTCIceServer[]
@@ -488,7 +490,9 @@ export class BrowserEndpoint {
 
   private constructor(identity: Identity, options: BrowserBindOptions) {
     this.id = identity.id
+    this.sigAlg = identity.sigAlg
     this.publicKey = identity.publicKey
+    this.peerId = identity.peerId
     this.iceServers = options.iceServers ?? DEFAULT_ICE_SERVERS
     this.gatherTimeoutMs = options.gatherTimeoutMs ?? 0
     this.relayFallback = options.relayFallback ?? false
@@ -529,7 +533,7 @@ export class BrowserEndpoint {
     }
     const timeoutMs = options?.timeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS
     const maxRxBytes = resolveMaxRxBytes(options?.maxRxBytes, this.maxRxBytes)
-    const { bytes, hex } = normalizePeerKey(peerKey)
+    const { bytes, hex } = normalizePeerId(peerKey)
     const existing = this.conns.get(hex)
     if (existing && !existing.closed) {
       if (existing.protocol !== protocol) {
@@ -599,7 +603,7 @@ export class BrowserEndpoint {
         if (msg.type !== "offer") return
         let key: { bytes: Uint8Array; hex: string }
         try {
-          key = normalizePeerKey(msg.from)
+          key = normalizePeerId(msg.from)
         } catch {
           return
         }

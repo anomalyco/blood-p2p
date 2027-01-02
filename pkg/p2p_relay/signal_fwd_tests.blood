@@ -15,12 +15,14 @@ priv fn msft_auth(mut s: SigServer, seed: [u8; 32], now_ns: u64) -> (p2p_core.Pe
     let .Some(nh) = ch.nonce_hex else { assert false; return (peer, [0u8; 32], "") }
     let .Some(nonce) = mr_sig_decode_hex_32(nh) else { assert false; return (peer, [0u8; 32], "") }
     let pk = p2p_core.mc_ed25519_public(seed)
-    let pk_hex = p2p_core.mc_hex_encode(pk)
+    let pid = p2p_core.mc_ed25519_peer_id(pk)
+    let pid_hex = p2p_core.mc_hex_encode(pid)
     let req = mr_sig_msg("auth")
-    req.peer_key_hex = .Some(pk_hex.clone())
+    req.sig_alg = .Some(1u64)
+    req.pub_key_hex = .Some(p2p_core.mc_hex_encode(pk))
     req.sig_hex = .Some(p2p_core.mc_hex_encode(mr_sig_sign_challenge(seed, nonce)))
     let _ = mr_sig_on_text(mut s, peer, std.json.encode(req), now_ns + 1)
-    (peer, pk, pk_hex)
+    (peer, pid, pid_hex)
 }
 
 test "signaling forwards offer.protocol and reject locally and rejects invalid values" { provide { crypto.Unaudited } {
@@ -94,7 +96,7 @@ test "cluster FwdJson preserves offer.protocol and reject across nodes and drops
     let s = mr_sig_new(mrt_sig_cfg(), [9u8; 32])
     defer mr_sig_wipe(mut s)
     let (pb, pkb, kb) = msft_auth(mut s, [2u8; 32], 100)
-    let pka = p2p_core.mc_ed25519_public([1u8; 32])
+    let pka = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([1u8; 32]))
     let ka = p2p_core.mc_hex_encode(pka)
 
     let out: Vec<ClusterOut> = []

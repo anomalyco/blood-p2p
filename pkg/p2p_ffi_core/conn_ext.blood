@@ -105,18 +105,18 @@ pub fn bp_conn_new_ex_impl(
     is_initiator: u32,
     raw_dc: u32,
     seed: [u8],
-    expected_peer_key: [u8],
+    expected_peer_id: [u8],
     cfg_tlv: [u8],
     now_secs: u64,
     now_ns: u64,
 ) -> u64 needs { crypto.Crypto, dtls.Dtls } {
     let slen = seed.len()
     if slen != 32u64 && slen != 64u64 { return 0u64 }
-    let pin: Option<[u8; 32]> = if expected_peer_key.is_empty() {
+    let pin: Option<[u8; 32]> = if expected_peer_id.is_empty() {
         .None
-    } else if expected_peer_key.len() == 32u64 {
+    } else if expected_peer_id.len() == 32u64 {
         let pk: [u8; 32] = [0u8; 32]
-        let _ = std.slice.copy_bytes(mut pk, expected_peer_key)
+        let _ = std.slice.copy_bytes(mut pk, expected_peer_id)
         .Some(pk)
     } else {
         return 0u64
@@ -162,7 +162,7 @@ pub fn bp_conn_new_ex_impl(
     let cfg = p2p_conn.mn_config(cid, ed_seed, is_initiator != 0u32, ufrag, pwd, tie)
     defer p2p_core.mc_wipe(mut cfg.ed25519_seed)
     cfg.raw_datachannel_mode = raw_dc != 0u32
-    cfg.expected_peer_key = pin
+    cfg.expected_peer_id = pin
     if !bp_apply_cfg_tlv(mut cfg, cfg_tlv) { return 0u64 }
 
     let conn = p2p_conn.mn_new(cfg, conn_rng, now_secs, now_ns)
@@ -450,7 +450,7 @@ pub fn bp_conn_stats_impl(engine: u64, conn: u64, mut out: [u8]) -> i32 {
 
 /// Encodes `p2p_conn.PathInfo` (29..=97 bytes, `BP_DESCRIBE_MAX_LEN`):
 /// `[mode: u8][phase: u8][rtt_ms: u64_le][ice_gen: u64_le][unacked_bytes: u64_le]`
-/// `[has_peer_key: u8][peer_key: 32?][local_addr: opt_sockaddr][remote_addr: opt_sockaddr]`.
+/// `[has_peer_id: u8][peer_id: 32?][local_addr: opt_sockaddr][remote_addr: opt_sockaddr]`.
 pub fn bp_conn_describe_impl(engine: u64, conn: u64, mut out: [u8]) -> i32 {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
@@ -463,7 +463,7 @@ pub fn bp_conn_describe_impl(engine: u64, conn: u64, mut out: [u8]) -> i32 {
     let info = p2p_conn.mn_describe(c)
     eng.slots[idx].conn = .Some(move c)
 
-    let pk_len: u64 = if info.peer_key is .Some(_) { 33u64 } else { 1u64 }
+    let pk_len: u64 = if info.peer_id is .Some(_) { 33u64 } else { 1u64 }
     let need: u64 = 26u64 + pk_len + bp_opt_sockaddr_len(info.local_addr) + bp_opt_sockaddr_len(info.remote_addr)
     if out.len() < need { return BP_ERR_BUF_TOO_SMALL }
 
@@ -473,7 +473,7 @@ pub fn bp_conn_describe_impl(engine: u64, conn: u64, mut out: [u8]) -> i32 {
     bp_put_u64_le(mut out, 10u64, info.ice_gen)
     bp_put_u64_le(mut out, 18u64, info.unacked_bytes)
     let pos: u64 = 26u64
-    match info.peer_key {
+    match info.peer_id {
         .Some(pk) => {
             out[pos] = 1u8
             bp_copy_bytes_at(mut out, pos + 1u64, pk)
@@ -511,7 +511,7 @@ pub fn bp_conn_stream_rx_consumed_impl(
     BP_OK
 }
 
-/// Applies negotiated relay limits (`max_relay_data_bytes` in `135..=65536`, `max_tx_buf_bytes >= max_relay_data_bytes`).
+/// Applies negotiated relay limits (`max_relay_data_bytes` in `16384..=65536`, `max_tx_buf_bytes >= max_relay_data_bytes`).
 pub fn bp_conn_set_relay_limits_impl(
     engine: u64,
     conn: u64,

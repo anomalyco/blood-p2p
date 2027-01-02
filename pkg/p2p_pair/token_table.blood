@@ -1,12 +1,12 @@
-/// Bounded, generation-stamped in-memory table of pending host-side `opencode-pair-token/1` tokens.
+/// Bounded, generation-stamped in-memory table of pending host-side `opencode-pair-token/2` tokens.
 ///
-/// Indexes pending entries by `lookup_hash` (never storing the raw token). Because a 128-bit
-/// token cannot be guessed, a slot is only claimed/consumed AFTER `AES-128-GCM`
+/// Indexes pending entries by `lookup_id` (never storing the raw token). Because a 128-bit
+/// token cannot be guessed, a slot is only claimed/consumed AFTER `AES-256-GCM`
 /// decryption, `EnrollReq` decoding, strict `joiner_sig` verification, and X25519 peer-key check
 /// all succeed (anti-griefing). Once claimed, replays fail with `PairErr.AlreadyClaimed`.
 namespace p2p_pair
 
-/// Lifecycle state of a host-side `opencode-pair-token/1` slot.
+/// Lifecycle state of a host-side `opencode-pair-token/2` slot.
 @derive(Copy, Eq, Show)
 pub enum TokenHostState {
     Pending
@@ -15,12 +15,22 @@ pub enum TokenHostState {
     Expired
 }
 
+/// Verified host-side claim result carrying the derived 32-byte `device_peer_id`.
+@derive(Eq)
+pub struct TokenClaim {
+    pub id: TokenPairId
+    pub req: EnrollReq
+    pub device_peer_id: [u8; 32]
+}
+
 priv struct TokenSlot {
     occupied: bool
     gen: u64
     state: TokenHostState
-    lookup_hash: [u8; 32]
+    lookup_id: [u8; 32]
     psk: [u8; 32]
+    kex_suite: u8
+    aead_alg: u8
     eph_j: [u8; 32]
     req_frame: Vec<u8>
     expires_ns: u64
@@ -32,7 +42,7 @@ priv fn mp_token_slot_wipe(mut s: TokenSlot) {
     mp_wipe_vec(mut s.req_frame)
 }
 
-/// Bounded table of pending/claimed `opencode-pair-token/1` sessions keyed by `TokenPairId`.
+/// Bounded table of pending/claimed `opencode-pair-token/2` sessions keyed by `TokenPairId`.
 pub struct TokenTable {
     priv max_active: u64
     priv next_gen: u64
@@ -68,7 +78,7 @@ pub fn mp_token_table_prune(mut t: TokenTable, now_ns: u64) -> u64 {
         if t.slots[i].occupied
             && (mp_token_state_is_terminal(t.slots[i].state) || now_ns >= t.slots[i].expires_ns) {
             mp_token_slot_wipe(mut t.slots[i])
-            std.mem.volatile_zero(mut t.slots[i].lookup_hash)
+            std.mem.volatile_zero(mut t.slots[i].lookup_id)
             t.slots[i].occupied = false
             t.slots[i].gen = 0
             freed += 1
@@ -77,18 +87,18 @@ pub fn mp_token_table_prune(mut t: TokenTable, now_ns: u64) -> u64 {
     freed
 }
 
-/// Inserts a pending token by its derived `(lookup_hash, psk)` after pruning expired/terminal slots.
+/// Inserts a pending token by its derived `(lookup_id, psk)` after pruning expired/terminal slots.
 /// `ttl_ns == 0` uses `MP_DEFAULT_TTL_NS` (5 minutes). Deadlines saturate on overflow.
 pub fn mp_token_table_insert_keys(
     mut t: TokenTable,
-    lookup_hash: [u8; 32],
+    lookup_id: [u8; 32],
     psk: [u8; 32],
     ttl_ns: u64,
     now_ns: u64,
 ) -> TokenPairId needs { crypto.Crypto } fails { PairErr } {
     let _ = mp_token_table_prune(mut t, now_ns)
     for i in 0u64..t.slots.len() {
-        if t.slots[i].occupied && mp_ct_eq(t.slots[i].lookup_hash, lookup_hash) {
+        if t.slots[i].occupied && mp_ct_eq(t.slots[i].lookup_id, lookup_id) {
             fail .AlreadyClaimed
         }
     }
@@ -97,36 +107,30 @@ pub fn mp_token_table_insert_keys(
     let expires_ns: u64 = mp_sat_add(now_ns, eff_ttl)
     let gen: u64 = t.next_gen
     t.next_gen = t.next_gen.saturating_add(1)
+    let fresh = TokenSlot {
+        occupied: true,
+        gen,
+        state: .Pending,
+        lookup_id,
+        psk,
+        kex_suite: MP_KEX_X25519,
+        aead_alg: MP_AEAD_AES_256_GCM,
+        eph_j: [0u8; 32],
+        req_frame: [],
+        expires_ns,
+    }
     for i in 0u64..t.slots.len() {
         if !t.slots[i].occupied {
-            t.slots[i] = TokenSlot {
-                occupied: true,
-                gen,
-                state: .Pending,
-                lookup_hash,
-                psk,
-                eph_j: [0u8; 32],
-                req_frame: [],
-                expires_ns,
-            }
+            t.slots[i] = move fresh
             return TokenPairId { slot: i.to_u32(), gen }
         }
     }
     let idx: u64 = t.slots.len()
-    t.slots.push(TokenSlot {
-        occupied: true,
-        gen,
-        state: .Pending,
-        lookup_hash,
-        psk,
-        eph_j: [0u8; 32],
-        req_frame: [],
-        expires_ns,
-    })
+    t.slots.push(move fresh)
     TokenPairId { slot: idx.to_u32(), gen }
 }
 
-/// Parses `token`, derives `TokenKeys`, inserts `(lookup_hash, psk)` (never storing the raw token),
+/// Parses `token`, derives `TokenKeys`, inserts `(lookup_id, psk)` (never storing the raw token),
 /// and returns `(TokenPairId, TokenKeys)` so the caller can publish `lookup_seed` to the relay
 /// and then call `keys.wipe()`.
 pub fn mp_token_table_insert(
@@ -137,7 +141,7 @@ pub fn mp_token_table_insert(
 ) -> (TokenPairId, TokenKeys) needs { crypto.Crypto } fails { PairErr } {
     let keys: TokenKeys = mp_derive_token_keys(token)?
     errdefer keys.wipe()
-    let id: TokenPairId = mp_token_table_insert_keys(mut t, keys.lookup_hash, keys.psk, ttl_ns, now_ns)?
+    let id: TokenPairId = mp_token_table_insert_keys(mut t, keys.lookup_id, keys.psk, ttl_ns, now_ns)?
     (id, keys)
 }
 
@@ -155,7 +159,7 @@ pub fn mp_token_table_state(t: TokenTable, id: TokenPairId) -> Option<TokenHostS
     .Some(t.slots[idx].state)
 }
 
-/// Locates the slot matching `req_frame`'s `lookup_hash`, verifies AES-128-GCM and strict
+/// Locates the slot matching `req_frame`'s `lookup_id`, verifies AES-256-GCM and strict
 /// `joiner_sig`, and ONLY THEN transitions `Pending -> Claimed` (single-use).
 /// Failed decrypt/decode/signature checks leave the pending token intact (anti-griefing).
 /// Replays of an already-claimed or completed (unpruned) token fail with `.AlreadyClaimed`.
@@ -163,11 +167,11 @@ pub fn mp_token_table_claim_and_verify(
     mut t: TokenTable,
     req_frame: [u8],
     now_ns: u64,
-) -> (TokenPairId, EnrollReq) needs { crypto.Crypto } fails { PairErr } {
-    let lookup_hash: [u8; 32] = mp_token_peek_lookup_hash(req_frame)?
+) -> TokenClaim needs { crypto.Crypto } fails { PairErr } {
+    let lookup_id: [u8; 32] = mp_token_peek_lookup_id(req_frame)?
     let found: Option<u64> = .None
     for i in 0u64..t.slots.len() {
-        if t.slots[i].occupied && mp_ct_eq(t.slots[i].lookup_hash, lookup_hash) {
+        if t.slots[i].occupied && mp_ct_eq(t.slots[i].lookup_id, lookup_id) {
             found = .Some(i)
         }
     }
@@ -182,14 +186,14 @@ pub fn mp_token_table_claim_and_verify(
         .Claimed | .Completed => fail .AlreadyClaimed
         .Expired => fail .Expired
     }
-    let (eph_j, req) = mp_token_verify_req(t.slots[idx].psk, req_frame)?
-    let saved = std.bytes.Bytes.with_capacity(req_frame.len())
-    saved.push_bytes(req_frame)
+    let (kex_suite, aead_alg, eph_j, req, device_peer_id) = mp_token_verify_req(t.slots[idx].psk, req_frame)?
+    t.slots[idx].kex_suite = kex_suite
+    t.slots[idx].aead_alg = aead_alg
     t.slots[idx].eph_j = eph_j
-    t.slots[idx].req_frame = saved.into_vec()
+    t.slots[idx].req_frame = mp_copy_vec(req_frame)
     t.slots[idx].state = .Claimed
     let id = TokenPairId { slot: idx.to_u32(), gen: t.slots[idx].gen }
-    (id, req)
+    TokenClaim { id, req, device_peer_id }
 }
 
 /// Produces the encrypted, forward-secret, host-signed `TokenResp` for a claimed `id`,
@@ -212,6 +216,8 @@ pub fn mp_token_table_finish_resp(
     if !(t.slots[idx].state is .Claimed) { fail .BadState }
     let frame: Vec<u8> = mp_token_build_resp(
         t.slots[idx].psk,
+        t.slots[idx].kex_suite,
+        t.slots[idx].aead_alg,
         t.slots[idx].eph_j,
         t.slots[idx].req_frame.view_of(),
         server_sk,
@@ -227,7 +233,7 @@ pub fn mp_token_table_finish_resp(
 pub fn mp_token_table_cancel(mut t: TokenTable, id: TokenPairId) -> bool {
     let .Some(idx) = mp_token_table_valid_idx(t, id) else { return false }
     mp_token_slot_wipe(mut t.slots[idx])
-    std.mem.volatile_zero(mut t.slots[idx].lookup_hash)
+    std.mem.volatile_zero(mut t.slots[idx].lookup_id)
     t.slots[idx].occupied = false
     t.slots[idx].gen = 0
     true
@@ -238,7 +244,7 @@ pub fn TokenTable.wipe(mut t: TokenTable) {
     for i in 0u64..t.slots.len() {
         if t.slots[i].occupied {
             mp_token_slot_wipe(mut t.slots[i])
-            std.mem.volatile_zero(mut t.slots[i].lookup_hash)
+            std.mem.volatile_zero(mut t.slots[i].lookup_id)
             t.slots[i].occupied = false
             t.slots[i].gen = 0
         }

@@ -65,7 +65,7 @@ import {
   isDirectMode,
   isRetryableCloseReason,
   isValidProtocol,
-  normalizePeerKey,
+  normalizePeerId,
   toCarrier,
   toHex,
   type Carrier,
@@ -201,7 +201,7 @@ export interface ConnectOptions {
    * Ed25519 peer key pinned inside `p2p_conn` (defaults to `peerKey` in carrier mode;
    * pass `false` to disable native pinning).
    */
-  readonly expectedPeerKey?: Uint8Array | string | false
+  readonly expectedPeerId?: Uint8Array | string | false
   /** Per-connection `P2pConfig` overrides (merged over `BindOptions.connConfig`). */
   readonly connConfig?: ConnConfig
   /** Per-stream RX flow-control window override in bytes (default `BindOptions.rxHighWaterBytes` / 2 MiB). */
@@ -552,7 +552,8 @@ export class PeerConn {
   }
 
   /** Alias for `remoteKey` (the peer's verified 32-byte Ed25519 public key). */
-  get remotePeerKey(): Uint8Array {
+  /** Canonical 32-byte hashed `peer_id` of the remote peer. */
+  get remotePeerId(): Uint8Array {
     return this.remoteKey
   }
 
@@ -748,7 +749,7 @@ export class PeerConn {
       rttMs: this._rttMs,
       iceGen: 0,
       unackedBytes: 0,
-      peerKey: null,
+      peerId: null,
       localAddr: null,
       remoteAddr: null,
     }
@@ -1244,7 +1245,9 @@ export class PeerEndpoint {
   /** Lowercase 64-char hex Ed25519 public key. */
   readonly id: string
   /** 32-byte Ed25519 public key. */
+  readonly sigAlg: number
   readonly publicKey: Uint8Array
+  readonly peerId: Uint8Array
   /** Local IPv4 UDP port, or `0` when UDP is disabled. */
   readonly udpPort: number
   /** Local IPv6 UDP port, or `0` when IPv6 UDP is disabled/unavailable. */
@@ -1407,7 +1410,9 @@ export class PeerEndpoint {
     this._lib = lib
     this._engine = engine
     this.id = identity.id
+    this.sigAlg = identity.sigAlg
     this.publicKey = identity.publicKey
+    this.peerId = identity.peerId
     this.seed = new Uint8Array(seed)
     this.bindHost = bindHost
     this.bindHostV6 = bindHostV6
@@ -1597,13 +1602,13 @@ export class PeerEndpoint {
     if (protocol !== undefined && !isValidProtocol(protocol)) {
       throw new RangeError("protocol must be 1..=64 printable non-whitespace ASCII bytes")
     }
-    const { bytes, hex } = normalizePeerKey(peerKey)
+    const { bytes, hex } = normalizePeerId(peerKey)
     const rawDc = options?.rawDataChannel ?? false
     const pin =
-      rawDc || options?.expectedPeerKey === false
+      rawDc || options?.expectedPeerId === false
         ? EMPTY
-        : options?.expectedPeerKey !== undefined
-          ? normalizePeerKey(options.expectedPeerKey).bytes
+        : options?.expectedPeerId !== undefined
+          ? normalizePeerId(options.expectedPeerId).bytes
           : bytes
     const timeoutMs = options?.timeoutMs ?? 15_000
     const existing = this.conns.get(hex)
@@ -1623,6 +1628,7 @@ export class PeerEndpoint {
       }
       return existing._isConnected ? existing : await existing._waitConnected(timeoutMs)
     }
+
 
     const conn = this.createConn(bytes, hex, true, rawDc, pin, options?.connConfig, protocol, options?.rxHighWaterBytes)
     conn._dialConnConfig = options?.connConfig
@@ -1837,7 +1843,7 @@ export class PeerEndpoint {
     remoteId: string,
     isInitiator: boolean,
     rawDc: boolean,
-    expectedPeerKey: Uint8Array,
+    expectedPeerId: Uint8Array,
     connConfig?: ConnConfig,
     protocol?: string,
     rxHighWaterOverride?: number,
@@ -1872,8 +1878,8 @@ export class PeerEndpoint {
         rawDc ? 1 : 0,
         slicePtr(this.seed64),
         64n,
-        slicePtr(expectedPeerKey),
-        BigInt(expectedPeerKey.byteLength),
+        slicePtr(expectedPeerId),
+        BigInt(expectedPeerId.byteLength),
         slicePtr(tlv),
         BigInt(tlv.byteLength),
         nowSecs(),
@@ -1884,7 +1890,7 @@ export class PeerEndpoint {
     }
     if (handle === 0n) throw new Error("bp_conn_new_ex failed (engine full or invalid config)")
     const conn = new PeerConn(this, handle, remoteKey, remoteId, isInitiator, rawDc, protocol, rxHighWater)
-    conn._dialPin = expectedPeerKey.byteLength === 0 ? EMPTY : expectedPeerKey
+    conn._dialPin = expectedPeerId.byteLength === 0 ? EMPTY : expectedPeerId
     this.conns.set(remoteId, conn)
     return conn
   }
@@ -2040,7 +2046,7 @@ export class PeerEndpoint {
   private handleNewOffer(from: string, sdp: string, protocol: string | undefined, now: bigint): void {
     let key: { bytes: Uint8Array; hex: string }
     try {
-      key = normalizePeerKey(from)
+      key = normalizePeerId(from)
     } catch {
       return
     }
@@ -2235,7 +2241,7 @@ export class PeerEndpoint {
 
   private handleRelayBackpressure(bp: RelayBackpressure): void {
     if (this.closed) return
-    const conn = this.conns.get(toHex(bp.peerKey))
+    const conn = this.conns.get(toHex(bp.peerId))
     if (!conn || conn.closed || conn.rawDataChannel || conn._handle === 0n) return
     this._lib.bp_conn_on_relay_bp(this._engine, conn._handle, bp.flags, bp.availBytes, nowNs())
     this._pollAndSchedule(conn, true)

@@ -253,12 +253,12 @@ priv fn me_handle_offer_existing(
         return
     }
     if entry_mut.is_initiator && !entry_mut.connected {
-        if me_key_lt(ep.pub_key, from) {
+        if me_key_lt(ep.peer_id, from) {
             entry_mut.ignore_relay_until_answer = true
             me_store_restore(mut ep.store, move entry_mut)
             return
         }
-        if me_key_lt(from, ep.pub_key) {
+        if me_key_lt(from, ep.peer_id) {
             let old_id = cid
             let old_raw = entry_mut.raw_datachannel
             let old_pin = entry_mut.dial_pin
@@ -476,7 +476,7 @@ priv fn me_handle_sig_relay_data(mut ep: Endpoint, from: [u8; 32], payload: Vec<
 
 priv fn me_handle_sig_relay_bp(mut ep: Endpoint, bp: p2p_relay.RelayBp, now_ns: u64)
     needs { std.sys.Net, std.sys.Poll, crypto.Crypto, tls.Tls, dtls.Dtls } {
-    let .Some(cid) = me_store_find_live(ep.store, bp.peer_key) else { return }
+    let .Some(cid) = me_store_find_live(ep.store, bp.peer_id) else { return }
     let taken = me_store_take(mut ep.store, cid)
     let .Some(entry_mut) = taken else { return }
     if entry_mut.closed {
@@ -537,12 +537,12 @@ priv fn me_handle_sig_event(mut ep: Endpoint, move ev: SigEvent, now_ns: u64)
         }
         .PairPublished { record } => {
             me_push_event(mut ep, EndpointEvent.PairPublished { record })
-            let idx = me_find_pending_pub_seq(ep.pending_pair.view_of(), record.lookup_pub, record.seq)
+            let idx = me_find_pending_pub_seq(ep.pending_pair.view_of(), record.lookup_id, record.seq)
             if idx is .Some(i) {
                 let pp = ep.pending_pair.remove(i) catch { std.NotFound => return }
                 if pp.sync_wait {
                     me_push_pair_result(mut ep, PairResult {
-                        kind: .Publish, lookup_pub: record.lookup_pub, token: pp.token,
+                        kind: .Publish, lookup_id: record.lookup_id, token: pp.token,
                         record_pub: .Some(record), record_found: .None,
                         is_err: false, err_code: "", err_message: "",
                     })
@@ -551,13 +551,13 @@ priv fn me_handle_sig_event(mut ep: Endpoint, move ev: SigEvent, now_ns: u64)
         }
         .PairFound { record } => {
             let ev_rec = me_pair_found_clone(record)
-            me_push_event(mut ep, EndpointEvent.PairFound { lookup_pub: record.lookup_pub, record: .Some(ev_rec) })
-            let idx = me_find_pending_lookup(ep.pending_pair.view_of(), record.lookup_pub)
+            me_push_event(mut ep, EndpointEvent.PairFound { lookup_id: record.lookup_id, record: .Some(ev_rec) })
+            let idx = me_find_pending_lookup(ep.pending_pair.view_of(), record.lookup_id)
             if idx is .Some(i) {
                 let pp = ep.pending_pair.remove(i) catch { std.NotFound => return }
                 if pp.sync_wait {
                     me_push_pair_result(mut ep, PairResult {
-                        kind: .Lookup, lookup_pub: record.lookup_pub, token: pp.token,
+                        kind: .Lookup, lookup_id: record.lookup_id, token: pp.token,
                         record_pub: .None, record_found: .Some(record),
                         is_err: false, err_code: "", err_message: "",
                     })

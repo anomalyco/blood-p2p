@@ -221,7 +221,7 @@ priv fn mn_switched(mut c: P2pConn, mode: p2p_core.PathMode, now: u64, mut out: 
     if !c.announced && mode != .None {
         c.stats.first_connected_ns = .Some(now)
         c.announced = true
-        mn_event(mut out, .Connected { mode, peer_key: c.peer_key })
+        mn_event(mut out, .Connected { mode, peer_id: c.peer_id })
     } else {
         mn_event(mut out, .PathChanged { mode, rtt_ms: mn_rtt(c.path) })
     }

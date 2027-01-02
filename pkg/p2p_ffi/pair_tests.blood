@@ -15,18 +15,19 @@ priv fn tp_hex32(s: str) -> [u8; 32] {
     out
 }
 
-priv fn tp_pair_pub_msg(seq: u64, status: u8, host_pub: [u8; 32]) -> [u8; 63] {
-    let dom = "blood-p2p.v1.pair-pub"
-    let msg: [u8; 63] = [0u8; 63]
+priv fn tp_pair_pub_msg(sig_alg: u8, seq: u64, status: u8, host_peer_id: [u8; 32]) -> [u8; 64] {
+    let dom = "blood-p2p.v2.pair-pub"
+    let msg: [u8; 64] = [0u8; 64]
     for i in 0u64..21u64 { msg[i] = dom.byte(i) }
     msg[21] = 0u8
-    for i in 0u64..8u64 { msg[22u64 + i] = ((seq >> ((7u64 - i) * 8u64)) & 0xffu64).to_u8() }
-    msg[30] = status
-    for i in 0u64..32u64 { msg[31u64 + i] = host_pub[i] }
+    msg[22] = sig_alg
+    std.bytes.store_u64_be_slice(mut msg, 23u64, seq)
+    msg[31] = status
+    for i in 0u64..32u64 { msg[32u64 + i] = host_peer_id[i] }
     msg
 }
 
-test "ffi pair: token parse and derive match token-pair-v1 vectors" {
+test "ffi pair: token parse and derive match token-pair-v2 vectors" {
     let raw: [u8; 16] = [0u8; 16]
     let short15: [u8; 15] = [0u8; 15]
     assert bp_pair_token_parse("ABEiM0RVZneImaq7zN3u_w", mut short15) == p2p_ffi_core.BP_ERR_BUF_TOO_SMALL
@@ -40,7 +41,6 @@ test "ffi pair: token parse and derive match token-pair-v1 vectors" {
     assert bp_pair_token_parse("/auth/connect/-_79_Pv6-fj39vX08_Lx8g?a=b", mut raw) == 16i32
     assert p2p_core.mc_hex_encode(raw) == "fbfefdfcfbfaf9f8f7f6f5f4f3f2f1f2"
 
-    // Invalid inputs: empty, short, padded, non-canonical trailing bits, scheme-only, non-ASCII, bad UTF-8.
     assert bp_pair_token_parse([], mut raw) == p2p_ffi_core.BP_ERR_INVALID_FORMAT
     assert bp_pair_token_parse("ABEiM0RVZneImaq7zN3u_", mut raw) == p2p_ffi_core.BP_ERR_INVALID_FORMAT
     assert bp_pair_token_parse("ABEiM0RVZneImaq7zN3u_w==", mut raw) == p2p_ffi_core.BP_ERR_INVALID_FORMAT
@@ -49,52 +49,52 @@ test "ffi pair: token parse and derive match token-pair-v1 vectors" {
     assert bp_pair_token_parse("AAAAAAAAAAAAAAAAAAAAAé", mut raw) == p2p_ffi_core.BP_ERR_INVALID_FORMAT
     assert bp_pair_token_parse([0xffu8, 0xfeu8], mut raw) == p2p_ffi_core.BP_ERR_INVALID_FORMAT
 
-    // Derive keys for vector token.
     assert bp_pair_token_parse("ABEiM0RVZneImaq7zN3u_w", mut raw) == 16i32
     let keys: [u8; 96] = [0u8; 96]
     let short95: [u8; 95] = [0u8; 95]
     assert bp_pair_token_derive(short15, mut keys) == p2p_ffi_core.BP_ERR_INVALID
     assert bp_pair_token_derive(raw, mut short95) == p2p_ffi_core.BP_ERR_BUF_TOO_SMALL
     assert bp_pair_token_derive(raw, mut keys) == 96i32
-    assert p2p_core.mc_hex_encode(keys[0u64..32u64]) == "e1f2514d9cd8c996e55415dab659abd005600b67a6bc9d7170ccdb995c4d648a"
-    assert p2p_core.mc_hex_encode(keys[32u64..64u64]) == "1b3279662b096b5ba8dce449406b90c6d396d68d3fe5346ce2b58102df0b3ca9"
-    assert p2p_core.mc_hex_encode(keys[64u64..96u64]) == "e394e2d4d2dc5f29b2bdbc34b48255aeffb6419bbe98d5e3210558cba710099a"
+    assert p2p_core.mc_hex_encode(keys[0u64..32u64]) == "6f913d0eb3119c5077377478572ca84346685c33dd42d46547641eb2186b502e"
+    assert p2p_core.mc_hex_encode(keys[32u64..64u64]) == "b9db5eef74ac774139dc7ba65a664a2b59e916406ee4a8030a5bf80518a41385"
+    assert p2p_core.mc_hex_encode(keys[64u64..96u64]) == "bb8cac5337433ef53f15d00b922db7407b5525904b037bded6a2c0c0fb657b54"
     std.mem.volatile_zero(mut raw)
     std.mem.volatile_zero(mut keys)
 }
 
-test "ffi pair: record verify enforces strict Ed25519 under aws-lc" {
-    let lookup_seed = tp_hex32("527fb8b1665243184ef3e589189d609e23ad7839a2aada44e4b1864eb8c9783c")
-    let lookup_pub = tp_hex32("e1f2514d9cd8c996e55415dab659abd005600b67a6bc9d7170ccdb995c4d648a")
-    let host_pub = tp_hex32("a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0")
+test "ffi pair: record verify enforces strict Ed25519 and sig_alg under aws-lc" {
+    let lookup_seed = tp_hex32("058a4a3d025014a47cf83bfad3881d6c7596ed882660dcbee4afa50d3271283f")
+    let lookup_pub = tp_hex32("6f913d0eb3119c5077377478572ca84346685c33dd42d46547641eb2186b502e")
+    let host_id = tp_hex32("b7177536620cb23186140e250877c1a57645eb8db587595d3f9621c5a3c3c153")
     let seq = 0x0102_0304_0506_0708u64
-    let msg = tp_pair_pub_msg(seq, 1u8, host_pub)
+    let msg = tp_pair_pub_msg(1u8, seq, 1u8, host_id)
     let sig = provide { crypto.awslc.Sys, crypto.awslc.Live } {
         p2p_core.mc_ed25519_sign(lookup_seed, msg)
     }
-    assert bp_pair_record_verify(lookup_pub, seq, 1u8, host_pub, sig) == p2p_ffi_core.BP_OK
-    assert bp_pair_record_verify(lookup_pub, seq + 1u64, 1u8, host_pub, sig) == p2p_ffi_core.BP_ERR_AUTH
-    assert bp_pair_record_verify(lookup_pub, seq, 2u8, host_pub, sig) == p2p_ffi_core.BP_ERR_AUTH
-    assert bp_pair_record_verify(lookup_pub, seq, 0u8, host_pub, sig) == p2p_ffi_core.BP_ERR_INVALID
-    assert bp_pair_record_verify(lookup_pub, seq, 4u8, host_pub, sig) == p2p_ffi_core.BP_ERR_INVALID
-    assert bp_pair_record_verify(lookup_pub[0u64..31u64], seq, 1u8, host_pub, sig) == p2p_ffi_core.BP_ERR_INVALID
-    assert bp_pair_record_verify(lookup_pub, seq, 1u8, host_pub[0u64..31u64], sig) == p2p_ffi_core.BP_ERR_INVALID
-    assert bp_pair_record_verify(lookup_pub, seq, 1u8, host_pub, sig[0u64..63u64]) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_pair_record_verify(1u8, lookup_pub, seq, 1u8, host_id, sig) == p2p_ffi_core.BP_OK
+    assert bp_pair_record_verify(3u8, lookup_pub, seq, 1u8, host_id, sig) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_pair_record_verify(1u8, lookup_pub, seq + 1u64, 1u8, host_id, sig) == p2p_ffi_core.BP_ERR_AUTH
+    assert bp_pair_record_verify(1u8, lookup_pub, seq, 2u8, host_id, sig) == p2p_ffi_core.BP_ERR_AUTH
+    assert bp_pair_record_verify(1u8, lookup_pub, seq, 0u8, host_id, sig) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_pair_record_verify(1u8, lookup_pub, seq, 4u8, host_id, sig) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_pair_record_verify(1u8, lookup_pub[0u64..31u64], seq, 1u8, host_id, sig) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_pair_record_verify(1u8, lookup_pub, seq, 1u8, host_id[0u64..31u64], sig) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_pair_record_verify(1u8, lookup_pub, seq, 1u8, host_id, sig[0u64..63u64]) == p2p_ffi_core.BP_ERR_INVALID
 
     let bad_sig = sig
     bad_sig[0] ^= 1u8
-    assert bp_pair_record_verify(lookup_pub, seq, 1u8, host_pub, bad_sig) == p2p_ffi_core.BP_ERR_AUTH
+    assert bp_pair_record_verify(1u8, lookup_pub, seq, 1u8, host_id, bad_sig) == p2p_ffi_core.BP_ERR_AUTH
 
-    // Reject small-order (A = I, R = I, S = 0) which raw AWS-LC accepts.
+    // Reject small-order (A = I, R = I, S = 0).
     let id_pt: [u8; 32] = [0u8; 32]
     id_pt[0] = 1u8
     let id_sig: [u8; 64] = [0u8; 64]
     id_sig[0] = 1u8
-    assert bp_pair_record_verify(id_pt, 1u64, 1u8, host_pub, id_sig) == p2p_ffi_core.BP_ERR_AUTH
+    assert bp_pair_record_verify(1u8, id_pt, 1u64, 1u8, host_id, id_sig) == p2p_ffi_core.BP_ERR_AUTH
     std.mem.volatile_zero(mut lookup_seed)
 }
 
-test "ffi pair: joiner start/finish/free vectors, retry, and negative cases" {
+test "ffi pair: joiner start/finish/free v2 vectors, retry, and negative cases" {
     let raw: [u8; 16] = [0u8; 16]
     let keys: [u8; 96] = [0u8; 96]
     assert bp_pair_token_parse("ABEiM0RVZneImaq7zN3u_w", mut raw) == 16i32
@@ -104,16 +104,16 @@ test "ffi pair: joiner start/finish/free vectors, retry, and negative cases" {
 
     let joiner_sk = tp_hex32("1111111111111111111111111111111111111111111111111111111111111111")
     let server_pub = tp_hex32("a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0")
-    let wrong_pub = tp_hex32("d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737")
+    let server_id = tp_hex32("b7177536620cb23186140e250877c1a57645eb8db587595d3f9621c5a3c3c153")
+    let wrong_id = tp_hex32("2095b63a31c69e016e45b85325f7356382142f313fee34d677c6fcfb4e99a112")
     let rand64 = tp_hex("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
-    let exp_req = "01011b3279662b096b5ba8dce449406b90c6d396d68d3fe5346ce2b58102df0b3ca9a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a18f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f1eb6bceddcf0133b2f4259d6b9801088ef0f7dd5dd4a1f55211beda1064d5d5b2f358c55800ac327a792e623cb54a18b3170b43cd42795b275ff50b7621df096f8f2a6fc99a189d06c2758757f3138db63cfae8f6c33aaa25fa0413ee7cecca80bfa3ba43b9382b033f36d3cbab95e83aa28f45152659d22b7f6db20c3eb0b07e58b7a1d2128cc120cd3341ab2cba4daf3163bf436"
-    let resp_frame = tp_hex("0102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd16625450136cb3c78e33a9d7d4ef5773002abd1c1fd10a96cae61299012ab45306938cb1b87123ac4a090505b528c3eecc5475d520c4395d4ed460567f6b32776fd27f7bea7644d724bac686f90ed42fbed3cf5f62af0b43edd4a6a650c82cb7d5617c13dba158a9ae7a0862086ad9fc4cdf6e97b88d1b04ea8175b7ee996b6a9f63a60d06586d1c5ee9eead51a5999aeb15b91061aeb8f94950a4989d473d63637629393ffda0a1066cffa4f1c524042b83c2da415be6f96c14bece150c098aade00d39b473148329ce11b945cf4883670d")
-    let bad_sig_resp = tp_hex("0102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd16625450136cb3c78e33a9d7d4ef5773002abd1c1fd10a96cae61299012ab45306938cb1b87123ac4a090505b528c3eecc5475d520c4395d4ed460567f6b32776fd27f7bea7644d724bac686f90ed42fbed3cf5f62af0b43edd4a6a650c82cb7d5617c13dba158a9ae7a0862086ad9fc4cdf6e97b88d1b04ea8175b7ee996b6a9f63a60d06586d1c5ee9eead51a5999aeb15b91061aeb8f94950a4989d473d63637629393ffda0a1066cffa4f1c524042b83c2da415be6f96c14bece150c098aade18c92b80f1288e30db51d58f12d63b2d1")
-    let low_order_resp = tp_hex("0102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2000000000000000000000000000000000000000000000000000000000000000050136cb3c78e33a9d7d4ef5773002abd1c1fd10a96cae61299012ab45306938cb1b87123ac4a090505b528c3eecc5475d520c4395d4ed460567f6b32776fd27f7bea7644d724bac686f90ed42fbed3cf5f62af0b43edd4a6a650c82cb7d5617c13dba158a9ae7a0862086ad9fc4cdf6e97b88d1b04ea8175b7ee996b6a9f63a60d06586d1c5ee9eead51a5999aeb15b91061aeb8f94950a4989d473d63637629393ffda0a1066cffa4f1c524042b83c2da415be6f96c14bece150c098aade00d39b473148329ce11b945cf4883670d")
+    let exp_req = "02010102b9db5eef74ac774139dc7ba65a664a2b59e916406ee4a8030a5bf80518a41385a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a100208f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f4b9b6f590a89b7ebacac10ed3bbcbeecda14403416d92861d0c2c28d7cd4234867a2e73b3eb3c4f3cf3ce2521ebb6f23ca447b3542a744140fa1493054032f74ae3f3d30f1d5b87deae0917c143db4da9155381e1e515468bbf68658056092cae1bdaea0f11eed0f66e0dc15896c3df1b1a2c50c9bbdc4492a3def834c2019bed9f1efb4b9d5a6ac1599460f65764a999b350b2bd83c4d4112a7"
+    let resp_frame = tp_hex("02020102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20020358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254fd1887f999036e819642eea008f27eb5e017c5ec2f9e00b49881f1f95ca7b413e0637866cb85f76ea06b1977eb5651ce2addc8ec05986b8934a61d544e6d05ae83b22beefb6a3a5b32acb985738cc80ab9740f56d67277f7b4426876d7a673d7abda02e9e2ed7d963ee5329cd17fbe7d4f528405750938d3210d0e33b1d6bc5a666c259562f260b4c454a8fced79ae4d11dc1c621bff35725bdd7837cfd572199071873cfcf84b1a938f87ae485ddfec0836a84df4c3dd0e729af4a6aacd92039f8596120ae28ddb6a72f0666b20e996e9402e75")
+    let bad_sig_resp = tp_hex("02020102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20020358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254fd1887f999036e819642eea008f27eb5e017c5ec2f9e00b49881f1f95ca7b413e0637866cb85f76ea06b1977eb5651ce2addc8ec05986b8934a61d544e6d05ae83b22beefb6a3a5b32acb985738cc80ab9740f56d67277f7b4426876d7a673d7abda02e9e2ed7d963ee5329cd17fbe7d4f528405750938d3210d0e33b1d6bc5a666c259562f260b4c454a8fced79ae4d11dc1c621bff35725bdd7837cfd572199071873cfcf84b1a938f87ae485ddfec0836a84df4c3dd0e729af4a6aacd92039f859613dc526a69953369eb627badc60719bf42")
+    let low_order_resp = tp_hex("02020102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b200200000000000000000000000000000000000000000000000000000000000000000fd1887f999036e819642eea008f27eb5e017c5ec2f9e00b49881f1f95ca7b413e0637866cb85f76ea06b1977eb5651ce2addc8ec05986b8934a61d544e6d05ae83b22beefb6a3a5b32acb985738cc80ab9740f56d67277f7b4426876d7a673d7abda02e9e2ed7d963ee5329cd17fbe7d4f528405750938d3210d0e33b1d6bc5a666c259562f260b4c454a8fced79ae4d11dc1c621bff35725bdd7837cfd572199071873cfcf84b1a938f87ae485ddfec0836a84df4c3dd0e729af4a6aacd92039f8596120ae28ddb6a72f0666b20e996e9402e75")
 
-    let start_out: [u8; 544] = [0u8; 544]
+    let start_out: [u8; 576] = [0u8; 576]
     let tiny: [u8; 16] = [0u8; 16]
-    // Input validation on start.
     assert bp_pair_joiner_start(keys[0u64..95u64], joiner_sk, "client", "web-browser", "browser-webrtc", rand64, mut start_out) == p2p_ffi_core.BP_ERR_INVALID
     assert bp_pair_joiner_start(keys, joiner_sk[0u64..31u64], "client", "web-browser", "browser-webrtc", rand64, mut start_out) == p2p_ffi_core.BP_ERR_INVALID
     assert bp_pair_joiner_start(keys, joiner_sk, "client", "web-browser", "browser-webrtc", rand64.view_of()[0u64..63u64], mut start_out) == p2p_ffi_core.BP_ERR_INVALID
@@ -122,7 +122,6 @@ test "ffi pair: joiner start/finish/free vectors, retry, and negative cases" {
     assert bp_pair_joiner_start(keys, joiner_sk, "client", [0xedu8, 0xa0u8, 0x80u8], "p", rand64, mut start_out) == p2p_ffi_core.BP_ERR_INVALID_FORMAT
     assert bp_pair_joiner_start(keys, joiner_sk, "client", "web-browser", "browser-webrtc", rand64, mut tiny) == p2p_ffi_core.BP_ERR_BUF_TOO_SMALL
 
-    // Happy path + short-buffer retry on finish + replay rejection.
     let n = bp_pair_joiner_start(keys, joiner_sk, "client", "web-browser", "browser-webrtc", rand64, mut start_out)
     assert n > 8i32
     let h = t_get_u64_le(start_out, 0u64)
@@ -130,50 +129,51 @@ test "ffi pair: joiner start/finish/free vectors, retry, and negative cases" {
     assert p2p_core.mc_hex_encode(start_out[8u64..n.to_u64()]) == exp_req
 
     let body_out: [u8; 512] = [0u8; 512]
-    assert bp_pair_joiner_finish(h, resp_frame, server_pub[0u64..31u64], mut body_out) == p2p_ffi_core.BP_ERR_INVALID
-    assert bp_pair_joiner_finish(h, resp_frame, server_pub, mut tiny) == p2p_ffi_core.BP_ERR_BUF_TOO_SMALL
-    let bn = bp_pair_joiner_finish(h, resp_frame, server_pub, mut body_out)
-    assert bn > 39i32
-    assert bn.to_u64() == resp_frame.len() - 146u64
-    assert t_bytes_eq(body_out[0u64..32u64], server_pub)
-    // Replay returns BP_ERR_BAD_STATE.
-    assert bp_pair_joiner_finish(h, resp_frame, server_pub, mut body_out) == p2p_ffi_core.BP_ERR_BAD_STATE
+    assert bp_pair_joiner_finish(h, resp_frame, server_id[0u64..31u64], mut body_out) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_pair_joiner_finish(h, resp_frame, server_id, mut tiny) == p2p_ffi_core.BP_ERR_BUF_TOO_SMALL
+    let bn = bp_pair_joiner_finish(h, resp_frame, server_id, mut body_out)
+    assert bn > 46i32
+    assert bn.to_u64() == resp_frame.len() - 152u64
+    assert body_out[0] == 1u8 && body_out[1] == 0u8 && body_out[2] == 32u8
+    assert t_bytes_eq(body_out[3u64..35u64], server_pub)
+    assert bp_pair_joiner_finish(h, resp_frame, server_id, mut body_out) == p2p_ffi_core.BP_ERR_BAD_STATE
     assert bp_pair_joiner_free(h) == p2p_ffi_core.BP_OK
     assert bp_pair_joiner_free(h) == p2p_ffi_core.BP_ERR_INVALID
     assert bp_pair_joiner_free(0u64) == p2p_ffi_core.BP_ERR_INVALID
 
-    // Wrong expected_host_pub -> BP_ERR_IDENTITY and consumes session.
+    // Passing raw server_pub instead of hashed server_peer_id is rejected with BP_ERR_IDENTITY.
+    assert bp_pair_joiner_start(keys, joiner_sk, "client", "web-browser", "browser-webrtc", rand64, mut start_out) == n
+    let h_raw = t_get_u64_le(start_out, 0u64)
+    assert bp_pair_joiner_finish(h_raw, resp_frame, server_pub, mut body_out) == p2p_ffi_core.BP_ERR_IDENTITY
+    assert bp_pair_joiner_free(h_raw) == p2p_ffi_core.BP_OK
+
     assert bp_pair_joiner_start(keys, joiner_sk, "client", "web-browser", "browser-webrtc", rand64, mut start_out) == n
     let h_id = t_get_u64_le(start_out, 0u64)
-    assert bp_pair_joiner_finish(h_id, resp_frame, wrong_pub, mut body_out) == p2p_ffi_core.BP_ERR_IDENTITY
-    assert bp_pair_joiner_finish(h_id, resp_frame, server_pub, mut body_out) == p2p_ffi_core.BP_ERR_BAD_STATE
+    assert bp_pair_joiner_finish(h_id, resp_frame, wrong_id, mut body_out) == p2p_ffi_core.BP_ERR_IDENTITY
+    assert bp_pair_joiner_finish(h_id, resp_frame, server_id, mut body_out) == p2p_ffi_core.BP_ERR_BAD_STATE
     assert bp_pair_joiner_free(h_id) == p2p_ffi_core.BP_OK
 
-    // Bad host signature -> BP_ERR_AUTH and consumes session.
     assert bp_pair_joiner_start(keys, joiner_sk, "client", "web-browser", "browser-webrtc", rand64, mut start_out) == n
     let h_sig = t_get_u64_le(start_out, 0u64)
-    assert bp_pair_joiner_finish(h_sig, bad_sig_resp, server_pub, mut body_out) == p2p_ffi_core.BP_ERR_AUTH
-    assert bp_pair_joiner_finish(h_sig, resp_frame, server_pub, mut body_out) == p2p_ffi_core.BP_ERR_BAD_STATE
+    assert bp_pair_joiner_finish(h_sig, bad_sig_resp, server_id, mut body_out) == p2p_ffi_core.BP_ERR_AUTH
+    assert bp_pair_joiner_finish(h_sig, resp_frame, server_id, mut body_out) == p2p_ffi_core.BP_ERR_BAD_STATE
     assert bp_pair_joiner_free(h_sig) == p2p_ffi_core.BP_OK
 
-    // Low-order eph_h -> BP_ERR_INVALID and consumes session.
     assert bp_pair_joiner_start(keys, joiner_sk, "client", "web-browser", "browser-webrtc", rand64, mut start_out) == n
     let h_lo = t_get_u64_le(start_out, 0u64)
-    assert bp_pair_joiner_finish(h_lo, low_order_resp, server_pub, mut body_out) == p2p_ffi_core.BP_ERR_INVALID
-    assert bp_pair_joiner_finish(h_lo, resp_frame, server_pub, mut body_out) == p2p_ffi_core.BP_ERR_BAD_STATE
+    assert bp_pair_joiner_finish(h_lo, low_order_resp, server_id, mut body_out) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_pair_joiner_finish(h_lo, resp_frame, server_id, mut body_out) == p2p_ffi_core.BP_ERR_BAD_STATE
     assert bp_pair_joiner_free(h_lo) == p2p_ffi_core.BP_OK
 
-    // Tampered ciphertext (bad MAC) -> BP_ERR_AUTH.
     let bad_mac = resp_frame.clone()
     bad_mac[bad_mac.len() - 1u64] ^= 0x80u8
     assert bp_pair_joiner_start(keys, joiner_sk, "client", "web-browser", "browser-webrtc", rand64, mut start_out) == n
     let h_mac = t_get_u64_le(start_out, 0u64)
-    assert bp_pair_joiner_finish(h_mac, bad_mac, server_pub, mut body_out) == p2p_ffi_core.BP_ERR_AUTH
+    assert bp_pair_joiner_finish(h_mac, bad_mac, server_id, mut body_out) == p2p_ffi_core.BP_ERR_AUTH
     assert bp_pair_joiner_free(h_mac) == p2p_ffi_core.BP_OK
 
-    // Freeing without calling finish wipes and succeeds.
     assert bp_pair_joiner_start(keys, joiner_sk, "client", "web-browser", "browser-webrtc", rand64, mut start_out) == n
     let h_abort = t_get_u64_le(start_out, 0u64)
     assert bp_pair_joiner_free(h_abort) == p2p_ffi_core.BP_OK
-    assert bp_pair_joiner_finish(h_abort, resp_frame, server_pub, mut body_out) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_pair_joiner_finish(h_abort, resp_frame, server_id, mut body_out) == p2p_ffi_core.BP_ERR_INVALID
 }

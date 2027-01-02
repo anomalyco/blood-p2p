@@ -14,7 +14,8 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { performance } from "node:perf_hooks";
 
-const AUTH_DOMAIN = Buffer.from("blood-p2p.v1.sig-auth", "ascii");
+const AUTH_PREFIX = Buffer.concat([Buffer.from("blood-p2p.v2.sig-auth\0", "ascii"), Buffer.from([1])]);
+const PEER_ID_PREFIX = Buffer.concat([Buffer.from("blood-p2p.v2.peer-id\0", "ascii"), Buffer.from([1])]);
 const PKCS8_ED25519_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 const HEX_SECRET_A = "11".repeat(32);
 const HEX_SECRET_B = "22".repeat(32);
@@ -67,7 +68,8 @@ function makeKey(index) {
   const priv = crypto.createPrivateKey({ key: der, format: "der", type: "pkcs8" });
   const pubDer = crypto.createPublicKey(priv).export({ format: "der", type: "spki" });
   const pub = pubDer.subarray(pubDer.length - 32);
-  return { priv, pub, pubHex: pub.toString("hex") };
+  const peerId = crypto.createHash("sha256").update(PEER_ID_PREFIX).update(pub).digest();
+  return { priv, pub, pubHex: pub.toString("hex"), peerId, peerIdHex: peerId.toString("hex") };
 }
 
 function encodeMaskedFrame(opcode, payload, mask = ZERO_MASK) {
@@ -219,8 +221,8 @@ function connectAndAuth(sockPath, key) {
       const msg = JSON.parse(payload.toString("utf8"));
       if (msg.type === "challenge") {
         const nonce = Buffer.from(msg.nonce_hex, "hex");
-        const sig = crypto.sign(null, Buffer.concat([AUTH_DOMAIN, nonce]), key.priv);
-        c.sendJson({ type: "auth", peer_key_hex: key.pubHex, sig_hex: sig.toString("hex") });
+        const sig = crypto.sign(null, Buffer.concat([AUTH_PREFIX, nonce]), key.priv);
+        c.sendJson({ type: "auth", sig_alg: 1, pub_key_hex: key.pubHex, sig_hex: sig.toString("hex") });
       } else if (msg.type === "authed") {
         done = true;
         c.onFrame = null;
@@ -311,7 +313,7 @@ async function measureSigLatency(clients, samples = 100) {
           resolve();
         }
       };
-      a.sendJson({ type: "offer", to: b.key.pubHex, sdp: "v=0\r\n" });
+      a.sendJson({ type: "offer", to: b.key.peerIdHex, sdp: "v=0\r\n" });
     });
     rtts.push(performance.now() - t0);
   }
@@ -328,8 +330,8 @@ async function touchAllWith64k(clients, concurrency = 64) {
   await runPool(pairs, concurrency, async (p) => {
     const a = clients[p * 2];
     const b = clients[p * 2 + 1];
-    const fa = makeRelayBinFrame(b.key.pub, 65536);
-    const fb = makeRelayBinFrame(a.key.pub, 65536);
+    const fa = makeRelayBinFrame(b.key.peerId, 65536);
+    const fb = makeRelayBinFrame(a.key.peerId, 65536);
     await Promise.all([
       new Promise((resolve, reject) => {
         const t = setTimeout(() => reject(new Error(`64k touch timeout b=${p}`)), 10000);
@@ -408,7 +410,7 @@ async function runRelayThroughput(sockA, sockB, { pairs, msgsPerPair, payloadLen
     recvs.push(await connectAndAuth(sockB, makeKey(keyBase + i * 2 + 1)));
   }
   if (sockA !== sockB) await sleep(150); // allow cluster presence gossip to settle
-  const frames = recvs.map((r) => makeRelayBinFrame(r.key.pub, payloadLen));
+  const frames = recvs.map((r) => makeRelayBinFrame(r.key.peerId, payloadLen));
   let errors = 0;
   let totalRecv = 0;
   const totalWant = pairs * msgsPerPair;

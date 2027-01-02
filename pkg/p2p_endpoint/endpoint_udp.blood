@@ -323,7 +323,7 @@ pub fn me_dispatch(mut ep: Endpoint, mut entry: ConnEntry, move actions: Vec<p2p
 priv fn me_dispatch_event(mut ep: Endpoint, mut entry: ConnEntry, move ev: p2p_conn.ConnEvent, now_ns: u64) -> Vec<p2p_conn.P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let extra: Vec<p2p_conn.P2pAction> = []
     match move ev {
-        .Connected { mode, peer_key } => {
+        .Connected { mode, peer_id: peer_key } => {
             if !entry.raw_datachannel {
                 let mismatch = match entry.dial_pin {
                     .RemoteKey => peer_key is .Some(pk) && !p2p_core.mc_ct_eq(pk, entry.remote_key)
@@ -496,7 +496,10 @@ pub fn me_refresh_default_routes(mut ep: Endpoint) needs { std.sys.Net, std.os.L
     me_refresh_ifaces(mut ep)
 }
 /// Returns the endpoint's Ed25519 public key.
+/// Returns the local raw 32-byte Ed25519 public key (use `me_peer_id` for routing/pinning).
 pub fn me_public_key(ep: Endpoint) -> [u8; 32] { ep.pub_key }
+/// Returns the local canonical 32-byte hashed `peer_id`.
+pub fn me_peer_id(ep: Endpoint) -> [u8; 32] { ep.peer_id }
 /// Returns the endpoint's lowercase hex peer ID.
 pub fn me_peer_id_hex(ep: Endpoint) -> str { ep.peer_hex.clone() }
 /// Returns the bound IPv4 UDP port (0 when UDP is disabled).

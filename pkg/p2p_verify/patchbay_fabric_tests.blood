@@ -161,8 +161,8 @@ priv fn mv_fabric(l: MVNat, r: MVNat, seed: u64) -> mv_Fabric needs { crypto.Cry
     wan.permille = 0
     mv_Fabric {
         a: mv_conn(true), b: mv_conn(false), routers: [mv_router(l, true), mv_router(r, false)],
-        tape: std.tape.fresh(seed), wan, key_a: p2p_core.mc_ed25519_public([21u8; 32]),
-        key_b: p2p_core.mc_ed25519_public([42u8; 32]),
+        tape: std.tape.fresh(seed), wan, key_a: p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([21u8; 32])),
+        key_b: p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([42u8; 32])),
     }
 }
 
@@ -290,8 +290,8 @@ priv fn mv_deliver(mut f: mv_Fabric, move p: MVPacket) needs { crypto.Crypto, dt
     if p.copy && before == f.got_a + f.got_b { f.copies += 1 }
     let l = p2p_conn.mn_describe(f.a)
     let r = p2p_conn.mn_describe(f.b)
-    if l.peer_key is .Some(k) && !p2p_core.mc_ct_eq(k, f.key_b) { f.pins = false }
-    if r.peer_key is .Some(k) && !p2p_core.mc_ct_eq(k, f.key_a) { f.pins = false }
+    if l.peer_id is .Some(k) && !p2p_core.mc_ct_eq(k, f.key_b) { f.pins = false }
+    if r.peer_id is .Some(k) && !p2p_core.mc_ct_eq(k, f.key_a) { f.pins = false }
     assert f.pins
 }
 
@@ -410,6 +410,6 @@ priv fn mv_flush(mut f: mv_Fabric) needs { crypto.Crypto, dtls.Dtls } {
     }
     assert f.got_b == f.sent_a && f.got_a == f.sent_b && f.sent_a + f.sent_b > 0
     assert !p2p_conn.mn_car_has_unacked(f.a.carrier) && !p2p_conn.mn_car_has_unacked(f.b.carrier)
-    assert p2p_conn.mn_describe(f.a).peer_key == .Some(f.key_b)
-    assert p2p_conn.mn_describe(f.b).peer_key == .Some(f.key_a)
+    assert p2p_conn.mn_describe(f.a).peer_id == .Some(f.key_b)
+    assert p2p_conn.mn_describe(f.b).peer_id == .Some(f.key_a)
 }

@@ -63,7 +63,7 @@ priv fn rp_test_config(a: bool) -> P2pConfig needs { crypto.Crypto } {
     let cfg = mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, seed, a,
         if a { "left" } else { "right" }, if a { "localAlicePassword123455" } else { "localBobPassword1234567" },
         if a { 9 } else { 5 })
-    cfg.expected_peer_key = .Some(p2p_core.mc_ed25519_public(other))
+    cfg.expected_peer_id = .Some(p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public(other)))
     cfg.idle_timeout_ms = 0
     cfg.path.idle_timeout_ms = 0
     cfg.path.probe_interval_ms = 0

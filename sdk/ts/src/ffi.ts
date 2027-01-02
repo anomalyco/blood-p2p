@@ -11,7 +11,7 @@ import {
   type PathMode,
 } from "./types.ts"
 
-export const BP_VERSION = 0x0002_0200
+export const BP_VERSION = 0x0003_0000
 export const BP_NO_DEADLINE = 0xffff_ffff_ffff_ffffn
 
 export const BP_OK = 0
@@ -57,8 +57,8 @@ export const BP_STATS_LEN = 82
 export const BP_DESCRIBE_MAX_LEN = 97
 export const BP_PAIR_TOKEN_BYTES = 16
 export const BP_PAIR_KEYS_LEN = 96
-export const BP_PAIR_JOINER_START_MAX_LEN = 544
-export const BP_PAIR_ENROLL_RESP_MAX_LEN = 9674
+export const BP_PAIR_JOINER_START_MAX_LEN = 16_809
+export const BP_PAIR_ENROLL_RESP_MAX_LEN = 13_741
 
 export const BP_ACT_SEND_UDP = 1
 export const BP_ACT_SEND_RELAY = 2
@@ -128,7 +128,7 @@ const SYMBOLS = {
   bp_accept_pending: { args: [U64, PTR, U64], returns: I32 },
   bp_pair_token_parse: { args: [PTR, U64, PTR, U64], returns: I32 },
   bp_pair_token_derive: { args: [PTR, U64, PTR, U64], returns: I32 },
-  bp_pair_record_verify: { args: [PTR, U64, U64, U8, PTR, U64, PTR, U64], returns: I32 },
+  bp_pair_record_verify: { args: [U8, PTR, U64, U64, U8, PTR, U64, PTR, U64], returns: I32 },
   bp_pair_joiner_start: { args: [PTR, U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64], returns: I32 },
   bp_pair_joiner_finish: { args: [U64, PTR, U64, PTR, U64, PTR, U64], returns: I32 },
   bp_pair_joiner_free: { args: [U64], returns: I32 },
@@ -341,7 +341,7 @@ export interface ConnConfig {
 
 /** Configuration for `bp_accept_new` (mirrors `p2p_conn.AcceptConfig`). */
 export interface AcceptPoolConfig {
-  /** Per-protocol pending handshake caps (e.g. `{ "opencode-pair-token/1": 16, "opencode-http/1": 128 }`). */
+  /** Per-protocol pending handshake caps (e.g. `{ "opencode-pair-token/2": 16, "opencode-http/1": 128 }`). */
   readonly budgets: Readonly<Record<string, number>>
   /** Global pending handshake cap across all protocols (default `256`). */
   readonly maxTotal?: number
@@ -562,7 +562,7 @@ export interface PathInfo {
   readonly rttMs: number
   readonly iceGen: number
   readonly unackedBytes: number
-  readonly peerKey: Uint8Array | null
+  readonly peerId: Uint8Array | null
   readonly localAddr: SocketAddr | null
   readonly remoteAddr: SocketAddr | null
 }
@@ -589,17 +589,17 @@ export function decodePathInfo(buf: Uint8Array, view: DataView, len: number): Pa
   const iceGen = Number(view.getBigUint64(10, true))
   const unackedBytes = Number(view.getBigUint64(18, true))
   let pos = 26
-  let peerKey: Uint8Array | null = null
+  let peerId: Uint8Array | null = null
   if (buf[pos] === 1) {
     if (pos + 33 > len) throw new RangeError("truncated describe peer_key")
-    peerKey = buf.slice(pos + 1, pos + 33)
+    peerId = buf.slice(pos + 1, pos + 33)
     pos += 33
   } else {
     pos += 1
   }
   const [localAddr, p1] = readOptSockAddr(buf, view, pos, len)
   const [remoteAddr] = readOptSockAddr(buf, view, p1, len)
-  return { mode, phase, rttMs, iceGen, unackedBytes, peerKey, localAddr, remoteAddr }
+  return { mode, phase, rttMs, iceGen, unackedBytes, peerId, localAddr, remoteAddr }
 }
 
 /**
@@ -695,7 +695,7 @@ export interface PollVisitor {
   onSendUdpV6?(ip: Uint8Array, port: number, data: Uint8Array, fromIp: Uint8Array | null, fromPort: number): void
   onSendRelay(data: Uint8Array): void
   onSendSignal(kind: string, value: string): void
-  onConnected(mode: PathMode, peerKey: Uint8Array | null): void
+  onConnected(mode: PathMode, peerId: Uint8Array | null): void
   onPathChanged(mode: PathMode, rttMs: number): void
   onFrame(streamId: number, data: Uint8Array): void
   onStreamOpened(streamId: number): void

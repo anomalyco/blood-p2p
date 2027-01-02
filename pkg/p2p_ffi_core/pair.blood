@@ -1,5 +1,5 @@
-/// Backend-agnostic, pure sans-I/O FFI bindings for `opencode-pair-token/1` (`p2p_pair`)
-/// and strict Ed25519 `pair_found` rendezvous record verification (`p2p_relay`).
+/// Backend-agnostic, pure sans-I/O FFI bindings for `opencode-pair-token/2` (`p2p_pair`)
+/// and strict `pair_found` rendezvous record verification (`p2p_relay`).
 ///
 /// Joiner sessions are stored behind generation-stamped `std.hot` handles so `psk` and
 /// `eph_j_sk` stay inside Blood memory, single-use enforcement cannot be bypassed by
@@ -10,18 +10,15 @@ namespace p2p_ffi_core
 pub const BP_PAIR_TOKEN_BYTES: u64 = 16u64
 
 /// Encoded byte length of `bp_pair_token_derive` output:
-/// `[lookup_pub: 32][lookup_hash: 32][psk: 32]`.
+/// `[lookup_pub: 32][lookup_id: 32][psk: 32]`.
 pub const BP_PAIR_KEYS_LEN: u64 = 96u64
 
 /// Maximum encoded byte length of `bp_pair_joiner_start` output:
-/// `[handle: u64_le][token_req_frame: 217..=536 B]`.
+/// `[handle: u64_le][token_req_frame]`.
 pub const BP_PAIR_JOINER_START_MAX_LEN: u64 = 8u64 + p2p_pair.MP_TOKEN_REQ_MAX_LEN
 
 /// Maximum encoded byte length of `bp_pair_joiner_finish` output (unframed `EnrollResp` body).
 pub const BP_PAIR_ENROLL_RESP_MAX_LEN: u64 = p2p_pair.MP_MAX_ENROLL_RESP_BODY_LEN
-
-priv const BP_PAIR_RESP_OVERHEAD: u64 =
-    p2p_pair.MP_TOKEN_RESP_AAD_LEN + p2p_pair.MP_TOKEN_SIG_LEN + p2p_pair.MP_TOKEN_TAG_LEN
 
 priv struct BpPairJoiner {
     sess: p2p_pair.TokenJoiner
@@ -30,7 +27,7 @@ priv struct BpPairJoiner {
 priv fn bp_map_pair_err(e: p2p_pair.PairErr) -> i32 {
     match e {
         .NonAscii | .InvalidToken | .InvalidFrame | .TooLarge => BP_ERR_INVALID_FORMAT
-        .InvalidParams | .InvalidPoint => BP_ERR_INVALID
+        .InvalidParams | .UnsupportedAlg | .InvalidPoint => BP_ERR_INVALID
         .UnknownLookup => BP_ERR_NOT_FOUND
         .AlreadyClaimed | .Expired | .BadState => BP_ERR_BAD_STATE
         .BadMac | .BadSignature => BP_ERR_AUTH
@@ -46,13 +43,6 @@ priv fn bp_copy32_opt(src: [u8]) -> Option<[u8; 32]> {
     .Some(out)
 }
 
-priv fn bp_copy64_opt(src: [u8]) -> Option<[u8; 64]> {
-    if src.len() != 64u64 { return .None }
-    let out: [u8; 64] = [0u8; 64]
-    let _ = std.slice.copy_bytes(mut out, src)
-    .Some(out)
-}
-
 /// Parses a 22-char canonical unpadded base64url pairing token (or URL/path) into 16 raw bytes.
 pub fn bp_pair_token_parse_impl(input: [u8], mut out: [u8]) -> i32 {
     if out.len() < BP_PAIR_TOKEN_BYTES { return BP_ERR_BUF_TOO_SMALL }
@@ -63,7 +53,7 @@ pub fn bp_pair_token_parse_impl(input: [u8], mut out: [u8]) -> i32 {
     BP_PAIR_TOKEN_BYTES.to_i32()
 }
 
-/// Derives `[lookup_pub: 32][lookup_hash: 32][psk: 32]` (96 B) from a 16-byte raw token.
+/// Derives `[lookup_pub: 32][lookup_id: 32][psk: 32]` (96 B) from a 16-byte raw token.
 pub fn bp_pair_token_derive_impl(
     token: [u8],
     mut out: [u8],
@@ -76,17 +66,18 @@ pub fn bp_pair_token_derive_impl(
     let keys = p2p_pair.mp_derive_token_keys_bytes(raw) catch { e => return bp_map_pair_err(e) }
     defer keys.wipe()
     bp_copy_bytes_at(mut out, 0u64, keys.lookup_pub)
-    bp_copy_bytes_at(mut out, 32u64, keys.lookup_hash)
+    bp_copy_bytes_at(mut out, 32u64, keys.lookup_id)
     bp_copy_bytes_at(mut out, 64u64, keys.psk)
     BP_PAIR_KEYS_LEN.to_i32()
 }
 
-/// Strictly verifies the Ed25519 signature on a `pair_found` / `pair_publish` rendezvous record.
+/// Strictly verifies the signature on a v2 `pair_found` / `pair_publish` rendezvous record.
 pub fn bp_pair_record_verify_impl(
+    sig_alg: u8,
     lookup_pub: [u8],
     seq: u64,
     status: u8,
-    host_pub: [u8],
+    host_peer_id: [u8],
     sig: [u8],
 ) -> i32 needs { crypto.Crypto } {
     if status != p2p_relay.MR_PAIR_STATUS_OPEN
@@ -94,10 +85,14 @@ pub fn bp_pair_record_verify_impl(
         && status != p2p_relay.MR_PAIR_STATUS_CLOSED {
         return BP_ERR_INVALID
     }
-    let .Some(lp) = bp_copy32_opt(lookup_pub) else { return BP_ERR_INVALID }
-    let .Some(hp) = bp_copy32_opt(host_pub) else { return BP_ERR_INVALID }
-    let .Some(sg) = bp_copy64_opt(sig) else { return BP_ERR_INVALID }
-    if p2p_relay.mr_pair_verify(lp, seq, status, hp, sg) { BP_OK } else { BP_ERR_AUTH }
+    if !p2p_core.mc_sig_alg_supported(sig_alg) { return BP_ERR_INVALID }
+    if lookup_pub.is_empty() || lookup_pub.len() > p2p_core.MC_MAX_PUBKEY_BYTES { return BP_ERR_INVALID }
+    if sig.is_empty() || sig.len() > p2p_core.MC_MAX_SIG_BYTES { return BP_ERR_INVALID }
+    if sig_alg == p2p_core.MC_SIG_ALG_ED25519 && (lookup_pub.len() != 32u64 || sig.len() != 64u64) {
+        return BP_ERR_INVALID
+    }
+    let .Some(hp) = bp_copy32_opt(host_peer_id) else { return BP_ERR_INVALID }
+    if p2p_relay.mr_pair_verify(sig_alg, lookup_pub, seq, status, hp, sig) { BP_OK } else { BP_ERR_AUTH }
 }
 
 /// Starts a single-use joiner session and writes `[handle: u64_le][token_req_frame]` into `out`.
@@ -121,20 +116,19 @@ pub fn bp_pair_joiner_start_impl(
     let name_s = std.bytes.to_str(name) catch { std.Malformed { .. } => return BP_ERR_INVALID_FORMAT }
     let plat_s = std.bytes.to_str(platform) catch { std.Malformed { .. } => return BP_ERR_INVALID_FORMAT }
 
-    let body_len = 32u64 + 6u64 + role.len() + name.len() + platform.len()
-    let need = 8u64 + p2p_pair.MP_TOKEN_REQ_AAD_LEN + body_len
-        + p2p_pair.MP_TOKEN_SIG_LEN + p2p_pair.MP_TOKEN_TAG_LEN
+    let body_len = 3u64 + 32u64 + 6u64 + role.len() + name.len() + platform.len()
+    let need = 8u64 + p2p_pair.MP_TOKEN_REQ_HDR_LEN + 32u64 + body_len + 2u64 + 64u64 + p2p_pair.MP_TOKEN_TAG_LEN
     if out.len() < need { return BP_ERR_BUF_TOO_SMALL }
 
     let tk = p2p_pair.TokenKeys {
         lookup_seed: [0u8; 32],
         lookup_pub: [0u8; 32],
-        lookup_hash: [0u8; 32],
+        lookup_id: [0u8; 32],
         psk: [0u8; 32],
     }
     defer tk.wipe()
     let _ = std.slice.copy_bytes(mut tk.lookup_pub, keys[0u64..32u64])
-    let _ = std.slice.copy_bytes(mut tk.lookup_hash, keys[32u64..64u64])
+    let _ = std.slice.copy_bytes(mut tk.lookup_id, keys[32u64..64u64])
     let _ = std.slice.copy_bytes(mut tk.psk, keys[64u64..96u64])
 
     let sk: [u8; 32] = [0u8; 32]
@@ -150,7 +144,8 @@ pub fn bp_pair_joiner_start_impl(
         .Err(_) => return BP_ERR_INVALID
     }
     let req = p2p_pair.EnrollReq {
-        ed25519_pub: joiner_pub,
+        device_sig_alg: p2p_pair.MP_SIG_ALG_ED25519,
+        device_pub: p2p_pair.mp_copy_vec(joiner_pub),
         role: role_s.clone(),
         name: name_s.clone(),
         platform: plat_s.clone(),
@@ -178,15 +173,15 @@ pub fn bp_pair_joiner_start_impl(
     total.to_i32()
 }
 
-/// Decrypts and verifies `TokenResp`, checks `server_pub == expected_host_pub` in constant time,
-/// wipes session secrets, and writes the canonical unframed `EnrollResp` body into `out`.
+/// Decrypts and verifies `TokenResp`, checks `server_peer_id == expected_host_peer_id` in constant
+/// time, wipes session secrets, and writes the canonical unframed v2 `EnrollResp` body into `out`.
 pub fn bp_pair_joiner_finish_impl(
     joiner: u64,
     resp_frame: [u8],
-    expected_host_pub: [u8],
+    expected_host_peer_id: [u8],
     mut out: [u8],
 ) -> i32 needs { crypto.Crypto } {
-    let .Some(expected) = bp_copy32_opt(expected_host_pub) else { return BP_ERR_INVALID }
+    let .Some(expected) = bp_copy32_opt(expected_host_peer_id) else { return BP_ERR_INVALID }
     let j = match std.hot.try_box_claim<BpPairJoiner>(joiner) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -196,20 +191,22 @@ pub fn bp_pair_joiner_finish_impl(
     if !(j.sess.state() is .AwaitingResp) { return BP_ERR_BAD_STATE }
 
     // Reject short output buffers before consuming the single-use session so callers may retry.
-    // Canonical re-encoding only omits empty trailing fields, so `body.len() <= max_body`.
     if resp_frame.len() >= p2p_pair.MP_TOKEN_RESP_MIN_LEN
         && resp_frame.len() <= p2p_pair.MP_TOKEN_RESP_MAX_LEN {
-        let max_body = resp_frame.len() - BP_PAIR_RESP_OVERHEAD
-        if out.len() < max_body { return BP_ERR_BUF_TOO_SMALL }
+        let eph_len = std.bytes.load_u16_be(resp_frame, 36u64).to_u64()
+        let min_overhead = p2p_pair.MP_TOKEN_RESP_HDR_LEN + eph_len + 3u64 + p2p_pair.MP_TOKEN_TAG_LEN
+        if resp_frame.len() > min_overhead && out.len() < resp_frame.len() - min_overhead {
+            return BP_ERR_BUF_TOO_SMALL
+        }
     }
 
-    let resp = p2p_pair.mp_token_joiner_finish(mut j.sess, resp_frame) catch {
+    let joined = p2p_pair.mp_token_joiner_finish(mut j.sess, resp_frame) catch {
         e => return bp_map_pair_err(e)
     }
-    defer p2p_pair.mp_wipe_vec(mut resp.ext)
-    if !p2p_pair.mp_ct_eq(resp.server_pub, expected) { return BP_ERR_IDENTITY }
+    defer p2p_pair.mp_wipe_vec(mut joined.resp.ext)
+    if !p2p_pair.mp_ct_eq(joined.server_peer_id, expected) { return BP_ERR_IDENTITY }
 
-    let body = p2p_pair.mp_encode_enroll_resp_body(resp) catch {
+    let body = p2p_pair.mp_encode_enroll_resp_body(joined.resp) catch {
         e => return bp_map_pair_err(e)
     }
     defer p2p_pair.mp_wipe_vec(mut body)

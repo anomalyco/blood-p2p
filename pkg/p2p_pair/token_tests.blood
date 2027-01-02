@@ -1,5 +1,5 @@
-/// Cross-language test vectors (`vectors/token-pair-v1.json`) and negative tests for
-/// `opencode-pair-token/1`.
+/// Cross-language test vectors (`vectors/token-pair-v2.json`) and negative tests for
+/// `opencode-pair-token/2`.
 namespace p2p_pair
 
 priv fn mvt_hex(s: str) -> Vec<u8> fails { PairErr } {
@@ -35,7 +35,7 @@ priv fn mtt_rand64(a: [u8; 32], b: [u8; 32]) -> [u8; 64] {
     out
 }
 
-test "token: encode, canonical base64url, and URL parsing (vectors/token-pair-v1.json)" { provide { crypto.Unaudited } {
+test "token: encode, canonical base64url, and URL parsing (vectors/token-pair-v2.json)" { provide { crypto.Unaudited } {
     let b1 = mtt_hex16("00112233445566778899aabbccddeeff")?
     let b2 = mtt_hex16("fbfefdfcfbfaf9f8f7f6f5f4f3f2f1f2")?
     let b0 = [0u8; 16]
@@ -77,14 +77,14 @@ test "token: encode, canonical base64url, and URL parsing (vectors/token-pair-v1
     assert (try mp_parse_token("AAAAAAAAAAAAAAAAAAAAAé")) is .Err(PairErr.NonAscii)
 }}
 
-test "token: full and minimal session match vectors/token-pair-v1.json byte-for-byte" { provide { crypto.Unaudited } {
+test "token: full and minimal session match vectors/token-pair-v2.json byte-for-byte" { provide { crypto.Unaudited } {
     let token = "ABEiM0RVZneImaq7zN3u_w"
     let keys = mp_derive_token_keys(token)?
     defer keys.wipe()
-    assert std.enc.hex_str(keys.lookup_seed) == "527fb8b1665243184ef3e589189d609e23ad7839a2aada44e4b1864eb8c9783c"
-    assert std.enc.hex_str(keys.lookup_pub) == "e1f2514d9cd8c996e55415dab659abd005600b67a6bc9d7170ccdb995c4d648a"
-    assert std.enc.hex_str(keys.lookup_hash) == "1b3279662b096b5ba8dce449406b90c6d396d68d3fe5346ce2b58102df0b3ca9"
-    assert std.enc.hex_str(keys.psk) == "e394e2d4d2dc5f29b2bdbc34b48255aeffb6419bbe98d5e3210558cba710099a"
+    assert std.enc.hex_str(keys.lookup_seed) == "058a4a3d025014a47cf83bfad3881d6c7596ed882660dcbee4afa50d3271283f"
+    assert std.enc.hex_str(keys.lookup_pub) == "6f913d0eb3119c5077377478572ca84346685c33dd42d46547641eb2186b502e"
+    assert std.enc.hex_str(keys.lookup_id) == "b9db5eef74ac774139dc7ba65a664a2b59e916406ee4a8030a5bf80518a41385"
+    assert std.enc.hex_str(keys.psk) == "bb8cac5337433ef53f15d00b922db7407b5525904b037bded6a2c0c0fb657b54"
 
     let joiner_sk: [u8; 32] = [0x11u8; 32]
     let server_sk: [u8; 32] = [0x22u8; 32]
@@ -98,14 +98,15 @@ test "token: full and minimal session match vectors/token-pair-v1.json byte-for-
     let rand_h = mtt_rand64(nonce_h, eph_h_sk)
 
     let req = EnrollReq {
-        ed25519_pub: joiner_pub,
+        device_sig_alg: MP_SIG_ALG_ED25519,
+        device_pub: mp_copy_vec(joiner_pub),
         role: "client",
         name: "web-browser",
         platform: "browser-webrtc",
     }
     let (joiner, req_frame) = mp_token_joiner_start(token, joiner_sk, req, rand_j)?
     defer joiner.wipe()
-    let want_req = "01011b3279662b096b5ba8dce449406b90c6d396d68d3fe5346ce2b58102df0b3ca9a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a18f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f1eb6bceddcf0133b2f4259d6b9801088ef0f7dd5dd4a1f55211beda1064d5d5b2f358c55800ac327a792e623cb54a18b3170b43cd42795b275ff50b7621df096f8f2a6fc99a189d06c2758757f3138db63cfae8f6c33aaa25fa0413ee7cecca80bfa3ba43b9382b033f36d3cbab95e83aa28f45152659d22b7f6db20c3eb0b07e58b7a1d2128cc120cd3341ab2cba4daf3163bf436"
+    let want_req = "02010102b9db5eef74ac774139dc7ba65a664a2b59e916406ee4a8030a5bf80518a41385a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a100208f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f4b9b6f590a89b7ebacac10ed3bbcbeecda14403416d92861d0c2c28d7cd4234867a2e73b3eb3c4f3cf3ce2521ebb6f23ca447b3542a744140fa1493054032f74ae3f3d30f1d5b87deae0917c143db4da9155381e1e515468bbf68658056092cae1bdaea0f11eed0f66e0dc15896c3df1b1a2c50c9bbdc4492a3def834c2019bed9f1efb4b9d5a6ac1599460f65764a999b350b2bd83c4d4112a7"
     assert std.enc.hex_str(req_frame.view_of()) == want_req
 
     let table = mp_token_table_new(MP_DEFAULT_MAX_ACTIVE)
@@ -115,17 +116,20 @@ test "token: full and minimal session match vectors/token-pair-v1.json byte-for-
     assert mp_token_table_state(table, id) == .Some(.Pending)
     assert mp_token_table_active_count(table) == 1u64
 
-    let (cid, got_req) = mp_token_table_claim_and_verify(mut table, req_frame.view_of(), 2_000_000_000u64)?
-    assert cid == id
-    assert got_req.role == "client" && got_req.name == "web-browser" && got_req.platform == "browser-webrtc"
-    assert mp_ct_eq(got_req.ed25519_pub, joiner_pub)
+    let claim = mp_token_table_claim_and_verify(mut table, req_frame.view_of(), 2_000_000_000u64)?
+    assert claim.id == id
+    assert std.enc.hex_str(claim.device_peer_id) == "2095b63a31c69e016e45b85325f7356382142f313fee34d677c6fcfb4e99a112"
+    assert claim.req.device_sig_alg == MP_SIG_ALG_ED25519
+    assert claim.req.role == "client" && claim.req.name == "web-browser" && claim.req.platform == "browser-webrtc"
+    assert mp_ct_eq(claim.req.device_pub, joiner_pub)
     assert mp_token_table_state(table, id) == .Some(.Claimed)
 
     // Replay while claimed fails with AlreadyClaimed.
     assert (try mp_token_table_claim_and_verify(mut table, req_frame.view_of(), 2_500_000_000u64)) is .Err(PairErr.AlreadyClaimed)
 
     let resp = EnrollResp {
-        server_pub,
+        server_sig_alg: MP_SIG_ALG_ED25519,
+        server_pub: mp_copy_vec(server_pub),
         device_id: "dev_01",
         assigned_name: "web-browser-1",
         relay_urls: ["wss://relay-us.example/ws", "wss://relay-eu.example/ws"],
@@ -133,7 +137,7 @@ test "token: full and minimal session match vectors/token-pair-v1.json byte-for-
         ext: [0x01u8, 0x02u8, 0xcau8, 0xfeu8],
     }
     let resp_frame = mp_token_table_finish_resp(mut table, id, server_sk, resp, rand_h, 3_000_000_000u64)?
-    let want_resp = "0102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd16625450136cb3c78e33a9d7d4ef5773002abd1c1fd10a96cae61299012ab45306938cb1b87123ac4a090505b528c3eecc5475d520c4395d4ed460567f6b32776fd27f7bea7644d724bac686f90ed42fbed3cf5f62af0b43edd4a6a650c82cb7d5617c13dba158a9ae7a0862086ad9fc4cdf6e97b88d1b04ea8175b7ee996b6a9f63a60d06586d1c5ee9eead51a5999aeb15b91061aeb8f94950a4989d473d63637629393ffda0a1066cffa4f1c524042b83c2da415be6f96c14bece150c098aade00d39b473148329ce11b945cf4883670d"
+    let want_resp = "02020102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20020358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254fd1887f999036e819642eea008f27eb5e017c5ec2f9e00b49881f1f95ca7b413e0637866cb85f76ea06b1977eb5651ce2addc8ec05986b8934a61d544e6d05ae83b22beefb6a3a5b32acb985738cc80ab9740f56d67277f7b4426876d7a673d7abda02e9e2ed7d963ee5329cd17fbe7d4f528405750938d3210d0e33b1d6bc5a666c259562f260b4c454a8fced79ae4d11dc1c621bff35725bdd7837cfd572199071873cfcf84b1a938f87ae485ddfec0836a84df4c3dd0e729af4a6aacd92039f8596120ae28ddb6a72f0666b20e996e9402e75"
     assert std.enc.hex_str(resp_frame.view_of()) == want_resp
     assert mp_token_table_state(table, id) == .Some(.Completed)
     assert mp_token_table_active_count(table) == 0u64
@@ -143,39 +147,40 @@ test "token: full and minimal session match vectors/token-pair-v1.json byte-for-
     assert mp_token_table_prune(mut table, 4_000_000_000u64) == 1u64
     assert (try mp_token_table_claim_and_verify(mut table, req_frame.view_of(), 4_000_000_000u64)) is .Err(PairErr.UnknownLookup)
 
-    let got_resp = mp_token_joiner_finish(mut joiner, resp_frame.view_of())?
+    let joined = mp_token_joiner_finish(mut joiner, resp_frame.view_of())?
     assert joiner.state() is .Completed
-    assert mp_ct_eq(got_resp.server_pub, server_pub)
-    assert got_resp.device_id == "dev_01"
-    assert got_resp.assigned_name == "web-browser-1"
-    assert got_resp.relay_urls.len() == 2u64
-    assert got_resp.server_name == "home-box"
-    assert std.enc.hex_str(got_resp.ext.view_of()) == "0102cafe"
+    assert std.enc.hex_str(joined.server_peer_id) == "b7177536620cb23186140e250877c1a57645eb8db587595d3f9621c5a3c3c153"
+    assert joined.resp.server_sig_alg == MP_SIG_ALG_ED25519
+    assert mp_ct_eq(joined.resp.server_pub, server_pub)
+    assert joined.resp.device_id == "dev_01"
+    assert joined.resp.assigned_name == "web-browser-1"
+    assert joined.resp.relay_urls.len() == 2u64
+    assert joined.resp.server_name == "home-box"
+    assert std.enc.hex_str(joined.resp.ext.view_of()) == "0102cafe"
 
     // Replay of TokenResp is rejected.
     assert (try mp_token_joiner_finish(mut joiner, resp_frame.view_of())) is .Err(PairErr.BadState)
 
-    // Minimal session (no server_name, no ext, empty relay_urls).
+    // Minimal session (empty server_name, empty ext, empty relay_urls).
     let token2 = "-_79_Pv6-fj39vX08_Lx8g"
     let (j2, req2) = mp_token_joiner_start(token2, joiner_sk, EnrollReq {
-        ed25519_pub: joiner_pub, role: "worker", name: "", platform: "",
+        device_sig_alg: MP_SIG_ALG_ED25519, device_pub: mp_copy_vec(joiner_pub), role: "worker", name: "", platform: "",
     }, rand_j)?
     defer j2.wipe()
-    assert std.enc.hex_str(req2.view_of()) == "010113717730544e500e7c14c68adc4dc36fdb8c630bef27a1bd5d20dea90ca1863fa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a18f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f4740f65d32a91637915fe02ae67915c5e232ed2b1f2234ee45d0bceaf5b640196c2360d50ee5dbef5e9dec1c69d25f501b7d24cf02343be3d97bdcf16bcea16875dff5b6f1f8833036c6ac3cc39c80b17cbc018eed91c9594a7698506ce0b5e45d11014b7a5ddb4688ea0b7e51e7ce7a943ac6df76f02b2de1a523ee"
+    assert std.enc.hex_str(req2.view_of()) == "020101027fa35c9b4af17e804f44481da17d0024f7b5958df2e48cb8185ef9db6fa5e54fa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a100208f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f6b90739dee249daf865b4bbcab7e0914ec262e1f32c3152a5f11a9abbd6bed3275b0c67f2aa4867b142727ee4714f9be795c9ab2560eab750e4b40a8ec4acf0578913b7e2965f11bcbaa8386d8f3608930c8f431958b1a3880cda5e4896268ee69b2747fed65727feab7760b2bcf662bde2234d93125e2506018f57c480d22e7af"
     let (id2, ik2) = mp_token_table_insert(mut table, token2, 0u64, 5_000_000_000u64)?
     ik2.wipe()
-    // Reused slot 0 must have a bumped generation stamp.
     assert id2.slot == id.slot && id2.gen > id.gen
-    let (cid2, _) = mp_token_table_claim_and_verify(mut table, req2.view_of(), 5_100_000_000u64)?
-    let resp2 = mp_token_table_finish_resp(mut table, cid2, server_sk, EnrollResp {
-        server_pub, device_id: "w1", assigned_name: "", relay_urls: [], server_name: "", ext: [],
+    let c2 = mp_token_table_claim_and_verify(mut table, req2.view_of(), 5_100_000_000u64)?
+    let resp2 = mp_token_table_finish_resp(mut table, c2.id, server_sk, EnrollResp {
+        server_sig_alg: MP_SIG_ALG_ED25519, server_pub: mp_copy_vec(server_pub), device_id: "w1", assigned_name: "", relay_urls: [], server_name: "", ext: [],
     }, rand_h, 5_200_000_000u64)?
-    assert std.enc.hex_str(resp2.view_of()) == "0102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd1662542db9e668d5e16c3a5b8504625d3e855b7dcd6503fbc539e31b050f4949e94eac394638562734d627468ddb356a57b2f115b78e41be3e166b034bf4656a9685a7976511d670d0ce8291eea6045f53dd54e5ed6e1e021ca5ed8297bba3140374debe91569321f823f68dd2107d711ceeb00706a0b0ac1e7783"
+    assert std.enc.hex_str(resp2.view_of()) == "02020102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20020358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd16625418bdf22c10b694b9eb5d0ed9e8f5e07f5469d608f8e4894dee9b3869f7e5f480c3adc64ae48af883d46b793ee2bd6375c9642c06967acd7fe191247260b2006e68148ff567394dec6e3f06430183451025b8e8b8f6b86e628d6a0cdb65a6af6bf7d0c44125d38a6559755a34dcb86c151f8dbf385fadebe3e0fa0ba7c9b21aa7d8"
     let got2 = mp_token_joiner_finish(mut j2, resp2.view_of())?
-    assert got2.device_id == "w1" && got2.server_name == "" && got2.ext.is_empty()
+    assert got2.resp.device_id == "w1" && got2.resp.server_name == "" && got2.resp.ext.is_empty()
 }}
 
-test "token: anti-griefing, tampered frames, bad sigs, low-order X25519, expiry, and capacity" { provide { crypto.Unaudited } {
+test "token: anti-griefing, unknown suites, tampered frames, bad sigs, low-order X25519, expiry, and capacity" { provide { crypto.Unaudited } {
     let token = "ABEiM0RVZneImaq7zN3u_w"
     let other_token = "-_79_Pv6-fj39vX08_Lx8g"
     let joiner_sk: [u8; 32] = [0x11u8; 32]
@@ -185,14 +190,13 @@ test "token: anti-griefing, tampered frames, bad sigs, low-order X25519, expiry,
     let nonce_j = mvt_hex32("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")?
     let eph_j_sk = mvt_hex32("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
     let rand_j = mtt_rand64(nonce_j, eph_j_sk)
-    let req = EnrollReq { ed25519_pub: joiner_pub, role: "client", name: "web-browser", platform: "browser-webrtc" }
+    let req = EnrollReq { device_sig_alg: MP_SIG_ALG_ED25519, device_pub: mp_copy_vec(joiner_pub), role: "client", name: "web-browser", platform: "browser-webrtc" }
 
     let table = mp_token_table_new(1u64)
     defer table.wipe()
     let (id, ik) = mp_token_table_insert(mut table, token, 1000u64, 100u64)?
     ik.wipe()
 
-    // Duplicate and capacity checks.
     assert (try mp_token_table_insert(mut table, token, 1000u64, 100u64)) is .Err(PairErr.AlreadyClaimed)
     assert (try mp_token_table_insert(mut table, other_token, 1000u64, 100u64)) is .Err(PairErr.Full)
 
@@ -201,24 +205,32 @@ test "token: anti-griefing, tampered frames, bad sigs, low-order X25519, expiry,
     let (j_wrong, wrong_req) = mp_token_joiner_start(other_token, joiner_sk, req, rand_j)?
     defer j_wrong.wipe()
 
+    // Unknown kex_suite / aead_alg / version -> rejected without burning.
+    let bad_kex = valid_req.clone(); bad_kex[2] = 0x02u8
+    assert (try mp_token_table_claim_and_verify(mut table, bad_kex.view_of(), 200u64)) is .Err(PairErr.UnsupportedAlg)
+    let bad_aead = valid_req.clone(); bad_aead[3] = 0x01u8
+    assert (try mp_token_table_claim_and_verify(mut table, bad_aead.view_of(), 200u64)) is .Err(PairErr.UnsupportedAlg)
+    let bad_ver = valid_req.clone(); bad_ver[0] = 0x01u8
+    assert (try mp_token_table_claim_and_verify(mut table, bad_ver.view_of(), 200u64)) is .Err(PairErr.InvalidFrame)
+
     // Wrong token -> UnknownLookup, does NOT burn.
     assert (try mp_token_table_claim_and_verify(mut table, wrong_req.view_of(), 200u64)) is .Err(PairErr.UnknownLookup)
-    // Wrong token ciphertext pasted under the valid lookup_hash -> BadMac, does NOT burn.
+    // Wrong token ciphertext pasted under the valid lookup_id -> BadMac, does NOT burn.
     let spoof = wrong_req.clone()
-    let _ = std.slice.copy_bytes(mut spoof[2..34], valid_req.view_of()[2..34])
+    let _ = std.slice.copy_bytes(mut spoof[4..36], valid_req.view_of()[4..36])
     assert (try mp_token_table_claim_and_verify(mut table, spoof.view_of(), 200u64)) is .Err(PairErr.BadMac)
     // Tampered ciphertext and tampered AAD -> BadMac, does NOT burn.
     let bad_ct = valid_req.clone()
     bad_ct[bad_ct.len() - 1] = bad_ct[bad_ct.len() - 1] ^ 1u8
     assert (try mp_token_table_claim_and_verify(mut table, bad_ct.view_of(), 200u64)) is .Err(PairErr.BadMac)
     let bad_aad = valid_req.clone()
-    bad_aad[34] = bad_aad[34] ^ 1u8
+    bad_aad[36] = bad_aad[36] ^ 1u8
     assert (try mp_token_table_claim_and_verify(mut table, bad_aad.view_of(), 200u64)) is .Err(PairErr.BadMac)
     // Bad joiner_sig (valid AEAD) -> BadSignature, does NOT burn.
-    let bad_jsig = mvt_hex("01011b3279662b096b5ba8dce449406b90c6d396d68d3fe5346ce2b58102df0b3ca9a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a18f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f1eb6bceddcf0133b2f4259d6b9801088ef0f7dd5dd4a1f55211beda1064d5d5b2f358c55800ac327a792e623cb54a18b3170b43cd42795b275ff50b7621df096f8f2a6fc99a189d06c2758757f3138db63cfae8f6c33aaa25fa0413ee7cecca80bfa3ba43b9382b033f36d3cbab95e83aa28f45152659d22b7f6db20c3eb0b07e58b7a1d20b93a59687f429e71b408795c2a2aaadf")?
+    let bad_jsig = mvt_hex("02010102b9db5eef74ac774139dc7ba65a664a2b59e916406ee4a8030a5bf80518a41385a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a100208f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f4b9b6f590a89b7ebacac10ed3bbcbeecda14403416d92861d0c2c28d7cd4234867a2e73b3eb3c4f3cf3ce2521ebb6f23ca447b3542a744140fa1493054032f74ae3f3d30f1d5b87deae0917c143db4da9155381e1e515468bbf68658056092cae1bdaea0f11eed0f66e0dc15896c3df1b1a2c50c9bbdc4492a3def834c2019bed9f1efb4b9d5a6ac15980f5ca37c83eb1d1e68088e1cc034a494")?
     assert (try mp_token_table_claim_and_verify(mut table, bad_jsig.view_of(), 200u64)) is .Err(PairErr.BadSignature)
     // Low-order (all-zero) eph_j with valid AEAD + valid joiner_sig -> InvalidPoint, does NOT burn.
-    let low_ephj = mvt_hex("01011b3279662b096b5ba8dce449406b90c6d396d68d3fe5346ce2b58102df0b3ca9a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1000000000000000000000000000000000000000000000000000000000000000059676530595a9cd4166c6d3c945c40d99fbcf96eeb3f8269094ba2337fb50ef9b21e0b08a6f96b1e09666b5b998bc278573d3a9af653757dde0bb2ed6f5f888dbe129798a8a5e3262e577db2038ef9baad35ebfe7d5b514e7795bf8df919e6806fbaef7ebc034717b3cabef07d42097bca050f2af082a629ef1e323374eb59b90344e15951be588beacf3212e953ddee569440d107")?
+    let low_ephj = mvt_hex("02010102b9db5eef74ac774139dc7ba65a664a2b59e916406ee4a8030a5bf80518a41385a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a100200000000000000000000000000000000000000000000000000000000000000000befd360cee303fceede6e92acbbc32c9fd49271f12d072a07846a15c8314c5965929c0c5ce805a725716df788a200c883672e8a585b03ede04a5741218b772337fc2bc9c75680d4467c9a1f9c4b4808492051dd8c9e3ebece34cff456a5d2ebb9dd6d5405944e22720aca9c96040b28a6c2c26d7bd95abdc59761d4857d64a55875dde6f06f6ea5c32346e830c77d5552d052e901e6ef4b3bc2b")?
     assert (try mp_token_table_claim_and_verify(mut table, low_ephj.view_of(), 200u64)) is .Err(PairErr.InvalidPoint)
     // Oversized & truncated frames.
     let huge: Vec<u8> = []
@@ -228,13 +240,14 @@ test "token: anti-griefing, tampered frames, bad sigs, low-order X25519, expiry,
 
     // Still Pending! Valid TokenReq now succeeds.
     assert mp_token_table_state(table, id) == .Some(.Pending)
-    let (cid, _) = mp_token_table_claim_and_verify(mut table, valid_req.view_of(), 300u64)?
-    assert cid == id
+    let claim = mp_token_table_claim_and_verify(mut table, valid_req.view_of(), 300u64)?
+    assert claim.id == id
 
-    // Mismatched server_pub rejected.
-    let bad_resp_id = EnrollResp { server_pub: joiner_pub, device_id: "d", assigned_name: "", relay_urls: [], server_name: "", ext: [] }
+    // Mismatched server_pub and unsupported server_sig_alg rejected.
+    let bad_resp_id = EnrollResp { server_sig_alg: MP_SIG_ALG_ED25519, server_pub: mp_copy_vec(joiner_pub), device_id: "d", assigned_name: "", relay_urls: [], server_name: "", ext: [] }
     assert (try mp_token_table_finish_resp(mut table, id, server_sk, bad_resp_id, rand_j, 400u64)) is .Err(PairErr.IdentityMismatch)
-    // Cancel works and is idempotent.
+    let bad_resp_alg = EnrollResp { server_sig_alg: 0x03u8, server_pub: mp_copy_vec(server_pub), device_id: "d", assigned_name: "", relay_urls: [], server_name: "", ext: [] }
+    assert (try mp_token_table_finish_resp(mut table, id, server_sk, bad_resp_alg, rand_j, 400u64)) is .Err(PairErr.UnsupportedAlg)
     assert mp_token_table_cancel(mut table, id)
     assert !mp_token_table_cancel(mut table, id)
 
@@ -244,14 +257,20 @@ test "token: anti-griefing, tampered frames, bad sigs, low-order X25519, expiry,
     assert (try mp_token_table_claim_and_verify(mut table, valid_req.view_of(), 1100u64)) is .Err(PairErr.Expired)
     assert mp_token_table_state(table, eid) == .Some(.Expired)
 
-    // Joiner negative cases: bad host_sig, low-order eph_h, tampered resp ciphertext, mismatched joiner_pub.
-    let bad_hsig = mvt_hex("0102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd16625450136cb3c78e33a9d7d4ef5773002abd1c1fd10a96cae61299012ab45306938cb1b87123ac4a090505b528c3eecc5475d520c4395d4ed460567f6b32776fd27f7bea7644d724bac686f90ed42fbed3cf5f62af0b43edd4a6a650c82cb7d5617c13dba158a9ae7a0862086ad9fc4cdf6e97b88d1b04ea8175b7ee996b6a9f63a60d06586d1c5ee9eead51a5999aeb15b91061aeb8f94950a4989d473d63637629393ffda0a1066cffa4f1c524042b83c2da415be6f96c14bece150c098aade18c92b80f1288e30db51d58f12d63b2d1")?
+    // Joiner negative cases: bad host_sig, suite mismatch, low-order eph_h, tampered resp ciphertext, mismatched joiner_pub.
+    let bad_hsig = mvt_hex("02020102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20020358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254fd1887f999036e819642eea008f27eb5e017c5ec2f9e00b49881f1f95ca7b413e0637866cb85f76ea06b1977eb5651ce2addc8ec05986b8934a61d544e6d05ae83b22beefb6a3a5b32acb985738cc80ab9740f56d67277f7b4426876d7a673d7abda02e9e2ed7d963ee5329cd17fbe7d4f528405750938d3210d0e33b1d6bc5a666c259562f260b4c454a8fced79ae4d11dc1c621bff35725bdd7837cfd572199071873cfcf84b1a938f87ae485ddfec0836a84df4c3dd0e729af4a6aacd92039f859613dc526a69953369eb627badc60719bf42")?
     assert (try mp_token_joiner_finish(mut j_ok, bad_hsig.view_of())) is .Err(PairErr.BadSignature)
     assert j_ok.state() is .Failed
 
+    let (j_suite, _) = mp_token_joiner_start(token, joiner_sk, req, rand_j)?
+    defer j_suite.wipe()
+    let mis_resp = bad_hsig.clone(); mis_resp[2] = 0x02u8
+    assert (try mp_token_joiner_finish(mut j_suite, mis_resp.view_of())) is .Err(PairErr.UnsupportedAlg)
+    assert j_suite.state() is .Failed
+
     let (j_low, _) = mp_token_joiner_start(token, joiner_sk, req, rand_j)?
     defer j_low.wipe()
-    let low_ephh = mvt_hex("0102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2000000000000000000000000000000000000000000000000000000000000000050136cb3c78e33a9d7d4ef5773002abd1c1fd10a96cae61299012ab45306938cb1b87123ac4a090505b528c3eecc5475d520c4395d4ed460567f6b32776fd27f7bea7644d724bac686f90ed42fbed3cf5f62af0b43edd4a6a650c82cb7d5617c13dba158a9ae7a0862086ad9fc4cdf6e97b88d1b04ea8175b7ee996b6a9f63a60d06586d1c5ee9eead51a5999aeb15b91061aeb8f94950a4989d473d63637629393ffda0a1066cffa4f1c524042b83c2da415be6f96c14bece150c098aade00d39b473148329ce11b945cf4883670d")?
+    let low_ephh = mvt_hex("02020102b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b200200000000000000000000000000000000000000000000000000000000000000000fd1887f999036e819642eea008f27eb5e017c5ec2f9e00b49881f1f95ca7b413e0637866cb85f76ea06b1977eb5651ce2addc8ec05986b8934a61d544e6d05ae83b22beefb6a3a5b32acb985738cc80ab9740f56d67277f7b4426876d7a673d7abda02e9e2ed7d963ee5329cd17fbe7d4f528405750938d3210d0e33b1d6bc5a666c259562f260b4c454a8fced79ae4d11dc1c621bff35725bdd7837cfd572199071873cfcf84b1a938f87ae485ddfec0836a84df4c3dd0e729af4a6aacd92039f8596120ae28ddb6a72f0666b20e996e9402e75")?
     assert (try mp_token_joiner_finish(mut j_low, low_ephh.view_of())) is .Err(PairErr.InvalidPoint)
     assert j_low.state() is .Failed
 
@@ -261,6 +280,8 @@ test "token: anti-griefing, tampered frames, bad sigs, low-order X25519, expiry,
     tam_resp[tam_resp.len() - 1] = tam_resp[tam_resp.len() - 1] ^ 1u8
     assert (try mp_token_joiner_finish(mut j_tam, tam_resp.view_of())) is .Err(PairErr.BadMac)
 
-    let bad_req_id = EnrollReq { ed25519_pub: server_pub, role: "client", name: "", platform: "" }
+    let bad_req_id = EnrollReq { device_sig_alg: MP_SIG_ALG_ED25519, device_pub: mp_copy_vec(server_pub), role: "client", name: "", platform: "" }
     assert (try mp_token_joiner_start(token, joiner_sk, bad_req_id, rand_j)) is .Err(PairErr.IdentityMismatch)
+    let bad_req_alg = EnrollReq { device_sig_alg: 0x03u8, device_pub: mp_copy_vec(joiner_pub), role: "client", name: "", platform: "" }
+    assert (try mp_token_joiner_start(token, joiner_sk, bad_req_alg, rand_j)) is .Err(PairErr.UnsupportedAlg)
 }}

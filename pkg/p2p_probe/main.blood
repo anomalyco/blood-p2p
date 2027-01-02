@@ -37,7 +37,8 @@ priv fn pp_keygen_cmd(seed_opt: Option<[u8; 32]>) -> u8 needs { std.sys.Stdio, s
     }
     defer p2p_core.mc_wipe(mut seed)
     let pub_key = crypto.Crypto.ed25519_public_key(seed) catch { e => { pp_emit_error("ed25519 key derivation failed: $e"); return 1 } }
-    pp_emit("{\"event\":\"keygen\",\"seed_hex\":${pp_json_str(p2p_core.mc_hex_encode(seed))},\"peer_key\":${pp_json_str(p2p_core.mc_hex_encode(pub_key))}}"); 0
+    let peer_id = p2p_core.mc_ed25519_peer_id(pub_key)
+    pp_emit("{\"event\":\"keygen\",\"seed_hex\":${pp_json_str(p2p_core.mc_hex_encode(seed))},\"sig_alg\":1,\"pub_key\":${pp_json_str(p2p_core.mc_hex_encode(pub_key))},\"peer_id\":${pp_json_str(p2p_core.mc_hex_encode(peer_id))}}"); 0
 }
 // ---------- stun ----------
 @derive(Copy)
@@ -153,8 +154,8 @@ priv fn pp_build_config(c: CommonArgs) -> Result<p2p_endpoint.EndpointConfig, st
     .Ok(cfg)
 }
 priv fn pp_ready_line(ep: p2p_endpoint.Endpoint) -> str {
-    let pk = p2p_core.mc_hex_encode(p2p_endpoint.me_public_key(ep))
-    "{\"event\":\"ready\",\"peer_key\":${pp_json_str(pk)},\"udp_port\":${p2p_endpoint.me_udp_port(ep)},\"udp_port_v6\":${p2p_endpoint.me_udp_port_v6(ep)},\"srflx\":${pp_json_opt_addr(p2p_endpoint.me_srflx(ep))},\"turn_addr\":${pp_json_opt_addr(p2p_endpoint.me_turn_addr(ep))},\"relay_url\":${pp_json_str(p2p_endpoint.me_relay_url(ep))},\"relay_limits\":${pp_json_relay_limits(p2p_endpoint.me_relay_limits(ep))}}"
+    let pk = p2p_core.mc_hex_encode(p2p_endpoint.me_peer_id(ep))
+    "{\"event\":\"ready\",\"peer_id\":${pp_json_str(pk)},\"udp_port\":${p2p_endpoint.me_udp_port(ep)},\"udp_port_v6\":${p2p_endpoint.me_udp_port_v6(ep)},\"srflx\":${pp_json_opt_addr(p2p_endpoint.me_srflx(ep))},\"turn_addr\":${pp_json_opt_addr(p2p_endpoint.me_turn_addr(ep))},\"relay_url\":${pp_json_str(p2p_endpoint.me_relay_url(ep))},\"relay_limits\":${pp_json_relay_limits(p2p_endpoint.me_relay_limits(ep))}}"
 }
 priv fn pp_make_report(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId, role: str, ok: bool, bytes_sent: u64, bytes_recv: u64, sha256: str, remote_sha256: str, sha256_match: bool, elapsed_ns: u64, mb_bytes: u64, remote_key: [u8; 32]) -> PpReport {
     let mode: p2p_core.PathMode = .None; let phase_s = "init"; let rtt: u64 = 0; let tx_direct: u64 = 0; let tx_relay: u64 = 0; let rx_direct: u64 = 0; let rx_relay: u64 = 0
@@ -181,7 +182,7 @@ priv fn pp_make_report(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId, role
     let em = elapsed_ns / 1_000_000u64; let elapsed_ms = if em == 0 { 1u64 } else { em }
     PpReport {
         event: "done", role: role.clone(), ok,
-        peer_key: p2p_core.mc_hex_encode(p2p_endpoint.me_public_key(ep)),
+        peer_key: p2p_core.mc_hex_encode(p2p_endpoint.me_peer_id(ep)),
         remote_key: p2p_core.mc_hex_encode(remote_key),
         srflx: s_srflx, turn_addr: s_turn,
         path_mode: p2p_endpoint.me_path_mode_str(mode), path_mode_class: pp_path_mode_class(mode),

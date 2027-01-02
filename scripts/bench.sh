@@ -114,8 +114,8 @@ def wp(q, pref, t=15):
             if l.startswith(pref): return l
         except queue.Empty: pass
     raise TimeoutError(pref)
-pa, qa = sp(["--role","offer","--bind","127.0.0.1:0","--seed","11"*32,"--remote-pub","a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0","--quiet-rx","--timeout","45"])
-pb, qb = sp(["--role","answer","--bind","127.0.0.1:0","--seed","22"*32,"--remote-pub","d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737","--quiet-rx","--timeout","45"])
+pa, qa = sp(["--role","offer","--bind","127.0.0.1:0","--seed","11"*32,"--remote-pub","b7177536620cb23186140e250877c1a57645eb8db587595d3f9621c5a3c3c153","--quiet-rx","--timeout","45"])
+pb, qb = sp(["--role","answer","--bind","127.0.0.1:0","--seed","22"*32,"--remote-pub","2095b63a31c69e016e45b85325f7356382142f313fee34d677c6fcfb4e99a112","--quiet-rx","--timeout","45"])
 try:
     pb.stdin.write(wp(qa, "SDP ") + "\n"); pb.stdin.flush()
     pa.stdin.write(wp(qb, "SDP ") + "\n"); pa.stdin.flush()

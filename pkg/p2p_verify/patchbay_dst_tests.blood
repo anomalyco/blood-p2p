@@ -15,8 +15,8 @@ priv fn mv_sites() -> verify.ReachTracker {
 
 priv fn mv_account(mut rt: verify.ReachTracker, f: mv_Fabric) {
     let _ = rt.always("ordered_once", f.in_order && f.got_b == f.sent_a && f.got_a == f.sent_b && f.sent_a + f.sent_b > 0)
-    let _ = rt.always("identity_pinned", f.pins && p2p_conn.mn_describe(f.a).peer_key == .Some(f.key_b)
-        && p2p_conn.mn_describe(f.b).peer_key == .Some(f.key_a))
+    let _ = rt.always("identity_pinned", f.pins && p2p_conn.mn_describe(f.a).peer_id == .Some(f.key_b)
+        && p2p_conn.mn_describe(f.b).peer_id == .Some(f.key_a))
     let _ = rt.always("queues_bounded", f.peak <= 512 && f.a.carrier.tx_bytes <= f.a.carrier.max_tx_bytes
         && f.b.carrier.rx_bytes <= f.b.carrier.max_rx_bytes)
     let _ = rt.sometimes("dup_suppressed", f.copies > 0 && f.sent_a == f.got_b && f.sent_b == f.got_a)

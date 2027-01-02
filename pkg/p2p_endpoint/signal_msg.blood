@@ -38,23 +38,22 @@ priv fn me_hex_to_32(hex: str) -> Option<[u8; 32]> {
     .Some(out)
 }
 
-/// Decodes exactly 128 hex characters into a 64-byte array.
-priv fn me_hex_to_64(hex: str) -> Option<[u8; 64]> {
-    if hex.len() != 128 { return .None }
+/// Decodes a non-empty, even-length hex string of at most `max_bytes` decoded bytes.
+priv fn me_hex_bounded(hex: str, max_bytes: u64) -> Option<Vec<u8>> {
+    if hex.is_empty() || (hex.len() & 1) != 0 || hex.len() > max_bytes * 2 { return .None }
     let raw = p2p_core.mc_hex_decode(hex) catch { err => { let _ = err; return .None } }
-    if raw.len() != 64 { return .None }
-    let out: [u8; 64] = [0u8; 64]
-    let _ = std.slice.copy_bytes(mut out, raw)
-    .Some(out)
+    if raw.is_empty() || raw.len() > max_bytes { return .None }
+    .Some(raw)
 }
 
-/// Builds a signed `auth` JSON message for the supplied 32-byte challenge nonce.
+/// Builds a signed v2 `auth` JSON message for the supplied 32-byte challenge nonce.
 pub fn me_sig_build_auth(seed: [u8; 32], pub_key: [u8; 32], nonce: [u8; 32]) -> str needs { crypto.Crypto } {
     let nc = nonce
     defer p2p_core.mc_wipe(mut nc)
     let sig = p2p_relay.mr_sig_sign_challenge(seed, nc)
     let m = p2p_relay.mr_sig_msg("auth")
-    m.peer_key_hex = .Some(p2p_core.mc_hex_encode(pub_key))
+    m.sig_alg = .Some(p2p_core.MC_SIG_ALG_ED25519.to_u64())
+    m.pub_key_hex = .Some(p2p_core.mc_hex_encode(pub_key))
     m.sig_hex = .Some(p2p_core.mc_hex_encode(sig))
     std.json.encode(m)
 }
@@ -94,54 +93,46 @@ pub fn me_sig_build_reject(to: [u8; 32], reason: p2p_conn.CloseReason, protocol:
     std.json.encode(m)
 }
 
-/// Builds the 63-byte `pair_publish` signing preimage.
-pub fn me_pair_preimage(seq: u64, status: PairStatus, host_pub: [u8; 32]) -> [u8; 63] {
-    let msg: [u8; 63] = [0u8; 63]
-    let domain = "blood-p2p.v1.pair-pub"
-    for i in 0u64..21 { msg[i] = domain.byte(i) }
-    msg[21] = 0x00
-    msg[22] = ((seq >> 56) & 0xFF).to_u8()
-    msg[23] = ((seq >> 48) & 0xFF).to_u8()
-    msg[24] = ((seq >> 40) & 0xFF).to_u8()
-    msg[25] = ((seq >> 32) & 0xFF).to_u8()
-    msg[26] = ((seq >> 24) & 0xFF).to_u8()
-    msg[27] = ((seq >> 16) & 0xFF).to_u8()
-    msg[28] = ((seq >> 8) & 0xFF).to_u8()
-    msg[29] = (seq & 0xFF).to_u8()
-    msg[30] = me_pair_status_byte(status)
-    for i in 0u64..32 { msg[31 + i] = host_pub[i] }
-    msg
+/// Builds the 64-byte v2 `pair_publish` signing preimage.
+pub fn me_pair_preimage(sig_alg: u8, seq: u64, status: PairStatus, host_peer_id: [u8; 32]) -> [u8; 64] {
+    p2p_relay.mr_pair_sign_msg(sig_alg, seq, me_pair_status_byte(status), host_peer_id)
 }
 
-/// Signs and encodes a `pair_publish` request, clamping `ttl_secs` to `1..=300`.
+/// Signs and encodes a v2 `pair_publish` request, clamping `ttl_secs` to `1..=300`.
+/// Returns `(lookup_id, json)`.
 pub fn me_sig_build_pair_publish(
-    lookup_seed: [u8; 32], host_pub: [u8; 32], seq: u64, status: PairStatus, ttl_secs: u64,
+    lookup_seed: [u8; 32], host_peer_id: [u8; 32], seq: u64, status: PairStatus, ttl_secs: u64,
 ) -> ([u8; 32], str) needs { crypto.Crypto } {
     let ttl = std.num.min(std.num.max(ttl_secs, 1u64), p2p_relay.MR_PAIR_MAX_TTL_SECS)
+    let sig_alg = p2p_core.MC_SIG_ALG_ED25519
     let lookup_pub = p2p_core.mc_ed25519_public(lookup_seed)
-    let pre = me_pair_preimage(seq, status, host_pub)
+    let lookup_id = p2p_core.mc_ed25519_peer_id(lookup_pub)
+    let pre = me_pair_preimage(sig_alg, seq, status, host_peer_id)
     let sig = p2p_core.mc_ed25519_sign(lookup_seed, pre)
     let m = p2p_relay.mr_sig_msg("pair_publish")
+    m.sig_alg = .Some(sig_alg.to_u64())
     m.lookup_pub_hex = .Some(p2p_core.mc_hex_encode(lookup_pub))
-    m.peer_key_hex = .Some(p2p_core.mc_hex_encode(host_pub))
     m.seq = .Some(seq)
     m.status = .Some(me_pair_status_str(status).clone())
     m.ttl_secs = .Some(ttl)
     m.sig_hex = .Some(p2p_core.mc_hex_encode(sig))
-    (lookup_pub, std.json.encode(m))
+    (lookup_id, std.json.encode(m))
 }
 
-/// Builds a `pair_lookup` JSON request for the given lookup public key.
-pub fn me_sig_build_pair_lookup(lookup_pub: [u8; 32]) -> str {
+/// Builds a v2 `pair_lookup` JSON request for the given 32-byte `lookup_id`.
+pub fn me_sig_build_pair_lookup(lookup_id: [u8; 32]) -> str {
     let m = p2p_relay.mr_sig_msg("pair_lookup")
-    m.lookup_pub_hex = .Some(p2p_core.mc_hex_encode(lookup_pub))
+    m.lookup_id_hex = .Some(p2p_core.mc_hex_encode(lookup_id))
     std.json.encode(m)
 }
 
-/// Verifies the host Ed25519 signature on a `pair_found` record under `lookup_pub`.
+/// Verifies `mc_peer_id(sig_alg, lookup_pub) == lookup_id` and the signature on a `pair_found` record.
 pub fn me_pair_verify_found(rec: PairFound) -> bool needs { crypto.Crypto } {
-    let pre = me_pair_preimage(rec.seq, rec.status, rec.peer_key)
-    p2p_core.mc_ed25519_verify(rec.lookup_pub, pre, rec.sig)
+    if !p2p_core.mc_sig_alg_supported(rec.sig_alg) { return false }
+    let derived = p2p_core.mc_peer_id(rec.sig_alg, rec.lookup_pub)
+    if !p2p_core.mc_ct_eq(derived, rec.lookup_id) { return false }
+    let pre = me_pair_preimage(rec.sig_alg, rec.seq, rec.status, rec.peer_id)
+    p2p_core.mc_verify_id_sig(rec.sig_alg, rec.lookup_pub, pre, rec.sig)
 }
 
 /// Parses one inbound JSON text frame into a client action or signaling event.
@@ -166,6 +157,16 @@ pub fn me_sig_parse_text(
         return .SendAuth { json }
     }
     if msg.kind == "authed" {
+        let .Some(pid_hex) = msg.peer_id_hex else {
+            return .InvalidAuthed { code: "invalid_authed", message: "authed missing peer_id_hex" }
+        }
+        let .Some(pid) = me_hex_to_32(pid_hex) else {
+            return .InvalidAuthed { code: "invalid_authed", message: "authed invalid peer_id_hex" }
+        }
+        let expected_pid = p2p_core.mc_ed25519_peer_id(pub_key)
+        if !p2p_core.mc_ct_eq(pid, expected_pid) {
+            return .InvalidAuthed { code: "invalid_authed", message: "authed peer_id_hex mismatch" }
+        }
         match p2p_relay.mr_sig_parse_authed_limits(msg) {
             .Ok(limits) => return .Authed { limits }
             .Err(_) => return .InvalidAuthed {
@@ -226,27 +227,31 @@ pub fn me_sig_parse_text(
     }
     if msg.kind == "pair_published" {
         if !authed { return .None }
-        let .Some(lookup_hex) = msg.lookup_pub_hex else { return .None }
+        let .Some(lookup_hex) = msg.lookup_id_hex else { return .None }
         let .Some(seq) = msg.seq else { return .None }
         let .Some(status_str) = msg.status else { return .None }
         let .Some(ttl_secs) = msg.ttl_secs else { return .None }
-        let .Some(lookup_pub) = me_hex_to_32(lookup_hex) else { return .None }
+        let .Some(lookup_id) = me_hex_to_32(lookup_hex) else { return .None }
         let .Some(status) = me_pair_status_parse(status_str) else { return .None }
-        let record = PairPublished { lookup_pub, seq, status, ttl_secs }
+        let record = PairPublished { lookup_id, seq, status, ttl_secs }
         return .Event { ev: SigEvent.PairPublished { record } }
     }
     if msg.kind == "pair_found" {
         if !authed { return .None }
-        let .Some(lookup_hex) = msg.lookup_pub_hex else { return .None }
-        let .Some(peer_hex) = msg.peer_key_hex else { return .None }
+        let .Some(li_hex) = msg.lookup_id_hex else { return .None }
+        let .Some(alg_raw) = msg.sig_alg else { return .None }
+        if alg_raw > 255 { return .None }
+        let .Some(lp_hex) = msg.lookup_pub_hex else { return .None }
+        let .Some(peer_hex) = msg.peer_id_hex else { return .None }
         let .Some(sig_hex) = msg.sig_hex else { return .None }
         let .Some(seq) = msg.seq else { return .None }
         let .Some(status_str) = msg.status else { return .None }
-        let .Some(lookup_pub) = me_hex_to_32(lookup_hex) else { return .None }
-        let .Some(peer_key) = me_hex_to_32(peer_hex) else { return .None }
-        let .Some(sig) = me_hex_to_64(sig_hex) else { return .None }
+        let .Some(lookup_id) = me_hex_to_32(li_hex) else { return .None }
+        let .Some(lookup_pub) = me_hex_bounded(lp_hex, p2p_core.MC_MAX_PUBKEY_BYTES) else { return .None }
+        let .Some(peer_id) = me_hex_to_32(peer_hex) else { return .None }
+        let .Some(sig) = me_hex_bounded(sig_hex, p2p_core.MC_MAX_SIG_BYTES) else { return .None }
         let .Some(status) = me_pair_status_parse(status_str) else { return .None }
-        let record = PairFound { lookup_pub, peer_key, seq, status, sig }
+        let record = PairFound { lookup_id, sig_alg: alg_raw.to_u8(), lookup_pub, peer_id, seq, status, sig }
         return .Event { ev: SigEvent.PairFound { record } }
     }
     if msg.kind == "pong" { return .None }

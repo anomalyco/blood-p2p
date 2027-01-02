@@ -786,7 +786,7 @@ priv fn ment_connect_pair(
     let opts = me_dial_options()
     opts.protocol = proto.clone()
     opts.raw_datachannel = .Some(raw_dc)
-    let ca = match me_dial_start(mut a, me_public_key(b), opts) {
+    let ca = match me_dial_start(mut a, me_peer_id(b), opts) {
         .Ok(c) => c
         .Err(_) => return .None
     }
@@ -1699,7 +1699,7 @@ test "ep_net_multi_relay_failover_and_update" {
 
         let opts = me_dial_options()
         opts.protocol = "update/1"
-        let conn_a = match me_dial_start(mut a, me_public_key(b), opts) {
+        let conn_a = match me_dial_start(mut a, me_peer_id(b), opts) {
             .Ok(c) => c
             .Err(e) => { let _ = e; assert false; return }
         }
@@ -1893,9 +1893,9 @@ test "ep_net_shared_udp_mux_multi_peer" {
         let c = ment_bind_auth(mut rl, ment_cfg([0x53; 32], [url.clone()], true))?
         defer me_close(move c, .None, 0u64)
 
-        let pub_l = me_public_key(l)
-        let pub_b = me_public_key(b)
-        let pub_c = me_public_key(c)
+        let pub_l = me_peer_id(l)
+        let pub_b = me_peer_id(b)
+        let pub_c = me_peer_id(c)
         let opts_b = me_dial_options()
         opts_b.protocol = "mux-b/1"
         let cb = match me_dial_start(mut b, pub_l, opts_b) { .Ok(x) => x, .Err(_) => { assert false; return } }
@@ -2197,8 +2197,8 @@ test "ep_net_relay_limits_and_backpressure" {
         let .Some(stats_b) = st_b else { assert false; return }
         assert stats_b.relay_max_cwnd_bytes == 1_509_949u64
 
-        let pub_c = me_public_key(c)
-        let pub_d = me_public_key(d)
+        let pub_c = me_peer_id(c)
+        let pub_d = me_peer_id(d)
         let bp_pause = p2p_relay.mr_sig_encode_relay_bp(pub_d, p2p_relay.MR_SIG_BP_FLAG_PAUSE, 0u32)
         ment_relay_send_binary_to_key(mut rl_big, pub_c, bp_pause.view_of())
         ment_step_pair(mut rl_big, mut c, mut d, 2u64)
@@ -2256,8 +2256,8 @@ test "ep_net_stun_srflx_trickle_and_refresh" {
         defer me_close(move b, .None, 0u64)
         let b_port = me_udp_port(b)
         assert me_srflx(a) is .None
-        let pub_a = me_public_key(a)
-        let pub_b = me_public_key(b)
+        let pub_a = me_peer_id(a)
+        let pub_b = me_peer_id(b)
         let opts = me_dial_options()
         opts.protocol = "stun/1"
         let ca = match me_dial_start(mut a, pub_b, opts) {
@@ -2455,7 +2455,7 @@ test "ep_net_nat_eim_hole_punch_and_turn" {
         rl_nat.cand_mode = .StripHost
         let opts_nat = me_dial_options()
         opts_nat.protocol = "nat/1"
-        let ca = match me_dial_start(mut a, me_public_key(b), opts_nat) {
+        let ca = match me_dial_start(mut a, me_peer_id(b), opts_nat) {
             .Ok(c) => c
             .Err(_) => { assert false; return }
         }
@@ -2562,7 +2562,7 @@ test "ep_net_nat_eim_hole_punch_and_turn" {
         rl_turn.strip_offer_host_only = true
         let opts_turn = me_dial_options()
         opts_turn.protocol = "turn/1"
-        let ca2 = match me_dial_start(mut a2, me_public_key(b2), opts_turn) {
+        let ca2 = match me_dial_start(mut a2, me_peer_id(b2), opts_turn) {
             .Ok(c) => c
             .Err(_) => { assert false; return }
         }
@@ -2681,8 +2681,8 @@ test "ep_net_glare_protocol_auth_pin_abort_pair" {
             defer me_close(move a, .None, 0u64)
             let b = ment_bind_auth(mut rl, ment_cfg([0xD2; 32], [url.clone()], true))?
             defer me_close(move b, .None, 0u64)
-            let pub_a = me_public_key(a)
-            let pub_b = me_public_key(b)
+            let pub_a = me_peer_id(a)
+            let pub_b = me_peer_id(b)
             let oa = me_dial_options()
             oa.protocol = "glare/1"
             let ob = me_dial_options()
@@ -2760,7 +2760,7 @@ test "ep_net_glare_protocol_auth_pin_abort_pair" {
             defer me_close(move d, .None, 0u64)
             let od = me_dial_options()
             od.protocol = "unknown/1"
-            let cd = match me_dial_start(mut d, me_public_key(c), od) { .Ok(x) => x, .Err(_) => { assert false; return } }
+            let cd = match me_dial_start(mut d, me_peer_id(c), od) { .Ok(x) => x, .Err(_) => { assert false; return } }
             let deadline_p = ment_now_ns() + 1_500_000_000u64
             while !me_conn_is_closed(d, cd.id) && ment_now_ns() < deadline_p {
                 ment_step_pair(mut rl, mut c, mut d, 1u64)
@@ -2774,13 +2774,13 @@ test "ep_net_glare_protocol_auth_pin_abort_pair" {
 
             let od2 = me_dial_options()
             od2.protocol = "allowed/1"
-            let cd2 = match me_dial_start(mut d, me_public_key(c), od2) { .Ok(x) => x, .Err(_) => { assert false; return } }
+            let cd2 = match me_dial_start(mut d, me_peer_id(c), od2) { .Ok(x) => x, .Err(_) => { assert false; return } }
             let deadline_p2 = ment_now_ns() + 1_500_000_000u64
             let connected_p = false
             while !connected_p && ment_now_ns() < deadline_p2 {
                 ment_step_pair(mut rl, mut c, mut d, 1u64)
                 if me_conn_is_connected(d, cd2.id) {
-                    let cc = me_find_conn(c, me_public_key(d))
+                    let cc = me_find_conn(c, me_peer_id(d))
                     if cc is .Some(ccv) && me_conn_is_connected(c, ccv.id) { connected_p = true }
                 }
             }
@@ -2796,7 +2796,7 @@ test "ep_net_glare_protocol_auth_pin_abort_pair" {
             defer me_close(move f, .None, 0u64)
             let oe = me_dial_options()
             oe.protocol = "blocked/1"
-            let ce = match me_dial_start(mut e, me_public_key(f), oe) { .Ok(x) => x, .Err(_) => { assert false; return } }
+            let ce = match me_dial_start(mut e, me_peer_id(f), oe) { .Ok(x) => x, .Err(_) => { assert false; return } }
             let deadline_a = ment_now_ns() + 1_500_000_000u64
             while !me_conn_is_closed(e, ce.id) && ment_now_ns() < deadline_a {
                 ment_step_pair(mut rl, mut e, mut f, 1u64)
@@ -2819,8 +2819,8 @@ test "ep_net_glare_protocol_auth_pin_abort_pair" {
             cfg_h.manual_authorize = true
             let h = ment_bind_auth(mut rl, cfg_h)?
             defer me_close(move h, .None, 0u64)
-            let pub_g = me_public_key(g)
-            let pub_h = me_public_key(h)
+            let pub_g = me_peer_id(g)
+            let pub_h = me_peer_id(h)
             let og = me_dial_options()
             og.protocol = "manual/1"
             let cg1 = match me_dial_start(mut g, pub_h, og) { .Ok(x) => x, .Err(_) => { assert false; return } }
@@ -2891,7 +2891,7 @@ test "ep_net_glare_protocol_auth_pin_abort_pair" {
             let oi = me_dial_options()
             oi.protocol = "pin/1"
             oi.expected_peer_key = .Key { key: [0xEEu8; 32] }
-            let ci = match me_dial_start(mut i_ep, me_public_key(j_ep), oi) { .Ok(x) => x, .Err(_) => { assert false; return } }
+            let ci = match me_dial_start(mut i_ep, me_peer_id(j_ep), oi) { .Ok(x) => x, .Err(_) => { assert false; return } }
             let saw_ev = false
             let deadline_i = ment_now_ns() + 2_000_000_000u64
             while !saw_ev && ment_now_ns() < deadline_i {
@@ -2958,7 +2958,7 @@ test "ep_net_glare_protocol_auth_pin_abort_pair" {
                 while me_poll_event(mut m) is .Some(ev) {
                     match move ev {
                         .PairPublished { record } => {
-                            if record.lookup_pub == lp { saw_pub = true }
+                            if record.lookup_id == lp { saw_pub = true }
                         }
                         _ => ()
                     }
@@ -2966,17 +2966,17 @@ test "ep_net_glare_protocol_auth_pin_abort_pair" {
             }
             assert saw_pub
             m.sig.pending_events.push(SigEvent.PairPublished {
-                record: PairPublished { lookup_pub: lp, seq: 1u64, status: .Open, ttl_secs: 60u64 },
+                record: PairPublished { lookup_id: lp, seq: 1u64, status: .Open, ttl_secs: 60u64 },
             })
             let pub_res = me_pair_publish(mut m, lookup_seed, 1u64, .Open, 60u64, 500u64)
             let .Ok(rec_pub) = pub_res else { assert false; return }
-            assert rec_pub.lookup_pub == lp && rec_pub.seq == 1u64 && rec_pub.status == .Open
+            assert rec_pub.lookup_id == lp && rec_pub.seq == 1u64 && rec_pub.status == .Open
 
             m.sig.pending_events.push(SigEvent.PairPublished {
-                record: PairPublished { lookup_pub: lp, seq: 1u64, status: .Open, ttl_secs: 60u64 },
+                record: PairPublished { lookup_id: lp, seq: 1u64, status: .Open, ttl_secs: 60u64 },
             })
             m.sig.pending_events.push(SigEvent.PairPublished {
-                record: PairPublished { lookup_pub: lp, seq: 2u64, status: .Open, ttl_secs: 60u64 },
+                record: PairPublished { lookup_id: lp, seq: 2u64, status: .Open, ttl_secs: 60u64 },
             })
             let pub_res2 = me_pair_publish(mut m, lookup_seed, 2u64, .Open, 60u64, 500u64)
             let .Ok(rec_pub2) = pub_res2 else { assert false; return }
@@ -2991,7 +2991,7 @@ test "ep_net_glare_protocol_auth_pin_abort_pair" {
                 ment_step_one(mut rl, mut m, 1u64)
                 while me_poll_event(mut m) is .Some(ev) {
                     match move ev {
-                        .PairFound { lookup_pub, record } => {
+                        .PairFound { lookup_id: lookup_pub, record } => {
                             if lookup_pub == lp && record is .Some(rec) {
                                 saw_known = true
                                 known_rec = .Some(rec.clone())
@@ -3007,7 +3007,7 @@ test "ep_net_glare_protocol_auth_pin_abort_pair" {
             let lk_res = me_pair_lookup(mut m, lp, true, 500u64)
             let .Ok(lk_opt) = lk_res else { assert false; return }
             let .Some(rec_found) = lk_opt else { assert false; return }
-            assert rec_found.lookup_pub == lp && rec_found.peer_key == me_public_key(m)
+            assert rec_found.lookup_id == lp && rec_found.peer_id == me_peer_id(m)
             assert me_pair_verify_found(rec_found)
 
             let unknown_pub = p2p_core.mc_ed25519_public([0x99u8; 32])
@@ -3019,7 +3019,7 @@ test "ep_net_glare_protocol_auth_pin_abort_pair" {
                 ment_step_one(mut rl, mut m, 1u64)
                 while me_poll_event(mut m) is .Some(ev) {
                     match move ev {
-                        .PairFound { lookup_pub, record } => {
+                        .PairFound { lookup_id: lookup_pub, record } => {
                             if lookup_pub == unknown_pub && record is .None { saw_unknown = true }
                         }
                         _ => ()
@@ -3078,7 +3078,7 @@ test "ep_net_fix_security_regressions" {
             let .Some(pair) = ids else { assert false; return }
             let ida = pair.0
             let idb = pair.1
-            let pub_b = me_public_key(b)
+            let pub_b = me_peer_id(b)
 
             let o1 = me_dial_options()
             o1.protocol = "reuse/1"
@@ -3241,7 +3241,7 @@ test "ep_net_fix_security_regressions" {
             defer me_close(move b, .None, 0u64)
             let oa = me_dial_options()
             oa.protocol = "inbound/1"
-            let ca = match me_dial_start(mut a, me_public_key(b), oa) {
+            let ca = match me_dial_start(mut a, me_peer_id(b), oa) {
                 .Ok(c) => c
                 .Err(_) => { assert false; return }
             }
@@ -3269,12 +3269,12 @@ test "ep_net_fix_security_regressions" {
 
         {
             let cfg_s = ment_sig_cfg(p2p_relay.MR_SIG_DEFAULT_MAX_TX_BUF)
-            cfg_s.max_relay_data_bytes = 4096u64
+            cfg_s.max_relay_data_bytes = 20_000u64
             let rl_s = ment_relay_new(cfg_s)?
             defer ment_relay_close(move rl_s)
             let s = ment_bind_auth(mut rl_s, ment_cfg([0xEA; 32], [ment_relay_url(rl_s)], false))?
             defer me_close(move s, .None, 0u64)
-            assert me_max_frame_bytes(s, false) == 4057u64
+            assert me_max_frame_bytes(s, false) == 19_961u64
             assert me_max_frame_bytes(s, true) == 262_144u64
         }
     }
