@@ -506,7 +506,7 @@ pub fn me_next_deadline_ns(ep: Endpoint) -> Option<u64> {
     for pa in ep.pending_auth {
         next = me_earlier(next, .Some(pa.expires_ns))
     }
-    for pp in ep.pending_pair {
+    if ep.pending_pair is .Some(pp) {
         if pp.deadline_ns is .Some(d) { next = me_earlier(next, .Some(d)) }
     }
     next

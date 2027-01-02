@@ -1,87 +1,15 @@
-/// TURN quotas are shared across sockets and survive allocation churn.
 namespace p2p_relay
 
-// Static accounts use the full username. REST credentials rotate their
-// expiry, so group by the stable suffix (one shared group if absent).
-priv fn mr_turn_principal(s: TurnServer, username: str) -> Key32 {
-    for u in s.users {
-        if u.username == username { return mr_key32(p2p_core.mc_sha256(std.bytes.of_str(username))) }
-    }
-    let start = username.find(":") catch { std.NotFound => return mr_key32([0u8; 32]) }
-    if start + 1 == username.len() { return mr_key32([0u8; 32]) }
-    mr_key32(p2p_core.mc_sha256(std.bytes.of_str(username)[start + 1..username.len()]))
-}
-
-// Normalize mapped IPv4 addresses before applying /24 (IPv4) or /64 (IPv6).
-priv fn mr_turn_ip_key(ip: p2p_core.IpAddr, prefix: bool) -> Key32 {
-    let bytes = [0u8; 32]
-    match ip {
-        p2p_core.IpAddr.V4 { octets } => {
-            bytes[0] = 4
-            let _ = std.slice.copy_bytes(mut bytes[1..5], octets)
-        }
-        p2p_core.IpAddr.V6 { octets } => {
-            if mr_turn_is_v4_mapped(octets) {
-                bytes[0] = 4
-                let _ = std.slice.copy_bytes(mut bytes[1..5], octets[12..16])
-            } else {
-                bytes[0] = 6
-                let n: u64 = if prefix { 8 } else { 16 }
-                let _ = std.slice.copy_bytes(mut bytes[1..1 + n], octets[0..n])
-            }
-        }
-    }
-    if prefix && bytes[0] == 4 { bytes[4] = 0 }
-    mr_key32(bytes)
-}
-
-// Use real port capacity even when the configured allocation limit is larger.
-// Reserve at least half for other principals/prefixes in multi-port pools.
-priv fn mr_turn_quota_full(s: TurnServer, principal: Key32, ip: p2p_core.IpAddr, now_ns: u64) -> bool {
-    let lo: u64 = if s.cfg.port_min == 0 { 1 } else { s.cfg.port_min.to_u64() }
-    let ports = p2p_core.mc_sat_sub(s.cfg.port_max.to_u64() + 1, lo)
-    let capacity = if ports < s.cfg.max_allocs { ports } else { s.cfg.max_allocs }
-    let half: u64 = if capacity < 2 { 1 } else { capacity / 2 }
-    let prefix = mr_turn_ip_key(ip, true)
-    let owned: u64 = 0
-    let nearby: u64 = 0
-    for a in s.allocs {
-        if !a.occupied || now_ns >= a.expires_ns { continue }
-        if a.principal == principal { owned += 1 }
-        if mr_turn_ip_key(a.client.ip, true) == prefix { nearby += 1 }
-    }
-    owned >= 16 || owned >= half || nearby >= 32 || nearby >= half
-}
-
-priv struct TurnEgress {
-    second: u64
-    users: Map<Key32, u64>
-    destinations: Map<Key32, u64>
-    fanout: Map<Key32, u64>
-}
-
-priv fn mr_turn_egress_new(second: u64) -> TurnEgress {
-    TurnEgress { second, users: Map.new(), destinations: Map.new(), fanout: Map.new() }
-}
-
-// Fixed one-second windows. Charge at least 512 bytes to bound packet rate,
-// including empty datagrams. Never evict a live budget on table pressure.
-priv fn mr_turn_forward(mut s: TurnServer, idx: u64, to: p2p_core.IpAddr, size: u64, now_ns: u64) -> bool {
+// Both directions share 4 MiB per slot per fixed second. Charge tiny packets
+// at least 512 bytes and keep the counter across same-second slot reuse.
+priv fn mr_turn_forward(mut slot: TurnAllocSlot, size: u64, now_ns: u64) -> bool {
     let second = now_ns / MR_NS_PER_SEC
-    if second > s.egress.second { s.egress = mr_turn_egress_new(second) }
-    let user = s.allocs[idx].principal
-    let dst = mr_turn_ip_key(to, false)
-    let cost: u64 = if size < 512 { 512 } else { size }
-    let used = s.egress.users.get_cloned(user) ?? 0u64
-    if used + cost > 4_194_304 || (used == 0 && s.egress.users.len() >= 1024) { return false }
-    let sent = s.egress.destinations.get_cloned(dst) ?? 0u64
-    if sent + cost > 2_097_152 { return false }
-    if sent == 0 {
-        let count = s.egress.fanout.get_cloned(user) ?? 0u64
-        if count >= 256 || s.egress.destinations.len() >= 16_384 { return false }
-        let _ = s.egress.fanout.insert(user, count + 1)
+    if second > slot.forward_second {
+        slot.forward_second = second
+        slot.forward_bytes = 0
     }
-    let _ = s.egress.users.insert(user, used + cost)
-    let _ = s.egress.destinations.insert(dst, sent + cost)
+    let cost: u64 = if size < 512 { 512 } else { size }
+    if cost > 4_194_304 - slot.forward_bytes { return false }
+    slot.forward_bytes += cost
     true
 }

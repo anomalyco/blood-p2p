@@ -311,7 +311,8 @@ priv fn sc_on_shutdown(mut a: ScAssoc, ack: u32, now: u64, mut out: Vec<SctpOut>
         return
     }
     if !sc_live(a) || !p2p_core.mc_seq32_le(ack, a.tx.highest_sent) { return }
-    sc_ack_cum_only(mut a.tx, ack, now)
+    let sack = ScSack { cum_tsn_ack: ack, a_rwnd: a.tx.peer_rwnd.to_u32(), gap_blocks: [], dup_tsns: [] }
+    sc_ack(mut a.tx, sack, now, true, mut out)
     a.reset = .None
     a.state = .ShutdownReceived
     a.retry_at = .None
@@ -384,7 +385,7 @@ pub fn sc_on_packet(mut a: ScAssoc, raw: [u8], now_ns: u64) -> Vec<SctpOut> need
             }
             .Sack(s) => {
                 if sc_live(a) {
-                    sc_ack(mut a.tx, s, now_ns)
+                    sc_ack(mut a.tx, s, now_ns, false, mut out)
                     liveness = true
                 }
             }
@@ -464,11 +465,10 @@ pub fn sc_on_timer(mut a: ScAssoc, now_ns: u64) -> Vec<SctpOut> {
     }
     if sc_due(a.rx.delayed_sack, now_ns) { sc_emit(mut out, sc_ack_packet(mut a)) }
     if sc_due(a.tx.t3, now_ns) {
-        if !sc_timeout(mut a.tx) {
+        if !sc_timeout(mut a.tx, now_ns, mut out) {
             sc_expired(mut a, now_ns, mut out)
             return out
         }
-        sc_emit_all(mut out, sc_flush(mut a.tx, now_ns))
     }
     if a.state == .Established && sc_enqueue_acks(mut a) {
         sc_emit_all(mut out, sc_flush(mut a.tx, now_ns))

@@ -13,8 +13,6 @@ pub const ME_RECENT_CLOSED_MAX: u64 = 64
 pub const ME_GLARE_REDIRECT_MAX: u64 = 64
 /// Maximum queued endpoint events before dropping the oldest FrameReady.
 pub const ME_EVENT_QUEUE_MAX: u64 = 4096
-/// Maximum retained pairing results.
-pub const ME_PAIR_RESULTS_MAX: u64 = 64
 /// Maximum queued endpoint RX messages per connection (including zero-length frames).
 pub const ME_MAX_CONN_RX_MSGS: u64 = 8192
 /// Maximum queued endpoint RX messages per stream (including zero-length frames).
@@ -118,26 +116,19 @@ pub enum PairReqKind {
 }
 
 /// Outstanding pairing request awaiting a relay response.
-@derive(Eq)
+@derive(Copy, Eq)
 pub struct PendingPair {
     kind: PairReqKind
     lookup_pub: [u8; 32]
     seq: u64
     deadline_ns: Option<u64>
-    token: u64
     sync_wait: bool
 }
 
-/// Settled pairing response retained for the waiting API call.
-pub struct PairResult {
-    kind: PairReqKind
-    lookup_pub: [u8; 32]
-    token: u64
-    record_pub: Option<PairPublished>
-    record_found: Option<PairFound>
-    is_err: bool
-    err_code: str
-    err_message: str
+/// A synchronous caller owns the endpoint until its one request settles.
+pub enum PairReply {
+    Published { record: PairPublished }
+    Found { record: Option<PairFound> }
 }
 
 /// Lowercase hex key string for peer map lookups.

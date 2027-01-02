@@ -40,14 +40,14 @@ pub fn sc_sample(mut c: ScCong, elapsed_ns: u64) {
     c.rto = std.num.min(c.rto_max, std.num.max(c.rto_min, estimate))
 }
 
-priv fn sc_increase(mut c: ScCong, acked: u64, flight: u64) {
+priv fn sc_increase(mut c: ScCong, acked: u64, full: bool) {
     if c.recovery is .Some(_) { return }
     if c.cwnd <= c.ssthresh {
         // RFC 3465 §2.2 ABC (L = 2 * MTU) so delayed SACK (every 2 packets) doubles cwnd per RTT.
-        if flight >= c.cwnd { c.cwnd += std.num.min(acked, 2 * c.mtu) }
+        if full { c.cwnd += std.num.min(acked, 2 * c.mtu) }
     } else {
         c.partial_bytes_acked += acked
-        if c.partial_bytes_acked >= c.cwnd && flight >= c.cwnd {
+        if c.partial_bytes_acked >= c.cwnd && full {
             c.partial_bytes_acked -= c.cwnd
             c.cwnd += c.mtu
         }
@@ -91,8 +91,6 @@ pub struct ScTx {
     head: u64
     unsent: u64
     gap_count: u64
-    fast: bool
-    rtx_budget: u64
     rtx_count: u64
     max_tx_bytes: u64
     buffered: u64
@@ -107,7 +105,7 @@ pub fn sc_tx(tsn: u32, mtu: u64, rwnd: u32) -> ScTx {
     ScTx {
         cc: sc_cong(mtu, rwnd), next_tsn: tsn, highest_sent: prev,
         cum_ack: prev, highest_sack_tsn: prev, peer_rwnd: rwnd.to_u64(), next_ssn: Map.new(),
-        queue: [], head: 0, unsent: 0, gap_count: 0, rtx_count: 0, fast: false, rtx_budget: 0,
+        queue: [], head: 0, unsent: 0, gap_count: 0, rtx_count: 0,
         max_tx_bytes: 4194304, buffered: 0, flight: 0, outstanding: 0,
         t3: .None, timeouts: 0,
     }
@@ -161,44 +159,50 @@ priv fn sc_enqueue(mut tx: ScTx, h: ScHeader, sid: u16, ppid: u32, data: [u8], u
 @inline
 priv fn sc_active(f: ScFlight) -> bool { f.transmissions != 0 && !f.gap_acked && !f.retransmit }
 
-priv fn sc_send_slot(mut tx: ScTx, i: u64, now: u64, mut packets: Vec<Vec<u8>>) {
+priv fn sc_send_slot(mut tx: ScTx, i: u64, now: u64) -> Vec<u8> {
     tx.queue[i].transmissions += 1
     tx.queue[i].sent_at = now
     tx.queue[i].retransmit = false
     tx.queue[i].miss_count = 0
     tx.flight += tx.queue[i].packet.len()
     tx.outstanding += tx.queue[i].payload
-    packets.push(tx.queue[i].packet.clone())
     if tx.t3 is .None { tx.t3 = .Some(p2p_core.mc_sat_add(now, tx.cc.rto)) }
+    tx.queue[i].packet.clone()
+}
+
+// RFC 9260 §7.2.4: only the first packet on entry to fast recovery
+// can bypass cwnd. Limit each advancing SACK to Max.Burst retries.
+priv const SC_MAX_BURST: u64 = 4
+
+priv fn sc_retransmit(mut tx: ScTx, now: u64, fast: bool, mut out: Vec<SctpOut>) {
+    let sent: u64 = 0
+    for i in tx.head..tx.unsent {
+        if tx.rtx_count == 0 || sent == SC_MAX_BURST { break }
+        if !tx.queue[i].retransmit { continue }
+        if fast && sent == 0 {
+            if i == tx.head { tx.t3 = .None }
+        } else {
+            if tx.flight + tx.queue[i].packet.len() > tx.cc.cwnd { break }
+            if tx.peer_rwnd == 0 && tx.outstanding != 0 { break }
+        }
+        tx.rtx_count -= 1
+        sc_emit(mut out, sc_send_slot(mut tx, i, now))
+        sent += 1
+    }
 }
 
 /// One DATA chunk per DTLS datagram. A single probe is permitted when
 /// the exposed receive window is zero and nothing else is outstanding.
 priv fn sc_flush(mut tx: ScTx, now: u64) -> Vec<Vec<u8>> {
     let packets: Vec<Vec<u8>> = []
-    if tx.rtx_count > 0 {
-        // One packet may bypass cwnd on entry to fast recovery. Further
-        // retries share a Max.Burst budget across flushes until ACK progress.
-        for i in tx.head..tx.queue.len() {
-            if tx.rtx_count == 0 { break }
-            if tx.rtx_budget == 0 || (!tx.fast && tx.flight >= tx.cc.cwnd) { return packets }
-            if !tx.queue[i].retransmit || tx.queue[i].gap_acked { continue }
-            if tx.peer_rwnd == 0 && tx.outstanding != 0 && !tx.fast { return packets }
-            tx.fast = false
-            tx.rtx_budget -= 1
-            tx.rtx_count -= 1
-            sc_send_slot(mut tx, i, now, mut packets)
-        }
-    }
-    let len = tx.queue.len()
-    while tx.unsent < len {
+    if tx.rtx_count > 0 || tx.timeouts > 0 { return packets }
+    while tx.unsent < tx.queue.len() {
         let i = tx.unsent
-        if tx.queue[i].transmissions != 0 { tx.unsent += 1; continue }
-        if tx.flight >= tx.cc.cwnd { break }
+        if tx.flight + tx.queue[i].packet.len() > tx.cc.cwnd { break }
         if tx.outstanding + tx.queue[i].payload > tx.peer_rwnd && tx.outstanding != 0 { break }
         tx.highest_sent = tx.queue[i].tsn
         tx.unsent += 1
-        sc_send_slot(mut tx, i, now, mut packets)
+        packets.push(sc_send_slot(mut tx, i, now))
     }
     packets
 }
@@ -221,20 +225,9 @@ priv fn sc_in_gap(s: ScSack, tsn: u32) -> bool {
     false
 }
 
-priv fn sc_ack(mut tx: ScTx, s: ScSack, now: u64) {
-    sc_ack_inner(mut tx, s, now, false)
-}
-
-priv fn sc_ack_cum_only(mut tx: ScTx, cum_tsn_ack: u32, now: u64) {
-    let s = ScSack {
-        cum_tsn_ack, a_rwnd: tx.peer_rwnd.to_u32(), gap_blocks: [], dup_tsns: [],
-    }
-    sc_ack_inner(mut tx, s, now, true)
-}
-
 /// Advance monotonically on newly acknowledged TSNs so reordered or alternating
 /// SACKs with the same cumulative ACK neither renege nor inflate miss_count.
-priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
+priv fn sc_ack(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool, mut out: Vec<SctpOut>) {
     if !p2p_core.mc_seq32_le(tx.cum_ack, s.cum_tsn_ack)
         || !p2p_core.mc_seq32_le(s.cum_tsn_ack, tx.highest_sent) { return }
     if s.gap_blocks.len() > 0 {
@@ -246,7 +239,9 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
     let advance = p2p_core.mc_seq32_lt(tx.cum_ack, s.cum_tsn_ack)
     tx.cum_ack = s.cum_tsn_ack
     tx.peer_rwnd = s.a_rwnd.to_u64()
-    let prev_flight = tx.flight
+    // A full packet may not fit the remaining window even when flight < cwnd.
+    let full = tx.flight >= tx.cc.cwnd || (tx.unsent < tx.queue.len()
+        && tx.flight + tx.queue[tx.unsent].packet.len() > tx.cc.cwnd)
     let prev_high = tx.highest_sack_tsn
     let new_high = prev_high
     let acked: u64 = 0
@@ -311,9 +306,8 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
     if p2p_core.mc_seq32_lt(tx.highest_sack_tsn, tx.cum_ack) {
         tx.highest_sack_tsn = tx.cum_ack
     }
-    if advance || acked > 0 { tx.rtx_budget = 4 }
     if advance {
-        sc_increase(mut tx.cc, acked, prev_flight)
+        sc_increase(mut tx.cc, acked, full)
         if tx.cc.recovery is .Some(end) {
             if p2p_core.mc_seq32_le(end, tx.cum_ack) { tx.cc.recovery = .None }
         }
@@ -321,6 +315,7 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
         tx.t3 = .None
         sc_compact(mut tx)
     }
+    let fast = false
     if p2p_core.mc_seq32_lt(prev_high, new_high) {
         for i in tx.head..tx.unsent {
             if !p2p_core.mc_seq32_lt(tx.queue[i].tsn, new_high) { break }
@@ -332,15 +327,15 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
                 tx.queue[i].retransmit = true
                 tx.rtx_count += 1
                 if tx.cc.recovery is .None {
-                    tx.fast = true
+                    fast = true
                     sc_loss(mut tx.cc, true, tx.highest_sent)
                 }
             }
         }
     }
-    if tx.rtx_count == 0 { tx.fast = false }
     // Only cumulative progress releases retained packets, even at zero flight.
     if tx.flight == 0 { tx.cc.partial_bytes_acked = 0 }
+    if advance || acked > 0 { sc_retransmit(mut tx, now, fast, mut out) }
     if tx.head == tx.unsent {
         tx.t3 = .None
     } else if tx.t3 is .None {
@@ -348,7 +343,7 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
     }
 }
 
-priv fn sc_timeout(mut tx: ScTx) -> bool {
+priv fn sc_timeout(mut tx: ScTx, now: u64, mut out: Vec<SctpOut>) -> bool {
     if tx.timeouts >= tx.cc.max_rtx { return false }
     tx.timeouts += 1
     sc_loss(mut tx.cc, false, tx.highest_sent)
@@ -358,11 +353,11 @@ priv fn sc_timeout(mut tx: ScTx) -> bool {
         tx.queue[i].retransmit = true
         tx.queue[i].miss_count = 0
     }
-    tx.fast = false
-    tx.rtx_budget = 1
     tx.gap_count = 0
-    tx.rtx_count = tx.unsent - tx.head
+    tx.rtx_count = tx.unsent - tx.head - 1
     tx.flight = 0
     tx.outstanding = 0
+    // T3 permits one packet until ACK progress, even for tiny chunks.
+    sc_emit(mut out, sc_send_slot(mut tx, tx.head, now))
     true
 }

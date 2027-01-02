@@ -251,12 +251,17 @@ test "T3 backs off, Karn excludes retransmissions, recovery and retransmission l
     let first = sc_test_packet(sc_on_timer(mut a, 1000000010))
     assert p2p_core.mc_ct_eq(first, p[0])
     assert a.tx.cc.rto == 2000000000 && a.tx.cc.cwnd == 1160 && a.tx.cc.ssthresh == 5800
+    let (_, waiting) = sc_send(mut a, 0, 51, "queued", false, 1000000011)
+    assert waiting.is_empty()
     let retry = sc_test_packet(sc_on_timer(mut a, 3000000010))
     assert a.tx.cc.rto == 4000000000
     assert sc_test_message(sc_on_packet(mut b, retry, 3000000020), 51, "lost")
     let ack = sc_test_packet(sc_on_timer(mut b, 3200000020))
-    let _ = sc_on_packet(mut a, ack, 3200000030)
-    assert a.tx.cc.srtt == 0 && a.tx.buffered == 0 && a.tx.timeouts == 0
+    let resumed = sc_on_packet(mut a, ack, 3200000030)
+    assert resumed.len() == 1 && a.tx.cc.srtt == 0 && a.tx.buffered == 6 && a.tx.timeouts == 0
+    assert sc_test_message(sc_on_packet(mut b, sc_test_packet(resumed), 3200000040), 51, "queued")
+    let _ = sc_on_packet(mut a, sc_test_packet(sc_on_timer(mut b, 3400000040)), 3400000050)
+    assert a.tx.buffered == 0
     a.tx.cc.max_rtx = 1
     let _ = sc_send(mut a, 0, 51, "lost again", false, 4000000000)
     let _ = sc_on_timer(mut a, 8000000000)
@@ -467,12 +472,12 @@ test "full receive window can withdraw a late gap and admit the missing TSN" { p
 test "first and second RTT samples, congestion avoidance, saturating handshake timer" {
     let cc = sc_cong(1160, 262144)
     assert cc.cwnd == 11600 && cc.ssthresh == 262144
-    sc_increase(mut cc, 3480, 11600)
+    sc_increase(mut cc, 3480, true)
     assert cc.cwnd == 13920
     cc.ssthresh = 11600
-    sc_increase(mut cc, 2320, 13920)
+    sc_increase(mut cc, 2320, true)
     assert cc.cwnd == 13920 && cc.partial_bytes_acked == 2320
-    sc_increase(mut cc, 11860, 13920)
+    sc_increase(mut cc, 11860, true)
     assert cc.cwnd == 15080 && cc.partial_bytes_acked == 260
     sc_sample(mut cc, 100000000)
     assert cc.srtt == 100000000 && cc.rttvar == 50000000 && cc.rto == 300000000
@@ -689,17 +694,6 @@ test "INIT-ACK initializes ssthresh, CookieWait rejects T=1 ABORT and P3 guards"
     req.push_u32_be(0)
     req.push_u32_be(a.rx.cum_tsn_ack)
     assert sc_request(mut a, req.into_vec()) == 5
-    a.tx.cc.cwnd = 1160
-    let (_, _) = sc_send(mut a, 0, 53, sc_test_data(1132), false, 10)
-    let (_, _) = sc_send(mut a, 0, 53, sc_test_data(1132), false, 11)
-    let (_, _) = sc_send(mut a, 0, 53, "fast", false, 12)
-    a.tx.queue[2].transmissions = 1
-    a.tx.queue[2].retransmit = true
-    a.tx.fast = true
-    a.tx.rtx_budget = 4
-    a.tx.rtx_count = 1
-    let burst = sc_flush(mut a.tx, 13)
-    assert burst.len() == 1 && p2p_core.mc_ct_eq(burst[0], a.tx.queue[2].packet)
 }}
 
 test "heartbeat misses reset on DATA liveness instead of aborting a live association" { provide { crypto.Unaudited } {
@@ -792,7 +786,8 @@ test "gap one is rejected and zero flight retained after SHUTDOWN still fires T3
     let (_, second) = sc_send(mut a, 0, 53, "b", false, 11)
     let bad = ScSack { cum_tsn_ack: first.wrapping_sub(1), a_rwnd: 0, gap_blocks: [(1, 2)], dup_tsns: [] }
     let flight = a.tx.flight
-    sc_ack(mut a.tx, bad, 12)
+    let out: Vec<SctpOut> = []
+    sc_ack(mut a.tx, bad, 12, false, mut out)
     assert a.tx.flight == flight && !sc_valid(sc_packet(b, .Sack(move bad)))
     let gap = sc_packet(b, .Sack(ScSack {
         cum_tsn_ack: first.wrapping_sub(1), a_rwnd: 65536, gap_blocks: [(2, 2)], dup_tsns: [],

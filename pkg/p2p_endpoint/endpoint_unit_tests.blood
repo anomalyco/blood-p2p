@@ -2008,18 +2008,6 @@ test "ep_unit_rate_bucket_timer_clears_wake" {
     assert !u.want_wake && u.tokens > 0
 }
 
-test "ep_unit_pair_pending_seq_correlation" {
-    let lp: [u8; 32] = [0x11u8; 32]
-    let lp2: [u8; 32] = [0x22u8; 32]
-    let pairs: Vec<PendingPair> = [
-        PendingPair { kind: .Publish, lookup_pub: lp, seq: 1u64, deadline_ns: .None, token: 1u64, sync_wait: true },
-        PendingPair { kind: .Publish, lookup_pub: lp, seq: 2u64, deadline_ns: .None, token: 2u64, sync_wait: true },
-    ]
-    assert me_find_pending_pub_seq(pairs.view_of(), lp, 1u64) == .Some(0u64)
-    assert me_find_pending_pub_seq(pairs.view_of(), lp, 2u64) == .Some(1u64)
-    assert me_find_pending_pub_seq(pairs.view_of(), lp, 3u64) is .None
-    assert me_find_pending_pub_seq(pairs.view_of(), lp2, 1u64) is .None
-}
 
 test "ep_unit_sig_ws_tx_cap" {
     provide { std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Net.Live, std.sys.Poll.Live } {

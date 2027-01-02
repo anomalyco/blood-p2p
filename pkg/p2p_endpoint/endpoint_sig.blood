@@ -554,34 +554,10 @@ priv fn me_handle_sig_event(mut ep: Endpoint, move ev: SigEvent, authenticated: 
         .RelayBp { bp } => {
             me_handle_sig_relay_bp(mut ep, bp, now_ns)
         }
-        .PairPublished { record } => {
-            let idx = me_find_pending_pub_seq(ep.pending_pair.view_of(), record.lookup_pub, record.seq)
-            if idx is .Some(i) {
-                me_push_event(mut ep, EndpointEvent.PairPublished { record })
-                let pp = ep.pending_pair.remove(i) catch { std.NotFound => return }
-                if pp.sync_wait {
-                    me_push_pair_result(mut ep, PairResult {
-                        kind: .Publish, lookup_pub: record.lookup_pub, token: pp.token,
-                        record_pub: .Some(record), record_found: .None,
-                        is_err: false, err_code: "", err_message: "",
-                    })
-                }
-            }
-        }
+        .PairPublished { record } => me_pair_complete(mut ep, record.lookup_pub, .Published { record })
         .PairFound { record } => {
-            let idx = me_find_pending_lookup(ep.pending_pair.view_of(), record.lookup_pub)
-            if idx is .Some(i) {
-                let ev_rec = me_pair_found_clone(record)
-                me_push_event(mut ep, EndpointEvent.PairFound { lookup_pub: record.lookup_pub, record: .Some(ev_rec) })
-                let pp = ep.pending_pair.remove(i) catch { std.NotFound => return }
-                if pp.sync_wait {
-                    me_push_pair_result(mut ep, PairResult {
-                        kind: .Lookup, lookup_pub: record.lookup_pub, token: pp.token,
-                        record_pub: .None, record_found: .Some(record),
-                        is_err: false, err_code: "", err_message: "",
-                    })
-                }
-            }
+            let key = record.lookup_pub
+            me_pair_complete(mut ep, key, .Found { record: .Some(record) })
         }
         .Error { code, message, fatal } => {
             if !fatal && authenticated && me_sig_is_authed(ep.sig) && code == "rate_limited" {
@@ -603,7 +579,7 @@ priv fn me_handle_sig_event(mut ep: Endpoint, move ev: SigEvent, authenticated: 
                 if me_settle_pair_error(mut ep, code, message) { return }
                 // Generic errors can belong to unrelated traffic. Retire the
                 // session before allowing a retry that could inherit a late miss.
-                if !ep.pending_pair.is_empty() && (code == "invalid_message" || code == "rate_limited") {
+                if ep.pending_pair is .Some(_) && (code == "invalid_message" || code == "rate_limited") {
                     me_fail_pending_pair(mut ep, code, message)
                     me_sig_drop_deferred(mut ep.sig, mut ep.poller, now_ns)
                     return

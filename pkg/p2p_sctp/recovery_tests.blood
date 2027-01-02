@@ -39,6 +39,38 @@ test "4096 cumulatively acknowledged non-final fragments abort and release stora
     assert b.state == .Closed && b.rx.buffered == 0 && b.rx.parts.is_empty()
 }}
 
+test "only the first fast retransmit may exceed the reduced cwnd" { provide { crypto.Unaudited } {
+    let (a, b) = sc_test_pair()
+    let (_, packets) = sc_send(mut a, 0, 53, sc_test_data(11320), false, 10)
+    assert packets.len() == 10
+    for end in 3u16..6 {
+        let sack = sc_packet(b, .Sack(ScSack {
+            cum_tsn_ack: a.tx.cum_ack, a_rwnd: 65536, gap_blocks: [(3, end)], dup_tsns: [],
+        }))
+        let ev = sc_on_packet(mut a, sack, 20)
+        if end < 5 { assert ev.is_empty(); continue }
+        assert ev.len() == 1 && p2p_core.mc_ct_eq(sc_test_packet(ev), packets[0])
+        assert a.tx.flight > a.tx.cc.cwnd && a.tx.rtx_count == 1
+        assert sc_on_packet(mut a, sack, 21).is_empty()
+    }
+    let ack = sc_packet(b, .Sack(ScSack {
+        cum_tsn_ack: a.tx.cum_ack.wrapping_add(1), a_rwnd: 65536, gap_blocks: [(2, 5)], dup_tsns: [],
+    }))
+    assert p2p_core.mc_ct_eq(sc_test_packet(sc_on_packet(mut a, ack, 22)), packets[1])
+    assert a.tx.flight == a.tx.cc.cwnd && a.tx.rtx_count == 0
+}}
+
+test "a partial cwnd waits for space and grows on progress" { provide { crypto.Unaudited } {
+    let (a, b) = sc_test_pair()
+    a.tx.cc.cwnd = 1200
+    let (_, packets) = sc_send(mut a, 0, 53, sc_test_data(2264), false, 10)
+    assert packets.len() == 1 && a.tx.flight == 1160
+    let ack = sc_packet(b, .Sack(ScSack {
+        cum_tsn_ack: a.tx.highest_sent, a_rwnd: 65536, gap_blocks: [], dup_tsns: [],
+    }))
+    assert sc_on_packet(mut a, ack, 11).len() == 1 && a.tx.cc.cwnd == 2360
+}}
+
 test "zero window fast retransmit burst" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     let cum = a.tx.cum_ack

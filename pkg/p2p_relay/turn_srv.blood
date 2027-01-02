@@ -50,7 +50,8 @@ priv struct TurnAllocSlot {
     client: p2p_core.SocketAddr
     relay_port: u16
     username: str
-    principal: Key32
+    forward_second: u64
+    forward_bytes: u64
     alloc_tx_id: [u8; 12]
     alloc_resp: Vec<u8>
     expires_ns: u64
@@ -74,7 +75,6 @@ pub struct TurnServer {
     priv next_gen: u64
     priv next_port: u16
     priv tx_seq: u64
-    priv egress: TurnEgress
     priv amp: Vec<TurnAmpEntry>
 }
 
@@ -92,7 +92,7 @@ priv fn mr_empty_alloc_slot() -> TurnAllocSlot {
     let z = p2p_core.SocketAddr { ip: p2p_core.IpAddr.V4 { octets: [0u8; 4] }, port: 0 }
     TurnAllocSlot {
         occupied: false, id: p2p_core.AllocId { slot: 0, gen: 0 }, client: z,
-        relay_port: 0, username: "", principal: mr_key32([0u8; 32]), alloc_tx_id: [0u8; 12], alloc_resp: [],
+        relay_port: 0, username: "", forward_second: 0, forward_bytes: 0, alloc_tx_id: [0u8; 12], alloc_resp: [],
         expires_ns: 0, perms: [], chans: [],
     }
 }
@@ -104,7 +104,7 @@ pub fn mr_turn_new(cfg: TurnSrvConfig, users: Vec<TurnUser>) -> TurnServer {
     let start_port: u16 = if cfg.port_min == 0 { 1 } else { cfg.port_min }
     TurnServer {
         cfg: mr_turn_clone_cfg(cfg), users: copied, allocs: [], free_list: [],
-        alloc_count: 0, alloc_epoch: 0, next_gen: 1, next_port: start_port, tx_seq: 1, amp: [], egress: mr_turn_egress_new(0),
+        alloc_count: 0, alloc_epoch: 0, next_gen: 1, next_port: start_port, tx_seq: 1, amp: [],
     }
 }
 
@@ -145,7 +145,6 @@ pub fn mr_turn_wipe(mut s: TurnServer) {
     s.alloc_count = 0
     s.alloc_epoch = s.alloc_epoch.wrapping_add(1)
     s.amp = []
-    s.egress = mr_turn_egress_new(0)
 }
 
 priv fn mr_turn_nonce_mac(secret: [u8; 32], epoch_secs: u64, realm: str, ip: p2p_core.IpAddr) -> [u8; 10] needs { crypto.Crypto } {
@@ -394,10 +393,6 @@ priv fn mr_turn_handle_allocate(mut s: TurnServer, client: p2p_core.SocketAddr, 
     if s.alloc_count >= s.cfg.max_allocs {
         mr_turn_err(mut s, client, msg, 508, "Insufficient Capacity", .Some(auth.key), true, mut out); return
     }
-    let principal = mr_turn_principal(s, auth.username)
-    if mr_turn_quota_full(s, principal, client.ip, now_ns) {
-        mr_turn_err(mut s, client, msg, 486, "Allocation Quota Reached", .Some(auth.key), true, mut out); return
-    }
     let .Some(relay_port) = mr_turn_pick_port(mut s, now_ns) else {
         mr_turn_err(mut s, client, msg, 508, "Insufficient Capacity", .Some(auth.key), true, mut out); return
     }
@@ -421,7 +416,6 @@ priv fn mr_turn_handle_allocate(mut s: TurnServer, client: p2p_core.SocketAddr, 
     s.allocs[idx].id = p2p_core.AllocId { slot: slot_u32, gen }
     s.allocs[idx].client = client
     s.allocs[idx].relay_port = relay_port
-    s.allocs[idx].principal = principal
     s.allocs[idx].username = auth.username.clone()
     s.allocs[idx].expires_ns = p2p_core.mc_sat_add(now_ns, mr_secs_to_ns(lt.to_u64()))
     s.allocs[idx].perms = []
@@ -546,7 +540,7 @@ priv fn mr_turn_handle_send_ind(mut s: TurnServer, client: p2p_core.SocketAddr, 
     if data.len() > MR_TURN_MAX_DATA_IND { return }
     if s.cfg.block_private_peers && mr_turn_is_blocked_peer(peer.ip, peer.port) { return }
     if !mr_turn_has_perm(s, idx, peer.ip, now_ns) { return }
-    if !mr_turn_forward(mut s, idx, peer.ip, data.len(), now_ns) { return }
+    if !mr_turn_forward(mut s.allocs[idx], data.len(), now_ns) { return }
     let from_relay = p2p_core.SocketAddr { ip: s.cfg.relay_ip, port: s.allocs[idx].relay_port }
     out.push(TurnSrvOut.SendPeer { from_relay, to: peer, bytes: data, dont_fragment: p2p_stun.ms_find_dont_fragment(msg) })
 }
@@ -562,7 +556,7 @@ priv fn mr_turn_handle_channel_data(mut s: TurnServer, client: p2p_core.SocketAd
     let .Some(peer) = found else { return }
     if s.cfg.block_private_peers && mr_turn_is_blocked_peer(peer.ip, peer.port) { return }
     if !mr_turn_has_perm(s, idx, peer.ip, now_ns) { return }
-    if !mr_turn_forward(mut s, idx, peer.ip, cd.data.len(), now_ns) { return }
+    if !mr_turn_forward(mut s.allocs[idx], cd.data.len(), now_ns) { return }
     let from_relay = p2p_core.SocketAddr { ip: s.cfg.relay_ip, port: s.allocs[idx].relay_port }
     out.push(TurnSrvOut.SendPeer { from_relay, to: peer, bytes: cd.data, dont_fragment: false })
 }
@@ -629,7 +623,7 @@ pub fn mr_turn_on_peer_packet(mut s: TurnServer, relay_addr: p2p_core.SocketAddr
     for ch in s.allocs[idx].chans {
         if ch.peer == peer && now_ns < ch.expires_ns {
             if !mr_turn_is_valid_channel(ch.channel) || raw.len() > MR_TURN_MAX_CHAN_DATA { return out }
-            if !mr_turn_forward(mut s, idx, client.ip, raw.len() + 4, now_ns) { return out }
+            if !mr_turn_forward(mut s.allocs[idx], raw.len() + 4, now_ns) { return out }
             out.push(TurnSrvOut.SendClient { to: client, bytes: p2p_stun.ms_encode_channel_data(ch.channel, raw) })
             return out
         }
@@ -637,7 +631,7 @@ pub fn mr_turn_on_peer_packet(mut s: TurnServer, relay_addr: p2p_core.SocketAddr
     if raw.len() > MR_TURN_MAX_DATA_IND { return out }
     // Data indication: STUN header, XOR-PEER-ADDRESS, DATA and padding.
     let overhead: u64 = if peer.ip.is_v4() { 36 } else { 48 }
-    if !mr_turn_forward(mut s, idx, client.ip, overhead + ((raw.len() + 3) / 4) * 4, now_ns) { return out }
+    if !mr_turn_forward(mut s.allocs[idx], overhead + ((raw.len() + 3) / 4) * 4, now_ns) { return out }
     let payload = std.bytes.Bytes.with_capacity(raw.len())
     payload.push_bytes(raw)
     let tx_id: [u8; 12] = [0x4d, 0x52, 0x54, 0x44, 0, 0, 0, 0, 0, 0, 0, 0]
