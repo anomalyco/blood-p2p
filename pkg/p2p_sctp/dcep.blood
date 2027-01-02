@@ -375,7 +375,7 @@ priv fn sc_request(mut a: ScAssoc, value: [u8]) -> u32 {
         let i: u64 = 12
         while i < value.len() {
             let sid = std.bytes.load_u16_be(value, i)
-            streams.insert(sid, true)
+            if (a.rx.buffered_chunks.get(sid) ?? 0) > 0 { streams.insert(sid, true) }
             sc_reset_in(mut a, sid)
             i += 2
         }

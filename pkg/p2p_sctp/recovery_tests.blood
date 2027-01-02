@@ -71,6 +71,40 @@ test "a partial cwnd waits for space and grows on progress" { provide { crypto.U
     assert sc_on_packet(mut a, ack, 11).len() == 1 && a.tx.cc.cwnd == 2360
 }}
 
+// Standalone ACK injection for the malformed SACK test.
+priv fn sc_ack(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool, mut out: Vec<SctpOut>) {
+    let retries = SC_MAX_BURST
+    sc_ack_budgeted(mut tx, s, now, cum_only, mut retries, mut out)
+}
+
+test "bundled advancing SACKs share one retry burst and still advance the cumulative ACK" { provide { crypto.Unaudited } {
+    let (a, b) = sc_test_pair()
+    let cum = a.tx.cum_ack
+    for i in 0u64..24 {
+        let _ = sc_send(mut a, 0, 53, "x", false, 10)
+    }
+    for end in 22u16..25 {
+        let sack = sc_packet(b, .Sack(ScSack {
+            cum_tsn_ack: cum, a_rwnd: 0, gap_blocks: [(22, end)], dup_tsns: [],
+        }))
+        let _ = sc_on_packet(mut a, sack, 20)
+    }
+    assert a.tx.rtx_count == 20
+    let chunks: Vec<ScChunk> = []
+    for i in 1u32..5 {
+        chunks.push(.Sack(ScSack {
+            cum_tsn_ack: cum.wrapping_add(i), a_rwnd: 65536, gap_blocks: [], dup_tsns: [],
+        }))
+    }
+    let packet = sc_encode(sc_header(b, a.local.init_tag), chunks)?
+    assert sc_on_packet(mut a, packet, 21).len() == 4
+    assert a.tx.cum_ack == cum.wrapping_add(4) && a.tx.t3 is .Some(_)
+    let next = sc_packet(b, .Sack(ScSack {
+        cum_tsn_ack: cum.wrapping_add(5), a_rwnd: 65536, gap_blocks: [], dup_tsns: [],
+    }))
+    assert sc_on_packet(mut a, next, 22).len() == 4
+}}
+
 test "zero window fast retransmit burst" { provide { crypto.Unaudited } {
     let (a, b) = sc_test_pair()
     let cum = a.tx.cum_ack

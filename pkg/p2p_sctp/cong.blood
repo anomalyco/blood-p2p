@@ -171,15 +171,15 @@ priv fn sc_send_slot(mut tx: ScTx, i: u64, now: u64) -> Vec<u8> {
 }
 
 // RFC 9260 §7.2.4: only the first packet on entry to fast recovery
-// can bypass cwnd. Limit each advancing SACK to Max.Burst retries.
+// can bypass cwnd. Limit each received packet to Max.Burst retries.
 priv const SC_MAX_BURST: u64 = 4
 
-priv fn sc_retransmit(mut tx: ScTx, now: u64, fast: bool, mut out: Vec<SctpOut>) {
-    let sent: u64 = 0
+priv fn sc_retransmit(mut tx: ScTx, now: u64, fast: bool, mut retries: u64, mut out: Vec<SctpOut>) {
+    let bypass = fast
     for i in tx.head..tx.unsent {
-        if tx.rtx_count == 0 || sent == SC_MAX_BURST { break }
+        if tx.rtx_count == 0 || retries == 0 { break }
         if !tx.queue[i].retransmit { continue }
-        if fast && sent == 0 {
+        if bypass {
             if i == tx.head { tx.t3 = .None }
         } else {
             if tx.flight + tx.queue[i].packet.len() > tx.cc.cwnd { break }
@@ -187,7 +187,8 @@ priv fn sc_retransmit(mut tx: ScTx, now: u64, fast: bool, mut out: Vec<SctpOut>)
         }
         tx.rtx_count -= 1
         sc_emit(mut out, sc_send_slot(mut tx, i, now))
-        sent += 1
+        retries -= 1
+        bypass = false
     }
 }
 
@@ -227,7 +228,7 @@ priv fn sc_in_gap(s: ScSack, tsn: u32) -> bool {
 
 /// Advance monotonically on newly acknowledged TSNs so reordered or alternating
 /// SACKs with the same cumulative ACK neither renege nor inflate miss_count.
-priv fn sc_ack(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool, mut out: Vec<SctpOut>) {
+priv fn sc_ack_budgeted(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool, mut retries: u64, mut out: Vec<SctpOut>) {
     if !p2p_core.mc_seq32_le(tx.cum_ack, s.cum_tsn_ack)
         || !p2p_core.mc_seq32_le(s.cum_tsn_ack, tx.highest_sent) { return }
     if s.gap_blocks.len() > 0 {
@@ -269,7 +270,10 @@ priv fn sc_ack(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool, mut out: Vec<S
     }
     let has_gaps = !cum_only && !s.gap_blocks.is_empty()
     let check_renege = !cum_only && advance && tx.gap_count > 0
-    if has_gaps || check_renege {
+    // With first > 1 and no cumulative advance, every reportable TSN is already gap-acked.
+    let all_gapped = !advance && tx.head < tx.unsent && !tx.queue[tx.head].gap_acked
+        && tx.gap_count == tx.unsent - tx.head - 1
+    if (has_gaps && !all_gapped) || check_renege {
         let gap_end: u32 = if has_gaps {
             let (_, last) = s.gap_blocks[s.gap_blocks.len() - 1]
             s.cum_tsn_ack.wrapping_add(last.to_u32())
@@ -335,7 +339,7 @@ priv fn sc_ack(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool, mut out: Vec<S
     }
     // Only cumulative progress releases retained packets, even at zero flight.
     if tx.flight == 0 { tx.cc.partial_bytes_acked = 0 }
-    if advance || acked > 0 { sc_retransmit(mut tx, now, fast, mut out) }
+    if advance || acked > 0 { sc_retransmit(mut tx, now, fast, mut retries, mut out) }
     if tx.head == tx.unsent {
         tx.t3 = .None
     } else if tx.t3 is .None {

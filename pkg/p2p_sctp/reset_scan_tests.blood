@@ -1,0 +1,44 @@
+namespace p2p_sctp
+
+test "unrelated stream resets leave held and partial chunks indexed" { provide { crypto.Unaudited } {
+    let (a, b) = sc_test_pair()
+    let ready: Vec<ScData> = []
+    let first = a.tx.next_tsn
+    for i in 0u32..4095 {
+        sc_receive(mut b.rx, ScData {
+            flags: if i == 4094 { 2 } else { 3 }, tsn: first.wrapping_add(i), stream_id: 1,
+            ssn: (i + 1).to_u16(), ppid: 53, payload: [1u8],
+        }, mut ready)
+    }
+    assert b.rx.held_chunks == 4094 && b.rx.parts.len() == 1
+    for i in 0u32..31 {
+        let req = std.bytes.Bytes.new()
+        req.push_u32_be(b.peer_seq)
+        req.push_u32_be(0)
+        req.push_u32_be(b.rx.cum_tsn_ack)
+        for sid in [94u16, 187, 280, 373, 466, 559, 652, 745, 838, 931] { req.push_u16_be(sid) }
+        if i == 30 {
+            req.push_u16_be(1)
+            req.push_u16_be(1)
+        }
+        assert b.rx.buffered_chunks.get(1)? == 4095
+        assert sc_request(mut b, req.into_vec()) == 1
+    }
+    assert b.rx.buffered_chunks.len() == 0 && b.rx.buffered == 0 && b.rx.held_chunks == 0
+}}
+
+test "stream chunk counts follow fragment withdrawal and ordered delivery" {
+    let rx = sc_rx(1)
+    rx.max_rx_bytes = 3
+    let ready: Vec<ScData> = []
+    sc_receive(mut rx, ScData { flags: 2, tsn: 2, stream_id: 1, ssn: 1, ppid: 53, payload: [1u8] }, mut ready)
+    sc_receive(mut rx, ScData { flags: 1, tsn: 3, stream_id: 1, ssn: 1, ppid: 53, payload: [1u8] }, mut ready)
+    sc_receive(mut rx, ScData { flags: 2, tsn: 5, stream_id: 3, ssn: 0, ppid: 53, payload: [1u8] }, mut ready)
+    assert rx.buffered_chunks.get(1)? == 2 && rx.buffered_chunks.get(3)? == 1
+    sc_receive(mut rx, ScData { flags: 3, tsn: 1, stream_id: 1, ssn: 0, ppid: 53, payload: [1u8, 2, 3] }, mut ready)
+    assert rx.buffered_chunks.len() == 0 && rx.buffered == 0
+    for i in 2u32..4 {
+        sc_receive(mut rx, ScData { flags: 3, tsn: i, stream_id: 1, ssn: (4 - i).to_u16(), ppid: 53, payload: [1u8] }, mut ready)
+    }
+    assert ready.len() == 3 && rx.buffered_chunks.len() == 0
+}

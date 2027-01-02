@@ -1,0 +1,63 @@
+namespace p2p_sctp
+
+priv fn sc_test_hb_hdr(a: ScAssoc) -> ScHeader {
+    ScHeader { src_port: a.local_port, dst_port: a.remote_port, vtag: a.peer.init_tag }
+}
+
+priv fn sc_test_assert_hb_ack(raw: [u8], expected: [u8]) {
+    let decoded = sc_decode(raw) ?? { assert false; return }
+    assert decoded.chunks.len() == 1
+    if decoded.chunks[0] is .Heartbeat { ack, info } {
+        assert ack && p2p_core.mc_ct_eq(info, expected)
+    } else {
+        assert false
+    }
+}
+
+test "bundled HEARTBEAT chunks emit at most one HEARTBEAT ACK per packet" { provide { crypto.Unaudited } {
+    let (a, b) = sc_test_pair()
+    let chunks: Vec<ScChunk> = []
+    for _ in 0u64..64 { chunks.push(.Heartbeat { ack: false, info: [] }) }
+    let pkt = sc_encode(sc_test_hb_hdr(a), chunks) ?? { assert false; return }
+    assert pkt.len() == 524
+    let sends = sc_test_packets(sc_on_packet(mut b, pkt, 6))
+    assert sends.len() == 1 && sends[0].len() == 20
+    sc_test_assert_hb_ack(sends[0], [])
+
+    // Distinct bundled probes echo only the first HEARTBEAT's info.
+    let multi: Vec<ScChunk> = [
+        .Heartbeat { ack: false, info: [1u8, 2] },
+        .Heartbeat { ack: false, info: [3u8, 4] },
+        .Heartbeat { ack: false, info: [5u8, 6] },
+    ]
+    let multi_pkt = sc_encode(sc_test_hb_hdr(a), multi) ?? { assert false; return }
+    let multi_sends = sc_test_packets(sc_on_packet(mut b, multi_pkt, 7))
+    assert multi_sends.len() == 1
+    sc_test_assert_hb_ack(multi_sends[0], [1u8, 2])
+
+    // The cap resets on the next packet.
+    let next_pkt = sc_packet(a, .Heartbeat { ack: false, info: [9u8, 9] })
+    let next_sends = sc_test_packets(sc_on_packet(mut b, next_pkt, 8))
+    assert next_sends.len() == 1
+    sc_test_assert_hb_ack(next_sends[0], [9u8, 9])
+}}
+
+test "incoming HEARTBEAT ACK stays processed after bundled HEARTBEATs" { provide { crypto.Unaudited } {
+    let (a, b) = sc_test_pair()
+    let _ = sc_test_packet(sc_on_timer(mut a, 30000000012))
+    let token = a.heartbeat_token.clone()
+    assert !token.is_empty()
+    a.heartbeat_misses = 2
+
+    let chunks: Vec<ScChunk> = [
+        .Heartbeat { ack: false, info: [0xaau8] },
+        .Heartbeat { ack: false, info: [0xbbu8] },
+        .Heartbeat { ack: true, info: [0xffu8] },
+        .Heartbeat { ack: true, info: token },
+    ]
+    let pkt = sc_encode(sc_test_hb_hdr(b), chunks) ?? { assert false; return }
+    let sends = sc_test_packets(sc_on_packet(mut a, pkt, 30000000013))
+    assert sends.len() == 1
+    sc_test_assert_hb_ack(sends[0], [0xaau8])
+    assert a.heartbeat_token.is_empty() && a.heartbeat_misses == 0
+}}

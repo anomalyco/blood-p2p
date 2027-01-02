@@ -305,14 +305,14 @@ priv fn sc_ack_packet(mut a: ScAssoc) -> Vec<u8> {
     sc_packet(a, .Sack(move s))
 }
 
-priv fn sc_on_shutdown(mut a: ScAssoc, ack: u32, now: u64, mut out: Vec<SctpOut>) {
+priv fn sc_on_shutdown(mut a: ScAssoc, ack: u32, now: u64, mut retries: u64, mut out: Vec<SctpOut>) {
     if a.state == .ShutdownAckSent {
         sc_emit(mut out, a.control.clone())
         return
     }
     if !sc_live(a) || !p2p_core.mc_seq32_le(ack, a.tx.highest_sent) { return }
     let sack = ScSack { cum_tsn_ack: ack, a_rwnd: a.tx.peer_rwnd.to_u32(), gap_blocks: [], dup_tsns: [] }
-    sc_ack(mut a.tx, sack, now, true, mut out)
+    sc_ack_budgeted(mut a.tx, sack, now, true, mut retries, mut out)
     a.reset = .None
     a.state = .ShutdownReceived
     a.retry_at = .None
@@ -335,8 +335,11 @@ pub fn sc_on_packet(mut a: ScAssoc, raw: [u8], now_ns: u64) -> Vec<SctpOut> need
     if !sc_tag_ok(a, pkt) { return [] }
     if a.finished { return sc_late_ack(a, pkt) }
     let remaining = SC_SCAN_BUDGET
+    let retries = SC_MAX_BURST
     let data_packet = false
     let liveness = false
+    let heartbeat_acked = false
+    let sack_gaps_seen = false
     let ready: Vec<ScData> = []
     for item in mut pkt.chunks {
         let chunk = std.mem.replace(mut item, ScChunk.CookieAck)
@@ -357,7 +360,7 @@ pub fn sc_on_packet(mut a: ScAssoc, raw: [u8], now_ns: u64) -> Vec<SctpOut> need
                 if a.state != .Closed { sc_end(mut a, mut out, "peer aborted") }
                 return out
             }
-            .Shutdown(ack) => sc_on_shutdown(mut a, ack, now_ns, mut out)
+            .Shutdown(ack) => sc_on_shutdown(mut a, ack, now_ns, mut retries, mut out)
             .ShutdownAck => {
                 if a.state == .ShutdownSent || a.state == .ShutdownAckSent {
                     sc_emit(mut out, sc_packet(a, .ShutdownComplete { reflected: false }))
@@ -385,14 +388,21 @@ pub fn sc_on_packet(mut a: ScAssoc, raw: [u8], now_ns: u64) -> Vec<SctpOut> need
             }
             .Sack(s) => {
                 if sc_live(a) {
-                    sc_ack(mut a.tx, s, now_ns, false, mut out)
+                    // Scan gap blocks once per packet; later bundled SACKs still advance cum_ack.
+                    let has_gaps = !s.gap_blocks.is_empty()
+                    sc_ack_budgeted(mut a.tx, s, now_ns, sack_gaps_seen, mut retries, mut out)
+                    if has_gaps { sack_gaps_seen = true }
                     liveness = true
                 }
             }
             .Heartbeat { ack, info } => {
                 if !sc_live(a) { continue }
                 if !ack {
-                    sc_emit(mut out, sc_packet(a, .Heartbeat { ack: true, info: info.clone() }))
+                    // Cap to one HEARTBEAT ACK per packet to prevent bundled-chunk fanout.
+                    if !heartbeat_acked {
+                        heartbeat_acked = true
+                        sc_emit(mut out, sc_packet(a, .Heartbeat { ack: true, info: info.clone() }))
+                    }
                 } else if !a.heartbeat_token.is_empty() && p2p_core.mc_ct_eq(info, a.heartbeat_token) {
                     a.heartbeat_token.clear()
                     a.heartbeat_misses = 0
