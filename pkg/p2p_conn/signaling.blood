@@ -1,5 +1,16 @@
 namespace p2p_conn
 
+priv fn mn_current_route(c: P2pConn, now: u64) -> bool {
+    let .Some(local) = c.local_addr else { return false }
+    let .Some(remote) = c.remote_addr else { return false }
+    p2p_ice.mi_current(c.ice, local, remote, now)
+}
+
+priv fn mn_setup_deadline(c: P2pConn) -> Option<u64> {
+    if c.announced || c.phase == .Draining { return .None }
+    .Some(c.setup_deadline)
+}
+
 priv fn mn_ice_config(role: p2p_ice.IceRole, ufrag: str, pwd: str, tie_breaker: u64) -> p2p_ice.IceConfig {
     p2p_ice.IceConfig {
         role, local_ufrag: ufrag.clone(), local_pwd: pwd.clone(), tie_breaker,
@@ -178,6 +189,8 @@ priv fn mn_ice_restart_core(mut c: P2pConn, new_ufrag: str, new_pwd: str, new_ti
     defer p2p_core.mc_wipe(mut seed)
     c.rng.fill(mut seed)
     let next = p2p_ice.mi_new(mn_ice_config(c.ice.role, "", "", 0), seed)
+    next.allow_lan = c.ice.allow_lan
+    next.allow_loopback = c.ice.allow_loopback
     next.ice_gen = p2p_ice.mi_gen(c.ice)
     p2p_ice.mi_restart(mut next, new_ufrag, new_pwd, new_tie, now_ns)
     if next.state == .New { p2p_ice.mi_wipe(mut next); return ("", []) }

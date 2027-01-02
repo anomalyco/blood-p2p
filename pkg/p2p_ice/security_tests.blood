@@ -1,0 +1,49 @@
+namespace p2p_ice
+
+test "peer destination policy blocks local aliases before signaled credit and reflexive checks" {
+    let a = mi_peer(true, .Controlling)
+    defer mi_wipe(mut a)
+    mi_add_local_candidate(mut a, mi_c(mi_a(), .Host), 0)
+    let blocked: Vec<str> = ["127.1.2.3", "::1", "::ffff:127.0.0.1", "::ffff:192.0.2.1", "::192.0.2.1",
+        "169.254.169.254", "fe80::1", "64:ff9b::7f00:1", "2002:7f00:1::1", "198.18.0.1", "0.1.2.3", "255.255.255.255", "239.0.0.1", "ff02::1"]
+    let lan: Vec<str> = ["10.0.0.1", "172.16.0.1", "192.168.0.1", "100.64.0.1", "fd00::1"]
+    for addr in blocked { mi_add_remote_candidate(mut a, mi_c(mi_addr(addr, 53), .Host), 1) }
+    for addr in lan { mi_add_remote_candidate(mut a, mi_c(mi_addr(addr, 53), .Relay), 1) }
+    assert a.remote_candidates.is_empty() && a.signaled.is_empty() && a.pairs.is_empty()
+    let req = p2p_stun.ms_encode_signed(p2p_stun.ms_make_binding_req([2u8; 12]), .None, true)
+    assert mi_on_stun(mut a, mi_a(), mi_addr("127.0.0.1", 53), req, 2).is_empty()
+    assert a.budgets.is_empty()
+    a.allow_lan = true
+    for addr in blocked { assert !mi_destination(a, mi_addr(addr, 53).ip) }
+    for addr in lan { mi_add_remote_candidate(mut a, mi_c(mi_addr(addr, 53), .Host), 3) }
+    assert a.signaled.len() == lan.len()
+    a.allow_loopback = true
+    assert mi_destination(a, mi_addr("127.0.0.1", 53).ip)
+    assert !mi_destination(a, mi_addr("::ffff:127.0.0.1", 53).ip)
+}
+
+test "authenticated 403 withdraws before backup nomination in both roles" {
+    for side in 0u64..2 {
+        let a = mi_peer(true, .Controlling)
+        let b = mi_peer(false, .Controlled)
+        defer mi_wipe(mut a)
+        defer mi_wipe(mut b)
+        mi_link(mut a, mut b, mi_a(), mi_b(), .Host, 0)
+        assert mi_round(mut a, mut b, 0, .DirectV4)
+        let l = mi_addr("2001:db8::1", 6001)
+        let r = mi_addr("2001:db8::2", 6002)
+        mi_link(mut a, mut b, l, r, .Relay, 10000000)
+        let ack = mi_deliver(mut b, mi_on_timer(mut a, 10000000), 10000001)
+        let _ = mi_deliver(mut a, ack, 10000002)
+        assert a.pairs[1].state == PairState.Succeeded
+        if side == 1 { a.role = .Controlled }
+        let probe = mi_on_timer(mut a, 6000000000)
+        let msg = p2p_stun.ms_decode(mi_packet(probe))?
+        let err = p2p_stun.ms_make_error_resp(.Binding, msg.tx_id, 403, "Forbidden")
+        let signed = p2p_stun.ms_encode_signed(err, .Some(a.remote_pwd.view_of()), true)
+        let lost = mi_on_stun(mut a, mi_a(), mi_b(), signed, 6000000001)
+        assert lost[0] == IceOut.ConsentLost && a.recovering && a.selected is .None
+        assert !mi_receivable(a, mi_a(), mi_b(), 6000000001)
+        assert !mi_current(a, mi_a(), mi_b(), 6000000001)
+    }
+}

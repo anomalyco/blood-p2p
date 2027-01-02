@@ -219,10 +219,12 @@ test "mio_next_wait_ms clamps deadlines and mio_step_udp_batch drives loopback h
         let t0 = std.sys.Clock.now()
         let ca_cfg = p2p_conn.mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, [11u8; 32], true, "ufragAAA", "passwordPasswordPassAAAA", 101)
         ca_cfg.raw_datachannel_mode = true
+        ca_cfg.allow_loopback = true
         ca_cfg.data_channel_label = "p2p"
         ca_cfg.require_dtls_cookie = false
         let cb_cfg = p2p_conn.mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, [22u8; 32], false, "ufragBBB", "passwordPasswordPassBBBB", 202)
         cb_cfg.raw_datachannel_mode = true
+        cb_cfg.allow_loopback = true
         cb_cfg.data_channel_label = "p2p"
         cb_cfg.require_dtls_cookie = false
 

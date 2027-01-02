@@ -152,6 +152,22 @@ pub fn mi_pair_validated(a: IceAgent, local: p2p_core.SocketAddr, remote: p2p_co
     false
 }
 
+/// Check the selected route at the point of use, even if the timer is late.
+pub fn mi_current(a: IceAgent, local: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, now: u64) -> bool {
+    let .Some(p) = mi_selected_pair(a) else { return false }
+    mi_destination(a, remote.ip) && p.state == PairState.Succeeded && now < p2p_core.mc_sat_add(p.last_recv_ns, a.timeout)
+        && mi_from(a, p) == local && mi_to(a, p) == remote
+        && !a.revoked.contains(MiRoute { local, remote })
+}
+
+/// Preserve asymmetric NAT reception only on recently validated pairs.
+pub fn mi_receivable(a: IceAgent, local: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, now: u64) -> bool {
+    let .Some(p) = mi_selected_pair(a) else { return false }
+    if now >= p2p_core.mc_sat_add(p.last_recv_ns, a.timeout) { return false }
+    let .Some(i) = mi_incoming_pair(a, local, remote) else { return false }
+    now < p2p_core.mc_sat_add(a.pairs[i].last_recv_ns, a.timeout) && mi_pair_validated(a, local, remote)
+}
+
 priv fn mi_incoming_pair(a: IceAgent, local: p2p_core.SocketAddr, remote: p2p_core.SocketAddr) -> Option<u64> {
     for i in 0u64..a.pairs.len() {
         if mi_from(a, a.pairs[i]) == local && mi_to(a, a.pairs[i]) == remote { return .Some(i) }
@@ -211,7 +227,11 @@ priv fn mi_request(mut a: IceAgent, local: p2p_core.SocketAddr, b: u64, msg: p2p
     }
     let .Some(i) = mi_incoming_pair(a, local, remote) else { return }
     let p = a.pairs[i]
-    if p.state != PairState.Succeeded && p.state != PairState.InProgress {
+    if p.state == PairState.Succeeded && now >= p2p_core.mc_sat_add(p.last_recv_ns, a.timeout) {
+        mi_cancel(mut a, p.id)
+        a.pairs[i].state = .Waiting
+    }
+    if a.pairs[i].state != PairState.Succeeded && p.state != PairState.InProgress {
         a.pairs[i].state = .Waiting
         a.prflx_wait_until = .None
         mi_trigger(mut a, p.id)
@@ -220,7 +240,7 @@ priv fn mi_request(mut a: IceAgent, local: p2p_core.SocketAddr, b: u64, msg: p2p
     if a.role == IceRole.Controlled && use_candidate {
         // RFC 8445 §§7.3.1.5/8.1.1: the controlling peer's USE-CANDIDATE is authoritative,
         // including equal-priority NAT rebinds and lower-priority failovers.
-        if p.state == PairState.Succeeded {
+        if a.pairs[i].state == PairState.Succeeded {
             a.nominated_by_peer.clear()
             mi_select(mut a, i, now, true)
         } else {
@@ -247,6 +267,7 @@ priv fn mi_emit(mut a: IceAgent, i: u64, tx: MiTx) {
     }
     let bytes = p2p_stun.ms_encode_signed(msg, .Some(a.remote_pwd.view_of()), true)
     let remote = mi_to(a, p)
+    if !mi_destination(a, remote.ip) { return }
     if a.limit && !mi_is_signaled(a, remote) && !mi_spend(mut a, remote, bytes.len()) {
         if !tx.consent { a.pairs[i].tries = p.tries.saturating_add(1) }
         return
@@ -281,7 +302,10 @@ priv fn mi_revoke(mut a: IceAgent, i: u64) {
 
 priv fn mi_failed(mut a: IceAgent, i: u64, now: u64) {
     let id = a.pairs[i].id
-    if a.selected == .Some(id) { mi_revoke(mut a, i) }
+    if a.selected == .Some(id) {
+        mi_revoke(mut a, i)
+        a.events.push(.ConsentLost)
+    }
     mi_cancel(mut a, id)
     a.pairs[i].state = .Failed
     a.pairs[i].nominated = false
@@ -319,7 +343,6 @@ priv fn mi_failed(mut a: IceAgent, i: u64, now: u64) {
             }
         }
         a.recovering = false
-        a.events.push(.ConsentLost)
         mi_transition(mut a, .Disconnected)
     }
 }
@@ -390,7 +413,7 @@ priv fn mi_trailers(msg: p2p_stun.StunMsg, raw: [u8]) -> bool {
 }
 
 pub fn mi_on_stun(mut a: IceAgent, local: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> Vec<IceOut> {
-    if a.state == IceState.Closed || local.ip.is_v4() != remote.ip.is_v4() { return [] }
+    if a.state == IceState.Closed || remote.port == 0 || !mi_destination(a, remote.ip) || local.ip.is_v4() != remote.ip.is_v4() { return [] }
     let msg = p2p_stun.ms_decode(raw) catch { err => { let _ = err; return [] } }
     if msg.method != p2p_stun.StunMethod.Binding || !mi_trailers(msg, raw) { return [] }
     let b = mi_credit(mut a, remote, raw.len(), now_ns)
@@ -464,7 +487,6 @@ priv fn mi_expire(mut a: IceAgent, now: u64) {
         let fresh = if mi_backup_expiry(a) is .Some(until) { now < until } else { false }
         if !fresh {
             a.recovering = false
-            a.events.push(.ConsentLost)
             mi_transition(mut a, .Disconnected)
         }
     }

@@ -202,6 +202,8 @@ pub struct IceAgent {
     remote_candidates: Vec<Candidate>
     pairs: Vec<IcePair>
     end_of_candidates: bool
+    allow_lan: bool
+    allow_loopback: bool
     priv local_pwd: Vec<u8>
     priv remote_pwd: Vec<u8>
     priv tie_breaker: u64
@@ -238,6 +240,7 @@ pub fn mi_new(cfg: IceConfig, seed: [u8; 32]) -> IceAgent {
     IceAgent {
         role: cfg.role, state: .New, ice_gen: 0, local_ufrag: cfg.local_ufrag.clone(), remote_ufrag: "",
         local_candidates: [], remote_candidates: [], pairs: [], end_of_candidates: false,
+        allow_lan: false, allow_loopback: false,
         local_pwd: std.bytes.of_str(cfg.local_pwd), remote_pwd: [], tie_breaker: cfg.tie_breaker,
         ta: mi_ms(cfg.ta_ms, 50), rto: mi_ms(cfg.rto_ms, 500), max_retransmits: cfg.max_retransmits,
         interval: mi_ms(cfg.consent_interval_ms, 5000), timeout: mi_ms(cfg.consent_timeout_ms, 30000),
@@ -420,6 +423,29 @@ priv fn mi_lookup(cs: Vec<Candidate>, addr: p2p_core.SocketAddr, component: u16)
     .None
 }
 
+/// Restrict peer-directed checks and replies, including peer-reflexive routes.
+/// Local socket discovery alone must never enable access to the LAN.
+priv fn mi_destination(a: IceAgent, ip: p2p_core.IpAddr) -> bool {
+    if ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() { return false }
+    match ip {
+        .V4 { octets } => {
+            if octets[0] == 0 || octets[0] >= 240 { return false }
+            if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 { return false }
+            if octets[0] == 198 && (octets[1] & 0xfe) == 18 { return false }
+            if octets[0] == 100 && (octets[1] & 0xc0) == 64 { return a.allow_lan }
+        }
+        .V6 { octets } => {
+            // Permit native global unicast, ULA by opt-in, and only native ::1
+            // for loopback. Exclude mapped/compatible, NAT64 and 6to4 aliases.
+            if octets == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] { return a.allow_loopback }
+            if (octets[0] & 0xfe) == 0xfc { return a.allow_lan }
+            return (octets[0] & 0xe0) == 0x20 && !(octets[0] == 0x20 && octets[1] == 2)
+        }
+    }
+    if ip.is_loopback() { return a.allow_loopback }
+    !ip.is_private() || a.allow_lan
+}
+
 priv fn mi_usable(c: Candidate) -> bool {
     c.addr.port != 0 && !c.addr.ip.is_unspecified() && !c.addr.ip.is_multicast()
         && c.component > 0 && c.component <= 256 && c.priority > 0 && c.priority <= 2147483647
@@ -442,7 +468,7 @@ priv fn mi_remote(mut a: IceAgent, c: Candidate, now: u64) {
 }
 
 pub fn mi_add_remote_candidate(mut a: IceAgent, c: Candidate, now_ns: u64) {
-    if a.state == IceState.Closed || a.end_of_candidates { return }
+    if a.state == IceState.Closed || a.end_of_candidates || !mi_destination(a, c.addr.ip) { return }
     if mi_usable(c) && !a.signaled.contains(c.addr) && a.signaled.len() < 1024
         && (a.remote_candidates.len() < 1024 || mi_lookup(a.remote_candidates, c.addr, c.component) is .Some(_))
     {

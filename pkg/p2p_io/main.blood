@@ -218,6 +218,10 @@ priv fn mio_init_conn(args: PeerArgs, now_ns: u64) -> p2p_conn.P2pConn needs { s
     let tie = mio_random_u64(entropy, 88)
     let cfg = p2p_conn.mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, ed_seed, args.is_offer, ufrag, pwd, tie)
     cfg.raw_datachannel_mode = true
+    // The interop peer is loopback-only by default. Never enable loopback
+    // destinations on a public or wildcard bind.
+    cfg.allow_loopback = args.bind.ip.is_loopback()
+    cfg.allow_lan = args.bind.ip.is_private()
     cfg.data_channel_label = "p2p"
     cfg.require_dtls_cookie = args.cookie
     cfg.dtls_mtu = 1200

@@ -29,6 +29,7 @@ priv struct CtlArgs {
     quiet_rx: bool
 }
 
+@derive(Copy)
 priv struct CtlSendItem {
     seq: u64
     size: u64
@@ -362,7 +363,7 @@ priv fn ctl_handle_cmd(
         let fresh = ctl_build_cands(local_addr, srflx)
         let (offer, acts) = p2p_conn.mn_on_network_change(mut conn, ufrag, pwd, tie, now_ns)
         ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move acts, mut st.pending_events)
-        let rep = p2p_conn.mn_replace_local_candidates(mut conn, fresh.clone(), now_ns)
+        let rep = p2p_conn.mn_replace_local_candidates(mut conn, fresh, now_ns)
         ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move rep, mut st.pending_events)
         if !offer.is_empty() { ctl_emit("SDP ${mio_b64_encode(offer)}") }
         for c in fresh { ctl_emit("CAND ${p2p_ice.mi_candidate_encode(c)}") }
@@ -375,7 +376,7 @@ priv fn ctl_handle_cmd(
         }
         if sock_opt is .Some(ns) { mio_batch_init_sock(ns, mut ub) }
         let fresh = ctl_build_cands(local_addr, .None)
-        let rep = p2p_conn.mn_replace_local_candidates(mut conn, fresh.clone(), now_ns)
+        let rep = p2p_conn.mn_replace_local_candidates(mut conn, fresh, now_ns)
         ctl_batch_dispatch(sock_opt, mut ub, mut out_q, mut rt, move rep, mut st.pending_events)
         for c in fresh { ctl_emit("CAND ${p2p_ice.mi_candidate_encode(c)}") }
         ctl_emit("CAND a=end-of-candidates")
@@ -411,6 +412,8 @@ priv fn ctl_run(args: CtlArgs) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.s
     let now_secs: u64 = if wall.ns <= 0 { 0 } else { (wall.ns / 1000000000).to_u64() }
     let cfg = p2p_conn.mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, ed_seed, args.is_offer, ufrag, pwd, tie)
     cfg.raw_datachannel_mode = args.raw
+    cfg.allow_loopback = args.bind.ip.is_loopback()
+    cfg.allow_lan = args.bind.ip.is_private()
     cfg.require_dtls_cookie = args.cookie
     cfg.dtls_mtu = 1200
     cfg.idle_timeout_ms = args.idle_timeout_ms

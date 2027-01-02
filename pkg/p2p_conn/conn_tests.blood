@@ -62,6 +62,8 @@ priv fn mn_test_config(a: bool) -> P2pConfig needs { crypto.Crypto } {
         if a { "left" } else { "right" }, if a { "localAlicePassword123455" } else { "localBobPassword1234567" },
         if a { 9 } else { 5 })
     cfg.expected_peer_key = .Some(p2p_core.mc_ed25519_public(other))
+    // mn_test_addr is a simulated private LAN.
+    cfg.allow_lan = true
     cfg
 }
 

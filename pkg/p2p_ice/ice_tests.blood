@@ -419,13 +419,13 @@ test "consent expiry renominates a fresh alternate, revocation on that path disc
     let _ = mi_deliver(mut a, ack, 10000002)
     assert a.pairs[1].state == PairState.Succeeded
     let retry = mi_on_timer(mut a, 30000000000)
-    assert !retry.contains(IceOut.ConsentLost)
+    assert retry[0] == IceOut.ConsentLost
     let check = p2p_stun.ms_decode(mi_packet(retry))?
     assert p2p_stun.ms_has_use_candidate(check)
     let forbidden = p2p_stun.ms_make_error_resp(.Binding, check.tx_id, 403, "Forbidden")
     let signed = p2p_stun.ms_encode_signed(forbidden, .Some(a.remote_pwd.view_of()), true)
     let lost = mi_on_stun(mut a, l, r, signed, 30000000001)
-    assert lost.contains(IceOut.ConsentLost)
+    assert !lost.contains(IceOut.ConsentLost)
     assert mi_selected_pair(a) is .None && a.state == IceState.Disconnected
 }
 
@@ -550,7 +550,7 @@ test "controlled failover skips un-nominated backup and selects only nominated b
     let _ = mi_deliver(mut b, ar2, 10000002)
     assert b.pairs[1].state == PairState.Succeeded
     let drop = mi_on_timer(mut b, 30000000000)
-    assert !drop.contains(IceOut.ConsentLost)
+    assert drop[0] == IceOut.ConsentLost
     assert mi_selected_pair(b) is .None && mi_state(b) == IceState.Connected
     assert mi_next_deadline_ns(b) == .Some(30010000002)
     // Controlling now nominates backup; controlled accepts and completes.
@@ -732,12 +732,12 @@ test "controlled failover disconnects once un-nominated backup consent expires" 
     let ar2 = mi_deliver(mut a, bx2, 10000001)
     let _ = mi_deliver(mut b, ar2, 10000002)
     let drop = mi_on_timer(mut b, 30000000000)
-    assert !drop.contains(IceOut.ConsentLost)
+    assert drop[0] == IceOut.ConsentLost
     assert mi_selected_pair(b) is .None && mi_state(b) == IceState.Connected
     assert mi_next_deadline_ns(b) == .Some(30010000002)
     assert mi_on_timer(mut b, 30010000001).is_empty() && mi_state(b) == IceState.Connected
     let lost = mi_on_timer(mut b, 30010000002)
-    assert lost.contains(IceOut.ConsentLost)
+    assert !lost.contains(IceOut.ConsentLost)
     assert mi_state(b) == IceState.Disconnected && mi_next_deadline_ns(b) is .None
 }
 

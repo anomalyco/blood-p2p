@@ -1,0 +1,69 @@
+namespace p2p_conn
+
+test "security invalid SCTP activity cannot extend setup or established idle" { provide { crypto.Unaudited } {
+    for side in 0u64..2 {
+        let cfg = mn_test_config(true)
+        cfg.raw_datachannel_mode = side == 1
+        cfg.idle_timeout_ms = 1000
+        let c = mn_test_peer(cfg)
+        defer mn_wipe(mut c)
+        c.sctp = .Some(p2p_sctp.sc_new(true, [9u8; 32]))
+        let out: Vec<P2pAction> = []
+        let invalid: Vec<p2p_dtls.DtlsOut> = [.AppData { bytes: [0u8, 1u8] }]
+        mn_dtls_out(mut c, move invalid, 900000001, mut out)
+        assert c.path.last_rx_ns == .Some(1)
+        // Even a more recent lower-layer handshake cannot reset setup.
+        c.path.last_rx_ns = .Some(900000001)
+        assert mn_next_deadline_ns(c) == .Some(1000000001)
+        let _ = mn_on_timer(mut c, 1000000001)
+        assert mn_phase(c) == .Closed
+    }
+}}
+
+test "security expired route blocks direct data before timer and withdraws with fresh backup" { provide { crypto.Unaudited } {
+    let left = mn_test_config(true)
+    let right = mn_test_config(false)
+    left.allow_lan = true
+    right.allow_lan = true
+    right.idle_timeout_ms = 0
+    right.path.clock_jump_threshold_ms = 0
+    let p = mn_pair(left, right)
+    defer mn_test_wipe(mut p)
+    mn_upgrade(mut p)
+    let .Some(bl) = p.b.local_addr else { assert false; return }
+    let .Some(al) = p.a.local_addr else { assert false; return }
+    let .Some(primary) = p2p_ice.mi_selected_pair(p.b.ice) else { assert false; return }
+    let expiry = mn_after_ms(primary.last_recv_ns, 30000)
+    let alt = mn_test_addr(true, 44999)
+    let cand = mn_cand(alt, 0)
+    cand.priority = 100
+    let check = mn_after_ms(p.now, 100)
+    p2p_ice.mi_add_remote_candidate(mut p.b.ice, cand, check)
+    let checks = p2p_ice.mi_on_timer(mut p.b.ice, check)
+    for e in checks {
+        if e is .SendStun { to, bytes, .. } && to == alt {
+            let reply = p2p_ice.mi_on_stun(mut p.a.ice, al, bl, bytes, check + 1)
+            for r in reply {
+                if r is .SendStun { bytes: ack, .. } {
+                    let _ = p2p_ice.mi_on_stun(mut p.b.ice, bl, alt, ack, check + 2)
+                }
+            }
+        }
+    }
+    assert p2p_ice.mi_pair_validated(p.b.ice, bl, alt)
+    let (status, sent) = mn_send(mut p.a, 0, "late", check + 3)
+    assert status == .Sent && !sent.is_empty()
+    let (blocked, actions) = mn_send(mut p.b, 1, "expired", expiry)
+    assert blocked == .WouldBlock && actions.is_empty()
+    for act in sent {
+        if act is .SendUdp { bytes, .. } {
+            assert mn_on_udp(mut p.b, bl, al, bytes, expiry).is_empty()
+        }
+    }
+    let tick = mn_on_timer(mut p.b, expiry)
+    for act in tick { assert !(act is .SendUdp { to, .. } && to == al) }
+    assert p.b.ice.state == .Connected && p.b.remote_addr is .None && p.b.local_addr is .None
+    assert !p.b.path.via_channel && p.b.path.active == .None
+    let (paused, extra) = mn_send(mut p.b, 1, "paused", expiry + 1)
+    assert paused == .WouldBlock && extra.is_empty()
+}}

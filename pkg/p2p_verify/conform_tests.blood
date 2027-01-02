@@ -2,7 +2,9 @@ namespace p2p_verify
 
 priv fn mv_path_cfg(left: bool) -> p2p_conn.P2pConfig needs { crypto.Crypto } {
     let cfg = mv_cfg(left)
-    cfg.idle_timeout_ms = 0
+    // Keep setup and idle deadlines beyond this path model's simulated clock
+    // jumps. Expiring pre-authentication connections is tested separately.
+    cfg.idle_timeout_ms = 3_600_000
     cfg.drain_timeout_ms = 60000
     cfg.path.probe_interval_ms = 0
     cfg.path.min_switch_dwell_ms = 2000
