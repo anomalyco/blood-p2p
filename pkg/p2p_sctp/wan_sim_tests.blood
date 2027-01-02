@@ -1,0 +1,519 @@
+/// Deterministic event-driven sans-IO WAN bottleneck simulator for p2p_sctp.
+/// Uses an exact serialization + drop-tail queue model on the forward path
+/// (no tick polling) and propagation delay (with optional ACK bunching) on the
+/// reverse path.
+namespace p2p_sctp
+
+priv const WAN_CHUNK_BYTES: u64 = 65_497
+priv const WAN_DATA_MIN_LEN: u64 = 100
+priv const WAN_NS_PER_SEC: u64 = 1_000_000_000
+priv const WAN_NS_PER_MS: u64 = 1_000_000
+priv const WAN_PPM: u64 = 1_000_000
+
+priv struct WanPacket {
+    due_ns: u64
+    bytes: Vec<u8>
+}
+
+@derive(Eq, Show)
+priv struct WanResult {
+    completed: bool
+    delivered_bytes: u64
+    elapsed_ns: u64
+    mb_milli: u64
+    pkts_sent: u64
+    bytes_sent_wire: u64
+    queue_drops: u64
+    early_drops: u64
+    rand_drops: u64
+    t3_timeouts: u64
+    fast_losses: u64
+    final_cwnd: u64
+    peak_cwnd: u64
+    max_burst_pkts: u64
+    max_1ms_bytes: u64
+    srtt_ns: u64
+    rttvar_ns: u64
+    rto_ns: u64
+}
+
+priv struct WanSim {
+    a: ScAssoc
+    b: ScAssoc
+    total_bytes: u64
+    bw_bytes_per_sec: u64
+    queue_bytes: u64
+    one_way_ns: u64
+    ack_bunch_ns: u64
+    link_busy_until_ns: u64
+    drop_pkt_idx: u64
+    loss_ppm: u64
+    prng: p2p_core.McPrng
+    fwd: std.VecDeque<WanPacket>
+    rev: std.VecDeque<WanPacket>
+    app_sent: u64
+    delivered_bytes: u64
+    pkts_sent: u64
+    bytes_sent_wire: u64
+    data_pkt_idx: u64
+    queue_drops: u64
+    early_drops: u64
+    rand_drops: u64
+    t3_timeouts: u64
+    fast_losses: u64
+    prev_timeouts: u32
+    had_recovery: bool
+    peak_cwnd: u64
+    max_burst_pkts: u64
+    max_1ms_bytes: u64
+    cur_ts: u64
+    cur_burst: u64
+    cur_bucket: u64
+    cur_1ms_bytes: u64
+    a_closed: bool
+    b_closed: bool
+}
+
+priv fn wan_first_packet(events: [SctpOut]) -> Vec<u8> {
+    for e in events {
+        if e is .SendPacket { bytes } { return bytes.clone() }
+    }
+    assert false
+    []
+}
+
+priv fn wan_pair() -> (ScAssoc, ScAssoc) needs { crypto.Crypto } {
+    let a = sc_new(true, [21u8; 32])
+    let b = sc_new(false, [45u8; 32])
+    let init = sc_connect(mut a, 1)
+    let reply = wan_first_packet(sc_on_packet(mut b, init[0], 2))
+    let echo = wan_first_packet(sc_on_packet(mut a, reply, 3))
+    let ack = wan_first_packet(sc_on_packet(mut b, echo, 4))
+    let connected = sc_on_packet(mut a, ack, 5)
+    assert connected.len() == 1 && connected[0] is .Connected
+    assert sc_state(a) == .Established && sc_state(b) == .Established
+    (a, b)
+}
+
+priv fn wan_ns_to_bytes(ns: u64, bw: u64) -> u64 {
+    let secs = ns / WAN_NS_PER_SEC
+    let rem = ns % WAN_NS_PER_SEC
+    secs.saturating_mul(bw).saturating_add(rem.saturating_mul(bw) / WAN_NS_PER_SEC)
+}
+
+priv fn wan_ser_ns(len: u64, bw: u64) -> u64 {
+    if bw == 0 { return 0 }
+    (len.saturating_mul(WAN_NS_PER_SEC).saturating_add(bw - 1)) / bw
+}
+
+priv fn wan_bunch(bunch_ns: u64, due_ns: u64) -> u64 {
+    if bunch_ns == 0 { return due_ns }
+    let q = due_ns / bunch_ns
+    if due_ns % bunch_ns == 0 { due_ns } else { q.saturating_add(1).saturating_mul(bunch_ns) }
+}
+
+priv fn wan_track_a(mut s: WanSim) {
+    let t = s.a.tx.timeouts
+    if t > s.prev_timeouts { s.t3_timeouts += (t - s.prev_timeouts).to_u64() }
+    s.prev_timeouts = t
+    let rec = s.a.tx.cc.recovery is .Some(_)
+    if rec && !s.had_recovery { s.fast_losses += 1 }
+    s.had_recovery = rec
+    if s.a.tx.cc.cwnd > s.peak_cwnd { s.peak_cwnd = s.a.tx.cc.cwnd }
+}
+
+priv fn wan_forward(mut s: WanSim, move p: Vec<u8>, now_ns: u64) needs { crypto.Crypto } {
+    let len = p.len()
+    s.pkts_sent += 1
+    s.bytes_sent_wire += len
+    if now_ns != s.cur_ts {
+        s.cur_ts = now_ns
+        s.cur_burst = 0
+    }
+    s.cur_burst += 1
+    if s.cur_burst > s.max_burst_pkts { s.max_burst_pkts = s.cur_burst }
+    let bucket = now_ns / WAN_NS_PER_MS
+    if bucket != s.cur_bucket {
+        if s.cur_1ms_bytes > s.max_1ms_bytes { s.max_1ms_bytes = s.cur_1ms_bytes }
+        s.cur_bucket = bucket
+        s.cur_1ms_bytes = 0
+    }
+    s.cur_1ms_bytes += len
+    if len > WAN_DATA_MIN_LEN {
+        s.data_pkt_idx += 1
+        let early = s.drop_pkt_idx > 0 && s.data_pkt_idx == s.drop_pkt_idx
+        if early {
+            s.early_drops += 1
+            p2p_core.mc_wipe_vec(mut p)
+            return
+        }
+        if s.loss_ppm > 0 {
+            let roll = s.prng.next_u32().to_u64() % WAN_PPM
+            if roll < s.loss_ppm {
+                s.rand_drops += 1
+                p2p_core.mc_wipe_vec(mut p)
+                return
+            }
+        }
+    }
+    let queued_ns = if s.link_busy_until_ns > now_ns { s.link_busy_until_ns - now_ns } else { 0 }
+    let queued_bytes = wan_ns_to_bytes(queued_ns, s.bw_bytes_per_sec)
+    if queued_bytes.saturating_add(len) > s.queue_bytes {
+        s.queue_drops += 1
+        p2p_core.mc_wipe_vec(mut p)
+        return
+    }
+    let ser_ns = wan_ser_ns(len, s.bw_bytes_per_sec)
+    let start = if s.link_busy_until_ns > now_ns { s.link_busy_until_ns } else { now_ns }
+    let finish = p2p_core.mc_sat_add(start, ser_ns)
+    s.link_busy_until_ns = finish
+    let due = p2p_core.mc_sat_add(finish, s.one_way_ns)
+    s.fwd.push_back(WanPacket { due_ns: due, bytes: move p })
+}
+
+priv fn wan_handle_packets(mut s: WanSim, move packets: Vec<Vec<u8>>, now_ns: u64) needs { crypto.Crypto } {
+    for p in move packets { wan_forward(mut s, move p, now_ns) }
+    wan_track_a(mut s)
+}
+
+priv fn wan_handle_a(mut s: WanSim, move out: Vec<SctpOut>, now_ns: u64) needs { crypto.Crypto } {
+    for e in move out {
+        match move e {
+            .SendPacket { bytes } => wan_forward(mut s, move bytes, now_ns),
+            .Closed { .. } => { s.a_closed = true },
+            _ => ()
+        }
+    }
+    wan_track_a(mut s)
+}
+
+priv fn wan_emit_b(mut s: WanSim, move out: Vec<SctpOut>, now_ns: u64) {
+    for e in move out {
+        match move e {
+            .SendPacket { bytes } => {
+                let due = p2p_core.mc_sat_add(now_ns, s.one_way_ns)
+                let when = wan_bunch(s.ack_bunch_ns, due)
+                s.rev.push_back(WanPacket { due_ns: when, bytes: move bytes })
+            },
+            .Message { bytes, .. } => { s.delivered_bytes += bytes.len() },
+            .Closed { .. } => { s.b_closed = true },
+            _ => ()
+        }
+    }
+}
+
+priv fn wan_deliver_fwd(mut s: WanSim, now_ns: u64) needs { crypto.Crypto } {
+    while !s.fwd.is_empty() {
+        let .Some(front) = s.fwd.front() else { break }
+        if front.due_ns > now_ns { break }
+        let .Some(pkt) = s.fwd.pop_front() else { break }
+        let WanPacket { bytes, .. } = move pkt
+        let out = sc_on_packet(mut s.b, bytes, now_ns)
+        wan_emit_b(mut s, move out, now_ns)
+    }
+}
+
+priv fn wan_deliver_rev(mut s: WanSim, now_ns: u64) needs { crypto.Crypto } {
+    while !s.rev.is_empty() {
+        let .Some(front) = s.rev.front() else { break }
+        if front.due_ns > now_ns { break }
+        let .Some(pkt) = s.rev.pop_front() else { break }
+        let WanPacket { bytes, .. } = move pkt
+        let out = sc_on_packet(mut s.a, bytes, now_ns)
+        wan_handle_a(mut s, move out, now_ns)
+    }
+}
+
+priv fn wan_due(a: ScAssoc, now_ns: u64) -> bool {
+    if sc_next_deadline_ns(a) is .Some(at) { return at <= now_ns }
+    false
+}
+
+priv fn wan_fire_timers(mut s: WanSim, now_ns: u64) needs { crypto.Crypto } {
+    if wan_due(s.a, now_ns) {
+        let out = sc_on_timer(mut s.a, now_ns)
+        wan_handle_a(mut s, move out, now_ns)
+    }
+    if wan_due(s.b, now_ns) {
+        let out = sc_on_timer(mut s.b, now_ns)
+        wan_emit_b(mut s, move out, now_ns)
+    }
+}
+
+priv fn wan_topup(mut s: WanSim, chunk: [u8], now_ns: u64) needs { crypto.Crypto } {
+    if s.a_closed || s.b_closed { return }
+    while s.app_sent < s.total_bytes {
+        let rem = s.total_bytes - s.app_sent
+        let n = std.num.min(rem, WAN_CHUNK_BYTES)
+        if s.a.tx.buffered.saturating_add(n) > s.a.tx.max_tx_bytes { break }
+        let (res, packets) = sc_send(mut s.a, 0, PPID_BINARY, chunk[..n], false, now_ns)
+        if res == .Sent {
+            s.app_sent += n
+            wan_handle_packets(mut s, move packets, now_ns)
+        } else {
+            if res == .Closed { s.a_closed = true }
+            break
+        }
+    }
+}
+
+priv fn wan_earlier(cur: Option<u64>, cand: Option<u64>) -> Option<u64> {
+    if cand is .Some(y) {
+        if cur is .Some(x) { return .Some(std.num.min(x, y)) }
+        return cand
+    }
+    cur
+}
+
+priv fn wan_next_event(s: WanSim, now_ns: u64) -> Option<u64> {
+    let next: Option<u64> = .None
+    if !s.fwd.is_empty() {
+        if s.fwd.front() is .Some(f) { next = wan_earlier(next, .Some(f.due_ns)) }
+    }
+    if !s.rev.is_empty() {
+        if s.rev.front() is .Some(f) { next = wan_earlier(next, .Some(f.due_ns)) }
+    }
+    next = wan_earlier(next, sc_next_deadline_ns(s.a))
+    next = wan_earlier(next, sc_next_deadline_ns(s.b))
+    next
+}
+
+priv fn wan_loop(mut s: WanSim, chunk: [u8], start_ns: u64, max_ns: u64, stop_delivered: bool) -> (bool, u64) needs { crypto.Crypto } {
+    let end_ns = p2p_core.mc_sat_add(start_ns, max_ns)
+    let t = start_ns
+    let completed = false
+    let guard: u64 = 0
+    while t <= end_ns {
+        wan_deliver_fwd(mut s, t)
+        wan_deliver_rev(mut s, t)
+        wan_fire_timers(mut s, t)
+        wan_topup(mut s, chunk, t)
+        if s.delivered_bytes >= s.total_bytes {
+            completed = true
+            if stop_delivered { break }
+        }
+        if s.a_closed || s.b_closed { break }
+        let next = wan_next_event(s, t)
+        if next is .None { break }
+        let .Some(nt) = next else { break }
+        if nt > end_ns { break }
+        if nt <= t {
+            guard += 1
+            if guard > 1000 { break }
+            break
+        }
+        t = nt
+    }
+    (completed, t)
+}
+
+priv fn wan_finish(mut s: WanSim, completed: bool, t: u64, start_ns: u64, max_ns: u64) -> WanResult {
+    let elapsed_ns = if completed { p2p_core.mc_sat_sub(t, start_ns) } else { max_ns }
+    let mb_milli = if elapsed_ns == 0 {
+        0u64
+    } else {
+        s.delivered_bytes.saturating_mul(1_000_000) / elapsed_ns
+    }
+    let peak_1ms = std.num.max(s.max_1ms_bytes, s.cur_1ms_bytes)
+    let result = WanResult {
+        completed,
+        delivered_bytes: s.delivered_bytes,
+        elapsed_ns,
+        mb_milli,
+        pkts_sent: s.pkts_sent,
+        bytes_sent_wire: s.bytes_sent_wire,
+        queue_drops: s.queue_drops,
+        early_drops: s.early_drops,
+        rand_drops: s.rand_drops,
+        t3_timeouts: s.t3_timeouts,
+        fast_losses: s.fast_losses,
+        final_cwnd: s.a.tx.cc.cwnd,
+        peak_cwnd: s.peak_cwnd,
+        max_burst_pkts: s.max_burst_pkts,
+        max_1ms_bytes: peak_1ms,
+        srtt_ns: s.a.tx.cc.srtt,
+        rttvar_ns: s.a.tx.cc.rttvar,
+        rto_ns: s.a.tx.cc.rto,
+    }
+    sc_wipe(mut s.a)
+    sc_wipe(mut s.b)
+    result
+}
+
+priv fn wan_new_sim(total_bytes: u64, rtt_ns: u64, bw: u64, queue_bytes: u64, drop_pkt_idx: u64, loss_ppm: u64, ack_bunch_ns: u64) -> WanSim needs { crypto.Crypto } {
+    let (a, b) = wan_pair()
+    WanSim {
+        a: move a, b: move b, total_bytes,
+        bw_bytes_per_sec: bw, queue_bytes,
+        one_way_ns: rtt_ns / 2, ack_bunch_ns,
+        link_busy_until_ns: 0,
+        drop_pkt_idx, loss_ppm,
+        prng: p2p_core.mc_prng([99u8; 32]),
+        fwd: std.VecDeque.new(), rev: std.VecDeque.new(),
+        app_sent: 0, delivered_bytes: 0,
+        pkts_sent: 0, bytes_sent_wire: 0, data_pkt_idx: 0,
+        queue_drops: 0, early_drops: 0, rand_drops: 0,
+        t3_timeouts: 0, fast_losses: 0, prev_timeouts: 0, had_recovery: false,
+        peak_cwnd: 0, max_burst_pkts: 0, max_1ms_bytes: 0,
+        cur_ts: 0, cur_burst: 0, cur_bucket: 0, cur_1ms_bytes: 0,
+        a_closed: false, b_closed: false,
+    }
+}
+
+priv fn wan_run_seeded(total_bytes: u64, rtt_ns: u64, bw: u64, queue_bytes: u64, drop_pkt_idx: u64, loss_ppm: u64, ack_bunch_ns: u64, max_ns: u64, seed: [u8; 32]) -> WanResult needs { crypto.Crypto } {
+    let sim = wan_new_sim(total_bytes, rtt_ns, bw, queue_bytes, drop_pkt_idx, loss_ppm, ack_bunch_ns)
+    sim.prng = p2p_core.mc_prng(seed)
+    let start_ns: u64 = 10
+    let chunk = std.bytes.Bytes.zeroed(WAN_CHUNK_BYTES).into_vec()
+    let (completed, t) = wan_loop(mut sim, chunk.view_of(), start_ns, max_ns, true)
+    let result = wan_finish(mut sim, completed, t, start_ns, max_ns)
+    p2p_core.mc_wipe_vec(mut chunk)
+    result
+}
+
+priv fn wan_run(total_bytes: u64, rtt_ns: u64, bw: u64, queue_bytes: u64, drop_pkt_idx: u64, loss_ppm: u64, ack_bunch_ns: u64, max_ns: u64) -> WanResult needs { crypto.Crypto } {
+    wan_run_seeded(total_bytes, rtt_ns, bw, queue_bytes, drop_pkt_idx, loss_ppm, ack_bunch_ns, max_ns, [99u8; 32])
+}
+
+/// Warms srtt to 170 ms with 20 steady RTT samples (two-packet messages so
+/// b's delayed SACK is triggered immediately by the second packet), then sends
+/// one isolated small message and checks whether delayed SACK triggers T3.
+priv fn wan_odd_tail_run() -> WanResult needs { crypto.Crypto } {
+    let sim = wan_new_sim(500, 170_000_000, 12_500_000, 1_048_576, 0, 0, 0)
+    let start_ns: u64 = 10
+    let one_way = sim.one_way_ns
+    let chunk = std.bytes.Bytes.zeroed(WAN_CHUNK_BYTES).into_vec()
+    let t = start_ns
+    let warm: u64 = 0
+    while warm < 20 {
+        let view = chunk.view_of()
+        let (res, packets) = sc_send(mut sim.a, 0, PPID_BINARY, view[..2000], false, t)
+        assert res == .Sent && packets.len() == 2
+        let at_b = p2p_core.mc_sat_add(t, one_way)
+        let at_a = p2p_core.mc_sat_add(at_b, one_way)
+        let revs: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+        for p in move packets {
+            let out = sc_on_packet(mut sim.b, p, at_b)
+            for e in move out {
+                match move e {
+                    .SendPacket { bytes } => revs.push_back(move bytes),
+                    _ => ()
+                }
+            }
+        }
+        while !revs.is_empty() {
+            let .Some(sack) = revs.pop_front() else { break }
+            let out = sc_on_packet(mut sim.a, sack, at_a)
+            for e in move out {
+                match move e {
+                    .SendPacket { bytes } => { p2p_core.mc_wipe_vec(mut bytes) },
+                    _ => ()
+                }
+            }
+        }
+        t = at_a
+        warm += 1
+    }
+    assert sim.a.tx.cc.srtt == 170_000_000
+    assert sim.a.tx.cc.rto == 390_000_000
+    // Reset transfer bookkeeping; keep association state and RTT estimates.
+    sim.delivered_bytes = 0
+    sim.app_sent = 0
+    sim.total_bytes = 500
+    sim.pkts_sent = 0
+    sim.bytes_sent_wire = 0
+    sim.data_pkt_idx = 0
+    sim.queue_drops = 0
+    sim.early_drops = 0
+    sim.rand_drops = 0
+    sim.t3_timeouts = 0
+    sim.fast_losses = 0
+    sim.prev_timeouts = sim.a.tx.timeouts
+    sim.had_recovery = sim.a.tx.cc.recovery is .Some(_)
+    sim.peak_cwnd = sim.a.tx.cc.cwnd
+    sim.max_burst_pkts = 0
+    sim.max_1ms_bytes = 0
+    sim.cur_burst = 0
+    sim.cur_1ms_bytes = 0
+    sim.cur_bucket = t / WAN_NS_PER_MS
+    sim.cur_ts = t
+    let (completed, end_t) = wan_loop(mut sim, chunk.view_of(), t, 1_000_000_000, false)
+    let result = wan_finish(mut sim, completed, end_t, t, 1_000_000_000)
+    p2p_core.mc_wipe_vec(mut chunk)
+    result
+}
+
+test "wan_170ms_early_loss_16m" { provide { crypto.Unaudited } {
+    let r = wan_run(16_777_216, 170_000_000, 12_500_000, 2_097_152, 60, 0, 0, 60_000_000_000)
+    assert r.early_drops == 1
+    assert r.completed
+    assert r.mb_milli >= 1000
+}}
+
+test "wan_170ms_shallow_q_16m" { provide { crypto.Unaudited } {
+    let r = wan_run(16_777_216, 170_000_000, 12_500_000, 131_072, 0, 0, 10_000_000, 60_000_000_000)
+    assert r.completed
+    assert r.mb_milli >= 5000
+    assert r.max_burst_pkts <= 16
+    assert r.t3_timeouts == 0
+}}
+
+test "wan_170ms_bdp_q_32m" { provide { crypto.Unaudited } {
+    let r = wan_run(33_554_432, 170_000_000, 12_500_000, 524_288, 0, 0, 0, 60_000_000_000)
+    assert r.completed
+    assert r.mb_milli >= 6500
+    assert r.fast_losses >= 1
+    assert r.t3_timeouts == 0
+}}
+
+test "wan_170ms_loss_0p01pct_16m" { provide { crypto.Unaudited } {
+    // PR #49 switched McPrng from ChaCha20 (where [99; 32] dropped packets 2090 and
+    // 12064) to HKDF-SHA256 (where [99; 32] only hit packet 9720 inside the 1 MiB
+    // queue-overflow burst, leaving a 2-packet EOF tail loss with gap=2 < 3).
+    // [5; 32] reproduces the 2-drop mid-ramp + late profile (packets 2976 and 15144).
+    let r = wan_run_seeded(16_777_216, 170_000_000, 12_500_000, 1_048_576, 0, 100, 0, 60_000_000_000, [5u8; 32])
+    assert r.completed
+    assert r.rand_drops >= 1
+    assert r.mb_milli >= 5000
+    assert r.t3_timeouts == 0
+}}
+
+test "wan_170ms_loss_0p1pct_8m" { provide { crypto.Unaudited } {
+    let r = wan_run(8_388_608, 170_000_000, 12_500_000, 1_048_576, 0, 1000, 0, 60_000_000_000)
+    assert r.completed
+    assert r.rand_drops >= 1
+    assert r.mb_milli >= 600
+    assert r.t3_timeouts == 0
+}}
+
+test "wan_70ms_shallow_q_16m" { provide { crypto.Unaudited } {
+    let r = wan_run(16_777_216, 70_000_000, 12_500_000, 131_072, 0, 0, 5_000_000, 30_000_000_000)
+    assert r.completed
+    assert r.mb_milli >= 7000
+    assert r.max_burst_pkts <= 16
+    assert r.t3_timeouts == 0
+}}
+
+test "wan_170ms_odd_tail_no_spurious_t3" { provide { crypto.Unaudited } {
+    let r = wan_odd_tail_run()
+    assert r.completed
+    assert r.t3_timeouts == 0
+}}
+
+test "wan_200ms_peer_delayed_sack_no_spurious_t3" { provide { crypto.Unaudited } {
+    let (a, b) = wan_pair()
+    for _ in 0u64..30 { sc_sample(mut a.tx.cc, 170_000_000) }
+    assert a.tx.cc.rto == 390_000_000
+    let t: u64 = 1_000_000_000
+    let (res, packets) = sc_send(mut a, 0, PPID_BINARY, "abc", false, t)
+    assert res == .Sent && packets.len() == 1
+    let at_b = p2p_core.mc_sat_add(t, 85_000_000)
+    let _ = sc_on_packet(mut b, packets[0], at_b)
+    let sack = sc_ack_packet(mut b)
+    let sack_at = p2p_core.mc_sat_add(t, 370_000_000)
+    assert sc_on_timer(mut a, p2p_core.mc_sat_add(t, 369_000_000)).is_empty()
+    assert a.tx.timeouts == 0 && a.tx.flight != 0
+    let _ = sc_on_packet(mut a, sack, sack_at)
+    assert a.tx.timeouts == 0 && a.tx.flight == 0 && a.tx.t3 is .None
+    assert sc_on_timer(mut a, p2p_core.mc_sat_add(t, 390_000_000)).is_empty()
+}}

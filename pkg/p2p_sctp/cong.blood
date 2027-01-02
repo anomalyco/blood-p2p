@@ -2,6 +2,8 @@
 /// acknowledgment: the remote endpoint can renege on a gap block.
 namespace p2p_sctp
 
+priv const SC_RTO_ACK_DELAY_FLOOR_NS: u64 = 220_000_000
+
 pub struct ScCong {
     mtu: u64
     cwnd: u64
@@ -14,6 +16,8 @@ pub struct ScCong {
     rto_max: u64
     max_rtx: u32
     recovery: Option<u32>
+    priv cubic: ScCubic
+    priv hs: ScHyStart
 }
 
 pub fn sc_cong(mtu: u64, peer_rwnd: u32) -> ScCong {
@@ -22,7 +26,7 @@ pub fn sc_cong(mtu: u64, peer_rwnd: u32) -> ScCong {
         mtu: size, cwnd: std.num.min(10 * size, std.num.max(2 * size, 14600)),
         ssthresh: peer_rwnd.to_u64(), partial_bytes_acked: 0,
         srtt: 0, rttvar: 0, rto: 1000000000, rto_min: 250000000, rto_max: 10000000000,
-        max_rtx: 10, recovery: .None,
+        max_rtx: 10, recovery: .None, cubic: sc_cubic_new(), hs: sc_hystart_new(),
     }
 }
 
@@ -36,35 +40,8 @@ pub fn sc_sample(mut c: ScCong, elapsed_ns: u64) {
         c.rttvar = (3 * c.rttvar + delta) / 4
         c.srtt = (7 * c.srtt + sample) / 8
     }
-    let estimate = c.srtt + std.num.max(1000000u64, 4 * c.rttvar)
+    let estimate = p2p_core.mc_sat_add(c.srtt, std.num.max(SC_RTO_ACK_DELAY_FLOOR_NS, c.rttvar.saturating_mul(4)))
     c.rto = std.num.min(c.rto_max, std.num.max(c.rto_min, estimate))
-}
-
-priv fn sc_increase(mut c: ScCong, acked: u64, flight: u64) {
-    if c.recovery is .Some(_) { return }
-    if c.cwnd <= c.ssthresh {
-        // RFC 3465 §2.2 ABC (L = 2 * MTU) so delayed SACK (every 2 packets) doubles cwnd per RTT.
-        if flight >= c.cwnd { c.cwnd += std.num.min(acked, 2 * c.mtu) }
-    } else {
-        c.partial_bytes_acked += acked
-        if c.partial_bytes_acked >= c.cwnd && flight >= c.cwnd {
-            c.partial_bytes_acked -= c.cwnd
-            c.cwnd += c.mtu
-        }
-    }
-}
-
-priv fn sc_loss(mut c: ScCong, fast: bool, highest: u32) {
-    c.ssthresh = std.num.max(c.cwnd / 2, 4 * c.mtu)
-    c.partial_bytes_acked = 0
-    if fast {
-        c.cwnd = c.ssthresh
-        c.recovery = .Some(highest)
-    } else {
-        c.cwnd = c.mtu
-        c.recovery = .None
-        c.rto = std.num.min(c.rto.saturating_add(c.rto), c.rto_max)
-    }
 }
 
 struct ScFlight {
@@ -99,6 +76,10 @@ pub struct ScTx {
     outstanding: u64
     t3: Option<u64>
     timeouts: u32
+    priv pace_tokens: u64
+    priv pace_last_ns: u64
+    priv pace_init: bool
+    pub pace_at: Option<u64>
 }
 
 pub fn sc_tx(tsn: u32, mtu: u64, rwnd: u32) -> ScTx {
@@ -107,8 +88,8 @@ pub fn sc_tx(tsn: u32, mtu: u64, rwnd: u32) -> ScTx {
         cc: sc_cong(mtu, rwnd), next_tsn: tsn, highest_sent: prev,
         cum_ack: prev, highest_sack_tsn: prev, peer_rwnd: rwnd.to_u64(), next_ssn: Map.new(),
         queue: [], head: 0, unsent: 0, gap_count: 0, rtx_count: 0,
-        max_tx_bytes: 4194304, buffered: 0, flight: 0, outstanding: 0,
-        t3: .None, timeouts: 0,
+        max_tx_bytes: SC_DEFAULT_RWND.to_u64(), buffered: 0, flight: 0, outstanding: 0,
+        t3: .None, timeouts: 0, pace_tokens: 0, pace_last_ns: 0, pace_init: false, pace_at: .None,
     }
 }
 
@@ -135,7 +116,7 @@ priv fn sc_enqueue(mut tx: ScTx, h: ScHeader, sid: u16, ppid: u32, data: [u8], u
     if data.len() == 0 || data.len() > tx.max_tx_bytes.saturating_sub(tx.buffered) { return false }
     let size = tx.cc.mtu - 28
     let count = (data.len() + size - 1) / size
-    if (tx.queue.len() - tx.head) + count > 8192 { return false }
+    if (tx.queue.len() - tx.head) + count > 16384 { return false }
     let ssn: u16 = if unordered { 0 } else { tx.next_ssn.get(sid) ?? 0 }
     if !unordered { tx.next_ssn.insert(sid, ssn.wrapping_add(1)) }
     tx.queue.reserve(count)
@@ -161,6 +142,13 @@ priv fn sc_enqueue(mut tx: ScTx, h: ScHeader, sid: u16, ppid: u32, data: [u8], u
 priv fn sc_active(f: ScFlight) -> bool { f.transmissions != 0 && !f.gap_acked && !f.retransmit }
 
 priv fn sc_send_slot(mut tx: ScTx, i: u64, now: u64, mut packets: Vec<Vec<u8>>) {
+    if tx.cc.cubic.idle_since_ns is .Some(since) {
+        if now > since && tx.cc.cubic.epoch_start_ns is .Some(es) {
+            tx.cc.cubic.epoch_start_ns = .Some(p2p_core.mc_sat_add(es, now - since))
+        }
+        tx.cc.cubic.idle_since_ns = .None
+        tx.cc.cubic.last_ack_ns = .Some(now)
+    }
     tx.queue[i].transmissions += 1
     tx.queue[i].sent_at = now
     tx.queue[i].retransmit = false
@@ -176,12 +164,45 @@ priv fn sc_send_slot(mut tx: ScTx, i: u64, now: u64, mut packets: Vec<Vec<u8>>) 
 /// the exposed receive window is zero and nothing else is outstanding.
 priv fn sc_flush(mut tx: ScTx, now: u64) -> Vec<Vec<u8>> {
     let packets: Vec<Vec<u8>> = []
+    tx.pace_at = .None
+    let pacing = tx.cc.srtt >= SC_PACE_MIN_SRTT_NS
+    let rate = if pacing { sc_pace_rate_bps(tx.cc) } else { 0u64 }
+    let quantum = if pacing { sc_pace_quantum(tx.cc, rate) } else { 0u64 }
+    if pacing {
+        if !tx.pace_init {
+            tx.pace_init = true
+            tx.pace_last_ns = now
+            tx.pace_tokens = quantum
+        } else if now < tx.pace_last_ns {
+            tx.pace_last_ns = now
+        } else if now > tx.pace_last_ns {
+            let dt = now - tx.pace_last_ns
+            let secs = dt / SC_NS_PER_SEC
+            let rem = dt % SC_NS_PER_SEC
+            let add_s = secs.saturating_mul(rate)
+            let add_r = if rem == 0 { 0u64 }
+                else if rate <= std.u64.MAX / rem { (rate * rem) / SC_NS_PER_SEC }
+                else { quantum }
+            let add = p2p_core.mc_sat_add(add_s, add_r)
+            if add > 0 {
+                tx.pace_tokens = std.num.min(quantum, p2p_core.mc_sat_add(tx.pace_tokens, add))
+                tx.pace_last_ns = now
+            }
+        }
+        if tx.pace_tokens > quantum { tx.pace_tokens = quantum }
+    }
     if tx.rtx_count > 0 {
         let len = tx.queue.len()
         let i = tx.head
         while i < len && tx.rtx_count > 0 {
             if tx.queue[i].retransmit && !tx.queue[i].gap_acked
                 && (tx.queue[i].fast || tx.flight < tx.cc.cwnd) {
+                let plen = tx.queue[i].packet.len()
+                if pacing && tx.pace_tokens < plen && plen <= quantum {
+                    sc_pace_arm(mut tx, plen, rate, quantum, now)
+                    return packets
+                }
+                if pacing && tx.pace_tokens >= plen { tx.pace_tokens -= plen }
                 tx.rtx_count -= 1
                 sc_send_slot(mut tx, i, now, mut packets)
             }
@@ -194,6 +215,12 @@ priv fn sc_flush(mut tx: ScTx, now: u64) -> Vec<Vec<u8>> {
         if tx.queue[i].transmissions != 0 { tx.unsent += 1; continue }
         if tx.flight >= tx.cc.cwnd { break }
         if tx.outstanding + tx.queue[i].payload > tx.peer_rwnd && tx.outstanding != 0 { break }
+        let plen = tx.queue[i].packet.len()
+        if pacing && tx.pace_tokens < plen && plen <= quantum {
+            sc_pace_arm(mut tx, plen, rate, quantum, now)
+            break
+        }
+        if pacing && tx.pace_tokens >= plen { tx.pace_tokens -= plen }
         tx.highest_sent = tx.queue[i].tsn
         tx.unsent += 1
         sc_send_slot(mut tx, i, now, mut packets)
@@ -230,6 +257,14 @@ priv fn sc_ack_cum_only(mut tx: ScTx, cum_tsn_ack: u32, now: u64) {
     sc_ack_inner(mut tx, s, now, true)
 }
 
+priv fn sc_sample_fresh(mut tx: ScTx, now: u64, sent_at: u64) {
+    let rtt = now.saturating_sub(sent_at)
+    sc_sample(mut tx.cc, rtt)
+    if tx.cc.cwnd < tx.cc.ssthresh && tx.cc.recovery is .None {
+        sc_hystart_on_ack(mut tx.cc, rtt, tx.cum_ack, tx.highest_sent)
+    }
+}
+
 /// Advance monotonically on newly acknowledged TSNs so reordered or alternating
 /// SACKs with the same cumulative ACK neither renege nor inflate miss_count.
 priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
@@ -240,10 +275,12 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
         if !p2p_core.mc_seq32_le(s.cum_tsn_ack.wrapping_add(last.to_u32()), tx.highest_sent) { return }
     }
     let advance = p2p_core.mc_seq32_lt(tx.cum_ack, s.cum_tsn_ack)
+    let prev_flight = tx.flight
+    let prev_outstanding = tx.outstanding
+    let prev_rwnd = tx.peer_rwnd
+    let prev_high = tx.highest_sack_tsn
     tx.cum_ack = s.cum_tsn_ack
     tx.peer_rwnd = s.a_rwnd.to_u64()
-    let prev_flight = tx.flight
-    let prev_high = tx.highest_sack_tsn
     let new_high = prev_high
     let acked: u64 = 0
     let sampled = false
@@ -254,7 +291,7 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
         if !tx.queue[i].ever_gap_acked {
             acked += plen
             if !sampled && tx.queue[i].transmissions == 1 {
-                sc_sample(mut tx.cc, now.saturating_sub(tx.queue[i].sent_at))
+                sc_sample_fresh(mut tx, now, tx.queue[i].sent_at)
                 sampled = true
             }
         }
@@ -286,7 +323,7 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
                 if p2p_core.mc_seq32_lt(new_high, tx.queue[i].tsn) { new_high = tx.queue[i].tsn }
                 acked += plen
                 if !sampled && tx.queue[i].transmissions == 1 {
-                    sc_sample(mut tx.cc, now.saturating_sub(tx.queue[i].sent_at))
+                    sc_sample_fresh(mut tx, now, tx.queue[i].sent_at)
                     sampled = true
                 }
             }
@@ -308,7 +345,14 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
         tx.highest_sack_tsn = tx.cum_ack
     }
     if advance {
-        sc_increase(mut tx.cc, acked, prev_flight)
+        let has_unsent = tx.unsent < tx.queue.len()
+        let next_pay = if has_unsent { tx.queue[tx.unsent].payload } else { 0u64 }
+        let rwnd_limited = has_unsent && prev_outstanding != 0
+            && p2p_core.mc_sat_add(prev_outstanding, next_pay) > prev_rwnd
+        let slack = std.num.max(4 * tx.cc.mtu, tx.cc.cwnd / 8)
+        let cwnd_limited = prev_flight >= tx.cc.cwnd
+            || (has_unsent && !rwnd_limited && p2p_core.mc_sat_add(prev_flight, slack) >= tx.cc.cwnd)
+        sc_increase(mut tx.cc, acked, cwnd_limited, now)
         if tx.cc.recovery is .Some(end) {
             if p2p_core.mc_seq32_le(end, tx.cum_ack) { tx.cc.recovery = .None }
         }
@@ -327,7 +371,10 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
                 tx.queue[i].retransmit = true
                 tx.queue[i].fast = true
                 tx.rtx_count += 1
-                if tx.cc.recovery is .None { sc_loss(mut tx.cc, true, tx.highest_sent) }
+                if tx.cc.recovery is .None {
+                    // RFC 9438 §4.6: anchor multiplicative decrease to FlightSize when smaller than cwnd.
+                    sc_cubic_on_loss(mut tx.cc, true, tx.highest_sent, std.num.min(tx.cc.cwnd, prev_flight))
+                }
                 tx.t3 = .None
             }
         }
@@ -335,6 +382,7 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
     if tx.flight == 0 {
         tx.t3 = .None
         tx.cc.partial_bytes_acked = 0
+        if tx.cc.cubic.idle_since_ns is .None { tx.cc.cubic.idle_since_ns = .Some(now) }
     } else if tx.t3 is .None {
         tx.t3 = .Some(p2p_core.mc_sat_add(now, tx.cc.rto))
     }
@@ -343,7 +391,8 @@ priv fn sc_ack_inner(mut tx: ScTx, s: ScSack, now: u64, cum_only: bool) {
 priv fn sc_timeout(mut tx: ScTx) -> bool {
     if tx.timeouts >= tx.cc.max_rtx { return false }
     tx.timeouts += 1
-    sc_loss(mut tx.cc, false, tx.highest_sent)
+    sc_cubic_on_loss(mut tx.cc, false, tx.highest_sent, tx.cc.cwnd)
+    tx.pace_tokens = std.num.max(tx.pace_tokens, tx.cc.mtu)
     tx.t3 = .None
     for i in tx.head..tx.unsent {
         tx.queue[i].gap_acked = false

@@ -80,11 +80,12 @@ pub fn mn_relay_pace_stats(c: P2pConn) -> RelayPaceStats {
         fast_rtx: c.pace.fast_rtx,
     }
 }
-priv fn mn_pace_send_frame(mut c: P2pConn, sid: u16, seq: u32, move bytes: Vec<u8>, wire: u64, now_ns: u64, mut out: Vec<P2pAction>) -> bool needs { crypto.Crypto, dtls.Dtls } {
+priv fn mn_pace_send_frame(mut c: P2pConn, i: u64, idx: u64, move bytes: Vec<u8>, wire: u64, now_ns: u64, mut out: Vec<P2pAction>) -> bool needs { crypto.Crypto, dtls.Dtls } {
     let status = mn_write(mut c, false, move bytes, now_ns, mut out)
     if status != .Sent { return false }
     let epoch = c.carrier.relay_epoch
-    mn_pace_mark_tx(mut c.carrier, sid, seq, epoch)
+    mn_pace_mark_sent_idx(mut c.carrier, i, idx, epoch, wire)
+    if idx == 0 { c.carrier.streams[i].rtx_head = false }
     c.pace.in_flight_bytes = p2p_core.mc_sat_add(c.pace.in_flight_bytes, wire)
     true
 }
@@ -101,39 +102,46 @@ priv fn mn_relay_pump(mut c: P2pConn, now_ns: u64, mut out: Vec<P2pAction>) need
             }
         }
     }
-    let blocked = false
-    let round = 0u64
-    while true {
-        let any = false
+    // Retransmission heads are exempt from the congestion window, so repair
+    // them before ordinary DATA on other streams can set the global block.
+    let blocked = for i in 0u64..n {
+        let st = c.carrier.streams[i]
+        if !st.rtx_head || mn_st_next_unsent_idx(st, epoch) != .Some(0) { continue }
+        let .Some(tx) = st.unacked.get(0) else { continue }
+        if tx.bytes.len() > mn_message_limit(c) {
+            mn_emit_abort(mut c, .Transient, mut out)
+            mn_finish(mut c, .Transient, mut out)
+            return
+        }
+        let wire = mn_relay_wire_len(tx.bytes.len())
+        if !mn_pace_can_send_data(mut c.pace, wire, now_ns, true) { break true }
+        let bytes = tx.bytes.clone()
+        if !mn_pace_send_frame(mut c, i, 0, move bytes, wire, now_ns, mut out) { break true }
+    } else { false }
+    while !blocked {
+        let progressed = false
         for i in 0u64..n {
-            let st = c.carrier.streams[i]
-            if round < st.unacked.len() {
-                any = true
-                if !blocked && st.unacked.get(round) is .Some(tx) {
-                    if tx.relay_epoch != epoch {
-                        if tx.bytes.len() > mn_message_limit(c) {
-                            mn_emit_abort(mut c, .Transient, mut out)
-                            mn_finish(mut c, .Transient, mut out)
-                            return
-                        }
-                        let wire = mn_relay_wire_len(tx.bytes.len())
-                        let head = round == 0 && st.rtx_head
-                        if !mn_pace_can_send_data(mut c.pace, wire, now_ns, head) {
-                            blocked = true
-                        } else {
-                            let sid = st.id
-                            let seq = tx.seq
-                            let bytes = tx.bytes.clone()
-                            if !mn_pace_send_frame(mut c, sid, seq, move bytes, wire, now_ns, mut out) {
-                                blocked = true
-                            }
-                        }
-                    }
+            if blocked { break }
+            let .Some(idx) = mn_st_next_unsent_idx(c.carrier.streams[i], epoch) else { continue }
+            let .Some(tx) = c.carrier.streams[i].unacked.get(idx) else { continue }
+            if tx.bytes.len() > mn_message_limit(c) {
+                mn_emit_abort(mut c, .Transient, mut out)
+                mn_finish(mut c, .Transient, mut out)
+                return
+            }
+            let wire = mn_relay_wire_len(tx.bytes.len())
+            if !mn_pace_can_send_data(mut c.pace, wire, now_ns, false) {
+                blocked = true
+            } else {
+                let bytes = tx.bytes.clone()
+                if mn_pace_send_frame(mut c, i, idx, move bytes, wire, now_ns, mut out) {
+                    progressed = true
+                } else {
+                    blocked = true
                 }
             }
         }
-        if !any || blocked { break }
-        round += 1
+        if !progressed { break }
     }
     let all_sent = true
     for i in 0u64..n {
@@ -162,13 +170,13 @@ priv fn mn_relay_pump(mut c: P2pConn, now_ns: u64, mut out: Vec<P2pAction>) need
 priv fn mn_pace_try_send_relay(mut c: P2pConn, stream_id: u16, created: bool, move frame: Vec<u8>, now_ns: u64, mut out: Vec<P2pAction>) -> p2p_core.SendResult needs { crypto.Crypto, dtls.Dtls } {
     let wire = mn_relay_wire_len(frame.len())
     let epoch = c.carrier.relay_epoch
-    mn_pace_mark_tail(mut c.carrier, stream_id, epoch)
-    if c.pace.has_unsent { mn_relay_pump(mut c, now_ns, mut out) }
-    if c.phase == .Closed {
+    let .Some(i) = mn_st_find(c.carrier, stream_id) else {
         p2p_core.mc_wipe_vec(mut frame)
-        return .Closed
+        return .WouldBlock
     }
-    if mn_stream_has_unsent(c.carrier, stream_id, epoch) || !mn_pace_can_send_data(mut c.pace, wire, now_ns, false) {
+    let tail = c.carrier.streams[i].unacked.len() - 1
+    let earlier_unsent = mn_st_next_unsent_idx(c.carrier.streams[i], epoch) != .Some(tail)
+    if earlier_unsent || !mn_pace_can_send_data(mut c.pace, wire, now_ns, false) {
         p2p_core.mc_wipe_vec(mut frame)
         mn_car_rollback(mut c.carrier, stream_id, created)
         return .WouldBlock
@@ -178,8 +186,9 @@ priv fn mn_pace_try_send_relay(mut c: P2pConn, stream_id: u16, created: bool, mo
         mn_car_rollback(mut c.carrier, stream_id, created)
         return status
     }
+    mn_pace_mark_sent_idx(mut c.carrier, i, tail, epoch, wire)
     c.pace.in_flight_bytes = p2p_core.mc_sat_add(c.pace.in_flight_bytes, wire)
-    c.pace.has_unsent = mn_car_has_unsent_relay(c.carrier)
+    if c.pace.has_unsent { c.pace.has_unsent = mn_car_has_unsent_relay(c.carrier) }
     .Sent
 }
 priv fn mn_pace_shorten_repair(mut c: P2pConn, now_ns: u64) {
@@ -238,6 +247,7 @@ priv fn mn_pace_after_frame(mut c: P2pConn, channel: bool, now_ns: u64, mut out:
     }
 }
 priv fn mn_pace_reset_link(mut c: P2pConn) {
+    c.carrier.relay_epoch = c.carrier.relay_epoch.saturating_add(1)
     c.carrier.last_acked_relay_wire = 0
     c.carrier.released_relay_wire = 0
     c.carrier.fast_rtx_sid = .None
@@ -251,17 +261,11 @@ priv fn mn_pace_reset_link(mut c: P2pConn) {
 }
 priv fn mn_pace_rewind_stream(mut c: P2pConn, idx: u64) -> bool {
     let epoch = c.carrier.relay_epoch
-    let next: std.VecDeque<CarrierTx> = std.VecDeque.new()
-    let had_data = false
-    while c.carrier.streams[idx].unacked.pop_front() is .Some(tx) {
-        had_data = true
-        if epoch != 0 && tx.relay_epoch == epoch {
-            c.pace.in_flight_bytes = p2p_core.mc_sat_sub(c.pace.in_flight_bytes, mn_relay_wire_len(tx.bytes.len()))
-            tx.relay_epoch = 0
-        }
-        next.push_back(move tx)
+    let had_data = !c.carrier.streams[idx].unacked.is_empty()
+    if epoch != 0 && c.carrier.streams[idx].sent_epoch == epoch {
+        c.pace.in_flight_bytes = p2p_core.mc_sat_sub(c.pace.in_flight_bytes, c.carrier.streams[idx].sent_wire)
     }
-    c.carrier.streams[idx].unacked = move next
+    mn_st_clear_sent(mut c.carrier.streams[idx])
     if had_data { c.carrier.streams[idx].rtx_head = true }
     if c.carrier.streams[idx].local_reset && !c.carrier.streams[idx].reset_acked {
         c.carrier.streams[idx].reset_epoch = 0
@@ -280,28 +284,31 @@ priv fn mn_pace_rewind_head(mut c: P2pConn, idx: u64) -> bool {
     let had_data = false
     let count = 0u64
     let used = 0u64
-    let n = c.carrier.streams[idx].unacked.len()
-    for k in 0u64..n {
-        let .Some(tx) = c.carrier.streams[idx].unacked.get(k) else { break }
-        if epoch == 0 || tx.relay_epoch != epoch { break }
-        let wire = mn_relay_wire_len(tx.bytes.len())
-        if count > 0 && p2p_core.mc_sat_add(used, wire) > c.pace.min_cwnd_bytes { break }
-        used = p2p_core.mc_sat_add(used, wire)
-        count += 1
-    }
-    let tmp: Vec<CarrierTx> = []
-    for _ in 0u64..count {
-        let .Some(tx) = c.carrier.streams[idx].unacked.pop_front() else { break }
-        if epoch != 0 && tx.relay_epoch == epoch {
-            c.pace.in_flight_bytes = p2p_core.mc_sat_sub(c.pace.in_flight_bytes, mn_relay_wire_len(tx.bytes.len()))
-            tx.relay_epoch = 0
+    if epoch != 0 && c.carrier.streams[idx].sent_epoch == epoch {
+        let has_hole = c.carrier.streams[idx].rtx_lo < c.carrier.streams[idx].rtx_hi
+        let limit = if has_hole { c.carrier.streams[idx].rtx_lo } else { c.carrier.streams[idx].sent_end }
+        for k in 0u64..limit {
+            let .Some(tx) = c.carrier.streams[idx].unacked.get(k) else { break }
+            let wire = mn_relay_wire_len(tx.bytes.len())
+            if !has_hole && count > 0 && p2p_core.mc_sat_add(used, wire) > c.pace.min_cwnd_bytes { break }
+            used = p2p_core.mc_sat_add(used, wire)
+            count += 1
+        }
+        if count > 0 {
+            c.carrier.streams[idx].sent_wire = p2p_core.mc_sat_sub(c.carrier.streams[idx].sent_wire, used)
+            c.pace.in_flight_bytes = p2p_core.mc_sat_sub(c.pace.in_flight_bytes, used)
+            let new_hi = if has_hole { c.carrier.streams[idx].rtx_hi } else { count }
+            if new_hi >= c.carrier.streams[idx].sent_end {
+                c.carrier.streams[idx].sent_end = 0
+                c.carrier.streams[idx].rtx_lo = 0
+                c.carrier.streams[idx].rtx_hi = 0
+                c.carrier.streams[idx].sent_wire = 0
+            } else {
+                c.carrier.streams[idx].rtx_lo = 0
+                c.carrier.streams[idx].rtx_hi = new_hi
+            }
             had_data = true
         }
-        tmp.push(move tx)
-    }
-    while tmp.len() > 0 {
-        let tx = tmp.pop() catch { std.NotFound { .. } => break }
-        c.carrier.streams[idx].unacked.push_front(move tx)
     }
     if count == 0 {
         if c.carrier.streams[idx].local_reset && !c.carrier.streams[idx].reset_acked {

@@ -1,0 +1,280 @@
+/// Deterministic integer RFC 9438 CUBIC, RFC 9406 HyStart++ and pacing.
+namespace p2p_sctp
+
+pub const SC_DEFAULT_RWND: u32 = 8_388_608
+
+priv const SC_CUBIC_BETA_NUM: u64 = 7
+priv const SC_CUBIC_BETA_DEN: u64 = 10
+priv const SC_CUBIC_FC_NUM: u64 = 17
+priv const SC_CUBIC_FC_DEN: u64 = 20
+priv const SC_CUBIC_ALPHA_NUM: u64 = 9
+priv const SC_CUBIC_ALPHA_DEN: u64 = 17
+priv const SC_CUBIC_MAX_DT_MS: u64 = 100_000
+priv const SC_MAX_CWND: u64 = 67_108_864
+priv const SC_NS_PER_MS: u64 = 1_000_000
+priv const SC_NS_PER_SEC: u64 = 1_000_000_000
+
+priv const SC_HS_MIN_RTT_THRESH_NS: u64 = 4_000_000
+priv const SC_HS_MAX_RTT_THRESH_NS: u64 = 16_000_000
+priv const SC_HS_MIN_RTT_DIVISOR: u64 = 8
+priv const SC_HS_N_RTT_SAMPLE: u32 = 8
+priv const SC_HS_CSS_ROUNDS: u32 = 5
+priv const SC_HS_LOW_CWND_SEGS: u64 = 16
+
+priv const SC_PACE_MIN_SRTT_NS: u64 = 2_000_000
+priv const SC_MAX_BURST_PKTS: u64 = 4
+priv const SC_PACE_MAX_QUANTUM_PKTS: u64 = 16
+priv const SC_PACE_MIN_WAIT_NS: u64 = 250_000
+
+struct ScCubic {
+    w_max: u64
+    cwnd_prior: u64
+    origin_bytes: u64
+    k_ms: u64
+    epoch_start_ns: Option<u64>
+    last_ack_ns: Option<u64>
+    w_est: u64
+    w_est_rem: u64
+    w_est_scaled: bool
+    cubic_rem: u64
+    idle_since_ns: Option<u64>
+}
+
+@derive(Copy)
+struct ScHyStart {
+    window_end: u32
+    has_window: bool
+    last_round_min_rtt: u64
+    cur_round_min_rtt: u64
+    sample_count: u32
+    in_css: bool
+    css_baseline_min_rtt: u64
+    css_rounds: u32
+}
+
+priv fn sc_cubic_new() -> ScCubic {
+    ScCubic {
+        w_max: 0, cwnd_prior: 0, origin_bytes: 0, k_ms: 0,
+        epoch_start_ns: .None, last_ack_ns: .None, w_est: 0, w_est_rem: 0,
+        w_est_scaled: false, cubic_rem: 0, idle_since_ns: .None,
+    }
+}
+
+priv fn sc_hystart_new() -> ScHyStart {
+    ScHyStart {
+        window_end: 0, has_window: false,
+        last_round_min_rtt: std.u64.MAX, cur_round_min_rtt: std.u64.MAX,
+        sample_count: 0, in_css: false,
+        css_baseline_min_rtt: std.u64.MAX, css_rounds: 0,
+    }
+}
+
+/// Exact floor(x^(1/3)) for every u64: 2_642_245^3 <= u64::MAX < 2_642_246^3.
+priv fn sc_icbrt(x: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = 2_642_245
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if mid * mid * mid <= x { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+priv fn sc_cubic_k_ms(diff_bytes: u64, mtu: u64) -> u64 {
+    if diff_bytes == 0 || mtu == 0 { return 0 }
+    let diff_milli = std.num.min(7_000_000_000_000u64, diff_bytes.saturating_mul(1000) / mtu)
+    sc_icbrt(diff_milli.saturating_mul(2_500_000))
+}
+
+/// 0.4 * (d_ms / 1000)^3 seconds converted to bytes, clamped at 100 s.
+priv fn sc_cubic_delta_bytes(d_ms: u64, mtu: u64) -> u64 {
+    let d = std.num.min(d_ms, SC_CUBIC_MAX_DT_MS)
+    let d3 = d * d * d
+    let milli_segs = (d3 * 2) / 5_000_000
+    milli_segs.saturating_mul(mtu) / 1000
+}
+
+priv fn sc_cubic_w(origin_bytes: u64, k_ms: u64, t_ms: u64, mtu: u64) -> u64 {
+    if t_ms < k_ms {
+        p2p_core.mc_sat_sub(origin_bytes, sc_cubic_delta_bytes(k_ms - t_ms, mtu))
+    } else {
+        std.num.min(SC_MAX_CWND, p2p_core.mc_sat_add(origin_bytes, sc_cubic_delta_bytes(t_ms - k_ms, mtu)))
+    }
+}
+
+priv fn sc_cubic_on_loss(mut c: ScCong, fast: bool, highest: u32, flight_size: u64) {
+    c.hs = sc_hystart_new()
+    c.partial_bytes_acked = 0
+    c.cubic.epoch_start_ns = .None
+    c.cubic.w_est = 0
+    c.cubic.w_est_rem = 0
+    c.cubic.w_est_scaled = false
+    c.cubic.cubic_rem = 0
+    c.cubic.idle_since_ns = .None
+    if fast {
+        let eff = std.num.min(c.cwnd, flight_size)
+        c.cubic.cwnd_prior = c.cwnd
+        if c.cubic.w_max > 0 && eff < c.cubic.w_max {
+            c.cubic.w_max = eff.saturating_mul(SC_CUBIC_FC_NUM) / SC_CUBIC_FC_DEN
+        } else {
+            c.cubic.w_max = eff
+        }
+        c.ssthresh = std.num.max(eff.saturating_mul(SC_CUBIC_BETA_NUM) / SC_CUBIC_BETA_DEN, 4 * c.mtu)
+        c.cwnd = c.ssthresh
+        c.recovery = .Some(highest)
+    } else {
+        c.cubic.cwnd_prior = 0
+        c.ssthresh = std.num.max(c.cwnd.saturating_mul(SC_CUBIC_BETA_NUM) / SC_CUBIC_BETA_DEN, 4 * c.mtu)
+        c.cwnd = c.mtu
+        c.recovery = .None
+        c.cubic.w_max = 0
+        c.cubic.origin_bytes = 0
+        c.cubic.k_ms = 0
+        c.rto = std.num.min(c.rto.saturating_add(c.rto), c.rto_max)
+    }
+}
+
+/// RFC 9406 HyStart++ round sampling, Conservative Slow Start and CSS exit.
+priv fn sc_hystart_on_ack(mut cc: ScCong, sample_ns: u64, cum_ack: u32, highest_sent: u32) {
+    if !cc.hs.has_window {
+        cc.hs.window_end = highest_sent
+        cc.hs.has_window = true
+    }
+    if cc.hs.sample_count > 0 && p2p_core.mc_seq32_le(cc.hs.window_end, cum_ack) {
+        cc.hs.last_round_min_rtt = cc.hs.cur_round_min_rtt
+        cc.hs.cur_round_min_rtt = std.u64.MAX
+        cc.hs.sample_count = 0
+        cc.hs.window_end = highest_sent
+        if cc.hs.in_css {
+            cc.hs.css_rounds += 1
+            if cc.hs.css_rounds >= SC_HS_CSS_ROUNDS {
+                cc.hs.in_css = false
+                cc.ssthresh = cc.cwnd
+                return
+            }
+        }
+    }
+    if sample_ns < cc.hs.cur_round_min_rtt { cc.hs.cur_round_min_rtt = sample_ns }
+    cc.hs.sample_count = cc.hs.sample_count.saturating_add(1)
+    if cc.hs.sample_count >= SC_HS_N_RTT_SAMPLE && cc.hs.cur_round_min_rtt != std.u64.MAX
+        && cc.hs.last_round_min_rtt != std.u64.MAX && cc.cwnd >= SC_HS_LOW_CWND_SEGS * cc.mtu {
+        if !cc.hs.in_css {
+            let thresh = std.num.clamp(cc.hs.last_round_min_rtt / SC_HS_MIN_RTT_DIVISOR, SC_HS_MIN_RTT_THRESH_NS, SC_HS_MAX_RTT_THRESH_NS)
+            if cc.hs.cur_round_min_rtt >= p2p_core.mc_sat_add(cc.hs.last_round_min_rtt, thresh) {
+                cc.hs.in_css = true
+                cc.hs.css_baseline_min_rtt = cc.hs.cur_round_min_rtt
+                cc.hs.css_rounds = 0
+            }
+        } else if cc.hs.cur_round_min_rtt < cc.hs.css_baseline_min_rtt {
+            cc.hs.in_css = false
+            cc.hs.css_baseline_min_rtt = std.u64.MAX
+            cc.hs.css_rounds = 0
+        }
+    }
+}
+
+/// RFC 9438 §§4.2-4.8 window growth: ABC slow start, HyStart++ CSS,
+/// Reno-friendly W_est and concave/convex CUBIC probing.
+priv fn sc_increase(mut c: ScCong, acked: u64, cwnd_limited: bool, now_ns: u64) {
+    let prev_ack = c.cubic.last_ack_ns
+    c.cubic.last_ack_ns = .Some(now_ns)
+    if c.cubic.epoch_start_ns is .Some(es) && now_ns < es {
+        c.cubic.epoch_start_ns = .Some(now_ns)
+    }
+    if c.recovery is .Some(_) || acked == 0 { return }
+    if !cwnd_limited {
+        if c.cubic.epoch_start_ns is .Some(es) && prev_ack is .Some(pa) && now_ns > pa {
+            c.cubic.epoch_start_ns = .Some(p2p_core.mc_sat_add(es, now_ns - pa))
+        }
+        return
+    }
+    if c.cwnd < c.ssthresh {
+        let gain = std.num.min(acked, 2 * c.mtu)
+        if c.hs.in_css {
+            let total = p2p_core.mc_sat_add(c.partial_bytes_acked, gain)
+            c.cwnd = std.num.min(SC_MAX_CWND, p2p_core.mc_sat_add(c.cwnd, total / 4))
+            c.partial_bytes_acked = total % 4
+        } else {
+            c.cwnd = std.num.min(SC_MAX_CWND, p2p_core.mc_sat_add(c.cwnd, gain))
+        }
+        return
+    }
+    if c.cubic.epoch_start_ns is .None {
+        c.cubic.epoch_start_ns = .Some(now_ns)
+        c.cubic.cubic_rem = 0
+        c.cubic.w_est = c.cwnd
+        c.cubic.w_est_rem = 0
+        c.cubic.w_est_scaled = false
+        if c.cwnd < c.cubic.w_max {
+            c.cubic.k_ms = sc_cubic_k_ms(c.cubic.w_max - c.cwnd, c.mtu)
+            c.cubic.origin_bytes = c.cubic.w_max
+        } else {
+            c.cubic.k_ms = 0
+            c.cubic.origin_bytes = c.cwnd
+        }
+    }
+    let es = if c.cubic.epoch_start_ns is .Some(v) { v } else { now_ns }
+    let t_ms = p2p_core.mc_sat_sub(now_ns, es) / SC_NS_PER_MS
+    let rtt_ms = std.num.max(1u64, c.srtt / SC_NS_PER_MS)
+    let t_next_ms = p2p_core.mc_sat_add(t_ms, rtt_ms)
+    let w_cubic_now = sc_cubic_w(c.cubic.origin_bytes, c.cubic.k_ms, t_ms, c.mtu)
+    let w_cubic_next = sc_cubic_w(c.cubic.origin_bytes, c.cubic.k_ms, t_next_ms, c.mtu)
+    let cwnd = std.num.max(1u64, c.cwnd)
+    let use_alpha = c.cubic.cwnd_prior > 0 && c.cubic.w_est < c.cubic.cwnd_prior
+    if c.cubic.w_est_scaled && !use_alpha {
+        c.cubic.w_est_rem = c.cubic.w_est_rem / SC_CUBIC_ALPHA_DEN
+        c.cubic.w_est_scaled = false
+    } else if !c.cubic.w_est_scaled && use_alpha {
+        c.cubic.w_est_rem = c.cubic.w_est_rem.saturating_mul(SC_CUBIC_ALPHA_DEN)
+        c.cubic.w_est_scaled = true
+    }
+    let a_num: u64 = if use_alpha { SC_CUBIC_ALPHA_NUM } else { 1u64 }
+    let a_den: u64 = if use_alpha { SC_CUBIC_ALPHA_DEN } else { 1u64 }
+    let est_num = p2p_core.mc_sat_add(c.cubic.w_est_rem, a_num.saturating_mul(c.mtu).saturating_mul(acked))
+    let est_den = std.num.max(1u64, a_den.saturating_mul(cwnd))
+    c.cubic.w_est = std.num.min(SC_MAX_CWND, p2p_core.mc_sat_add(c.cubic.w_est, est_num / est_den))
+    c.cubic.w_est_rem = est_num % est_den
+    if w_cubic_now < c.cubic.w_est {
+        if c.cubic.w_est > cwnd { c.cwnd = std.num.min(SC_MAX_CWND, c.cubic.w_est) }
+    } else {
+        let target = std.num.clamp(w_cubic_next, cwnd, p2p_core.mc_sat_add(cwnd, cwnd / 2))
+        let diff = p2p_core.mc_sat_sub(target, cwnd)
+        if diff > 0 {
+            let num = p2p_core.mc_sat_add(c.cubic.cubic_rem, diff.saturating_mul(acked))
+            c.cwnd = std.num.min(SC_MAX_CWND, p2p_core.mc_sat_add(c.cwnd, num / cwnd))
+            c.cubic.cubic_rem = num % cwnd
+        }
+    }
+}
+
+priv fn sc_pace_arm(mut tx: ScTx, need_len: u64, rate: u64, quantum: u64, now: u64) {
+    let target = std.num.max(need_len, quantum / 2)
+    let deficit = p2p_core.mc_sat_sub(target, tx.pace_tokens)
+    let wait = if deficit == 0 {
+        SC_PACE_MIN_WAIT_NS
+    } else {
+        let num = deficit.saturating_mul(SC_NS_PER_SEC)
+        std.num.max(SC_PACE_MIN_WAIT_NS, p2p_core.mc_sat_add(num, rate - 1) / rate)
+    }
+    tx.pace_at = .Some(p2p_core.mc_sat_add(now, wait))
+}
+
+priv fn sc_pace_rate_bps(cc: ScCong) -> u64 {
+    // Pace at 1.0x during loss recovery so fast retransmits do not re-overflow a full queue.
+    let gain_pct: u64 = if cc.recovery is .Some(_) { 100 }
+        else if cc.cwnd < cc.ssthresh && !cc.hs.in_css { 200 }
+        else { 125 }
+    let scaled = std.num.max(cc.mtu, cc.cwnd).saturating_mul(gain_pct) / 100
+    let srtt = std.num.max(1u64, cc.srtt)
+    let rate = if scaled <= std.u64.MAX / SC_NS_PER_SEC {
+        (scaled * SC_NS_PER_SEC) / srtt
+    } else {
+        (scaled / std.num.max(1u64, srtt / SC_NS_PER_MS)).saturating_mul(1000)
+    }
+    std.num.max(cc.mtu, rate)
+}
+
+priv fn sc_pace_quantum(cc: ScCong, rate_bps: u64) -> u64 {
+    let one_ms = rate_bps / 1000
+    std.num.clamp(one_ms, SC_MAX_BURST_PKTS * cc.mtu, SC_PACE_MAX_QUANTUM_PKTS * cc.mtu)
+}

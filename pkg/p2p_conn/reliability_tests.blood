@@ -222,6 +222,106 @@ test "path: direct failover to relay schedules backed-off re-probe and initiator
     assert p.left.restarts == 2 && p.right.restarts == 0
 }}
 
+test "path: initial ICE failure while relayed schedules backed-off initiator-only NeedIceRestart" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
+    // Relay-only connection with local UDP candidates that never achieved direct (had_failover == false).
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_add_local_candidate(mut p.a, mn_cand(mn_test_addr(true, 44101), 0), p.now)
+    mn_add_local_candidate(mut p.b, mn_cand(mn_test_addr(false, 44102), 0), p.now)
+    mn_relay(mut p)
+    assert mn_phase(p.a) == .RelayOnly && !p.a.path.had_failover
+    let da: Vec<P2pAction> = []
+    let db: Vec<P2pAction> = []
+    mn_transport_failed(mut p.a, .IceFailed, p.now, mut da)
+    mn_transport_failed(mut p.b, .IceFailed, p.now, mut db)
+    mn_route(mut p, true, move da)
+    mn_route(mut p, false, move db)
+    for _ in 0u64..2 { mn_tick(mut p, mn_after_ms(p.now, 5000)) }
+    assert p.left.restarts == 0 && p.right.restarts == 0
+    mn_tick(mut p, mn_after_ms(p.now, 5000))
+    assert p.left.restarts == 1 && p.right.restarts == 0
+    for _ in 0u64..6 { mn_tick(mut p, mn_after_ms(p.now, 5000)) }
+    assert p.left.restarts == 2 && p.right.restarts == 0
+
+    // Relay-only connection with NO local candidates (e.g. UDP disabled) must not schedule restarts.
+    let q = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut q)
+    mn_relay(mut q)
+    let qa: Vec<P2pAction> = []
+    mn_transport_failed(mut q.a, .IceFailed, q.now, mut qa)
+    mn_route(mut q, true, move qa)
+    for _ in 0u64..4 { mn_tick(mut q, mn_after_ms(q.now, 5000)) }
+    assert q.left.restarts == 0 && q.right.restarts == 0
+}}
+
+test "path: initial ICE failure before relay auth still arms NeedIceRestart after RelayOnly" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_add_local_candidate(mut p.a, mn_cand(mn_test_addr(true, 44201), 0), p.now)
+    mn_add_local_candidate(mut p.b, mn_cand(mn_test_addr(false, 44202), 0), p.now)
+    let ai = mn_set_relay_ready(mut p.a, true, p.now)
+    let bi = mn_set_relay_ready(mut p.b, true, p.now)
+    assert p.a.relay.ready && p.a.phase == .Connecting
+    let da: Vec<P2pAction> = []
+    mn_transport_failed(mut p.a, .IceFailed, p.now, mut da)
+    mn_route(mut p, true, move da)
+    assert p.a.phase == .Connecting && p.a.direct_failed
+    mn_route(mut p, true, move ai)
+    mn_route(mut p, false, move bi)
+    assert p.a.relay_verified && p.b.relay_verified
+    assert mn_phase(p.a) == .RelayOnly && mn_phase(p.b) == .RelayOnly
+    assert p.a.direct_reprobe is .Some(_)
+    for _ in 0u64..2 { mn_tick(mut p, mn_after_ms(p.now, 5000)) }
+    assert p.left.restarts == 0 && p.right.restarts == 0
+    mn_tick(mut p, mn_after_ms(p.now, 5000))
+    assert p.left.restarts == 1 && p.right.restarts == 0
+}}
+
+test "path: relay disconnect and reconnect preserves initial-failure reprobe eligibility" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_add_local_candidate(mut p.a, mn_cand(mn_test_addr(true, 44301), 0), p.now)
+    mn_add_local_candidate(mut p.b, mn_cand(mn_test_addr(false, 44302), 0), p.now)
+    mn_relay(mut p)
+    assert mn_phase(p.a) == .RelayOnly && !p.a.path.had_failover
+    let da: Vec<P2pAction> = []
+    mn_transport_failed(mut p.a, .IceFailed, p.now, mut da)
+    mn_route(mut p, true, move da)
+    mn_tick(mut p, mn_after_ms(p.now, 5000))
+    assert p.left.restarts == 0
+    let _ = mn_set_relay_ready(mut p.a, false, p.now)
+    let _ = mn_set_relay_ready(mut p.b, false, p.now)
+    assert p.a.direct_failed && p.a.direct_reprobe is .None
+    let re_a = mn_set_relay_ready(mut p.a, true, p.now)
+    let re_b = mn_set_relay_ready(mut p.b, true, p.now)
+    mn_route(mut p, true, move re_a)
+    mn_route(mut p, false, move re_b)
+    assert p.a.relay_verified && p.b.relay_verified && mn_phase(p.a) == .RelayOnly
+    assert p.a.direct_reprobe is .Some(_)
+    for _ in 0u64..2 { mn_tick(mut p, mn_after_ms(p.now, 5000)) }
+    assert p.left.restarts == 0 && p.right.restarts == 0
+    mn_tick(mut p, mn_after_ms(p.now, 5000))
+    assert p.left.restarts == 1 && p.right.restarts == 0
+}}
+
+test "path: removing all local candidates cancels initial-failure NeedIceRestart" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    mn_add_local_candidate(mut p.a, mn_cand(mn_test_addr(true, 44401), 0), p.now)
+    mn_add_local_candidate(mut p.b, mn_cand(mn_test_addr(false, 44402), 0), p.now)
+    mn_relay(mut p)
+    let da: Vec<P2pAction> = []
+    mn_transport_failed(mut p.a, .IceFailed, p.now, mut da)
+    mn_route(mut p, true, move da)
+    assert p.a.direct_reprobe is .Some(_)
+    let empty: Vec<p2p_ice.Candidate> = []
+    let _ = mn_replace_local_candidates(mut p.a, empty, p.now)
+    assert p.a.ice.local_candidates.is_empty()
+    for _ in 0u64..3 { mn_tick(mut p, mn_after_ms(p.now, 5000)) }
+    assert p.left.restarts == 0 && p.right.restarts == 0
+    assert p.a.direct_reprobe is .None
+}}
+
 test "signaling: simultaneous offer glare resolves cleanly and stale SDP o= versions are rejected" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)

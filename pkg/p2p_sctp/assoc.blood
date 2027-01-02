@@ -58,7 +58,7 @@ pub fn sc_new(client: bool, seed: [u8; 32]) -> ScAssoc needs { crypto.Crypto } {
     let secret: [u8; 32] = [0u8; 32]
     defer p2p_core.mc_wipe(mut secret)
     prng.fill(mut secret)
-    let local = ScInit { init_tag: tag, a_rwnd: 4194304, out_streams: 1024, in_streams: 1024, init_tsn: tsn }
+    let local = ScInit { init_tag: tag, a_rwnd: SC_DEFAULT_RWND, out_streams: 1024, in_streams: 1024, init_tsn: tsn }
     let peer = ScInit { init_tag: 0, a_rwnd: 0, out_streams: 0, in_streams: 0, init_tsn: 0 }
     ScAssoc {
         state: .Closed, client, finished: false, local_port: SC_PORT, remote_port: SC_PORT,
@@ -440,6 +440,9 @@ pub fn sc_next_deadline_ns(a: ScAssoc) -> Option<u64> {
     t = sc_earlier(t, a.rx.delayed_sack)
     if sc_live(a) { t = sc_earlier(t, a.heartbeat_at) }
     if a.reset is .Some(r) { t = sc_earlier(t, .Some(r.deadline)) }
+    if sc_live(a) && (a.tx.unsent < a.tx.queue.len() || a.tx.rtx_count > 0) {
+        t = sc_earlier(t, a.tx.pace_at)
+    }
     t
 }
 
@@ -469,6 +472,10 @@ pub fn sc_on_timer(mut a: ScAssoc, now_ns: u64) -> Vec<SctpOut> {
         sc_emit_all(mut out, sc_flush(mut a.tx, now_ns))
     }
     if a.state == .Established && sc_enqueue_acks(mut a) {
+        sc_emit_all(mut out, sc_flush(mut a.tx, now_ns))
+    }
+    if sc_live(a) && sc_due(a.tx.pace_at, now_ns) {
+        a.tx.pace_at = .None
         sc_emit_all(mut out, sc_flush(mut a.tx, now_ns))
     }
     if !sc_reset_timer(mut a, now_ns, mut out) {
