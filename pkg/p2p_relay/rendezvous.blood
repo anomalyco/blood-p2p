@@ -115,7 +115,8 @@ priv fn mr_pair_sign_msg(seq: u64, status: u8, host_pub: [u8; 32]) -> [u8; 63] {
     msg
 }
 
-priv fn mr_pair_verify(lookup_pub: [u8; 32], seq: u64, status: u8, host_pub: [u8; 32], sig: [u8; 64]) -> bool needs { crypto.Crypto } {
+/// Strictly verifies a `pair_publish` / `pair_found` rendezvous record signature under `lookup_pub`.
+pub fn mr_pair_verify(lookup_pub: [u8; 32], seq: u64, status: u8, host_pub: [u8; 32], sig: [u8; 64]) -> bool needs { crypto.Crypto } {
     if !mr_pair_status_valid(status) { return false }
     let msg = mr_pair_sign_msg(seq, status, host_pub)
     p2p_core.mc_ed25519_verify(lookup_pub, msg, sig)

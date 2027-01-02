@@ -27,7 +27,17 @@ import {
   BP_ACT_SEND_RELAY,
   BP_ACT_SEND_SIGNAL,
   BP_ACT_SEND_UDP,
+  BP_ERR_AUTH,
+  BP_ERR_BAD_STATE,
+  BP_ERR_BUF_TOO_SMALL,
+  BP_ERR_IDENTITY,
+  BP_ERR_INVALID,
   BP_ERR_INVALID_FORMAT,
+  BP_OK,
+  BP_PAIR_ENROLL_RESP_MAX_LEN,
+  BP_PAIR_JOINER_START_MAX_LEN,
+  BP_PAIR_KEYS_LEN,
+  BP_PAIR_TOKEN_BYTES,
   SendBatchWriter,
   decodePollBatch,
   formatIpv4Be,
@@ -2157,5 +2167,220 @@ describe("BrowserEndpoint & BrowserConn", () => {
       b.close()
       rtc.restore()
     }
+  })
+})
+
+describe("bp_pair_* native FFI (token-pair-v1.json)", () => {
+  const lib = loadBloodP2p()
+  const te = new TextEncoder()
+  const td = new TextDecoder("utf-8", { fatal: true })
+  const hex = (s: string) => new Uint8Array(Buffer.from(s, "hex"))
+  const u16be = (b: Uint8Array, off: number) => (b[off]! << 8) | b[off + 1]!
+
+  function decodeEnrollRespBody(buf: Uint8Array) {
+    const serverPubHex = toHex(buf.subarray(0, 32))
+    let pos = 32
+    const readStr = () => {
+      const n = u16be(buf, pos)
+      pos += 2
+      const s = td.decode(buf.subarray(pos, pos + n))
+      pos += n
+      return s
+    }
+    const deviceId = readStr()
+    const assignedName = readStr()
+    const count = u16be(buf, pos)
+    pos += 2
+    const relayUrls: string[] = []
+    for (let i = 0; i < count; i++) relayUrls.push(readStr())
+    const serverName = pos < buf.byteLength ? readStr() : ""
+    let extHex = ""
+    if (pos < buf.byteLength) {
+      const n = u16be(buf, pos)
+      pos += 2
+      extHex = toHex(buf.subarray(pos, pos + n))
+      pos += n
+    }
+    expect(pos).toBe(buf.byteLength)
+    return { serverPubHex, deviceId, assignedName, relayUrls, serverName, extHex }
+  }
+
+  test("token parse, derive, joiner start/finish/free, and negative vectors via cdylib", async () => {
+    const vectors = await Bun.file(new URL("../../../vectors/token-pair-v1.json", import.meta.url)).json()
+    const raw = new Uint8Array(BP_PAIR_TOKEN_BYTES)
+    const short15 = new Uint8Array(15)
+
+    for (const v of vectors.token_encodings) {
+      const inp = te.encode(v.token)
+      expect(lib.bp_pair_token_parse(slicePtr(inp), BigInt(inp.byteLength), slicePtr(raw), 16n)).toBe(16)
+      expect(toHex(raw)).toBe(v.bytes_hex)
+    }
+    for (const v of vectors.url_parse_valid) {
+      const inp = te.encode(v.input)
+      expect(lib.bp_pair_token_parse(slicePtr(inp), BigInt(inp.byteLength), slicePtr(raw), 16n)).toBe(16)
+      expect(toHex(raw)).toBe(v.bytes_hex)
+    }
+    for (const v of vectors.url_parse_invalid) {
+      const inp = te.encode(v.input)
+      expect(lib.bp_pair_token_parse(slicePtr(inp), BigInt(inp.byteLength), slicePtr(raw), 16n)).toBe(BP_ERR_INVALID_FORMAT)
+    }
+    // Short output buffer & (NULL, 0) input/output.
+    const validTok = te.encode(vectors.session.token)
+    expect(lib.bp_pair_token_parse(slicePtr(validTok), BigInt(validTok.byteLength), slicePtr(short15), 15n)).toBe(BP_ERR_BUF_TOO_SMALL)
+    expect(lib.bp_pair_token_parse(slicePtr(validTok), BigInt(validTok.byteLength), null, 0n)).toBe(BP_ERR_BUF_TOO_SMALL)
+    expect(lib.bp_pair_token_parse(null, 0n, slicePtr(raw), 16n)).toBe(BP_ERR_INVALID_FORMAT)
+
+    // Key derivation.
+    const s = vectors.session
+    const tokBytes = hex(s.token_hex)
+    const keys = new Uint8Array(BP_PAIR_KEYS_LEN)
+    const short95 = new Uint8Array(95)
+    expect(lib.bp_pair_token_derive(slicePtr(short15), 15n, slicePtr(keys), 96n)).toBe(BP_ERR_INVALID)
+    expect(lib.bp_pair_token_derive(slicePtr(tokBytes), 16n, slicePtr(short95), 95n)).toBe(BP_ERR_BUF_TOO_SMALL)
+    expect(lib.bp_pair_token_derive(slicePtr(tokBytes), 16n, slicePtr(keys), 96n)).toBe(96)
+    expect(toHex(keys.subarray(0, 32))).toBe(s.lookup_pub_hex)
+    expect(toHex(keys.subarray(32, 64))).toBe(s.lookup_hash_hex)
+    expect(toHex(keys.subarray(64, 96))).toBe(s.psk_hex)
+
+    // Joiner start + finish (full session).
+    const joinerSk = hex(s.joiner_sk_hex)
+    const serverPub = hex(s.server_pub_hex)
+    const wrongPub = hex(s.joiner_pub_hex)
+    const rand64 = hex(s.nonce_j_hex + s.eph_j_sk_hex)
+    const role = te.encode(s.enroll_req.role)
+    const name = te.encode(s.enroll_req.name)
+    const platform = te.encode(s.enroll_req.platform)
+    const startOut = new Uint8Array(BP_PAIR_JOINER_START_MAX_LEN)
+    const respFrame = hex(s.token_resp_hex)
+    const bodyOut = new Uint8Array(BP_PAIR_ENROLL_RESP_MAX_LEN)
+
+    const start = () => {
+      const n = lib.bp_pair_joiner_start(
+        slicePtr(keys), 96n,
+        slicePtr(joinerSk), 32n,
+        slicePtr(role), BigInt(role.byteLength),
+        slicePtr(name), BigInt(name.byteLength),
+        slicePtr(platform), BigInt(platform.byteLength),
+        slicePtr(rand64), 64n,
+        slicePtr(startOut), BigInt(startOut.byteLength),
+      )
+      expect(n).toBeGreaterThan(8)
+      const handle = new DataView(startOut.buffer, startOut.byteOffset, 8).getBigUint64(0, true)
+      expect(handle).not.toBe(0n)
+      return { handle, req: startOut.slice(8, n) }
+    }
+
+    // Short start output buffer.
+    expect(
+      lib.bp_pair_joiner_start(
+        slicePtr(keys), 96n, slicePtr(joinerSk), 32n,
+        slicePtr(role), BigInt(role.byteLength),
+        slicePtr(name), BigInt(name.byteLength),
+        slicePtr(platform), BigInt(platform.byteLength),
+        slicePtr(rand64), 64n,
+        slicePtr(short95), 95n,
+      ),
+    ).toBe(BP_ERR_BUF_TOO_SMALL)
+
+    const j1 = start()
+    try {
+      expect(toHex(j1.req)).toBe(s.token_req_hex)
+      // Short finish buffer does not consume the session; retry succeeds.
+      expect(
+        lib.bp_pair_joiner_finish(j1.handle, slicePtr(respFrame), BigInt(respFrame.byteLength), slicePtr(serverPub), 32n, slicePtr(short15), 15n),
+      ).toBe(BP_ERR_BUF_TOO_SMALL)
+      const bn = lib.bp_pair_joiner_finish(
+        j1.handle, slicePtr(respFrame), BigInt(respFrame.byteLength), slicePtr(serverPub), 32n, slicePtr(bodyOut), BigInt(bodyOut.byteLength),
+      )
+      expect(bn).toBe(respFrame.byteLength - 146)
+      expect(decodeEnrollRespBody(bodyOut.subarray(0, bn))).toEqual({
+        serverPubHex: s.server_pub_hex,
+        deviceId: s.enroll_resp.device_id,
+        assignedName: s.enroll_resp.assigned_name,
+        relayUrls: s.enroll_resp.relay_urls,
+        serverName: s.enroll_resp.server_name,
+        extHex: s.enroll_resp.ext_hex,
+      })
+      // Replay rejected.
+      expect(
+        lib.bp_pair_joiner_finish(j1.handle, slicePtr(respFrame), BigInt(respFrame.byteLength), slicePtr(serverPub), 32n, slicePtr(bodyOut), BigInt(bodyOut.byteLength)),
+      ).toBe(BP_ERR_BAD_STATE)
+    } finally {
+      expect(lib.bp_pair_joiner_free(j1.handle)).toBe(BP_OK)
+    }
+    expect(lib.bp_pair_joiner_free(j1.handle)).toBe(BP_ERR_INVALID)
+
+    // Minimal session (empty name/platform passed as (NULL, 0), no trailing server_name/ext).
+    const m = vectors.minimal_session
+    const mTok = te.encode(m.token)
+    const mRaw = new Uint8Array(16)
+    const mKeys = new Uint8Array(96)
+    expect(lib.bp_pair_token_parse(slicePtr(mTok), BigInt(mTok.byteLength), slicePtr(mRaw), 16n)).toBe(16)
+    expect(lib.bp_pair_token_derive(slicePtr(mRaw), 16n, slicePtr(mKeys), 96n)).toBe(96)
+    const workerRole = te.encode("worker")
+    const mn = lib.bp_pair_joiner_start(
+      slicePtr(mKeys), 96n, slicePtr(joinerSk), 32n,
+      slicePtr(workerRole), BigInt(workerRole.byteLength),
+      null, 0n, null, 0n,
+      slicePtr(rand64), 64n,
+      slicePtr(startOut), BigInt(startOut.byteLength),
+    )
+    expect(mn).toBeGreaterThan(8)
+    const mh = new DataView(startOut.buffer, startOut.byteOffset, 8).getBigUint64(0, true)
+    try {
+      expect(toHex(startOut.subarray(8, mn))).toBe(m.token_req_hex)
+      const mResp = hex(m.token_resp_hex)
+      const mbn = lib.bp_pair_joiner_finish(
+        mh, slicePtr(mResp), BigInt(mResp.byteLength), slicePtr(serverPub), 32n, slicePtr(bodyOut), BigInt(bodyOut.byteLength),
+      )
+      expect(mbn).toBe(mResp.byteLength - 146)
+      expect(decodeEnrollRespBody(bodyOut.subarray(0, mbn))).toEqual({
+        serverPubHex: s.server_pub_hex,
+        deviceId: "w1",
+        assignedName: "",
+        relayUrls: [],
+        serverName: "",
+        extHex: "",
+      })
+    } finally {
+      expect(lib.bp_pair_joiner_free(mh)).toBe(BP_OK)
+    }
+
+    // Wrong expected_host_pub, bad host sig, low-order eph_h, and tampered MAC.
+    const jWrong = start()
+    expect(lib.bp_pair_joiner_finish(jWrong.handle, slicePtr(respFrame), BigInt(respFrame.byteLength), slicePtr(wrongPub), 32n, slicePtr(bodyOut), BigInt(bodyOut.byteLength))).toBe(BP_ERR_IDENTITY)
+    expect(lib.bp_pair_joiner_free(jWrong.handle)).toBe(BP_OK)
+
+    const badSigResp = hex(vectors.negative_frames.bad_host_sig_resp_hex)
+    const jSig = start()
+    expect(lib.bp_pair_joiner_finish(jSig.handle, slicePtr(badSigResp), BigInt(badSigResp.byteLength), slicePtr(serverPub), 32n, slicePtr(bodyOut), BigInt(bodyOut.byteLength))).toBe(BP_ERR_AUTH)
+    expect(lib.bp_pair_joiner_free(jSig.handle)).toBe(BP_OK)
+
+    const lowOrderResp = hex(vectors.negative_frames.low_order_eph_h_resp_hex)
+    const jLo = start()
+    expect(lib.bp_pair_joiner_finish(jLo.handle, slicePtr(lowOrderResp), BigInt(lowOrderResp.byteLength), slicePtr(serverPub), 32n, slicePtr(bodyOut), BigInt(bodyOut.byteLength))).toBe(BP_ERR_INVALID)
+    expect(lib.bp_pair_joiner_free(jLo.handle)).toBe(BP_OK)
+
+    const badMacResp = respFrame.slice()
+    badMacResp[badMacResp.byteLength - 1]! ^= 1
+    const jMac = start()
+    expect(lib.bp_pair_joiner_finish(jMac.handle, slicePtr(badMacResp), BigInt(badMacResp.byteLength), slicePtr(serverPub), 32n, slicePtr(bodyOut), BigInt(bodyOut.byteLength))).toBe(BP_ERR_AUTH)
+    expect(lib.bp_pair_joiner_free(jMac.handle)).toBe(BP_OK)
+  })
+
+  test("bp_pair_record_verify checks pair_found strictly via cdylib", async () => {
+    const lookupId = await identityFromSeed(randomSeed())
+    const hostPub = (await identityFromSeed(randomSeed())).publicKey
+    const sig = await signPairPublish(lookupId, 42, "open", hostPub)
+    expect(lib.bp_pair_record_verify(slicePtr(lookupId.publicKey), 32n, 42n, PAIR_STATUS_BYTE.open, slicePtr(hostPub), 32n, slicePtr(sig), 64n)).toBe(BP_OK)
+    expect(lib.bp_pair_record_verify(slicePtr(lookupId.publicKey), 32n, 43n, PAIR_STATUS_BYTE.open, slicePtr(hostPub), 32n, slicePtr(sig), 64n)).toBe(BP_ERR_AUTH)
+    expect(lib.bp_pair_record_verify(slicePtr(lookupId.publicKey), 32n, 42n, PAIR_STATUS_BYTE.used, slicePtr(hostPub), 32n, slicePtr(sig), 64n)).toBe(BP_ERR_AUTH)
+    expect(lib.bp_pair_record_verify(slicePtr(lookupId.publicKey), 32n, 42n, 99, slicePtr(hostPub), 32n, slicePtr(sig), 64n)).toBe(BP_ERR_INVALID)
+    // Reject (A = I, R = I, S = 0).
+    const idPt = new Uint8Array(32)
+    idPt[0] = 1
+    const idSig = new Uint8Array(64)
+    idSig[0] = 1
+    expect(lib.bp_pair_record_verify(slicePtr(idPt), 32n, 1n, PAIR_STATUS_BYTE.open, slicePtr(hostPub), 32n, slicePtr(idSig), 64n)).toBe(BP_ERR_AUTH)
   })
 })

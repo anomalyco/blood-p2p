@@ -159,7 +159,7 @@ jobs:
           blood --no-color build p2p_ffi.main --emit cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.so
           bp_count="$(nm -D --defined-only .build/libblood_p2p.so | awk '$3 ~ /^bp_/ { print $3 }' | wc -l | tr -d ' ')"
           echo "bp_* exports: $bp_count"
-          test "$bp_count" -eq 42
+          test "$bp_count" -eq 48
           if readelf -d .build/libblood_p2p.so | grep NEEDED | grep -qiE 'libcrypto|libssl'; then
             echo "::error::libblood_p2p.so dynamically links libcrypto/libssl"
             exit 1
@@ -317,8 +317,8 @@ jobs:
           printf '%s\n' "$bp_exports"
           bp_count="$(printf '%s\n' "$bp_exports" | sed '/^$/d' | wc -l | tr -d ' ')"
           echo "libblood_p2p.so bp_* exports: $bp_count"
-          if [ "$bp_count" -ne 42 ]; then
-            echo "::error::expected 42 bp_* exports, got $bp_count"
+          if [ "$bp_count" -ne 48 ]; then
+            echo "::error::expected 48 bp_* exports, got $bp_count"
             exit 1
           fi
 
@@ -344,7 +344,7 @@ jobs:
           lipo -info .build/libblood_p2p-x64.dylib
           x64_exports="$(nm -gU .build/libblood_p2p-x64.dylib | grep -c ' _bp_')"
           echo "libblood_p2p-x64.dylib bp_* exports: $x64_exports"
-          test "$x64_exports" -eq 42
+          test "$x64_exports" -eq 48
           # Omit --frozen so Blood can fetch pinned ios-arm64 / ios-sim-arm64 crypto.awslc archives on demand.
           for spec in macos-arm64:macos-arm64 ios-arm64:ios-arm64 ios-sim-arm64:ios-arm64-simulator; do
             t=${spec%%:*}; label=${spec#*:}
@@ -510,7 +510,7 @@ jobs:
           if ($rc -ne 0) { throw "llvm-readobj failed: $rc" }
           $bmExports = @($expLines | Where-Object { $_ -match '^\s*Name:\s+bp_' })
           Write-Host "blood_p2p.dll bp_* exports: $($bmExports.Count)"
-          if ($bmExports.Count -ne 42) { throw "expected 42 bp_* exports, got $($bmExports.Count)" }
+          if ($bmExports.Count -ne 48) { throw "expected 48 bp_* exports, got $($bmExports.Count)" }
 
           $prodFiles = @(Get-ChildItem -LiteralPath 'pkg' -Recurse -File -Filter '*.blood' | Where-Object { $_.Name -notlike '*_tests.blood' })
           foreach ($pf in $prodFiles) {
