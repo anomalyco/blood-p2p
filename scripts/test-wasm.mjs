@@ -35,6 +35,29 @@ assert.equal(api.bp_conn_free(first, a), 0)
 const replacement = open(first, 3)
 assert.ok(api.bp_conn_free(first, a) < 0, "stale connection accepted")
 assert.equal(api.bp_conn_free(first, replacement), 0)
+// Matching engine-local slot, generation, seed and time must not repeat ICE
+// credentials. Use fresh engines so both local generations start at one.
+function credentials() {
+  const engine = api.bp_engine_new(1)
+  const conn = api.bp_conn_new(engine, 1, 0, ptr, 32, 1_700_000_000n, 1n)
+  assert.notEqual(conn, 0n)
+  const out = api.blood_alloc(4096, 16) >>> 0
+  assert.notEqual(out, 0)
+  const n = api.bp_conn_create_offer(engine, conn, 2n, out, 4096)
+  assert.ok(n > 0 && n <= 4096)
+  const sdp = new TextDecoder().decode(new Uint8Array(api.memory.buffer, out, n))
+  api.blood_free(out, 4096)
+  assert.equal(api.bp_engine_free(engine), 0)
+  return ["ufrag", "pwd"].map(field => {
+    const match = sdp.match(new RegExp(`^a=ice-${field}:(\\S+)`, "m"))
+    assert.ok(match)
+    return match[1]
+  })
+}
+const before = credentials()
+const after = credentials()
+assert.notEqual(before[0], after[0])
+assert.notEqual(before[1], after[1])
 new Uint8Array(api.memory.buffer, ptr, 64).fill(0)
 api.blood_free(ptr, 64)
 assert.equal(api.bp_engine_free(second), 0)

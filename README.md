@@ -29,6 +29,8 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture and design over
 
 ## Security and migration
 
+- Native and WASM FFI callers should pass 64 bytes to `bp_conn_new`: the identity seed followed by 32 fresh cryptographically random bytes for each connection. The 32-byte shortcut separates engines within a running instance only. Never reuse a master seed across process or module restarts. Bun supplies fresh randomness automatically.
+
 - `p2p_endpoint.me_config` starts dial-only. Set `cfg.listen = true` to receive new offers. Set `authorize` or `manual_authorize` to enforce your application's admission policy. At this point the peer key is a signaling claim. `me_authorize_offer` returns a provisional handle; wait for `Connected`. Automatic `IncomingConn` and `me_accept` delivery now wait for connection establishment. Raw DataChannels require application authentication.
 - By default, signaled private-network and loopback destinations are blocked. Only enable `allow_lan` or `allow_loopback` for trusted use cases. Blood 0.0.28's UDP API does not expose packet destination metadata, so the native endpoint binds one concrete IPv4 address. Set `bind_v6` explicitly for non-loopback IPv6. Rebind the endpoint if the chosen interface disappears.
 - Stream IDs retire for the lifetime of the connection. An opener can allocate at most 32,768 IDs of its parity. Reconnect on exhaustion. Native and WASM handles are opaque and scoped to one loaded library or module. Native callers must check `blood_last_trap_code()` on the calling thread immediately after each export, before using the result or output buffers.
