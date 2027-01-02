@@ -3,8 +3,77 @@ export const DEFAULT_STUN_ADDR = "p2p.anoma.ly:3478"
 
 /** Maximum payload of a binary `relay_data` WebSocket frame (64 KiB). */
 export const MAX_RELAY_DATA_BYTES = 65_536
-/** Minimum relay_data payload (25 B relay AEAD + 14 B carrier header + 96 B identity proof). */
-export const MIN_RELAY_DATA_BYTES = 135
+/** Minimum `relay_data` payload (16 KiB; fits `MAX_ID_PROOF_BYTES` + future PQ handshake frames). */
+export const MIN_RELAY_DATA_BYTES = 16_384
+
+/** Canonical signature algorithm IDs matching `pkg/p2p_core/identity.blood`. */
+export const SigAlg = {
+  /** Ed25519 (32 B pubkey, 64 B sig — active). */
+  Ed25519: 0x01,
+  /** ECDSA P-384 with SHA-384 (reserved). */
+  EcdsaP384Sha384: 0x02,
+  /** ML-DSA-65 (1,952 B pubkey, 3,309 B sig — reserved). */
+  MlDsa65: 0x03,
+  /** ML-DSA-87 (2,592 B pubkey, 4,627 B sig — reserved). */
+  MlDsa87: 0x04,
+  /** Composite Ed25519 + ML-DSA-65 (reserved). */
+  Ed25519MlDsa65: 0x05,
+  /** Composite P-384 + ML-DSA-65 (reserved). */
+  P384MlDsa65: 0x06,
+} as const
+export type SigAlgId = (typeof SigAlg)[keyof typeof SigAlg]
+
+/** Canonical key-exchange / KEM suite IDs matching `pkg/p2p_core/identity.blood`. */
+export const KexSuite = {
+  /** X25519 (32 B init / 32 B resp — active). */
+  X25519: 0x01,
+  /** X25519MLKEM768 (1,216 B ek / 1,120 B ct — reserved). */
+  X25519MlKem768: 0x02,
+  /** SecP384r1MLKEM1024 (reserved). */
+  SecP384r1MlKem1024: 0x03,
+  /** ML-KEM-768 (reserved). */
+  MlKem768: 0x04,
+  /** ML-KEM-1024 (reserved). */
+  MlKem1024: 0x05,
+} as const
+export type KexSuiteId = (typeof KexSuite)[keyof typeof KexSuite]
+
+/** Canonical AEAD suite IDs matching `pkg/p2p_core/identity.blood`. */
+export const AeadAlg = {
+  /** ChaCha20-Poly1305 (256-bit key — active in `relay_sec`). */
+  ChaCha20Poly1305: 0x01,
+  /** AES-256-GCM (256-bit key — active in `opencode-pair-token/2`). */
+  Aes256Gcm: 0x02,
+} as const
+export type AeadAlgId = (typeof AeadAlg)[keyof typeof AeadAlg]
+
+/** Maximum accepted encoded identity public key length in bytes. */
+export const MAX_PUBKEY_BYTES = 4096
+/** Maximum accepted encoded identity signature length in bytes. */
+export const MAX_SIG_BYTES = 8192
+/** Maximum accepted encoded key-exchange share / KEM `ek` or `ct` length in bytes. */
+export const MAX_KEX_BYTES = 4096
+/** Domain separator for canonical 32-byte hashed `peer_id` / `lookup_id`. */
+export const PEER_ID_DOMAIN = "blood-p2p.v2.peer-id"
+
+const PEER_ID_DOMAIN_BYTES = new TextEncoder().encode(PEER_ID_DOMAIN)
+
+/**
+ * Computes the canonical 32-byte hashed routing and pinning address:
+ * `SHA-256("blood-p2p.v2.peer-id" || 0x00 || sig_alg:u8 || pubKey)`.
+ * Pure WebCrypto (safe in browsers, Bun, and Node).
+ */
+export async function computePeerId(sigAlg: number, pubKey: Uint8Array): Promise<Uint8Array> {
+  if (!Number.isInteger(sigAlg) || sigAlg < 0 || sigAlg > 255) {
+    throw new RangeError("sigAlg must be a u8 (0..=255)")
+  }
+  const buf = new Uint8Array(PEER_ID_DOMAIN_BYTES.length + 2 + pubKey.byteLength)
+  buf.set(PEER_ID_DOMAIN_BYTES, 0)
+  buf[PEER_ID_DOMAIN_BYTES.length] = 0x00
+  buf[PEER_ID_DOMAIN_BYTES.length + 1] = sigAlg
+  buf.set(pubKey, PEER_ID_DOMAIN_BYTES.length + 2)
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", buf))
+}
 /** Default per-connection advertised data TX buffer (448 KiB). */
 export const DEFAULT_MAX_TX_BUF_BYTES = 458_752
 /** Default signaling per-peer token bucket refill rate (tokens per second). */
@@ -35,7 +104,7 @@ export interface RelayLimits {
 
 /** Decoded `relay_bp` backpressure notification from the relay. */
 export interface RelayBackpressure {
-  readonly peerKey: Uint8Array
+  readonly peerId: Uint8Array
   readonly flags: number
   readonly availBytes: number
 }
@@ -163,7 +232,10 @@ export class StreamResetError extends Error {
 
 /** Joiner's device enrollment payload (`role` is an open string, e.g. `"worker"` or `"client"`). */
 export interface EnrollReq {
-  readonly ed25519Pub: Uint8Array
+  /** Signature algorithm ID (e.g. `SigAlg.Ed25519`). */
+  readonly deviceSigAlg: number
+  /** Raw encoded device public key (`1..=4096` bytes; 32 B for Ed25519). */
+  readonly devicePub: Uint8Array
   readonly role: string
   readonly name: string
   readonly platform: string
@@ -171,6 +243,9 @@ export interface EnrollReq {
 
 /** Host's device enrollment reply payload. */
 export interface EnrollResp {
+  /** Signature algorithm ID (e.g. `SigAlg.Ed25519`). */
+  readonly serverSigAlg: number
+  /** Raw encoded server public key (`1..=4096` bytes; 32 B for Ed25519). */
   readonly serverPub: Uint8Array
   readonly deviceId: string
   readonly assignedName: string
@@ -245,14 +320,14 @@ export function fromHex(hex: string): Uint8Array {
   return out
 }
 
-export function normalizePeerKey(key: Uint8Array | string): { bytes: Uint8Array; hex: string } {
-  if (typeof key === "string") {
-    if (key.length !== 64) throw new RangeError("peer key hex must be 64 characters")
-    const bytes = fromHex(key)
-    return { bytes, hex: key.toLowerCase() }
+export function normalizePeerId(id: Uint8Array | string): { bytes: Uint8Array; hex: string } {
+  if (typeof id === "string") {
+    if (id.length !== 64) throw new RangeError("peer ID hex must be 64 characters")
+    const bytes = fromHex(id)
+    return { bytes, hex: id.toLowerCase() }
   }
-  if (key.byteLength !== 32) throw new RangeError("peer key must be 32 bytes")
-  const bytes = new Uint8Array(key)
+  if (id.byteLength !== 32) throw new RangeError("peer ID must be 32 bytes")
+  const bytes = new Uint8Array(id)
   return { bytes, hex: toHex(bytes) }
 }
 

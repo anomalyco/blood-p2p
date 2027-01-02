@@ -1,4 +1,4 @@
-/// Exported pure sans-I/O `opencode-pair-token/1` (`p2p_pair`) and rendezvous
+/// Exported pure sans-I/O `opencode-pair-token/2` (`p2p_pair`) and rendezvous
 /// verification entrypoints for `p2p_ffi`, backed by `crypto.awslc.Live`.
 namespace p2p_ffi
 
@@ -14,8 +14,8 @@ pub fn bp_pair_token_parse(input: [u8], mut out: [u8]) -> i32 {
     p2p_ffi_core.bp_pair_token_parse_impl(input, mut out)
 }
 
-/// Derives `opencode-pair-token/1` keys from a 16-byte raw `token` (RFC 5869 HKDF-SHA256)
-/// and writes `[lookup_pub: 32][lookup_hash: 32][psk: 32]` (96 bytes) into `out`.
+/// Derives `opencode-pair-token/2` keys from a 16-byte raw `token` (RFC 5869 HKDF-SHA256)
+/// and writes `[lookup_pub: 32][lookup_id: 32][psk: 32]` (96 bytes) into `out`.
 /// The intermediate `lookup_seed` is wiped and not emitted.
 /// Returns `96` on success, `-1` (`BP_ERR_INVALID`) if `token` is not 16 bytes,
 /// or `-2` (`BP_ERR_BUF_TOO_SMALL`) if `out` is smaller than 96 bytes.
@@ -28,7 +28,7 @@ pub fn bp_pair_token_derive(token: [u8], mut out: [u8]) -> i32 {
 }
 
 /// Strictly verifies the Ed25519 signature on a `pair_found` / `pair_publish` rendezvous
-/// record over `"blood-p2p.v1.pair-pub" || 0x00 || u64_be(seq) || status || host_pub(32)`.
+/// record over `"blood-p2p.v2.pair-pub" || 0x00 || sig_alg || u64_be(seq) || status || host_peer_id(32)`.
 /// Rejects non-canonical `S >= L`, `y >= p`, `-0`, and all 8 small-order torsion points
 /// on both `lookup_pub` and `R`.
 /// `lookup_pub` and `host_pub` must be 32 bytes, `sig` must be 64 bytes, and `status`
@@ -37,16 +37,16 @@ pub fn bp_pair_token_derive(token: [u8], mut out: [u8]) -> i32 {
 /// or `-12` (`BP_ERR_AUTH`) when signature verification fails.
 @export("bp_pair_record_verify")
 pub fn bp_pair_record_verify(
-    lookup_pub: [u8], seq: u64, status: u8, host_pub: [u8], sig: [u8],
+    sig_alg: u8, lookup_pub: [u8], seq: u64, status: u8, host_peer_id: [u8], sig: [u8],
 ) -> i32 {
     provide { crypto.awslc.Sys, crypto.awslc.Live } {
-        p2p_ffi_core.bp_pair_record_verify_impl(lookup_pub, seq, status, host_pub, sig)
+        p2p_ffi_core.bp_pair_record_verify_impl(sig_alg, lookup_pub, seq, status, host_peer_id, sig)
     }
 }
 
-/// Starts a single-use `opencode-pair-token/1` joiner session and writes
+/// Starts a single-use `opencode-pair-token/2` joiner session and writes
 /// `[handle: u64_le][token_req_frame: 217..=536 B]` (at most 544 bytes) into `out`.
-/// - `keys`: 96-byte output of `bp_pair_token_derive` (`[lookup_pub: 32][lookup_hash: 32][psk: 32]`).
+/// - `keys`: 96-byte output of `bp_pair_token_derive` (`[lookup_pub: 32][lookup_id: 32][psk: 32]`).
 /// - `client_seed`: 32-byte joiner Ed25519 seed (its public key populates `EnrollReq.ed25519_pub`).
 /// - `role` (`1..=64` B), `name` (`0..=128` B), `platform` (`0..=128` B): strict UTF-8 strings.
 /// - `rand64`: 64 fresh random bytes (`nonce_j = rand64[0..32]`, `eph_j_sk = rand64[32..64]`).
@@ -64,8 +64,8 @@ pub fn bp_pair_joiner_start(
 }
 
 /// Decrypts and verifies a `TokenResp` wire frame (`185..=9820` B) for `joiner`:
-/// rejects low-order X25519 `eph_h`, checks AES-128-GCM, decodes `EnrollResp`, verifies
-/// strict Ed25519 `host_sig` against `server_pub`, and checks `server_pub == expected_host_pub`
+/// rejects low-order X25519 `eph_h`, checks AES-256-GCM, decodes `EnrollResp`, verifies
+/// strict Ed25519 `host_sig` against `server_pub`, and checks `server_peer_id == expected_host_peer_id`
 /// (required, 32 bytes, from the verified `pair_found` record) in constant time.
 /// On success, writes the canonical unframed `EnrollResp` body (`39..=9674` B) into `out`:
 /// `server_pub(32) || u16_be_str(device_id) || u16_be_str(assigned_name) || u16_be(n) || u16_be_str(url)*n || [u16_be_str(server_name) || [u16_be_bytes(ext)]]`,
@@ -75,14 +75,14 @@ pub fn bp_pair_joiner_start(
 /// returns `-2` (`BP_ERR_BUF_TOO_SMALL`) without consuming the session so callers may retry.
 /// Other errors: `-1` (`BP_ERR_INVALID`, including bad handle/length or low-order `eph_h`),
 /// `-3` (`BP_ERR_BUSY`), `-8` (`BP_ERR_INVALID_FORMAT`), `-12` (`BP_ERR_AUTH`, bad MAC or
-/// signature), `-13` (`BP_ERR_IDENTITY`, `server_pub != expected_host_pub`).
+/// signature), `-13` (`BP_ERR_IDENTITY`, `server_peer_id != expected_host_peer_id`).
 /// Callers must still call `bp_pair_joiner_free(joiner)` to release the handle slot.
 @export("bp_pair_joiner_finish")
 pub fn bp_pair_joiner_finish(
-    joiner: u64, resp_frame: [u8], expected_host_pub: [u8], mut out: [u8],
+    joiner: u64, resp_frame: [u8], expected_host_peer_id: [u8], mut out: [u8],
 ) -> i32 {
     provide { crypto.awslc.Sys, crypto.awslc.Live } {
-        p2p_ffi_core.bp_pair_joiner_finish_impl(joiner, resp_frame, expected_host_pub, mut out)
+        p2p_ffi_core.bp_pair_joiner_finish_impl(joiner, resp_frame, expected_host_peer_id, mut out)
     }
 }
 

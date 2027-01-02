@@ -128,47 +128,30 @@ priv fn mn_emit_abort(mut c: P2pConn, reason: CloseReason, mut out: Vec<P2pActio
     }
 }
 
-priv fn mn_direct_id_msg(role: u8, fp_local: [u8; 32], fp_remote: [u8; 32], protocol: str) -> std.bytes.Bytes {
-    let msg = std.bytes.Bytes.with_capacity(89 + protocol.len())
-    msg.push_str("blood-p2p.v1.dtls-bind")
-    msg.push_byte(role)
-    msg.push_bytes(fp_local)
-    msg.push_bytes(fp_remote)
-    msg.push_byte(0)
-    msg.push_byte(protocol.len().to_u8())
-    msg.push_str(protocol)
-    msg
-}
-
 priv fn mn_prove(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
     let .Some(remote) = c.remote_fp else { return }
     let role: u8 = if c.initiator { 0 } else { 1 }
-    let sig: [u8; 64] = if c.protocol.is_empty() {
-        p2p_core.mc_sign_identity(c.ed_seed, role, c.cert.fingerprint, remote).sig
-    } else {
-        let msg = mn_direct_id_msg(role, c.cert.fingerprint, remote, c.protocol)
-        p2p_core.mc_ed25519_sign(c.ed_seed, msg)
-    }
-    let frame = mn_car_encode_id_proof(p2p_core.mc_ed25519_public(c.ed_seed), sig)
-    let _ = mn_write(mut c, true, move frame, now, mut out)
+    let sig_alg = p2p_core.MC_SIG_ALG_ED25519
+    let msg = p2p_core.mc_dtls_bind_msg(sig_alg, role, c.cert.fingerprint, remote, c.protocol)
+    let sig = p2p_core.mc_ed25519_sign(c.ed_seed, msg.view_of())
+    let frame = mn_car_encode_id_proof(sig_alg, p2p_core.mc_ed25519_public(c.ed_seed), sig)
+    if !frame.is_empty() { let _ = mn_write(mut c, true, move frame, now, mut out) }
 }
 
-priv fn mn_key_allowed(c: P2pConn, key: [u8; 32]) -> bool needs { crypto.Crypto } {
-    if c.expected_peer_key is .Some(pin) && !p2p_core.mc_ct_eq(key, pin) { return false }
-    if c.peer_key is .Some(prev) && !p2p_core.mc_ct_eq(key, prev) { return false }
-    !p2p_core.mc_ct_eq(key, [0u8; 32])
+priv fn mn_peer_allowed(c: P2pConn, peer_id: [u8; 32]) -> bool needs { crypto.Crypto } {
+    if c.expected_peer_id is .Some(pin) && !p2p_core.mc_ct_eq(peer_id, pin) { return false }
+    if c.peer_id is .Some(prev) && !p2p_core.mc_ct_eq(peer_id, prev) { return false }
+    !p2p_core.mc_ct_eq(peer_id, [0u8; 32])
 }
 
-priv fn mn_verify(c: P2pConn, key: [u8; 32], sig: [u8; 64]) -> bool needs { crypto.Crypto } {
-    let .Some(remote) = c.remote_fp else { return false }
-    if !mn_key_allowed(c, key) { return false }
+priv fn mn_verify(c: P2pConn, proof: p2p_core.McIdProof) -> Option<[u8; 32]> needs { crypto.Crypto } {
+    let .Some(remote) = c.remote_fp else { return .None }
+    let pid = p2p_core.mc_peer_id(proof.sig_alg, proof.pub_key)
+    if !mn_peer_allowed(c, pid) { return .None }
     let role: u8 = if c.initiator { 1 } else { 0 }
-    if c.protocol.is_empty() {
-        p2p_core.mc_verify_identity(key, role, remote, c.cert.fingerprint, p2p_core.McIdentityProof { sig })
-    } else {
-        let msg = mn_direct_id_msg(role, remote, c.cert.fingerprint, c.protocol)
-        p2p_core.mc_ed25519_verify(key, msg, sig)
-    }
+    let msg = p2p_core.mc_dtls_bind_msg(proof.sig_alg, role, remote, c.cert.fingerprint, c.protocol)
+    if !p2p_core.mc_verify_id_sig(proof.sig_alg, proof.pub_key, msg.view_of(), proof.sig) { return .None }
+    .Some(pid)
 }
 
 priv fn mn_st_rx_window(cs: CarrierState) -> u64 {

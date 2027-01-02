@@ -5,6 +5,7 @@ namespace p2p_endpoint
 pub struct Endpoint {
     seed: [u8; 32]
     pub_key: [u8; 32]
+    peer_id: [u8; 32]
     peer_hex: str
     closed: bool
     poller: std.sys.Poller
@@ -175,7 +176,7 @@ priv fn me_make_entry(
     cfg.dtls_mtu = co.dtls_mtu
     cfg.data_channel_label = co.data_channel_label.clone()
     cfg.path = co.path
-    cfg.expected_peer_key = expected
+    cfg.expected_peer_id = expected
     cfg.raw_datachannel_mode = raw_dc
     cfg.protocol = protocol.clone()
     cfg.manual_rx_credit = if raw_dc { false } else { co.manual_rx_credit }
@@ -226,7 +227,8 @@ priv fn me_kick_stun(mut ep: Endpoint, now_ns: u64, re_resolve: bool) -> bool ne
 pub fn me_bind(cfg: EndpointConfig) -> Result<Endpoint, EndpointErr>
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let pub_key = p2p_core.mc_ed25519_public(cfg.secret_key)
-    let peer_hex = p2p_core.mc_hex_encode(pub_key)
+    let peer_id = p2p_core.mc_ed25519_peer_id(pub_key)
+    let peer_hex = p2p_core.mc_hex_encode(peer_id)
     let demux_full = me_rand_bytes_32() catch { e => return .Err(e) }
     defer p2p_core.mc_wipe(mut demux_full)
     let demux_seed: [u8; 16] = [0u8; 16]
@@ -300,7 +302,7 @@ pub fn me_bind(cfg: EndpointConfig) -> Result<Endpoint, EndpointErr>
     let stun = me_stun_new(cfg.stun, cfg.relay_urls.view_of(), cfg.stun_timeout_ms, cfg.stun_refresh_ms)
     let turn = me_turn_new(cfg.turn, turn_seed)
     let ep = Endpoint {
-        seed: cfg.secret_key, pub_key, peer_hex, closed: false, poller, sig, udp4, udp6,
+        seed: cfg.secret_key, pub_key, peer_id, peer_hex, closed: false, poller, sig, udp4, udp6,
         udp4_port, udp6_port, bind_v4_ip: cfg.bind_v4.ip, bind_v6_ip: cfg.bind_v6.ip,
         preferred_v4: .None, preferred_v6: .None, ifaces_v4: iv4, primary_v4: primary, ifaces_v6,
         demux: me_demux_new(demux_seed), stun, turn, turn_enabled, turn_server, turn_username,

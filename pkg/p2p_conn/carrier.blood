@@ -54,7 +54,7 @@ pub struct CarrierRx {
     stream_half_closed: Option<u16>
     stream_reset: Option<(u16, u16)>
     half_closed: bool
-    id_proof: Option<([u8; 32], [u8; 64])>
+    id_proof: Option<p2p_core.McIdProof>
     need_pong: bool
     got_pong: bool
     priv duplicate: bool
@@ -139,10 +139,10 @@ pub fn mn_car_encode_half_close(mut cs: CarrierState) -> Vec<u8> {
     mn_car_encode_conn_fin(cs)
 }
 
-pub fn mn_car_encode_id_proof(pk: [u8; 32], sig: [u8; 64]) -> Vec<u8> {
-    let b = mn_car_header(6, 0, 0, 0, 96)
-    b.push_bytes(pk)
-    b.push_bytes(sig)
+pub fn mn_car_encode_id_proof(sig_alg: u8, pk: [u8], sig: [u8]) -> Vec<u8> {
+    let b = mn_car_header(6, 0, 0, 0, 6 + pk.len() + sig.len())
+    b.push_byte(2)
+    if (try p2p_core.mc_encode_id_proof(sig_alg, pk, sig, mut b)) is .Err(_) { return [] }
     b.into_vec()
 }
 
@@ -346,7 +346,7 @@ priv fn mn_car_valid(raw: [u8]) -> bool {
             let body = raw.len() - MN_HEADER
             body % 6 == 0 && body / 6 <= MN_MAX_FENCE_ENTRIES
         }
-        6 => raw.len() == MN_HEADER + 96
+        6 => raw.len() >= MN_HEADER + 1 + p2p_core.MC_MIN_ID_PROOF_BYTES && raw.len() <= MN_HEADER + 1 + p2p_core.MC_MAX_ID_PROOF_BYTES && raw[MN_HEADER] == 2
         9 => raw.len() == MN_HEADER + 1
         10 => raw.len() == MN_HEADER + 8
         _ => false
@@ -364,11 +364,7 @@ pub fn mn_car_on_frame(mut cs: CarrierState, raw: [u8], now_ns: u64) -> CarrierR
     let flags = raw[3]
     let sid = std.bytes.load_u16_be(raw, 4)
     if kind == 6 {
-        let key = [0u8; 32]
-        let sig = [0u8; 64]
-        let _ = std.slice.copy_bytes(mut key, raw[14..46])
-        let _ = std.slice.copy_bytes(mut sig, raw[46..110])
-        rx.id_proof = .Some((key, sig))
+        if p2p_core.mc_decode_id_proof(raw[MN_HEADER + 1..]) is .Ok(proof) { rx.id_proof = .Some(move proof) }
         return rx
     }
     let ack = std.bytes.load_u32_be(raw, 10)
@@ -623,12 +619,12 @@ priv fn mn_receive(mut c: P2pConn, channel: bool, raw: [u8], now: u64, mut out: 
     let buffered = c.carrier.rx_bytes
     mn_pace_begin_frame(mut c)
     let rx = mn_car_on_frame(mut c.carrier, raw, now)
-    if rx.id_proof is .Some((key, sig)) {
-        if !mn_verify(c, key, sig) {
+    if rx.id_proof is .Some(proof) {
+        let .Some(pid) = mn_verify(c, proof) else {
             mn_finish(mut c, .IdentityMismatch, mut out)
             return
         }
-        c.peer_key = .Some(key)
+        c.peer_id = .Some(pid)
         c.direct_verified = true
     }
     if rx.duplicate { c.stats.dup_frames_dropped = c.stats.dup_frames_dropped.saturating_add(1) }

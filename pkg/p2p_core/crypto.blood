@@ -257,27 +257,38 @@ impl std.Show for McIdentityProof {
     }
 }
 
-priv const MC_ID_DOMAIN: str = "blood-p2p.v1.dtls-bind"
+priv const MC_ID_DOMAIN: str = "blood-p2p.v2.dtls-bind"
 
-priv fn mc_identity_msg(role: u8, fp_local: [u8; 32], fp_remote: [u8; 32]) -> [u8; 87] {
-    let msg: [u8; 87] = [0u8; 87]
-    for i in 0u64..22 { msg[i] = MC_ID_DOMAIN.byte(i) }
-    msg[22] = role
-    for i in 0u64..32 { msg[23 + i] = fp_local[i] }
-    for i in 0u64..32 { msg[55 + i] = fp_remote[i] }
+/// Builds the v2 DTLS identity-binding signature preimage:
+/// `"blood-p2p.v2.dtls-bind" || 0x00 || sig_alg:u8 || role:u8 || fp_local[32] || fp_remote[32]`
+/// plus `|| 0x00 || len:u8 || protocol` when `protocol` is non-empty.
+pub fn mc_dtls_bind_msg(sig_alg: u8, role: u8, fp_local: [u8; 32], fp_remote: [u8; 32], protocol: str) -> std.bytes.Bytes {
+    let extra: u64 = if protocol.is_empty() { 0 } else { 2 + protocol.len() }
+    let msg = std.bytes.Bytes.with_capacity(89 + extra)
+    msg.push_str(MC_ID_DOMAIN)
+    msg.push_byte(0u8)
+    msg.push_byte(sig_alg)
+    msg.push_byte(role)
+    msg.push_bytes(fp_local)
+    msg.push_bytes(fp_remote)
+    if !protocol.is_empty() {
+        msg.push_byte(0u8)
+        msg.push_byte(protocol.len().to_u8())
+        msg.push_str(protocol)
+    }
     msg
 }
 
-/// Signs `"blood-p2p.v1.dtls-bind" || role || fp_local || fp_remote` with `ed_seed`.
+/// Signs the v2 DTLS identity-binding preimage (empty protocol, `MC_SIG_ALG_ED25519`) with `ed_seed`.
 pub fn mc_sign_identity(ed_seed: [u8; 32], role: u8, fp_local: [u8; 32], fp_remote: [u8; 32]) -> McIdentityProof needs { crypto.Crypto } {
-    let msg: [u8; 87] = mc_identity_msg(role, fp_local, fp_remote)
-    McIdentityProof { sig: mc_ed25519_sign(ed_seed, msg) }
+    let msg = mc_dtls_bind_msg(MC_SIG_ALG_ED25519, role, fp_local, fp_remote, "")
+    McIdentityProof { sig: mc_ed25519_sign(ed_seed, msg.view_of()) }
 }
 
-/// Verifies an `McIdentityProof` against `ed_pub`, `role`, and the local/remote fingerprints.
+/// Verifies an Ed25519 `McIdentityProof` against `ed_pub`, `role`, and the local/remote fingerprints.
 pub fn mc_verify_identity(ed_pub: [u8; 32], role: u8, fp_local: [u8; 32], fp_remote: [u8; 32], proof: McIdentityProof) -> bool needs { crypto.Crypto } {
-    let msg: [u8; 87] = mc_identity_msg(role, fp_local, fp_remote)
-    mc_ed25519_verify(ed_pub, msg, proof.sig)
+    let msg = mc_dtls_bind_msg(MC_SIG_ALG_ED25519, role, fp_local, fp_remote, "")
+    mc_ed25519_verify(ed_pub, msg.view_of(), proof.sig)
 }
 
 /// Deterministic HKDF-Expand-SHA256 fast-key-erasure PRNG seeded from 32 bytes for sans-IO

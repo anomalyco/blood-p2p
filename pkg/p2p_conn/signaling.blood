@@ -226,7 +226,7 @@ pub fn mn_awaiting_answer(c: P2pConn) -> bool { c.awaiting_answer }
 
 pub fn mn_selected_local_addr(c: P2pConn) -> Option<p2p_core.SocketAddr> { c.local_addr }
 pub fn mn_selected_remote_addr(c: P2pConn) -> Option<p2p_core.SocketAddr> { c.remote_addr }
-pub fn mn_peer_key(c: P2pConn) -> Option<[u8; 32]> { c.peer_key }
+pub fn mn_peer_id(c: P2pConn) -> Option<[u8; 32]> { c.peer_id }
 
 priv fn mn_relay_wire_len(frame_len: u64) -> u64 {
     let bin_len = p2p_core.mc_sat_add(p2p_core.mc_sat_add(frame_len, 25), p2p_relay.MR_SIG_BIN_HDR_BYTES)

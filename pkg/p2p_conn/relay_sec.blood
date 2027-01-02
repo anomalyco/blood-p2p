@@ -1,8 +1,27 @@
 /// The host supplies an ordered relay, but only authenticated records enter
 /// the carrier. Sequence zero is reserved for identity in each direction.
+///
+/// v2 handshake wire framing (versioned, suite-tagged, KEM-friendly):
+/// - `Init` (`0x01`): `0x01 || version(2) || kex_suite:u8 || aead_alg:u8 || suites_len:u8 (1..=8)
+///   || suites_offered[suites_len] || nonce[32] || share_len:u16_be (1..=4096) || share`
+///   For symmetric `X25519` (`0x01`), both sides send a 32-byte public share in 1-RTT.
+///   For future asymmetric KEM suites (e.g. `X25519MLKEM768`, `0x02`), the initiator's `Init`
+///   carries the encapsulation key `ek` (1,216 B) and the responder's `Init` reply (produced in
+///   `mn_relay_build_reply` / `mn_peer_init` after observing `ek`) carries the ciphertext `ct`
+///   (1,120 B). Both full `Init` frames (including `suites_offered`) are length-prefixed into the
+///   `blood-p2p.v2.relay-hs` transcript to prevent downgrade and cross-suite attacks.
+/// - `Auth` (`0x02`): `0x02 || version(2) || aead_ct` where plaintext is
+///   `sig_alg:u8 || pk_len:u16_be || pk || sig_len:u16_be || sig` (`p2p_core.McIdProof`).
+/// - `Data` (`0x03`): `0x03 || seq:u64_be || aead_ct` (unchanged 25-byte `MN_RELAY_OVERHEAD`).
 namespace p2p_conn
 
 priv const MN_RELAY_OVERHEAD: u64 = 25
+priv const MN_RELAY_HS_VERSION: u8 = 2
+priv const MN_RELAY_MAX_SUITES: u64 = 8
+priv const MN_RELAY_INIT_MIN_LEN: u64 = 41
+priv const MN_RELAY_INIT_MAX_LEN: u64 = 5 + MN_RELAY_MAX_SUITES + 32 + 2 + p2p_core.MC_MAX_KEX_BYTES
+priv const MN_RELAY_AUTH_MIN_LEN: u64 = 2 + p2p_core.MC_MIN_ID_PROOF_BYTES + 16
+priv const MN_RELAY_AUTH_MAX_LEN: u64 = 2 + p2p_core.MC_MAX_ID_PROOF_BYTES + 16
 
 @derive(Copy)
 priv struct MnRelayKey {
@@ -10,11 +29,21 @@ priv struct MnRelayKey {
     iv: [u8; 12]
 }
 
+@derive(Copy)
+priv struct MnParsedInit {
+    kex_suite: u8
+    aead_alg: u8
+    share_off: u64
+    share_len: u64
+}
+
 priv struct MnRelay {
     ready: bool
+    kex_suite: u8
+    aead_alg: u8
     secret: [u8; 32]
-    local: [u8; 64]
-    remote: [u8; 64]
+    local: Vec<u8>
+    remote: Vec<u8>
     transcript: [u8; 32]
     tx: MnRelayKey
     rx: MnRelayKey
@@ -31,7 +60,10 @@ priv struct MnRelay {
 
 priv fn mn_empty_relay() -> MnRelay {
     MnRelay {
-        ready: false, secret: [0u8; 32], local: [0u8; 64], remote: [0u8; 64], transcript: [0u8; 32],
+        ready: false,
+        kex_suite: p2p_core.MC_KEX_X25519,
+        aead_alg: p2p_core.MC_AEAD_CHACHA20_POLY1305,
+        secret: [0u8; 32], local: [], remote: [], transcript: [0u8; 32],
         tx: MnRelayKey { key: [0u8; 32], iv: [0u8; 12] },
         rx: MnRelayKey { key: [0u8; 32], iv: [0u8; 12] },
         tx_seq: 0, top: 0, mask: 0, auth: [], early_auth: [],
@@ -41,8 +73,8 @@ priv fn mn_empty_relay() -> MnRelay {
 
 priv fn mn_relay_wipe(mut r: MnRelay) {
     p2p_core.mc_wipe(mut r.secret)
-    p2p_core.mc_wipe(mut r.local)
-    p2p_core.mc_wipe(mut r.remote)
+    p2p_core.mc_wipe_vec(mut r.local)
+    p2p_core.mc_wipe_vec(mut r.remote)
     p2p_core.mc_wipe(mut r.transcript)
     p2p_core.mc_wipe(mut r.tx.key)
     p2p_core.mc_wipe(mut r.tx.iv)
@@ -70,23 +102,63 @@ priv fn mn_relay_reset(mut c: P2pConn) {
 }
 
 priv fn mn_relay_init(r: MnRelay, mut out: Vec<P2pAction>) {
-    let b = std.bytes.Bytes.with_capacity(65)
+    out.push(.SendRelay { bytes: r.local.clone() })
+}
+
+priv fn mn_relay_encode_init(kex_suite: u8, aead_alg: u8, nonce: [u8; 32], share: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(40 + share.len())
     b.push_byte(1)
-    b.push_bytes(r.local)
-    out.push(.SendRelay { bytes: b.into_vec() })
+    b.push_byte(MN_RELAY_HS_VERSION)
+    b.push_byte(kex_suite)
+    b.push_byte(aead_alg)
+    b.push_byte(1)
+    b.push_byte(p2p_core.MC_KEX_X25519)
+    b.push_bytes(nonce)
+    b.push_u16_be(share.len().to_u16())
+    b.push_bytes(share)
+    b.into_vec()
+}
+
+priv fn mn_relay_parse_init(raw: [u8]) -> Option<MnParsedInit> {
+    if raw.len() < MN_RELAY_INIT_MIN_LEN || raw.len() > MN_RELAY_INIT_MAX_LEN { return .None }
+    if raw[0] != 1 || raw[1] != MN_RELAY_HS_VERSION { return .None }
+    let kex_suite = raw[2]
+    let aead_alg = raw[3]
+    if !p2p_core.mc_kex_suite_supported(kex_suite) || aead_alg != p2p_core.MC_AEAD_CHACHA20_POLY1305 {
+        return .None
+    }
+    let suites_len = raw[4].to_u64()
+    if suites_len == 0 || suites_len > MN_RELAY_MAX_SUITES { return .None }
+    let nonce_off = 5 + suites_len
+    if raw.len() < nonce_off + 34 { return .None }
+    let saw_selected = false
+    for i in 0u64..suites_len {
+        let s = raw[5 + i]
+        if s == kex_suite { saw_selected = true }
+        for j in 0u64..i {
+            if raw[5 + j] == s { return .None }
+        }
+    }
+    if !saw_selected { return .None }
+    let share_len = std.bytes.load_u16_be(raw, nonce_off + 32).to_u64()
+    if share_len == 0 || share_len > p2p_core.MC_MAX_KEX_BYTES { return .None }
+    let share_off = nonce_off + 34
+    if raw.len() != share_off + share_len { return .None }
+    if kex_suite == p2p_core.MC_KEX_X25519 && share_len != 32 { return .None }
+    .Some(MnParsedInit { kex_suite, aead_alg, share_off, share_len })
 }
 
 priv fn mn_relay_gen_local(mut rng: p2p_core.McPrng, mut r: MnRelay) needs { crypto.Crypto } {
     r.ready = true
+    r.kex_suite = p2p_core.MC_KEX_X25519
+    r.aead_alg = p2p_core.MC_AEAD_CHACHA20_POLY1305
     rng.fill(mut r.secret)
     let pk = p2p_core.mc_x25519_public(r.secret)
     let nonce = [0u8; 32]
     defer p2p_core.mc_wipe(mut nonce)
     rng.fill(mut nonce)
-    for i in 0u64..32 {
-        r.local[i] = pk[i]
-        r.local[i + 32] = nonce[i]
-    }
+    p2p_core.mc_wipe_vec(mut r.local)
+    r.local = mn_relay_encode_init(r.kex_suite, r.aead_alg, nonce, pk)
 }
 
 priv fn mn_relay_begin(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
@@ -108,7 +180,7 @@ pub fn mn_set_relay_ready(mut c: P2pConn, ready: bool, now_ns: u64) -> Vec<P2pAc
 
 /// Resets the relay session for a runtime relay endpoint swap, wiping ephemeral
 /// relay keys without disturbing an active direct path. When `ready` is `true`,
-/// immediately starts a fresh ephemeral X25519+Ed25519 handshake on the new relay.
+/// immediately starts a fresh ephemeral handshake on the new relay.
 pub fn mn_update_relay(mut c: P2pConn, ready: bool, now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let out: Vec<P2pAction> = []
     if c.phase == .Closed || c.raw { return out }
@@ -141,27 +213,36 @@ priv fn mn_relay_key(mut k: MnRelayKey, block: [u8], off: u64) {
 }
 
 /// Derives relay keys from `r.secret` and `r.remote`. Only wipes `r.secret`
-/// once the remote X25519 point yields a non-zero shared secret so a spoofed
+/// once the remote key share yields a non-zero shared secret so a spoofed
 /// low-order `Init` can be dropped without breaking an in-flight handshake.
-priv fn mn_relay_keys(mut r: MnRelay, initiator: bool) -> bool needs { crypto.Crypto } {
+priv fn mn_relay_keys(mut r: MnRelay, initiator: bool, parsed: MnParsedInit) -> bool needs { crypto.Crypto } {
+    if parsed.kex_suite != r.kex_suite || parsed.aead_alg != r.aead_alg { return false }
+    if parsed.kex_suite != p2p_core.MC_KEX_X25519 || parsed.share_len != 32 { return false }
     let pk = [0u8; 32]
-    let _ = std.slice.copy_bytes(mut pk, r.remote[..32])
+    let _ = std.slice.copy_bytes(mut pk, r.remote.view_of()[parsed.share_off..parsed.share_off + 32])
     let shared = p2p_core.mc_x25519_shared(r.secret, pk) catch { e => { let _ = e; return false } }
     defer p2p_core.mc_wipe(mut shared)
     if p2p_core.mc_ct_eq(shared, [0u8; 32]) { return false }
     p2p_core.mc_wipe(mut r.secret)
-    let b = std.bytes.Bytes.with_capacity(160)
+    let b = std.bytes.Bytes.with_capacity(32 + r.local.len() + r.remote.len())
     defer b.zeroize()
-    b.push_str("blood-p2p.v1.relay-hs")
+    b.push_str("blood-p2p.v2.relay-hs")
+    b.push_byte(0)
+    b.push_byte(MN_RELAY_HS_VERSION)
+    b.push_byte(r.kex_suite)
+    b.push_byte(r.aead_alg)
     if initiator {
+        b.push_u16_be(r.local.len().to_u16())
         b.push_bytes(r.local)
+        b.push_u16_be(r.remote.len().to_u16())
         b.push_bytes(r.remote)
     } else {
+        b.push_u16_be(r.remote.len().to_u16())
         b.push_bytes(r.remote)
+        b.push_u16_be(r.local.len().to_u16())
         b.push_bytes(r.local)
     }
-    b.push_bytes([1u8, 2])
-    r.transcript = p2p_core.mc_sha256(b)
+    r.transcript = p2p_core.mc_sha256(b.view_of())
     let block = p2p_core.mc_tls12_prf_sha256(shared, "relay keys", r.transcript, 88)
     defer p2p_core.mc_wipe_vec(mut block)
     mn_relay_key(mut r.tx, block, if initiator { 0 } else { 44 })
@@ -170,9 +251,14 @@ priv fn mn_relay_keys(mut r: MnRelay, initiator: bool) -> bool needs { crypto.Cr
     true
 }
 
-priv fn mn_relay_identity(r: MnRelay, initiator: bool, protocol: str) -> std.bytes.Bytes {
+priv fn mn_relay_identity(r: MnRelay, sig_alg: u8, initiator: bool, protocol: str) -> std.bytes.Bytes {
     let msg = std.bytes.Bytes.with_capacity(64 + protocol.len())
-    msg.push_str("blood-p2p.v1.relay-id")
+    msg.push_str("blood-p2p.v2.relay-id")
+    msg.push_byte(0)
+    msg.push_byte(MN_RELAY_HS_VERSION)
+    msg.push_byte(r.kex_suite)
+    msg.push_byte(r.aead_alg)
+    msg.push_byte(sig_alg)
     msg.push_bytes(r.transcript)
     msg.push_byte(if initiator { 1 } else { 2 })
     if !protocol.is_empty() {
@@ -183,24 +269,28 @@ priv fn mn_relay_identity(r: MnRelay, initiator: bool, protocol: str) -> std.byt
     msg
 }
 
-priv fn mn_auth_aad(r: MnRelay, initiator: bool) -> [u8; 34] {
-    let aad = [0u8; 34]
+priv fn mn_auth_aad(r: MnRelay, initiator: bool) -> [u8; 35] {
+    let aad = [0u8; 35]
     for i in 0u64..32 { aad[i] = r.transcript[i] }
     aad[32] = 2
-    aad[33] = if initiator { 1 } else { 2 }
+    aad[33] = MN_RELAY_HS_VERSION
+    aad[34] = if initiator { 1 } else { 2 }
     aad
 }
 
 priv fn mn_make_auth(c: P2pConn, r: MnRelay) -> Vec<u8> needs { crypto.Crypto } fails { p2p_core.P2pErr } {
-    let msg = mn_relay_identity(r, c.initiator, c.protocol)
+    let sig_alg = p2p_core.MC_SIG_ALG_ED25519
+    let msg = mn_relay_identity(r, sig_alg, c.initiator, c.protocol)
     let aad = mn_auth_aad(r, c.initiator)
-    let id = std.bytes.Bytes.with_capacity(96)
+    let id = std.bytes.Bytes.with_capacity(101)
     defer id.zeroize()
-    id.push_bytes(p2p_core.mc_ed25519_public(c.ed_seed))
-    id.push_bytes(p2p_core.mc_ed25519_sign(c.ed_seed, msg))
-    let b = std.bytes.Bytes.with_capacity(113)
+    let pk = p2p_core.mc_ed25519_public(c.ed_seed)
+    let sig = p2p_core.mc_ed25519_sign(c.ed_seed, msg.view_of())
+    p2p_core.mc_encode_id_proof(sig_alg, pk, sig, mut id)?
+    let b = std.bytes.Bytes.with_capacity(2 + id.len() + 16)
     b.push_byte(2)
-    p2p_core.mc_chacha20_poly1305_seal(r.tx.key, r.tx.iv, aad, id, mut b)?
+    b.push_byte(MN_RELAY_HS_VERSION)
+    p2p_core.mc_chacha20_poly1305_seal(r.tx.key, r.tx.iv, aad, id.view_of(), mut b)?
     b.into_vec()
 }
 
@@ -213,20 +303,21 @@ priv enum MnAuthResult {
 }
 
 priv fn mn_open_auth(c: P2pConn, r: MnRelay, raw: [u8]) -> MnAuthResult needs { crypto.Crypto } {
-    let id = std.bytes.Bytes.with_capacity(96)
+    if raw.len() < MN_RELAY_AUTH_MIN_LEN || raw.len() > MN_RELAY_AUTH_MAX_LEN || raw[1] != MN_RELAY_HS_VERSION {
+        return .BadTag
+    }
+    let id = std.bytes.Bytes.with_capacity(raw.len() - 18)
     defer id.zeroize()
     let aad = mn_auth_aad(r, !c.initiator)
-    p2p_core.mc_chacha20_poly1305_open(r.rx.key, r.rx.iv, aad, raw[1..], mut id) catch {
+    p2p_core.mc_chacha20_poly1305_open(r.rx.key, r.rx.iv, aad, raw[2..], mut id) catch {
         e => { let _ = e; return .BadTag }
     }
-    let pk = [0u8; 32]
-    let sig = [0u8; 64]
-    let _ = std.slice.copy_bytes(mut pk, id.view_of()[..32])
-    let _ = std.slice.copy_bytes(mut sig, id.view_of()[32..])
-    let msg = mn_relay_identity(r, !c.initiator, c.protocol)
-    if !p2p_core.mc_ed25519_verify(pk, msg, sig) { return .BadSig }
-    if !mn_key_allowed(c, pk) { return .WrongKey }
-    .Ok(pk)
+    let .Ok(proof) = p2p_core.mc_decode_id_proof(id.view_of()) else { return .BadSig }
+    let msg = mn_relay_identity(r, proof.sig_alg, !c.initiator, c.protocol)
+    if !p2p_core.mc_verify_id_sig(proof.sig_alg, proof.pub_key, msg.view_of(), proof.sig) { return .BadSig }
+    let pid = p2p_core.mc_peer_id(proof.sig_alg, proof.pub_key)
+    if !mn_peer_allowed(c, pid) { return .WrongKey }
+    .Ok(pid)
 }
 
 priv fn mn_relay_auth(mut c: P2pConn, raw: [u8], now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
@@ -248,13 +339,13 @@ priv fn mn_relay_auth(mut c: P2pConn, raw: [u8], now: u64, mut out: Vec<P2pActio
         // Check a staged re-handshake without disturbing the active verified keys.
         let .Some(p) = std.mem.take(mut c.relay_pending) else { return }
         match mn_open_auth(c, p, raw) {
-            .Ok(pk) => {
+            .Ok(pid) => {
                 mn_relay_wipe(mut c.relay)
                 p.reply_after = mn_after_ms(now, MN_RTO_MS)
                 p.retry = .None
                 c.relay = move p
                 c.relay_pending_after = 0
-                c.peer_key = .Some(pk)
+                c.peer_id = .Some(pid)
                 c.relay_probe = .None
                 mn_path_set_relay(mut c.path, true, 0)
                 mn_received(mut c, false, false, now, mut out)
@@ -266,8 +357,8 @@ priv fn mn_relay_auth(mut c: P2pConn, raw: [u8], now: u64, mut out: Vec<P2pActio
         return
     }
     match mn_open_auth(c, c.relay, raw) {
-        .Ok(pk) => {
-            c.peer_key = .Some(pk)
+        .Ok(pid) => {
+            c.peer_id = .Some(pid)
             c.relay_verified = true
             c.relay.reply_after = mn_after_ms(now, MN_RTO_MS)
             c.relay.retry = .None
@@ -278,18 +369,24 @@ priv fn mn_relay_auth(mut c: P2pConn, raw: [u8], now: u64, mut out: Vec<P2pActio
         }
         // Unauthenticated/corrupt/cross-session Auth frames are silently dropped.
         .BadTag => ()
-        // `protocol` lives only in the Ed25519 signature preimage (not on the wire),
+        // `protocol` lives only in the identity signature preimage (not on the wire),
         // so a valid-AEAD `BadSig` during initial handshake covers protocol mismatch
-        // (only the holder of the remote X25519 ephemeral secret can pass AEAD).
+        // (only the holder of the remote ephemeral secret can pass AEAD).
         .WrongKey | .BadSig => mn_relay_fail(mut c, mut out)
     }
 }
 
-priv fn mn_relay_build_reply(mut c: P2pConn, hello: [u8]) -> Option<MnRelay> needs { crypto.Crypto } {
+priv fn mn_copy_vec(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src)
+    b.into_vec()
+}
+
+priv fn mn_relay_build_reply(mut c: P2pConn, hello: [u8], parsed: MnParsedInit) -> Option<MnRelay> needs { crypto.Crypto } {
     let p = mn_empty_relay()
     mn_relay_gen_local(mut c.rng, mut p)
-    let _ = std.slice.copy_bytes(mut p.remote, hello)
-    if !mn_relay_keys(mut p, c.initiator) {
+    p.remote = mn_copy_vec(hello)
+    if !mn_relay_keys(mut p, c.initiator, parsed) {
         mn_relay_wipe(mut p)
         return .None
     }
@@ -299,15 +396,16 @@ priv fn mn_relay_build_reply(mut c: P2pConn, hello: [u8]) -> Option<MnRelay> nee
 }
 
 priv fn mn_peer_init(mut c: P2pConn, hello: [u8], now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto, dtls.Dtls } {
+    let .Some(parsed) = mn_relay_parse_init(hello) else { return }
     if c.relay.tx_seq != 0 {
-        if p2p_core.mc_ct_eq(c.relay.remote, hello) {
+        if c.relay.remote.len() == hello.len() && p2p_core.mc_ct_eq(c.relay.remote, hello) {
             // Ignore the Init. Only an accompanying valid Auth can elicit a retry.
             c.relay.retry_seen = c.relay_verified
             return
         }
         if c.relay_verified {
             if std.mem.take(mut c.relay_pending) is .Some(p) {
-                if p2p_core.mc_ct_eq(p.remote, hello) {
+                if p.remote.len() == hello.len() && p2p_core.mc_ct_eq(p.remote, hello) {
                     if now >= p.reply_after {
                         mn_relay_init(p, mut out)
                         if !p.auth.is_empty() { out.push(.SendRelay { bytes: p.auth.clone() }) }
@@ -319,7 +417,7 @@ priv fn mn_peer_init(mut c: P2pConn, hello: [u8], now: u64, mut out: Vec<P2pActi
                 c.relay_pending = .Some(move p)
             }
             if now < c.relay_pending_after { return }
-            let .Some(p) = mn_relay_build_reply(mut c, hello) else { return }
+            let .Some(p) = mn_relay_build_reply(mut c, hello, parsed) else { return }
             p.reply_after = mn_after_ms(now, MN_RTO_MS)
             mn_relay_clear_pending(mut c)
             mn_relay_init(p, mut out)
@@ -330,7 +428,7 @@ priv fn mn_peer_init(mut c: P2pConn, hello: [u8], now: u64, mut out: Vec<P2pActi
         }
         // Half-open replacement: validate and derive before wiping the existing slot.
         if now < c.relay_pending_after { return }
-        let .Some(next) = mn_relay_build_reply(mut c, hello) else { return }
+        let .Some(next) = mn_relay_build_reply(mut c, hello, parsed) else { return }
         next.retry_ms = MN_RTO_MS
         next.retry = .Some(mn_after_ms(now, MN_RTO_MS))
         mn_relay_wipe(mut c.relay)
@@ -340,10 +438,11 @@ priv fn mn_peer_init(mut c: P2pConn, hello: [u8], now: u64, mut out: Vec<P2pActi
         out.push(.SendRelay { bytes: c.relay.auth.clone() })
         return
     }
-    let _ = std.slice.copy_bytes(mut c.relay.remote, hello)
+    p2p_core.mc_wipe_vec(mut c.relay.remote)
+    c.relay.remote = mn_copy_vec(hello)
     let initiator = c.initiator
-    if !mn_relay_keys(mut c.relay, initiator) {
-        p2p_core.mc_wipe(mut c.relay.remote)
+    if !mn_relay_keys(mut c.relay, initiator, parsed) {
+        p2p_core.mc_wipe_vec(mut c.relay.remote)
         return
     }
     let auth = mn_make_auth(c, c.relay) catch { e => { let _ = e; return } }
@@ -413,15 +512,13 @@ priv fn mn_relay_data(mut c: P2pConn, raw: [u8], now: u64, mut out: Vec<P2pActio
 pub fn mn_on_relay_data(mut c: P2pConn, raw: [u8], now_ns: u64) -> Vec<P2pAction> needs { crypto.Crypto, dtls.Dtls } {
     let out: Vec<P2pAction> = []
     if !c.relay.ready || raw.is_empty() || raw.len() > p2p_relay.MR_SIG_MAX_RELAY_DATA { return out }
-    if raw[0] == 1 && raw.len() == 65 {
-        mn_peer_init(mut c, raw[1..], now_ns, mut out)
-    } else if raw[0] == 2 && raw.len() == 113 {
+    if raw[0] == 1 {
+        mn_peer_init(mut c, raw, now_ns, mut out)
+    } else if raw[0] == 2 && raw.len() >= MN_RELAY_AUTH_MIN_LEN && raw.len() <= MN_RELAY_AUTH_MAX_LEN && raw[1] == MN_RELAY_HS_VERSION {
         if c.relay.tx_seq == 0 {
             // Allow a single reordered Auth before the peer's Init.
             if c.relay.early_auth.is_empty() {
-                let b = std.bytes.Bytes.with_capacity(113)
-                b.push_bytes(raw)
-                c.relay.early_auth = b.into_vec()
+                c.relay.early_auth = mn_copy_vec(raw)
             }
         } else {
             mn_relay_auth(mut c, raw, now_ns, mut out)

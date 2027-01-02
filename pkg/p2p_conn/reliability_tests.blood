@@ -8,17 +8,19 @@ test "relay: unauthenticated low-order Init and bad-tag Auth are dropped without
     let ai = mn_wire(mn_set_relay_ready(mut p.a, true, 1), 1)
     let bi = mn_wire(mn_set_relay_ready(mut p.b, true, 1), 1)
 
-    // Low-order Init during initial handshake must not wipe secret or close.
-    let low = [0u8; 65]
-    low[0] = 1
+    // Low-order Init and unknown-suite Init during initial handshake must not wipe secret or close.
+    let low = mn_relay_encode_init(p2p_core.MC_KEX_X25519, p2p_core.MC_AEAD_CHACHA20_POLY1305, [0u8; 32], [0u8; 32])
     assert mn_on_relay_data(mut p.a, low, 2).is_empty()
+    let unk = mn_relay_encode_init(p2p_core.MC_KEX_X25519_ML_KEM_768, p2p_core.MC_AEAD_CHACHA20_POLY1305, [0u8; 32], [0u8; 32])
+    assert mn_on_relay_data(mut p.a, unk, 2).is_empty()
     assert mn_phase(p.a) != .Closed && p.a.relay.tx_seq == 0 && p.a.relay.secret != [0u8; 32]
 
     // Real Init proceeds, then forged Auth is silently dropped.
     let ax = mn_on_relay_data(mut p.a, bi, 3)
     let bx = mn_on_relay_data(mut p.b, ai, 3)
-    let forged = [0u8; 113]
+    let forged = [0u8; 119]
     forged[0] = 2
+    forged[1] = 2
     forged[17] = 0xa5
     assert mn_on_relay_data(mut p.a, forged, 4).is_empty()
     assert !p.a.relay_verified && mn_phase(p.a) != .Closed
@@ -43,10 +45,8 @@ test "relay: differing Init stages in pending slot without wiping verified keys,
     let old_tx = p.a.relay.tx.key
 
     // Inject a spoofed Init with a valid X25519 pubkey into A.
-    let spoof = [0u8; 65]
-    spoof[0] = 1
     let spk = p2p_core.mc_x25519_public([61u8; 32])
-    for i in 0u64..32 { spoof[1 + i] = spk[i]; spoof[33 + i] = 7u8 }
+    let spoof = mn_relay_encode_init(p2p_core.MC_KEX_X25519, p2p_core.MC_AEAD_CHACHA20_POLY1305, [7u8; 32], spk)
     let rep = mn_on_relay_data(mut p.a, spoof, 10)
     assert !rep.is_empty() && p.a.relay_verified && p.a.relay_pending is .Some(_)
     assert p2p_core.mc_ct_eq(p.a.relay.tx.key, old_tx)
@@ -58,10 +58,8 @@ test "relay: differing Init stages in pending slot without wiping verified keys,
     assert p2p_core.mc_ct_eq(p.a.relay.tx.key, old_tx)
 
     // A second differing Init inside the rate-limit window is ignored.
-    let spoof2 = [0u8; 65]
-    spoof2[0] = 1
     let spk2 = p2p_core.mc_x25519_public([62u8; 32])
-    for i in 0u64..32 { spoof2[1 + i] = spk2[i]; spoof2[33 + i] = 8u8 }
+    let spoof2 = mn_relay_encode_init(p2p_core.MC_KEX_X25519, p2p_core.MC_AEAD_CHACHA20_POLY1305, [8u8; 32], spk2)
     assert mn_on_relay_data(mut p.a, spoof2, 20).is_empty()
 
     // Active verified relay keys still carry traffic cleanly.
@@ -84,11 +82,11 @@ test "relay: pending rekey with WrongKey discards only pending slot and preserve
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
     let old_tx = p.a.relay.tx.key
-    let old_peer = p.a.peer_key
+    let old_peer = p.a.peer_id
 
     // Mallory is a valid responder with a different Ed25519 identity than B.
     let m_cfg = mn_config(p2p_core.ConnId { slot: 0, gen: 2 }, [99u8; 32], false, "mal", "localMalloryPassword1234", 3)
-    m_cfg.expected_peer_key = .Some(p2p_core.mc_ed25519_public([21u8; 32]))
+    m_cfg.expected_peer_id = .Some(p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([21u8; 32])))
     let mallory = mn_new(m_cfg, [77u8; 32], 1797700000, 10)
     defer mn_wipe(mut mallory)
     let m_init = mn_wire(mn_set_relay_ready(mut mallory, true, 10), 1)
@@ -104,7 +102,7 @@ test "relay: pending rekey with WrongKey discards only pending slot and preserve
     let after = mn_on_relay_data(mut p.a, m_auth, 12)
     assert after.is_empty()
     assert p.a.relay_verified && p.a.relay_pending is .None && mn_phase(p.a) != .Closed
-    assert p.a.peer_key == old_peer && p2p_core.mc_ct_eq(p.a.relay.tx.key, old_tx)
+    assert p.a.peer_id == old_peer && p2p_core.mc_ct_eq(p.a.relay.tx.key, old_tx)
 
     // Active verified session with B still carries traffic.
     mn_number(mut p, 0)
@@ -114,7 +112,7 @@ test "relay: pending rekey with WrongKey discards only pending slot and preserve
     let a2 = mn_test_peer(mn_test_config(true))
     defer mn_wipe(mut a2)
     let m2_cfg = mn_config(p2p_core.ConnId { slot: 0, gen: 3 }, [99u8; 32], false, "mal2", "localMalloryPassword1234", 3)
-    m2_cfg.expected_peer_key = .Some(p2p_core.mc_ed25519_public([21u8; 32]))
+    m2_cfg.expected_peer_id = .Some(p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([21u8; 32])))
     let m2 = mn_new(m2_cfg, [78u8; 32], 1797700000, 1)
     defer mn_wipe(mut m2)
     let a2_init = mn_wire(mn_set_relay_ready(mut a2, true, 1), 1)

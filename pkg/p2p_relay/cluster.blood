@@ -3,7 +3,7 @@
 namespace p2p_relay
 
 /// Cluster wire protocol version.
-pub const MR_CL_VERSION: u8 = 1
+pub const MR_CL_VERSION: u8 = 2
 /// Maximum length of one cluster frame (`tag || body`, excluding 4-byte `u32_be` length).
 pub const MR_CL_MAX_FRAME_BYTES: u64 = 200_000
 /// Maximum byte length of an advertised `ip:port` string in `Hello`.
@@ -53,18 +53,18 @@ pub struct RemoteRoute { link: LinkId, node_id: [u8; 16], epoch: u64 }
 
 /// One local peer presence delta queued for broadcast to authenticated cluster links.
 @derive(Copy, Eq)
-pub struct SigPresence { present: bool, peer_key: [u8; 32], epoch: u64 }
+pub struct SigPresence { present: bool, peer_id: [u8; 32], epoch: u64 }
 
-/// One `(peer_key, epoch)` entry in a `Snapshot` frame.
+/// One `(peer_id, epoch)` entry in a `Snapshot` frame.
 @derive(Copy, Eq)
-pub struct ClSnapEntry { peer_key: [u8; 32], epoch: u64 }
+pub struct ClSnapEntry { peer_id: [u8; 32], epoch: u64 }
 
 /// Decoded inter-node cluster wire frame.
 @derive(Eq)
 pub enum ClFrame {
     Hello { version: u8, node_id: [u8; 16], nonce: [u8; 32], advertise: str }
     Auth { mac: [u8; 32] }
-    Presence { present: bool, peer_key: [u8; 32], epoch: u64 }
+    Presence { present: bool, peer_id: [u8; 32], epoch: u64 }
     Snapshot { entries: Vec<ClSnapEntry> }
     FwdJson { from_key: [u8; 32], to_key: [u8; 32], json: str }
     FwdBin { from_key: [u8; 32], to_key: [u8; 32], payload: Vec<u8> }
@@ -206,10 +206,10 @@ pub fn mr_cl_encode_auth(mac: [u8; 32]) -> Vec<u8> {
 }
 
 /// Encodes a `Presence` frame.
-pub fn mr_cl_encode_presence(present: bool, peer_key: [u8; 32], epoch: u64) -> Vec<u8> {
+pub fn mr_cl_encode_presence(present: bool, peer_id: [u8; 32], epoch: u64) -> Vec<u8> {
     let out = mr_cl_begin(MR_CL_TAG_PRESENCE, 41)
     out.push_byte(if present { 1 } else { 0 })
-    out.push_bytes(peer_key)
+    out.push_bytes(peer_id)
     out.push_u64_be(epoch)
     out.into_vec()
 }
@@ -218,7 +218,7 @@ pub fn mr_cl_encode_presence(present: bool, peer_key: [u8; 32], epoch: u64) -> V
 pub fn mr_cl_encode_snapshot(entries: [ClSnapEntry]) -> Vec<u8> {
     let out = mr_cl_begin(MR_CL_TAG_SNAPSHOT, 4 + entries.len() * 40)
     out.push_u32_be(entries.len().to_u32())
-    for e in entries { out.push_bytes(e.peer_key); out.push_u64_be(e.epoch) }
+    for e in entries { out.push_bytes(e.peer_id); out.push_u64_be(e.epoch) }
     out.into_vec()
 }
 
@@ -266,7 +266,7 @@ pub fn mr_cl_decode_frame(buf: [u8]) -> ClDecodeResult {
         .Frame { frame: .Auth { mac: mr_cl_copy_32(body, 0) }, consumed: total }
     } else if tag == MR_CL_TAG_PRESENCE {
         if blen != 41 || (body[0] != 0 && body[0] != 1) { return .ProtocolError }
-        .Frame { frame: .Presence { present: body[0] == 1, peer_key: mr_cl_copy_32(body, 1), epoch: mr_cl_read_u64_be(body, 33) }, consumed: total }
+        .Frame { frame: .Presence { present: body[0] == 1, peer_id: mr_cl_copy_32(body, 1), epoch: mr_cl_read_u64_be(body, 33) }, consumed: total }
     } else if tag == MR_CL_TAG_SNAPSHOT {
         if blen < 4 { return .ProtocolError }
         let count: u64 = mr_cl_read_u32_be(body, 0).to_u64()
@@ -274,7 +274,7 @@ pub fn mr_cl_decode_frame(buf: [u8]) -> ClDecodeResult {
         let entries: Vec<ClSnapEntry> = Vec.with_capacity(count)
         for i in 0u64..count {
             let off = 4 + i * 40
-            entries.push(ClSnapEntry { peer_key: mr_cl_copy_32(body, off), epoch: mr_cl_read_u64_be(body, off + 32) })
+            entries.push(ClSnapEntry { peer_id: mr_cl_copy_32(body, off), epoch: mr_cl_read_u64_be(body, off + 32) })
         }
         .Frame { frame: .Snapshot { entries }, consumed: total }
     } else if tag == MR_CL_TAG_FWD_JSON {
@@ -325,7 +325,7 @@ pub fn mr_sig_local_snapshot(sig: SigServer) -> Vec<ClSnapEntry> {
     let out: Vec<ClSnapEntry> = Vec.with_capacity(sig.authed_count)
     for slot in sig.slots {
         if slot.occupied && slot.authed {
-            out.push(ClSnapEntry { peer_key: slot.peer_key, epoch: slot.epoch })
+            out.push(ClSnapEntry { peer_id: slot.peer_id, epoch: slot.epoch })
         }
     }
     out
@@ -358,10 +358,10 @@ priv fn mr_cl_wins(epoch: u64, node_id: [u8; 16], cur_epoch: u64, cur_node: [u8;
 /// Applies one remote presence update from an authenticated cluster link.
 pub fn mr_sig_apply_remote_presence(
     mut sig: SigServer, link: LinkId, node_id: [u8; 16],
-    present: bool, peer_key: [u8; 32], epoch: u64, mut out: Vec<ClusterOut>,
+    present: bool, peer_id: [u8; 32], epoch: u64, mut out: Vec<ClusterOut>,
 ) {
     if epoch > sig.lamport { sig.lamport = epoch }
-    let key = mr_key32(peer_key)
+    let key = mr_key32(peer_id)
     if !present {
         if sig.remote.get_cloned(key) is .Some(cur) && cur.node_id == node_id && cur.epoch <= epoch {
             let _ = sig.remote.remove(key)
@@ -581,9 +581,9 @@ pub fn mr_cl_on_frame(mut cl: Cluster, mut sig: SigServer, link: LinkId, frame: 
     if phase != .Authed { mr_cl_fail_link(mut cl, mut sig, idx, link, "unauthenticated", mut out); return out }
     let nid = cl.slots[idx].peer_node_id
     match frame {
-        .Presence { present, peer_key, epoch } => mr_sig_apply_remote_presence(mut sig, link, nid, present, peer_key, epoch, mut out)
+        .Presence { present, peer_id, epoch } => mr_sig_apply_remote_presence(mut sig, link, nid, present, peer_id, epoch, mut out)
         .Snapshot { entries } => {
-            for e in entries { mr_sig_apply_remote_presence(mut sig, link, nid, true, e.peer_key, e.epoch, mut out) }
+            for e in entries { mr_sig_apply_remote_presence(mut sig, link, nid, true, e.peer_id, e.epoch, mut out) }
         }
         .FwdJson { from_key, to_key, json } => mr_sig_deliver_remote_json(sig, from_key, to_key, json, mut out)
         .FwdBin { from_key, to_key, payload } => mr_sig_deliver_remote_bin(sig, from_key, to_key, payload, mut out)
@@ -614,7 +614,7 @@ pub fn mr_cl_flush_presence(mut cl: Cluster, mut sig: SigServer, now_ns: u64) ->
     let deltas = std.mem.replace(mut sig.pending_presence, [])
     let pairs = std.mem.replace(mut sig.pending_pairs, [])
     if cl.authed_count == 0 { return out }
-    for d in deltas { mr_cl_broadcast(mut cl, mr_cl_encode_presence(d.present, d.peer_key, d.epoch), now_ns, mut out) }
+    for d in deltas { mr_cl_broadcast(mut cl, mr_cl_encode_presence(d.present, d.peer_id, d.epoch), now_ns, mut out) }
     for p in pairs { mr_cl_broadcast(mut cl, mr_cl_encode_pair_pub(p), now_ns, mut out) }
     out
 }

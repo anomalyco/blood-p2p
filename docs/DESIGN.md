@@ -40,14 +40,14 @@ verification / host adapters (8 packages):
 | `p2p_ice` | Core | RFC 8445/8838 dual-stack ICE, trickle, 487 role conflict, `prflx` discovery, RFC 7675 consent, ICE restart, DataChannel SDP codec |
 | `p2p_relay` | Core | Ed25519 challenge-auth signaling, binary WS `relay_data`, cross-box cluster protocol, and RFC 8656 TURN server |
 | `p2p_conn` | Core | Unified `Link.Carrier`: encrypted relay carrier, lossless relay-to-direct upgrade, multi-stream framing, failover, `AcceptPool`, `ConnTable` |
-| `p2p_pair` | Core | 22-char 128-bit token pairing, HKDF-SHA256, ephemeral X25519 + PSK AES-128-GCM, strict Ed25519 PoP, single-use `TokenTable` (`opencode-pair-token/1`) |
+| `p2p_pair` | Core | 22-char 128-bit token pairing, HKDF-SHA256, ephemeral X25519 + PSK AES-256-GCM, strict Ed25519 PoP, single-use `TokenTable` (`opencode-pair-token/2`) |
 | `p2p_verify` | Verify | BFS model checking, Tarjan liveness, real-code conformance, deterministic NAT/WAN simulator, fuzzing, and 33-mutant `break_gate` |
 | `p2p_io` | Host | Single-poll OS IPv4/IPv6 UDP, clock, and random adapter; builds the `p2p-peer` CLI (`control`, `doctor`, SDP interop) |
 | `p2p_endpoint` | Host | Reusable pure-Blood `Endpoint` runtime library (zero FFI, no `entry`, `needs { crypto.Crypto, dtls.Dtls, tls.Tls }`): shared IPv4/IPv6 UDP mux, STUN `srflx` + trickle ICE + refresh, optional TURN, `ws://`/`wss://` signaling, negotiated relay limits + `relay_bp`, carrier & `raw_datachannel` modes |
 | `p2p_probe` | Host | Standalone `p2p-probe` CLI (`listen`, `dial`, `keygen`, `stun`) wrapping `p2p_endpoint` with `crypto.awslc.Live`, `dtls.awslc.Live`, and `tls.awslc.Live` |
 | `p2p_ffi_core` | Host | Shared, backend-agnostic handle registry and batched wire codec (zero FFI, `needs { crypto.Crypto }`) |
-| `p2p_ffi` | Host | Native batched C ABI (48 `bp_*` exports, ABI `2.2.0`, `--rt-prefix`, `cdylib`/`staticlib`) backed by `crypto.awslc.Live` |
-| `p2p_ffi_wasm` | Host | 0-import `wasm32-unknown-unknown` cdylib (48 `bp_*` exports, ABI `2.2.0`) backed by `crypto.Unaudited` |
+| `p2p_ffi` | Host | Native batched C ABI (48 `bp_*` exports, ABI `3.0.0`, `--rt-prefix`, `cdylib`/`staticlib`) backed by `crypto.awslc.Live` |
+| `p2p_ffi_wasm` | Host | 0-import `wasm32-unknown-unknown` cdylib (48 `bp_*` exports, ABI `3.0.0`) backed by `crypto.Unaudited` |
 | `p2p_relay_srv` | Host | Deployable `p2p-relay` binary: STUN/TURN UDP (with Linux `IP_PKTINFO`), HTTP `/health`, WebSocket `/ws`, and `wg0` cluster TCP |
 
 **Sans-IO contract:** Core packages accept explicit `now_ns`, packets, commands, and caller-seeded
@@ -95,16 +95,12 @@ explicit `SendResult.Full`, and secrets are zeroized via `defer`/`errdefer`.
 
 ## 3. How a connection works
 
-1. **Identity:** A peer's address is its raw 32-byte Ed25519 public key (strict canonical
-   verification: rejects `y >= p`, `S >= L`, and small-order points). On a direct path, each peer
-   signs `blood-p2p.v1.dtls-bind || role || fp_local || fp_remote` to pin its Ed25519 key to the
-   DTLS SHA-256 certificate fingerprint. On the relay path, the key is pinned to the ephemeral
-   handshake transcript. Existing `iroh` device keys migrate without re-pairing.
-2. **Pairing (optional, `opencode-pair-token/1`):** `p2p_pair` (and `@anomaly/p2p/pair-token` in
+1. **Identity:** A peer's address is its canonical 32-byte hashed `peer_id = SHA-256("blood-p2p.v2.peer-id" || 0x00 || sig_alg:u8 || pubkey)` (currently `sig_alg = 0x01` Ed25519 with strict canonical verification: rejects `y >= p`, `S >= L`, and small-order points). On a direct path, each peer sends a tagged, length-prefixed `id_proof` signing `blood-p2p.v2.dtls-bind || 0x00 || sig_alg || role || fp_local || fp_remote` (plus optional `protocol`) to pin its identity to the DTLS SHA-256 certificate fingerprint. On the relay path, the identity is pinned to the versioned, suite-tagged `blood-p2p.v2.relay-hs` transcript.
+2. **Pairing (optional, `opencode-pair-token/2`):** `p2p_pair` (and `@anomaly/p2p/pair-token` in
    pure WebCrypto) encodes 128 bits of entropy as a canonical 22-char unpadded base64url token
    (5 min default TTL), derives an Ed25519 lookup key and independent PSK via RFC 5869 HKDF-SHA256
    (no UTC bucket), resolves the host via `p2p_relay`'s `pair_publish`/`pair_lookup` rendezvous,
-   and completes a 1-RTT (2-message) ephemeral X25519 + PSK AES-128-GCM + strict Ed25519
+   and completes a 1-RTT (2-message) ephemeral X25519 + PSK AES-256-GCM + strict Ed25519
    proof-of-possession `EnrollReq`/`EnrollResp` exchange (see [`PAIRING.md`](PAIRING.md)).
 3. **Signaling / doorbell:** Peers connect to `wss://p2p.anoma.ly/ws` (dev:
    `wss://p2p.dev.anoma.ly/ws`) and complete an Ed25519 challenge-response (`challenge` -> `auth` ->
@@ -129,7 +125,7 @@ explicit `SendResult.Full`, and secrets are zeroized via `defer`/`errdefer`.
    (512 KiB default) and round-robin replay. `mn_close` drains queued TX with a bounded deadline;
    `mn_abort` terminates immediately. `CloseReason` separates `Revoked` and `PolicyDenied`
    (non-retryable) from `Transient` (retryable). `AcceptPool` caps pre-handshake slots per
-   protocol (`opencode-pair-token/1`, `opencode-link/1`, `opencode-http/1`, `opencode-peer/1`), source,
+   protocol (`opencode-pair-token/2`, `opencode-link/1`, `opencode-http/1`, `opencode-peer/1`), source,
    and TTL.
 6. **Failover & ICE restart:** Keepalive probes and RFC 7675 consent freshness monitor the direct
    path. If it drops, `p2p_conn` fails back to the relay immediately (bypassing dwell) and replays
@@ -215,13 +211,86 @@ refreshed every 10 s from `/run/inferno/peers.hosts` or set via `CLUSTER_PEERS`)
   Noise pattern should be weighed before 1.0 and external audit.
 - **Pre-1.0 / unaudited notice:** `blood-p2p` is pre-1.0 alpha. Its custom protocol and crypto
   glue (including `p2p_dtls`, `p2p_conn`'s relay handshake, and `p2p_pair`'s
-  `opencode-pair-token/1` composition) has **not** yet been independently audited by an external firm.
+  `opencode-pair-token/2` composition) has **not** yet been independently audited by an external firm.
 
-## 7. Related docs
+## 7. Post-quantum readiness & algorithm agility
+
+To prepare for the NIST post-quantum transition without breaking wire formats again later, all
+identity, signaling, rendezvous, relay-handshake, and token-pairing formats are versioned,
+algorithm-tagged, and length-prefixed (zero legacy v1 shims; C ABI `3.0.0` / `0x00030000`).
+
+### Canonical algorithm registry (`pkg/p2p_core/identity.blood`, `sdk/ts/src/types.ts`)
+
+| Kind | ID | Name | Status | Notes |
+|---|---|---|---|---|
+| `SigAlg` | `0x01` | `Ed25519` | **Active** | 32 B pubkey, 64 B sig (strict canonical check) |
+| `SigAlg` | `0x02` | `EcdsaP384Sha384` | Reserved | Rejected as unsupported until enabled |
+| `SigAlg` | `0x03` | `MlDsa65` | Reserved | 1,952 B pubkey, 3,309 B sig |
+| `SigAlg` | `0x04` | `MlDsa87` | Reserved | 2,592 B pubkey, 4,627 B sig |
+| `SigAlg` | `0x05` | `Ed25519MlDsa65` | Reserved | Composite |
+| `SigAlg` | `0x06` | `P384MlDsa65` | Reserved | Composite |
+| `KexSuite` | `0x01` | `X25519` | **Active** | 32 B init / 32 B resp |
+| `KexSuite` | `0x02` | `X25519MlKem768` | Reserved | 1,216 B `ek` / 1,120 B `ct` |
+| `KexSuite` | `0x03` | `SecP384r1MlKem1024` | Reserved | Hybrid KEM |
+| `KexSuite` | `0x04` | `MlKem768` | Reserved | Pure KEM |
+| `KexSuite` | `0x05` | `MlKem1024` | Reserved | Pure KEM |
+| `AeadAlg` | `0x01` | `ChaCha20Poly1305` | **Active** | 256-bit key (`relay_sec`) |
+| `AeadAlg` | `0x02` | `Aes256Gcm` | **Active** | 256-bit key (`opencode-pair-token/2`) |
+
+Wire bounds: `MC_MAX_PUBKEY_BYTES = 4096`, `MC_MAX_SIG_BYTES = 8192`, `MC_MAX_KEX_BYTES = 4096`,
+`MC_MAX_ID_PROOF_BYTES = 12_293`. `MR_SIG_MIN_RELAY_DATA` is `16_384` (16 KiB) so future
+`ML-DSA-87` + `SecP384r1MLKEM1024` handshake frames always fit inside the minimum configurable
+relay payload limit (default remains `65_536`).
+
+### Hashed 32-byte `peer_id` & what is ready now
+
+- **Fixed-size routing & pinning address:**
+  `peer_id = SHA-256("blood-p2p.v2.peer-id" || 0x00 || sig_alg:u8 || pubkey_bytes)`
+  (`p2p_core.mc_peer_id`, `p2p_pair.mp_peer_id`, `computePeerId` in `@anomaly/p2p`). Binary `0x01`
+  `relay_data` and `0x02` `relay_bp` headers, `wg0` cluster presence/forwarding, `SigServer` slots
+  (full `pub_key` is discarded after `auth` so idle RSS stays constant), and `p2p_conn` pinning all
+  stay 32 bytes forever even with 2–4 KiB ML-DSA keys.
+- **Signaling & rendezvous:** `auth` carries `(sig_alg, pub_key_hex, sig_hex)` over
+  `blood-p2p.v2.sig-auth || 0x00 || sig_alg || nonce[32]` and `authed` returns `peer_id_hex`.
+  `pair_publish` / `pair_lookup` key records by `lookup_id = mc_peer_id(sig_alg, lookup_pub)`,
+  store length-prefixed `lookup_pub`/`sig` capped at `MR_PAIR_MAX_BYTES = 8 MiB`, and replicate via
+  variable-length cluster `PairPub` (`MR_CL_VERSION = 2`).
+- **Carrier `id_proof` & KEM-friendly `relay_sec`:** Carrier kind `6` carries
+  `0x02 || sig_alg || u16_be(pk_len) || pk || u16_be(sig_len) || sig` over
+  `blood-p2p.v2.dtls-bind || 0x00 || sig_alg || role || fp_local || fp_remote [|| 0x00 || len || protocol]`.
+  `relay_sec` `Init` (`0x01`) is `0x01 || 0x02 || kex_suite || aead_alg || suites_len (1..=8) || suites_offered || nonce[32] || u16_be(share_len) || share`:
+  for symmetric `X25519`, both sides send a 32-byte share in 1-RTT; for future asymmetric KEM
+  suites (e.g. `X25519MlKem768`), the initiator's `Init` carries `ek` and the responder's `Init`
+  reply (built after observing `ek`) carries `ct`. Both full `Init` frames (including
+  `suites_offered`) are length-prefixed into `blood-p2p.v2.relay-hs`, and `version`, `kex_suite`,
+  `aead_alg`, `sig_alg`, `transcript`, `role`, and optional `protocol` are bound into
+  `blood-p2p.v2.relay-id` to prevent downgrade/cross-suite attacks. `Data` (`0x03`) is unchanged
+  (`MN_RELAY_OVERHEAD = 25`, `MAX_FRAME_BYTES = 65_497`).
+- **Token pairing (`opencode-pair-token/2`):** Keeps the 22-char (128-bit) base64url token,
+  upgrades AEAD from AES-128-GCM to **AES-256-GCM** (32-byte key), uses canonical `lookup_id`,
+  suite-tagged length-prefixed `eph_j`/`eph_h` (`ek`/`ct`-ready), and tagged length-prefixed
+  `device_pub`/`server_pub` and signatures (see [`PAIRING.md`](PAIRING.md)).
+
+### Remaining external blockers
+
+1. **`anomalyco/blood` `pkg/crypto` & `pkg/tls`:** `crypto.Crypto` does not yet expose AWS-LC
+   ML-KEM or ML-DSA. Also, while `pkg/p2p_endpoint/signal_tls.blood` passes `groups = []` (no
+   local restriction), Blood `v0.0.30`'s `pkg/tls` (`enum Group { X25519, Secp256r1, Secp384r1 }`)
+   and `pkg/tls/awslc/tls_shim.c` (`MAX_GROUPS = 3`, `build_group_prefs` defaulting to
+   `[0x001d, 0x0017, 0x0018]`) explicitly restrict TLS 1.3 away from `X25519MLKEM768` (`0x11ec`),
+   so native `wss://` clients cannot negotiate `X25519MLKEM768` until upstream adds it.
+2. **AWS-LC DTLS 1.3 (or an inner hybrid-KEM envelope):** Direct WebRTC paths currently run
+   DTLS 1.2 over `dtls.awslc` with ephemeral P-256 leaf certs (retained because browsers require
+   P-256). PQ key exchange on direct paths needs DTLS 1.3 with `X25519MLKEM768` or an inner
+   hybrid-KEM envelope over the carrier.
+3. **Browser WebRTC / WebCrypto PQC:** Browsers must ship ML-KEM/ML-DSA in WebCrypto (for
+   `@anomaly/p2p/signal` and `@anomaly/p2p/pair-token`) and PQ DTLS in `RTCPeerConnection`.
+
+## 8. Related docs
 
 - [`INTERFACE.md`](INTERFACE.md) — locked `v0.1` `p2p_core` contract and sans-IO conventions.
 - [`RELAY_WIRE.md`](RELAY_WIRE.md) — WebSocket signaling, binary `relay_data`, and `wg0` cluster wire formats.
-- [`PAIRING.md`](PAIRING.md) — `p2p_pair` (`opencode-pair-token/1`) spec, test vectors, and `pair_publish`/`pair_lookup` rendezvous.
+- [`PAIRING.md`](PAIRING.md) — `p2p_pair` (`opencode-pair-token/2`) spec, test vectors, and `pair_publish`/`pair_lookup` rendezvous.
 - [`SOUNDNESS.md`](SOUNDNESS.md) — safety invariants (I1–I16) and formal/DST verification ledger.
 - [`INTEROP.md`](INTEROP.md) — live wire interop (OpenSSL, `str0m`, Chromium/Brave, Safari/WebKit 26.2) and `netns` receipts.
 - [`PATCHBAY_SCENARIOS.md`](PATCHBAY_SCENARIOS.md) — `patchbay` NAT/WAN scenarios and `iroh` 1.7 parity suite.

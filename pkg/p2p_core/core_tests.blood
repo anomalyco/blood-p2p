@@ -499,3 +499,56 @@ test "Ed25519 rejects all 8 small-order points, non-canonical y >= p, and non-ca
     let x_err: P2pErr = try { let _ = mc_x25519_shared(seed, [0u8; 32])?; P2pErr.Closed } catch { e => e }
     assert x_err == P2pErr.Crypto
 }}
+
+test "identity: algorithm registry, hashed peer_id, and variable-length id_proof codec" {
+    provide { crypto.Unaudited } {
+        assert mc_sig_alg_supported(MC_SIG_ALG_ED25519)
+        assert !mc_sig_alg_supported(MC_SIG_ALG_ECDSA_P384_SHA384)
+        assert !mc_sig_alg_supported(MC_SIG_ALG_ML_DSA_65)
+        assert !mc_sig_alg_supported(MC_SIG_ALG_ML_DSA_87)
+        assert !mc_sig_alg_supported(MC_SIG_ALG_ED25519_ML_DSA_65)
+        assert !mc_sig_alg_supported(MC_SIG_ALG_P384_ML_DSA_65)
+        assert mc_kex_suite_supported(MC_KEX_X25519)
+        assert !mc_kex_suite_supported(MC_KEX_X25519_ML_KEM_768)
+        assert mc_aead_alg_supported(MC_AEAD_CHACHA20_POLY1305)
+        assert mc_aead_alg_supported(MC_AEAD_AES_256_GCM)
+        assert !mc_aead_alg_supported(0x00)
+
+        let seed: [u8; 32] = [0x11u8; 32]
+        let pk = mc_ed25519_public(seed)
+        let pid = mc_ed25519_peer_id(pk)
+        assert mc_hex_encode(pid) == "2095b63a31c69e016e45b85325f7356382142f313fee34d677c6fcfb4e99a112"
+        // Domain-separated by sig_alg.
+        assert mc_peer_id(MC_SIG_ALG_ML_DSA_65, pk) != pid
+
+        let sig = mc_ed25519_sign(seed, b"hello-v2")
+        assert mc_verify_id_sig(MC_SIG_ALG_ED25519, pk, b"hello-v2", sig)
+        assert !mc_verify_id_sig(MC_SIG_ALG_ML_DSA_65, pk, b"hello-v2", sig)
+        assert !mc_verify_id_sig(MC_SIG_ALG_ED25519, pk[0..31], b"hello-v2", sig)
+        assert !mc_verify_id_sig(MC_SIG_ALG_ED25519, pk, b"hello-v2", sig[0..63])
+
+        // Round-trip Ed25519 and ML-DSA-87-sized proofs (2,592 B pk / 4,627 B sig).
+        let buf = std.bytes.Bytes.new()
+        mc_encode_id_proof(MC_SIG_ALG_ED25519, pk, sig, mut buf)?
+        assert buf.len() == 101
+        let .Ok(dec) = mc_decode_id_proof(buf.view_of()) else { assert false; return }
+        assert dec.sig_alg == MC_SIG_ALG_ED25519 && mc_ct_eq(dec.pub_key, pk) && mc_ct_eq(dec.sig, sig)
+
+        let big_pk = std.bytes.Bytes.zeroed(2592)
+        let big_sig = std.bytes.Bytes.zeroed(4627)
+        let big_buf = std.bytes.Bytes.new()
+        mc_encode_id_proof(MC_SIG_ALG_ML_DSA_87, big_pk.view_of(), big_sig.view_of(), mut big_buf)?
+        let .Ok(big_dec) = mc_decode_id_proof(big_buf.view_of()) else { assert false; return }
+        assert big_dec.sig_alg == MC_SIG_ALG_ML_DSA_87 && big_dec.pub_key.len() == 2592 && big_dec.sig.len() == 4627
+        assert !mc_verify_id_sig(big_dec.sig_alg, big_dec.pub_key, b"x", big_dec.sig)
+
+        // Reject oversized, empty, truncated, and trailing bytes.
+        let over_pk = std.bytes.Bytes.zeroed(MC_MAX_PUBKEY_BYTES + 1)
+        let tmp = std.bytes.Bytes.new()
+        assert (try mc_encode_id_proof(1, over_pk.view_of(), sig, mut tmp)) is .Err(P2pErr.TooLarge)
+        assert (try mc_encode_id_proof(1, b"", sig, mut tmp)) is .Err(P2pErr.InvalidFormat)
+        assert mc_decode_id_proof(buf.view_range(0, 100)) is .Err(P2pErr.Truncated)
+        buf.push_byte(0u8)
+        assert mc_decode_id_proof(buf.view_of()) is .Err(P2pErr.InvalidFormat)
+    }
+}

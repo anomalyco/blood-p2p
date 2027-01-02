@@ -84,15 +84,17 @@ priv fn mrt_auth_peer(mut s: SigServer, seed: [u8; 32], now_ns: u64) -> (p2p_cor
     let _ = std.slice.copy_bytes(mut nonce, nvec)
     let sig = mr_sig_sign_challenge(seed, nonce)
     let pk = p2p_core.mc_ed25519_public(seed)
-    let pk_hex = p2p_core.mc_hex_encode(pk)
+    let pid = p2p_core.mc_ed25519_peer_id(pk)
+    let pid_hex = p2p_core.mc_hex_encode(pid)
     let req = mr_sig_msg("auth")
-    req.peer_key_hex = .Some(pk_hex.clone())
+    req.sig_alg = .Some(1u64)
+    req.pub_key_hex = .Some(p2p_core.mc_hex_encode(pk))
     req.sig_hex = .Some(p2p_core.mc_hex_encode(sig))
     let aout = mr_sig_on_text(mut s, peer, std.json.encode(req), now_ns + T_MS)
     assert aout.len() == 1
     let resp = mrt_expect_json(aout, 0, peer)?
-    assert resp.kind == "authed" && resp.peer_key_hex == .Some(pk_hex.clone())
-    (peer, pk_hex)
+    assert resp.kind == "authed" && resp.peer_id_hex == .Some(pid_hex.clone())
+    (peer, pid_hex)
 }
 
 priv fn mrt_client_send_pkt(outs: Vec<p2p_stun.TurnOut>) -> Vec<u8> {
@@ -207,8 +209,8 @@ test "signaling challenge-auth happy path and anti-spoof from overwrite" { provi
     assert mrt_expect_json(o_rdj, 0, pa)?.code == .Some("unknown_type")
 
     // Binary relay_data: small, empty, exact 64 KiB, oversized (> 65536), short, bad tag, unknown dst.
-    let pk_a = p2p_core.mc_ed25519_public([0x10; 32])
-    let pk_b = p2p_core.mc_ed25519_public([0x20; 32])
+    let pk_a = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x10; 32]))
+    let pk_b = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x20; 32]))
     let sample: [u8; 4] = [0xde, 0xad, 0xbe, 0xef]
     let o4 = mr_sig_on_binary(mut s, pa, mr_sig_encode_relay_bin(pk_b, sample), 330 * T_MS)
     assert o4.len() == 1
@@ -301,7 +303,8 @@ test "signaling bad sig unauthed stale PeerId duplicate kick rate limit and time
     // Bad signature gets error + Disconnect.
     let pk = p2p_core.mc_ed25519_public([0x33; 32])
     let bad_auth = mr_sig_msg("auth")
-    bad_auth.peer_key_hex = .Some(p2p_core.mc_hex_encode(pk))
+    bad_auth.sig_alg = .Some(1u64)
+    bad_auth.pub_key_hex = .Some(p2p_core.mc_hex_encode(pk))
     bad_auth.sig_hex = .Some(p2p_core.mc_hex_encode([0u8; 64]))
     let bo = mr_sig_on_text(mut s, p2, std.json.encode(bad_auth), 30 * T_MS)
     assert bo.len() == 2
@@ -319,7 +322,9 @@ test "signaling bad sig unauthed stale PeerId duplicate kick rate limit and time
     let dnonce: [u8; 32] = [0u8; 32]
     let _ = std.slice.copy_bytes(mut dnonce, dnvec)
     let dreq = mr_sig_msg("auth")
-    dreq.peer_key_hex = .Some(ka.clone())
+    dreq.sig_alg = .Some(1u64)
+    dreq.pub_key_hex = .Some(p2p_core.mc_hex_encode(p2p_core.mc_ed25519_public([0x44; 32])))
+    let _ = ka
     dreq.sig_hex = .Some(p2p_core.mc_hex_encode(mr_sig_sign_challenge([0x44; 32], dnonce)))
     let do1 = mr_sig_on_text(mut s, pa2, std.json.encode(dreq), 115 * T_MS)
     assert do1.len() == 2
@@ -1282,7 +1287,7 @@ test "signaling binary frame rejects unauthenticated peer and enforces rate limi
     // Rate limit: burst=2, 1 spent on auth -> 1 binary frame succeeds, 2nd is rate_limited, refills after 1s.
     let (pa, _) = mrt_auth_peer(mut s, [0x11; 32], 100 * T_MS)?
     let (pb, _) = mrt_auth_peer(mut s, [0x22; 32], 100 * T_MS)?
-    let pk_b = p2p_core.mc_ed25519_public([0x22; 32])
+    let pk_b = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x22; 32]))
     let f = mr_sig_encode_relay_bin(pk_b, [0xaa])
     let r1 = mr_sig_on_binary(mut s, pa, f, 105 * T_MS)
     assert r1.len() == 1 && (r1[0] is SigOut.SendBinary { peer: tp, .. } && tp == pb)
@@ -1306,7 +1311,7 @@ test "cluster 3-node handshake, snapshot, signaling + binary relay, and strict 1
 
     // Alice auths on A BEFORE A<->B opens (verifies Snapshot on link open).
     let (pa, ka) = mrt_auth_peer(mut sa, [0x51; 32], 10 * T_MS)?
-    let pk_a = p2p_core.mc_ed25519_public([0x51; 32])
+    let pk_a = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x51; 32]))
     let _ = mr_cl_flush_presence(mut ca, mut sa, 11 * T_MS)
 
     let (lab, lba) = mrt_cl_connect(mut ca, mut sa, mut cb, mut sb, 20 * T_MS)
@@ -1319,7 +1324,7 @@ test "cluster 3-node handshake, snapshot, signaling + binary relay, and strict 1
 
     // Bob auths on B, Carol auths on C; broadcast presence to direct neighbors.
     let (pb, kb) = mrt_auth_peer(mut sb, [0x52; 32], 40 * T_MS)?
-    let pk_b = p2p_core.mc_ed25519_public([0x52; 32])
+    let pk_b = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x52; 32]))
     let pb_outs = mr_cl_flush_presence(mut cb, mut sb, 41 * T_MS)
     for o in pb_outs {
         if o is .Send { link, bytes, .. } {
@@ -1328,7 +1333,7 @@ test "cluster 3-node handshake, snapshot, signaling + binary relay, and strict 1
         }
     }
     let (pc, kc) = mrt_auth_peer(mut sc, [0x53; 32], 50 * T_MS)?
-    let pk_c = p2p_core.mc_ed25519_public([0x53; 32])
+    let pk_c = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x53; 32]))
     for o in mr_cl_flush_presence(mut cc, mut sc, 51 * T_MS) {
         if o is .Send { link, bytes, .. } && link == lcb {
             let _ = mrt_cl_feed_raw(mut cb, mut sb, lbc, bytes, 52 * T_MS)
@@ -1471,7 +1476,7 @@ test "cluster peer move between nodes, stale gone ignored, and simultaneous-dial
 
     // Peer P auths on A; sender S auths on C.
     let (pa, _) = mrt_auth_peer(mut sa, [0x81; 32], 100)?
-    let pk_p = p2p_core.mc_ed25519_public([0x81; 32])
+    let pk_p = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x81; 32]))
     for o in mr_cl_flush_presence(mut ca, mut sa, 101) {
         if o is .Send { link, bytes, .. } {
             if link == lab { let _ = mrt_cl_feed_raw(mut cb, mut sb, lba, bytes, 102) }
@@ -1533,23 +1538,30 @@ test "cluster peer move between nodes, stale gone ignored, and simultaneous-dial
     assert xb.len() == 1 && xb[0] == "dup_tiebreak"
     assert mr_cl_authed_count(ca) == 2 && mr_cl_authed_count(cb) == 2
 }}
-priv fn mrt_pair_pub_msg(lookup_seed: [u8; 32], host_pub: [u8; 32], seq: u64, status: str, ttl_secs: u64) -> (SigMsg, [u8; 32], [u8; 64]) needs { crypto.Crypto } {
+priv fn mrt_vec(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src)
+    b.into_vec()
+}
+
+priv fn mrt_pair_pub_msg(lookup_seed: [u8; 32], host_id: [u8; 32], seq: u64, status: str, ttl_secs: u64) -> (SigMsg, [u8; 32], [u8; 64]) needs { crypto.Crypto } {
     let lpub = p2p_core.mc_ed25519_public(lookup_seed)
+    let lid = p2p_core.mc_ed25519_peer_id(lpub)
     let sb = mr_pair_status_parse(status) ?? 0u8
-    let sig = p2p_core.mc_ed25519_sign(lookup_seed, mr_pair_sign_msg(seq, sb, host_pub))
+    let sig = p2p_core.mc_ed25519_sign(lookup_seed, mr_pair_sign_msg(p2p_core.MC_SIG_ALG_ED25519, seq, sb, host_id))
     let m = mr_sig_msg("pair_publish")
+    m.sig_alg = .Some(1u64)
     m.lookup_pub_hex = .Some(p2p_core.mc_hex_encode(lpub))
-    m.peer_key_hex = .Some(p2p_core.mc_hex_encode(host_pub))
     m.seq = .Some(seq)
     m.status = .Some(status.clone())
     m.ttl_secs = .Some(ttl_secs)
     m.sig_hex = .Some(p2p_core.mc_hex_encode(sig))
-    (m, lpub, sig)
+    (m, lid, sig)
 }
 
-priv fn mrt_pair_lookup_msg(lpub: [u8; 32]) -> SigMsg {
+priv fn mrt_pair_lookup_msg(lid: [u8; 32]) -> SigMsg {
     let m = mr_sig_msg("pair_lookup")
-    m.lookup_pub_hex = .Some(p2p_core.mc_hex_encode(lpub))
+    m.lookup_id_hex = .Some(p2p_core.mc_hex_encode(lid))
     m
 }
 
@@ -1561,9 +1573,9 @@ test "pair_publish and pair_lookup validate sig, peer key, seq, ttl, expiry, and
     let s = mr_sig_new(cfg, [0x71; 32])
     defer mr_sig_wipe(mut s)
     let (host, host_hex) = mrt_auth_peer(mut s, [0x11; 32], 0)?
-    let host_pub = p2p_core.mc_ed25519_public([0x11; 32])
+    let host_pub = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x11; 32]))
     let (joiner, _) = mrt_auth_peer(mut s, [0x22; 32], 0)?
-    let other_pub = p2p_core.mc_ed25519_public([0x22; 32])
+    let other_pub = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x22; 32]))
     let lseed: [u8; 32] = [0x99; 32]
 
     // ttl_secs == 0 rejected.
@@ -1572,7 +1584,7 @@ test "pair_publish and pair_lookup validate sig, peer key, seq, ttl, expiry, and
 
     // Mismatched peer_key_hex rejected.
     let (mm, _, _) = mrt_pair_pub_msg(lseed, other_pub, 1, "open", 60)
-    assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(mm), 1 * T_SEC), 0, host)?.code == .Some("peer_mismatch")
+    assert mrt_expect_json(mr_sig_on_text(mut s, host, std.json.encode(mm), 1 * T_SEC), 0, host)?.code == .Some("invalid_signature")
 
     // Bad signature rejected.
     let (mb, _, _) = mrt_pair_pub_msg(lseed, host_pub, 1, "open", 60)
@@ -1586,7 +1598,7 @@ test "pair_publish and pair_lookup validate sig, peer key, seq, ttl, expiry, and
 
     // Lookup returns pair_found preserving host's signature.
     let f1 = mrt_expect_json(mr_sig_on_text(mut s, joiner, std.json.encode(mrt_pair_lookup_msg(lpub)), 2 * T_SEC), 0, joiner)?
-    assert f1.kind == "pair_found" && f1.peer_key_hex == .Some(host_hex.clone())
+    assert f1.kind == "pair_found" && f1.peer_id_hex == .Some(host_hex.clone())
     assert f1.status == .Some("open") && f1.seq == .Some(1) && f1.sig_hex == .Some(p2p_core.mc_hex_encode(sig1))
 
     // Stale seq (equal and lower) rejected.
@@ -1639,7 +1651,7 @@ test "pair_publish replicates 1-hop across cluster (snapshot + delta) and re-ver
     let cb = mr_cl_new([0x02; 16], "10.0.0.2:7946", secret, [0x22; 32]); defer mr_cl_wipe(mut cb)
 
     let (host, host_hex) = mrt_auth_peer(mut sa, [0x31; 32], 1 * T_SEC)?
-    let host_pub = p2p_core.mc_ed25519_public([0x31; 32])
+    let host_pub = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x31; 32]))
     let (joiner, _) = mrt_auth_peer(mut sb, [0x32; 32], 1 * T_SEC)?
     let lseed: [u8; 32] = [0x77; 32]
 
@@ -1651,7 +1663,7 @@ test "pair_publish replicates 1-hop across cluster (snapshot + delta) and re-ver
 
     let (lab, lba) = mrt_cl_connect(mut ca, mut sa, mut cb, mut sb, 5 * T_SEC)
     let f1 = mrt_expect_json(mr_sig_on_text(mut sb, joiner, std.json.encode(mrt_pair_lookup_msg(lpub)), 6 * T_SEC), 0, joiner)?
-    assert f1.kind == "pair_found" && f1.peer_key_hex == .Some(host_hex) && f1.status == .Some("open")
+    assert f1.kind == "pair_found" && f1.peer_id_hex == .Some(host_hex) && f1.status == .Some("open")
     assert f1.seq == .Some(1) && f1.sig_hex == .Some(p2p_core.mc_hex_encode(sig1))
     // Strict 1-hop: B must not re-queue received PairPub records.
     assert mr_cl_flush_presence(mut cb, mut sb, 6 * T_SEC).is_empty()
@@ -1670,9 +1682,10 @@ test "pair_publish replicates 1-hop across cluster (snapshot + delta) and re-ver
     assert f2.status == .Some("used") && f2.seq == .Some(2) && f2.sig_hex == .Some(p2p_core.mc_hex_encode(sig2))
 
     // Tampered sig (seq=3) and stale seq (seq=1) on B are ignored.
-    let bad = mr_cl_encode_pair_pub(PairPubDelta { lookup_pub: lpub, host_pub, seq: 3, status: MR_PAIR_STATUS_CLOSED, ttl_secs: 30, sig: [0x00; 64] })
+    let raw_lpub = p2p_core.mc_ed25519_public(lseed)
+    let bad = mr_cl_encode_pair_pub(PairPubDelta { sig_alg: 1, lookup_pub: mrt_vec(raw_lpub), peer_id: host_pub, seq: 3, status: MR_PAIR_STATUS_CLOSED, ttl_secs: 30, sig: mrt_vec([0x00u8; 64]) })
     let _ = mrt_cl_feed_raw(mut cb, mut sb, lba, bad, 9 * T_SEC)
-    let stale = mr_cl_encode_pair_pub(PairPubDelta { lookup_pub: lpub, host_pub, seq: 1, status: MR_PAIR_STATUS_OPEN, ttl_secs: 30, sig: sig1 })
+    let stale = mr_cl_encode_pair_pub(PairPubDelta { sig_alg: 1, lookup_pub: mrt_vec(raw_lpub), peer_id: host_pub, seq: 1, status: MR_PAIR_STATUS_OPEN, ttl_secs: 30, sig: mrt_vec(sig1) })
     let _ = mrt_cl_feed_raw(mut cb, mut sb, lba, stale, 9 * T_SEC)
     let f3 = mrt_expect_json(mr_sig_on_text(mut sb, joiner, std.json.encode(mrt_pair_lookup_msg(lpub)), 9 * T_SEC), 0, joiner)?
     assert f3.status == .Some("used") && f3.seq == .Some(2)
@@ -1695,7 +1708,7 @@ test "cluster enforces MR_CL_MAX_ROUTES_PER_LINK and tracks counts across update
 
     // Simulate l1 at MR_CL_MAX_ROUTES_PER_LINK: new route dropped, local peer NOT kicked, l2 unaffected.
     let (_, _) = mrt_auth_peer(mut s, [0x44; 32], 10)?
-    let local_pk = p2p_core.mc_ed25519_public([0x44; 32])
+    let local_pk = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x44; 32]))
     let _ = s.remote_counts.insert(l1, MR_CL_MAX_ROUTES_PER_LINK)
     mr_sig_apply_remote_presence(mut s, l1, [0x02; 16], true, [0xB1; 32], 5, mut out)
     mr_sig_apply_remote_presence(mut s, l1, [0x02; 16], true, local_pk, 999, mut out)
@@ -1786,7 +1799,8 @@ test "signaling enforces separate max_unauthed cap without locking out authentic
     let .Some(n1) = mr_sig_decode_hex_32(nh1) else { assert false; return }
     let seed1: [u8; 32] = [0x11; 32]
     let a1 = mr_sig_msg("auth")
-    a1.peer_key_hex = .Some(p2p_core.mc_hex_encode(p2p_core.mc_ed25519_public(seed1)))
+    a1.sig_alg = .Some(1u64)
+    a1.pub_key_hex = .Some(p2p_core.mc_hex_encode(p2p_core.mc_ed25519_public(seed1)))
     a1.sig_hex = .Some(p2p_core.mc_hex_encode(mr_sig_sign_challenge(seed1, n1)))
     assert mrt_expect_json(mr_sig_on_text(mut s, u1, std.json.encode(a1), 30 * T_MS), 0, u1)?.kind == "authed"
     assert mr_sig_authed_count(s) == 1
@@ -1817,7 +1831,7 @@ test "pair_publish throttles full-table expiry sweeps under cap pressure" { prov
     let s = mr_sig_new(cfg, [0x72; 32])
     defer mr_sig_wipe(mut s)
     let (host, _) = mrt_auth_peer(mut s, [0x31; 32], 0)?
-    let host_pub = p2p_core.mc_ed25519_public([0x31u8; 32])
+    let host_pub = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x31u8; 32]))
     s.pairs.max_records = 2
 
     // Insert A expiring at 10.0s and B expiring at 10.5s.
@@ -1910,18 +1924,20 @@ test "signaling authed limits strict parse, configurable binary cap, and relay_b
     let nonce: [u8; 32] = [0u8; 32]
     let _ = std.slice.copy_bytes(mut nonce, nv)
     let seed_a: [u8; 32] = [0x41; 32]
-    let pk_a = p2p_core.mc_ed25519_public(seed_a)
+    let raw_pk_a = p2p_core.mc_ed25519_public(seed_a)
+    let pk_a = p2p_core.mc_ed25519_peer_id(raw_pk_a)
     let req = mr_sig_msg("auth")
-    req.peer_key_hex = .Some(p2p_core.mc_hex_encode(pk_a))
+    req.sig_alg = .Some(1u64)
+    req.pub_key_hex = .Some(p2p_core.mc_hex_encode(raw_pk_a))
     req.sig_hex = .Some(p2p_core.mc_hex_encode(mr_sig_sign_challenge(seed_a, nonce)))
     let aout = mr_sig_on_text(mut s, pa, std.json.encode(req), T_MS)
     let authed = mrt_expect_json(aout, 0, pa)?
-    assert authed.kind == "authed"
+    assert authed.kind == "authed" && authed.peer_id_hex == .Some(p2p_core.mc_hex_encode(pk_a))
     assert authed.max_relay_data_bytes is .Some(_) && authed.max_tx_buf_bytes is .Some(_) && authed.rate_per_sec is .Some(_) && authed.rate_burst is .Some(_)
     let lim0 = match mr_sig_parse_authed_limits(authed) { .Ok(l) => l, .Err(_) => { assert false; return } }
     let exp0 = mr_sig_limits_from_cfg(cfg)
     assert lim0 == exp0
-    assert mr_sig_peer_key(s, pa) == .Some(pk_a)
+    assert mr_sig_peer_id(s, pa) == .Some(pk_a)
     assert mr_sig_find_local_peer(s, pk_a) == .Some(pa)
     assert mr_sig_find_remote_link(s, pk_a) is .None
 
@@ -1942,7 +1958,7 @@ test "signaling authed limits strict parse, configurable binary cap, and relay_b
     assert mr_sig_parse_authed_limits(mE) is .Err(_)
     let mF = mr_sig_msg("authed"); mr_sig_apply_authed_limits(mut mF, cfg); mF.max_relay_data_bytes = .Some(MR_SIG_MAX_RELAY_DATA + 1)
     assert mr_sig_parse_authed_limits(mF) is .Err(_)
-    let mG = mr_sig_msg("authed"); mr_sig_apply_authed_limits(mut mG, cfg); mG.max_relay_data_bytes = .Some(1_000); mG.max_tx_buf_bytes = .Some(999)
+    let mG = mr_sig_msg("authed"); mr_sig_apply_authed_limits(mut mG, cfg); mG.max_relay_data_bytes = .Some(20_000); mG.max_tx_buf_bytes = .Some(19_999)
     assert mr_sig_parse_authed_limits(mG) is .Err(_)
 
     let c_lo = SigConfig { max_peers: 8, max_queue_per_peer: 16, rate_burst: 20, rate_per_sec: 10, auth_timeout_ms: 5_000, idle_timeout_ms: 30_000, max_tx_buf_bytes: 100, max_relay_data_bytes: 1 }
@@ -1957,15 +1973,15 @@ test "signaling authed limits strict parse, configurable binary cap, and relay_b
     let bp1 = mr_sig_on_binary(mut s, pa, [0x02u8], 3 * T_MS)
     assert mrt_expect_json(bp1, 0, pa)?.code == .Some("unknown_type")
 
-    let cfg2 = SigConfig { max_peers: 8, max_queue_per_peer: 16, rate_burst: 100, rate_per_sec: 100, auth_timeout_ms: 5_000, idle_timeout_ms: 30_000, max_tx_buf_bytes: 500, max_relay_data_bytes: 200 }
+    let cfg2 = SigConfig { max_peers: 8, max_queue_per_peer: 16, rate_burst: 100, rate_per_sec: 100, auth_timeout_ms: 5_000, idle_timeout_ms: 30_000, max_tx_buf_bytes: 32_768, max_relay_data_bytes: 20_000 }
     let s2 = mr_sig_new(cfg2, [0x32; 32]); defer mr_sig_wipe(mut s2)
     let (pa2, _) = mrt_auth_peer(mut s2, [0x42; 32], 10 * T_MS)?
     let (pb2, _) = mrt_auth_peer(mut s2, [0x43; 32], 10 * T_MS)?
-    let pk_b2 = p2p_core.mc_ed25519_public([0x43; 32])
-    let p200 = std.bytes.Bytes.zeroed(200)
+    let pk_b2 = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x43; 32]))
+    let p200 = std.bytes.Bytes.zeroed(20_000)
     let ok200 = mr_sig_on_binary(mut s2, pa2, mr_sig_encode_relay_bin(pk_b2, p200.view_of()), 20 * T_MS)
     assert ok200.len() == 1 && (ok200[0] is SigOut.SendBinary { peer: t200, .. } && t200 == pb2)
-    let p201 = std.bytes.Bytes.zeroed(201)
+    let p201 = std.bytes.Bytes.zeroed(20_001)
     let bad201 = mr_sig_on_binary(mut s2, pa2, mr_sig_encode_relay_bin(pk_b2, p201.view_of()), 21 * T_MS)
     assert mrt_expect_json(bad201, 0, pa2)?.code == .Some("too_large")
 }}
@@ -1976,9 +1992,9 @@ test "relay_bp frame codec roundtrip and validation" {
     let enc = mr_sig_encode_relay_bp(from, MR_SIG_BP_FLAG_PAUSE | MR_SIG_BP_FLAG_DROPPED, 0x0102_0304)
     assert enc.len() == MR_SIG_BP_FRAME_BYTES && enc[0] == MR_SIG_BIN_TAG_RELAY_BP
     let .Ok(bp) = mr_sig_decode_relay_bp(enc) else { assert false; return }
-    assert bp.peer_key == from && bp.flags == 5 && bp.avail_bytes == 0x0102_0304
+    assert bp.peer_id == from && bp.flags == 5 && bp.avail_bytes == 0x0102_0304
     let .Ok(bp_r) = mr_sig_decode_relay_bp(mr_sig_encode_relay_bp(to, MR_SIG_BP_FLAG_RESUME, 0)) else { assert false; return }
-    assert bp_r.peer_key == to && bp_r.flags == 2 && bp_r.avail_bytes == 0
+    assert bp_r.peer_id == to && bp_r.flags == 2 && bp_r.avail_bytes == 0
     let short = std.bytes.Bytes.with_capacity(37)
     for i in 0u64..37 { short.push_byte(enc[i]) }
     assert mr_sig_decode_relay_bp(short.view_of()) == .Err(p2p_core.P2pErr.Truncated)
@@ -2030,9 +2046,9 @@ test "cluster RelayBp tag 0x0A encode decode validate and strict 1-hop delivery"
     let cb = mr_cl_new([0x02; 16], "10.22.2.1:7946", secret, [0x22; 32]); defer mr_cl_wipe(mut cb)
     let (pa, _) = mrt_auth_peer(mut sa, [0x51; 32], 10 * T_MS)?
     let (pb, _) = mrt_auth_peer(mut sb, [0x52; 32], 10 * T_MS)?
-    let pk_a = p2p_core.mc_ed25519_public([0x51; 32])
-    let pk_b = p2p_core.mc_ed25519_public([0x52; 32])
-    let pk_c = p2p_core.mc_ed25519_public([0x53; 32])
+    let pk_a = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x51; 32]))
+    let pk_b = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x52; 32]))
+    let pk_c = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x53; 32]))
     let (lab, lba) = mrt_cl_connect(mut ca, mut sa, mut cb, mut sb, 20 * T_MS)
     for o in mr_cl_flush_presence(mut ca, mut sa, 21 * T_MS) {
         if o is .Send { link, bytes, .. } && link == lab { let _ = mrt_cl_feed_raw(mut cb, mut sb, lba, bytes, 22 * T_MS) }
@@ -2045,7 +2061,7 @@ test "cluster RelayBp tag 0x0A encode decode validate and strict 1-hop delivery"
     let .Deliver { out: .SendBinary { peer: dp, data } } = out[0] else { assert false; return }
     assert dp == pa
     let .Ok(dec) = mr_sig_decode_relay_bp(data) else { assert false; return }
-    assert dec.peer_key == pk_b && dec.flags == MR_SIG_BP_FLAG_PAUSE && dec.avail_bytes == 777
+    assert dec.peer_id == pk_b && dec.flags == MR_SIG_BP_FLAG_PAUSE && dec.avail_bytes == 777
     // Non-local to_key is dropped (strict 1-hop, never re-forwarded to another link).
     let drop_frame = mr_cl_encode_relay_bp(pk_b, pk_c, MR_SIG_BP_FLAG_PAUSE, 1)
     assert mrt_cl_feed_raw(mut ca, mut sa, lab, drop_frame, 31 * T_MS).is_empty()

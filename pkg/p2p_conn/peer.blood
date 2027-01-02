@@ -30,14 +30,14 @@ pub struct PathInfo {
     phase: ConnPhase
     rtt_ms: u64
     ice_gen: u64
-    peer_key: Option<[u8; 32]>
+    peer_id: Option<[u8; 32]>
     local_addr: Option<p2p_core.SocketAddr>
     remote_addr: Option<p2p_core.SocketAddr>
     unacked_bytes: u64
 }
 
 pub enum ConnEvent {
-    Connected { mode: p2p_core.PathMode, peer_key: Option<[u8; 32]> }
+    Connected { mode: p2p_core.PathMode, peer_id: Option<[u8; 32]> }
     PathChanged { mode: p2p_core.PathMode, rtt_ms: u64 }
     StreamOpened { stream_id: u16 }
     Frame { stream_id: u16, bytes: Vec<u8> }
@@ -60,7 +60,7 @@ pub enum P2pAction {
 pub struct P2pConfig {
     id: p2p_core.ConnId
     ed25519_seed: [u8; 32]
-    expected_peer_key: Option<[u8; 32]>
+    expected_peer_id: Option<[u8; 32]>
     is_initiator: bool
     ice_ufrag: str
     ice_pwd: str
@@ -84,7 +84,7 @@ pub struct P2pConfig {
 
 pub fn mn_config(id: p2p_core.ConnId, ed25519_seed: [u8; 32], is_initiator: bool, ice_ufrag: str, ice_pwd: str, tie_breaker: u64) -> P2pConfig {
     P2pConfig {
-        id, ed25519_seed, expected_peer_key: .None, is_initiator,
+        id, ed25519_seed, expected_peer_id: .None, is_initiator,
         ice_ufrag: ice_ufrag.clone(), ice_pwd: ice_pwd.clone(), tie_breaker,
         max_tx_bytes: 8388608, max_rx_bytes: 8388608,
         max_stream_tx_bytes: MN_DEFAULT_MAX_STREAM_TX, max_stream_rx_bytes: MN_DEFAULT_MAX_STREAM_RX,
@@ -104,8 +104,8 @@ pub struct P2pConn {
     priv cert: p2p_core.McDtlsCert
     priv rng: p2p_core.McPrng
     priv ed_seed: [u8; 32]
-    priv expected_peer_key: Option<[u8; 32]>
-    priv peer_key: Option<[u8; 32]>
+    priv expected_peer_id: Option<[u8; 32]>
+    priv peer_id: Option<[u8; 32]>
     priv initiator: bool
     priv raw: bool
     priv label: str
@@ -194,7 +194,7 @@ pub fn mn_new(cfg: P2pConfig, seed: [u8; 32], now_secs: u64, now_ns: u64) -> P2p
     let c = P2pConn {
         id: cfg.id, phase: .Init, path, carrier, pace: mn_pace_new(mn_relay_limits_default(), now_ns),
         ice: p2p_ice.mi_new(ic, ice_seed), cert, rng, ed_seed: cfg.ed25519_seed,
-        expected_peer_key: cfg.expected_peer_key, peer_key: .None, initiator: cfg.is_initiator,
+        expected_peer_id: cfg.expected_peer_id, peer_id: .None, initiator: cfg.is_initiator,
         raw: cfg.raw_datachannel_mode, label, protocol: cfg.protocol.clone(), drain_ms: cfg.drain_timeout_ms,
         drain_deadline: .None, announced: false, local_pwd: std.bytes.of_str(cfg.ice_pwd),
         session_id, version: 0, remote_origin: .None, mid: "0", awaiting_answer: false, ice_paused: false,
@@ -217,7 +217,7 @@ pub fn mn_describe(c: P2pConn) -> PathInfo {
     let bytes = if c.raw && c.sctp is .Some(s) { s.tx.buffered } else { c.carrier.tx_bytes }
     PathInfo {
         mode: c.path.active, phase: c.phase, rtt_ms: mn_rtt(c.path),
-        ice_gen: p2p_ice.mi_gen(c.ice), peer_key: c.peer_key,
+        ice_gen: p2p_ice.mi_gen(c.ice), peer_id: c.peer_id,
         local_addr: if via { c.local_addr } else { .None },
         remote_addr: if via { c.remote_addr } else { .None }, unacked_bytes: bytes,
     }

@@ -61,7 +61,7 @@ priv fn mn_test_config(a: bool) -> P2pConfig needs { crypto.Crypto } {
     let cfg = mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, seed, a,
         if a { "left" } else { "right" }, if a { "localAlicePassword123455" } else { "localBobPassword1234567" },
         if a { 9 } else { 5 })
-    cfg.expected_peer_key = .Some(p2p_core.mc_ed25519_public(other))
+    cfg.expected_peer_id = .Some(p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public(other)))
     cfg
 }
 
@@ -224,8 +224,8 @@ priv fn mn_relay(mut p: MnPair) needs { crypto.Crypto, dtls.Dtls } {
     assert mn_phase(p.a) == .RelayOnly && mn_phase(p.b) == .RelayOnly
     assert p.left.connected.len() == 1 && p.left.connected[0] == .Relay
     assert p.right.connected.len() == 1 && p.right.connected[0] == .Relay
-    assert mn_describe(p.a).peer_key == p.a.expected_peer_key
-    assert mn_describe(p.b).peer_key == p.b.expected_peer_key
+    assert mn_describe(p.a).peer_id == p.a.expected_peer_id
+    assert mn_describe(p.b).peer_id == p.b.expected_peer_id
 }
 
 priv fn mn_tick(mut p: MnPair, now: u64) needs { crypto.Crypto, dtls.Dtls } {
@@ -413,7 +413,7 @@ test "clock freeze: a 120 second iOS wake schedules restart before stale ICE or 
 
 test "identity mismatch: wrong relay Ed25519 pin closes once and wipes pending TX" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let left = mn_test_config(true)
-    left.expected_peer_key = .Some([17u8; 32])
+    left.expected_peer_id = .Some([17u8; 32])
     let p = mn_pair(left, mn_test_config(false))
     defer mn_test_wipe(mut p)
     let first = mn_set_relay_ready(mut p.a, true, 1)
@@ -431,14 +431,14 @@ test "identity mismatch: wrong relay Ed25519 pin closes once and wipes pending T
 
 test "identity swap: an unpinned connection remembers the first verified public key" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let left = mn_test_config(true)
-    left.expected_peer_key = .None
+    left.expected_peer_id = .None
     let p = mn_pair(left, mn_test_config(false))
     defer mn_test_wipe(mut p)
     let first = mn_set_relay_ready(mut p.a, true, 1)
     let hello = mn_set_relay_ready(mut p.b, true, 1)
     mn_route(mut p, true, move first)
     mn_route(mut p, false, move hello)
-    let first_key = p.a.peer_key
+    let first_key = p.a.peer_id
     assert first_key is .Some(_) && p.left.closed is .None
     let other = mn_test_config(false)
     other.ed25519_seed = [77u8; 32]
@@ -447,7 +447,7 @@ test "identity swap: an unpinned connection remembers the first verified public 
     // While the relay is already verified, a different key's staged rekey is discarded without killing A.
     let second = mn_set_relay_ready(mut p.b, true, 2)
     mn_route(mut p, false, move second)
-    assert p.left.closed is .None && p.a.relay_verified && p.a.relay_pending is .None && p.a.peer_key == first_key
+    assert p.left.closed is .None && p.a.relay_verified && p.a.relay_pending is .None && p.a.peer_id == first_key
     // On a fresh unverified relay handshake, the remembered first key still rejects the swapped identity.
     let _ = mn_set_relay_ready(mut p.a, false, 3)
     let re_a = mn_set_relay_ready(mut p.a, true, 4)
@@ -546,7 +546,7 @@ test "raw browser DataChannel exchanges binary and empty messages without carrie
     assert mn_set_relay_ready(mut p.a, true, 1).is_empty()
     mn_upgrade(mut p)
     assert p.a.label == "p2p" && !p.a.direct_verified && !p.b.direct_verified
-    assert mn_describe(p.a).peer_key is .None && mn_describe(p.b).peer_key is .None
+    assert mn_describe(p.a).peer_id is .None && mn_describe(p.b).peer_id is .None
     let bytes: [u8; 5] = [0x4d, 0x43, 0, 0xff, 7]
     let (status, first) = mn_send(mut p.a, 55, bytes, p.now)
     assert status == .Sent && first.len() == 1 && first[0] is .SendUdp { .. }
@@ -648,7 +648,7 @@ test "ICE consent expiration bypasses dwell even with carrier probes and idle di
 
 test "direct channel requires the pinned Ed25519 proof even with a valid DTLS certificate" { provide { p2p_core.McTestCrypto, p2p_dtls.Unaudited } {
     let left = mn_test_config(true)
-    left.expected_peer_key = .Some([11u8; 32])
+    left.expected_peer_id = .Some([11u8; 32])
     let p = mn_pair(left, mn_test_config(false))
     defer mn_test_wipe(mut p)
     let offer = mn_offer(mut p)
@@ -713,14 +713,14 @@ test "relay: first data waits for authenticated keys, and a captured Auth cannot
     let b = mn_set_relay_ready(mut p.b, true, 1)
     let ai = mn_wire(a, 1)
     let bi = mn_wire(b, 1)
-    assert a.len() == 1 && b.len() == 1 && ai.len() == 65 && bi.len() == 65
+    assert a.len() == 1 && b.len() == 1 && ai.len() == 72 && bi.len() == 72
     assert mn_describe(p.a).mode == .None && mn_stats(p.a).first_connected_ns is .None
     let (status, empty) = mn_send(mut p.a, 1, "private", 2)
     assert status == .Sent && empty.is_empty() && p.a.carrier.tx_bytes == 7
     let ax = mn_on_relay_data(mut p.a, bi, 3)
     let bx = mn_on_relay_data(mut p.b, ai, 3)
     let auth = mn_wire(bx, 2)
-    assert auth.len() == 113 && ax.len() == 1 && bx.len() == 1
+    assert auth.len() == 119 && ax.len() == 1 && bx.len() == 1
     assert p.a.relay.secret == [0u8; 32] && p.b.relay.secret == [0u8; 32]
     assert mn_on_relay_data(mut p.a, bi, 3).is_empty()
     assert !p.a.relay_verified && !p.a.path.relay_up && mn_stats(p.a).bytes_tx_relay == 0
@@ -864,7 +864,7 @@ test "abort discards pre-auth data and wipes handshake secrets immediately" { pr
     let actions = mn_abort(mut a, .Aborted)
     assert actions.len() == 1 && actions[0] is .Event { ev: .Closed { reason: .Aborted, .. } }
     assert a.phase == .Closed && !mn_car_has_unacked(a.carrier) && a.carrier.streams.is_empty() && mn_next_deadline_ns(a) is .None
-    assert a.relay.secret == [0u8; 32] && a.relay.local == [0u8; 64]
+    assert a.relay.secret == [0u8; 32] && a.relay.local.is_empty()
     assert mn_stats(a).tx_full_count == 1 && mn_stats(a).bytes_tx_relay == 0
     assert mn_abort(mut a, .Aborted).is_empty()
 }}

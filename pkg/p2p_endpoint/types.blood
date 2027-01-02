@@ -214,30 +214,34 @@ pub enum PairStatus {
 /// Published pairing record summary.
 @derive(Copy, Eq, Show)
 pub struct PairPublished {
-    lookup_pub: [u8; 32]
+    lookup_id: [u8; 32]
     seq: u64
     status: PairStatus
     ttl_secs: u64
 }
 
-/// Found pairing record with signature.
+/// Found pairing record with tagged lookup public key and signature.
 @derive(Eq)
 pub struct PairFound {
-    lookup_pub: [u8; 32]
-    peer_key: [u8; 32]
+    lookup_id: [u8; 32]
+    sig_alg: u8
+    lookup_pub: Vec<u8>
+    peer_id: [u8; 32]
     seq: u64
     status: PairStatus
-    sig: [u8; 64]
+    sig: Vec<u8>
 }
 
 /// Copies a found pairing record.
 pub fn me_pair_found_clone(rec: PairFound) -> PairFound {
     PairFound {
-        lookup_pub: rec.lookup_pub,
-        peer_key: rec.peer_key,
+        lookup_id: rec.lookup_id,
+        sig_alg: rec.sig_alg,
+        lookup_pub: rec.lookup_pub.clone(),
+        peer_id: rec.peer_id,
         seq: rec.seq,
         status: rec.status,
-        sig: rec.sig,
+        sig: rec.sig.clone(),
     }
 }
 
@@ -295,7 +299,7 @@ pub enum EndpointEvent {
     HalfClosed { conn: p2p_core.ConnId }
     Closed { conn: p2p_core.ConnId, reason: p2p_conn.CloseReason, retryable: bool }
     PairPublished { record: PairPublished }
-    PairFound { lookup_pub: [u8; 32], record: Option<PairFound> }
+    PairFound { lookup_id: [u8; 32], record: Option<PairFound> }
     SignalError { err: SignalError }
 }
 

@@ -14,7 +14,7 @@ priv fn mv_cfg(left: bool) -> p2p_conn.P2pConfig needs { crypto.Crypto } {
     let cfg = p2p_conn.mn_config(p2p_core.ConnId { slot: 0, gen: 1 }, seed, left,
         if left { "left" } else { "right" }, if left { "leftPasswordForTesting12" } else { "rightPasswordForTesting1" },
         if left { 9 } else { 5 })
-    cfg.expected_peer_key = .Some(p2p_core.mc_ed25519_public(other))
+    cfg.expected_peer_id = .Some(p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public(other)))
     cfg
 }
 

@@ -1,8 +1,11 @@
-/// Unframed `EnrollReq` and `EnrollResp` binary body codecs for `opencode-pair-token/1`.
+/// Self-delimiting `EnrollReq` and `EnrollResp` binary body codecs for `opencode-pair-token/2`.
 ///
-/// - `EnrollReq`:  `ed25519_pub(32) || u16_str(role) || u16_str(name) || u16_str(platform)`
-/// - `EnrollResp`: `server_pub(32) || u16_str(device_id) || u16_str(assigned_name) || u16_be(n) || u16_str(url)*n || [u16_str(server_name) || [u16_bytes(ext)]]`
+/// - `EnrollReq`:  `device_sig_alg(1) || u16_bytes(device_pub) || u16_str(role) || u16_str(name) || u16_str(platform)`
+/// - `EnrollResp`: `server_sig_alg(1) || u16_bytes(server_pub) || u16_str(device_id) || u16_str(assigned_name)
+///                  || u16_be(n) || u16_str(url)*n || u16_str(server_name) || u16_bytes(ext)`
 ///
+/// `server_name` and `ext` are always length-prefixed (0 when empty) so `EnrollResp` is
+/// unambiguously self-delimiting ahead of `sig_len:u16_be || host_sig`.
 /// `u16_str(s)` is `u16_be(len) || utf8(s)` with strict RFC 3629 UTF-8 validation.
 namespace p2p_pair
 
@@ -15,17 +18,18 @@ pub const MP_MAX_RELAY_URL_LEN: u64 = 512
 pub const MP_MAX_SERVER_NAME_LEN: u64 = 128
 pub const MP_MAX_EXT_LEN: u64 = 1024
 
-pub const MP_MIN_ENROLL_REQ_BODY_LEN: u64 = 32 + 6 + 1
-pub const MP_MAX_ENROLL_REQ_BODY_LEN: u64 = 32 + 6 + MP_MAX_ROLE_LEN + MP_MAX_NAME_LEN + MP_MAX_PLATFORM_LEN
-pub const MP_MIN_ENROLL_RESP_BODY_LEN: u64 = 32 + 6 + 1
-pub const MP_MAX_ENROLL_RESP_BODY_LEN: u64 = 32 + 6 + MP_MAX_DEVICE_ID_LEN + MP_MAX_NAME_LEN
+pub const MP_MIN_ENROLL_REQ_BODY_LEN: u64 = 1 + 2 + 1 + 6 + 1
+pub const MP_MAX_ENROLL_REQ_BODY_LEN: u64 = 1 + 2 + MP_MAX_PUBKEY_BYTES + 6 + MP_MAX_ROLE_LEN + MP_MAX_NAME_LEN + MP_MAX_PLATFORM_LEN
+pub const MP_MIN_ENROLL_RESP_BODY_LEN: u64 = 1 + 2 + 1 + 6 + 1 + 4
+pub const MP_MAX_ENROLL_RESP_BODY_LEN: u64 = 1 + 2 + MP_MAX_PUBKEY_BYTES + 6 + MP_MAX_DEVICE_ID_LEN + MP_MAX_NAME_LEN
     + MP_MAX_RELAY_URLS * (2 + MP_MAX_RELAY_URL_LEN)
     + (2 + MP_MAX_SERVER_NAME_LEN) + (2 + MP_MAX_EXT_LEN)
 
 /// Joiner's enrollment payload (`role` is an open string, e.g. `"worker"` or `"client"`).
 @derive(Eq)
 pub struct EnrollReq {
-    pub ed25519_pub: [u8; 32]
+    pub device_sig_alg: u8
+    pub device_pub: Vec<u8>
     pub role: str
     pub name: str
     pub platform: str
@@ -34,7 +38,8 @@ pub struct EnrollReq {
 /// Host's enrollment reply payload.
 @derive(Eq)
 pub struct EnrollResp {
-    pub server_pub: [u8; 32]
+    pub server_sig_alg: u8
+    pub server_pub: Vec<u8>
     pub device_id: str
     pub assigned_name: str
     pub relay_urls: Vec<str>
@@ -78,6 +83,26 @@ priv fn mp_is_valid_utf8(b: [u8]) -> bool {
     true
 }
 
+priv fn mp_push_u16_bytes(mut out: std.bytes.Bytes, b: [u8], min_len: u64, max_len: u64) fails { PairErr } {
+    let n: u64 = b.len()
+    if n < min_len { fail .InvalidFrame }
+    if n > max_len { fail .TooLarge }
+    out.push_u16_be(n.to_u16())
+    out.push_bytes(b)
+}
+
+priv fn mp_read_u16_bytes(src: [u8], mut pos: u64, min_len: u64, max_len: u64) -> Vec<u8> fails { PairErr } {
+    if pos > src.len() || src.len() - pos < 2 { fail .InvalidFrame }
+    let n: u64 = std.bytes.load_u16_be(src, pos).to_u64()
+    pos += 2
+    if n < min_len { fail .InvalidFrame }
+    if n > max_len { fail .TooLarge }
+    if src.len() - pos < n { fail .InvalidFrame }
+    let out = mp_copy_vec(src[pos..pos + n])
+    pos += n
+    out
+}
+
 priv fn mp_push_u16_str(mut out: std.bytes.Bytes, s: str, min_len: u64, max_len: u64) fails { PairErr } {
     let n: u64 = s.len()
     if n < min_len { fail .InvalidFrame }
@@ -95,37 +120,44 @@ priv fn mp_read_u16_str(src: [u8], mut pos: u64, min_len: u64, max_len: u64) -> 
     if src.len() - pos < n { fail .InvalidFrame }
     let slice: [u8] = src[pos..pos + n]
     if !mp_is_valid_utf8(slice) { fail .InvalidFrame }
-    let tmp = std.bytes.Bytes.with_capacity(n)
-    tmp.push_bytes(slice)
+    let tmp = mp_copy_vec(slice)
     pos += n
-    std.text.from_utf8_lossy(tmp.into_vec())
+    std.text.from_utf8_lossy(tmp)
 }
 
-/// Encodes the unframed `EnrollReq` body: `ed25519_pub(32) || u16_str(role) || u16_str(name) || u16_str(platform)`.
+/// Encodes the unframed `EnrollReq` body.
 pub fn mp_encode_enroll_req_body(req: EnrollReq) -> Vec<u8> fails { PairErr } {
-    let cap: u64 = 32 + 6 + req.role.len() + req.name.len() + req.platform.len()
+    let cap: u64 = 3 + req.device_pub.len() + 6 + req.role.len() + req.name.len() + req.platform.len()
     let out = std.bytes.Bytes.with_capacity(cap)
-    out.push_bytes(req.ed25519_pub)
+    out.push_byte(req.device_sig_alg)
+    mp_push_u16_bytes(mut out, req.device_pub, 1, MP_MAX_PUBKEY_BYTES)?
     mp_push_u16_str(mut out, req.role, 1, MP_MAX_ROLE_LEN)?
     mp_push_u16_str(mut out, req.name, 0, MP_MAX_NAME_LEN)?
     mp_push_u16_str(mut out, req.platform, 0, MP_MAX_PLATFORM_LEN)?
     out.into_vec()
 }
 
-/// Decodes an unframed `EnrollReq` body with strict RFC 3629 UTF-8 and length-bound checks.
-pub fn mp_decode_enroll_req_body(body: [u8]) -> EnrollReq fails { PairErr } {
-    if body.len() < MP_MIN_ENROLL_REQ_BODY_LEN { fail .InvalidFrame }
-    if body.len() > MP_MAX_ENROLL_REQ_BODY_LEN { fail .TooLarge }
-    let ed25519_pub: [u8; 32] = mp_copy32(body, 0)?
-    let pos: u64 = 32
-    let role: str = mp_read_u16_str(body, mut pos, 1, MP_MAX_ROLE_LEN)?
-    let name: str = mp_read_u16_str(body, mut pos, 0, MP_MAX_NAME_LEN)?
-    let platform: str = mp_read_u16_str(body, mut pos, 0, MP_MAX_PLATFORM_LEN)?
-    if pos != body.len() { fail .InvalidFrame }
-    EnrollReq { ed25519_pub, role, name, platform }
+/// Decodes a prefix `EnrollReq` body starting at `pos = 0`, returning `(req, consumed_bytes)`.
+priv fn mp_decode_enroll_req_prefix(src: [u8]) -> (EnrollReq, u64) fails { PairErr } {
+    if src.len() < MP_MIN_ENROLL_REQ_BODY_LEN { fail .InvalidFrame }
+    let device_sig_alg: u8 = src[0]
+    let pos: u64 = 1
+    let device_pub: Vec<u8> = mp_read_u16_bytes(src, mut pos, 1, MP_MAX_PUBKEY_BYTES)?
+    let role: str = mp_read_u16_str(src, mut pos, 1, MP_MAX_ROLE_LEN)?
+    let name: str = mp_read_u16_str(src, mut pos, 0, MP_MAX_NAME_LEN)?
+    let platform: str = mp_read_u16_str(src, mut pos, 0, MP_MAX_PLATFORM_LEN)?
+    (EnrollReq { device_sig_alg, device_pub, role, name, platform }, pos)
 }
 
-/// Encodes the unframed `EnrollResp` body (omitting optional trailing `server_name`/`ext` when empty).
+/// Decodes an exact unframed `EnrollReq` body with strict RFC 3629 UTF-8 and length-bound checks.
+pub fn mp_decode_enroll_req_body(body: [u8]) -> EnrollReq fails { PairErr } {
+    if body.len() > MP_MAX_ENROLL_REQ_BODY_LEN { fail .TooLarge }
+    let (req, pos) = mp_decode_enroll_req_prefix(body)?
+    if pos != body.len() { fail .InvalidFrame }
+    req
+}
+
+/// Encodes the self-delimiting unframed `EnrollResp` body.
 pub fn mp_encode_enroll_resp_body(resp: EnrollResp) -> Vec<u8> fails { PairErr } {
     if resp.relay_urls.len() > MP_MAX_RELAY_URLS { fail .TooLarge }
     if resp.server_name.len() > MP_MAX_SERVER_NAME_LEN { fail .TooLarge }
@@ -134,61 +166,48 @@ pub fn mp_encode_enroll_resp_body(resp: EnrollResp) -> Vec<u8> fails { PairErr }
     for i in 0u64..resp.relay_urls.len() {
         url_bytes += 2 + resp.relay_urls[i].len()
     }
-    let has_ext = !resp.ext.is_empty()
-    let has_tail = !resp.server_name.is_empty() || has_ext
-    let tail_bytes: u64 = if has_tail { 2 + resp.server_name.len() + if has_ext { 2 + resp.ext.len() } else { 0 } } else { 0 }
-    let cap: u64 = 32 + 6 + resp.device_id.len() + resp.assigned_name.len() + url_bytes + tail_bytes
+    let cap: u64 = 3 + resp.server_pub.len() + 6 + resp.device_id.len() + resp.assigned_name.len()
+        + url_bytes + 2 + resp.server_name.len() + 2 + resp.ext.len()
     let out = std.bytes.Bytes.with_capacity(cap)
-    out.push_bytes(resp.server_pub)
+    out.push_byte(resp.server_sig_alg)
+    mp_push_u16_bytes(mut out, resp.server_pub, 1, MP_MAX_PUBKEY_BYTES)?
     mp_push_u16_str(mut out, resp.device_id, 1, MP_MAX_DEVICE_ID_LEN)?
     mp_push_u16_str(mut out, resp.assigned_name, 0, MP_MAX_NAME_LEN)?
     out.push_u16_be(resp.relay_urls.len().to_u16())
     for i in 0u64..resp.relay_urls.len() {
         mp_push_u16_str(mut out, resp.relay_urls[i], 1, MP_MAX_RELAY_URL_LEN)?
     }
-    if has_tail {
-        mp_push_u16_str(mut out, resp.server_name, 0, MP_MAX_SERVER_NAME_LEN)?
-        if has_ext {
-            out.push_u16_be(resp.ext.len().to_u16())
-            out.push_bytes(resp.ext)
-        }
-    }
+    mp_push_u16_str(mut out, resp.server_name, 0, MP_MAX_SERVER_NAME_LEN)?
+    mp_push_u16_bytes(mut out, resp.ext, 0, MP_MAX_EXT_LEN)?
     out.into_vec()
 }
 
-/// Decodes an unframed `EnrollResp` body with strict RFC 3629 UTF-8 and length-bound checks.
-pub fn mp_decode_enroll_resp_body(body: [u8]) -> EnrollResp fails { PairErr } {
-    if body.len() < MP_MIN_ENROLL_RESP_BODY_LEN { fail .InvalidFrame }
-    if body.len() > MP_MAX_ENROLL_RESP_BODY_LEN { fail .TooLarge }
-    let server_pub: [u8; 32] = mp_copy32(body, 0)?
-    let pos: u64 = 32
-    let device_id: str = mp_read_u16_str(body, mut pos, 1, MP_MAX_DEVICE_ID_LEN)?
-    let assigned_name: str = mp_read_u16_str(body, mut pos, 0, MP_MAX_NAME_LEN)?
-    if body.len() - pos < 2 { fail .InvalidFrame }
-    let count: u64 = std.bytes.load_u16_be(body, pos).to_u64()
+/// Decodes a prefix `EnrollResp` body starting at `pos = 0`, returning `(resp, consumed_bytes)`.
+priv fn mp_decode_enroll_resp_prefix(src: [u8]) -> (EnrollResp, u64) fails { PairErr } {
+    if src.len() < MP_MIN_ENROLL_RESP_BODY_LEN { fail .InvalidFrame }
+    let server_sig_alg: u8 = src[0]
+    let pos: u64 = 1
+    let server_pub: Vec<u8> = mp_read_u16_bytes(src, mut pos, 1, MP_MAX_PUBKEY_BYTES)?
+    let device_id: str = mp_read_u16_str(src, mut pos, 1, MP_MAX_DEVICE_ID_LEN)?
+    let assigned_name: str = mp_read_u16_str(src, mut pos, 0, MP_MAX_NAME_LEN)?
+    if src.len() - pos < 2 { fail .InvalidFrame }
+    let count: u64 = std.bytes.load_u16_be(src, pos).to_u64()
     pos += 2
     if count > MP_MAX_RELAY_URLS { fail .TooLarge }
     let relay_urls: Vec<str> = []
     for _i in 0u64..count {
-        let u: str = mp_read_u16_str(body, mut pos, 1, MP_MAX_RELAY_URL_LEN)?
+        let u: str = mp_read_u16_str(src, mut pos, 1, MP_MAX_RELAY_URL_LEN)?
         relay_urls.push(u)
     }
-    let server_name: str = ""
-    let ext: Vec<u8> = []
-    if pos < body.len() {
-        server_name = mp_read_u16_str(body, mut pos, 0, MP_MAX_SERVER_NAME_LEN)?
-    }
-    if pos < body.len() {
-        if body.len() - pos < 2 { fail .InvalidFrame }
-        let ext_len: u64 = std.bytes.load_u16_be(body, pos).to_u64()
-        pos += 2
-        if ext_len > MP_MAX_EXT_LEN { fail .TooLarge }
-        if body.len() - pos < ext_len { fail .InvalidFrame }
-        let eb = std.bytes.Bytes.with_capacity(ext_len)
-        eb.push_bytes(body[pos..pos + ext_len])
-        ext = eb.into_vec()
-        pos += ext_len
-    }
+    let server_name: str = mp_read_u16_str(src, mut pos, 0, MP_MAX_SERVER_NAME_LEN)?
+    let ext: Vec<u8> = mp_read_u16_bytes(src, mut pos, 0, MP_MAX_EXT_LEN)?
+    (EnrollResp { server_sig_alg, server_pub, device_id, assigned_name, relay_urls, server_name, ext }, pos)
+}
+
+/// Decodes an exact unframed `EnrollResp` body with strict RFC 3629 UTF-8 and length-bound checks.
+pub fn mp_decode_enroll_resp_body(body: [u8]) -> EnrollResp fails { PairErr } {
+    if body.len() > MP_MAX_ENROLL_RESP_BODY_LEN { fail .TooLarge }
+    let (resp, pos) = mp_decode_enroll_resp_prefix(body)?
     if pos != body.len() { fail .InvalidFrame }
-    EnrollResp { server_pub, device_id, assigned_name, relay_urls, server_name, ext }
+    resp
 }

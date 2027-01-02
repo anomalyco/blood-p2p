@@ -31,7 +31,7 @@ priv fn me_validate_existing(mut ep: Endpoint, cid: p2p_core.ConnId, peer_key: [
     let ent_raw = entry_mut.raw_datachannel
     let connected = entry_mut.connected
     let dial_pin = entry_mut.dial_pin
-    let peer_pk: Option<[u8; 32]> = if connected { p2p_conn.mn_peer_key(entry_mut.conn) } else { .None }
+    let peer_pk: Option<[u8; 32]> = if connected { p2p_conn.mn_peer_id(entry_mut.conn) } else { .None }
     let closed = entry_mut.closed
     me_store_restore(mut ep.store, move entry_mut)
     if closed { return .Err(.Closed) }

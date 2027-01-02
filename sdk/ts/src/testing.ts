@@ -5,12 +5,16 @@ import {
   decodeRelayFrame,
   encodeRelayBpFrame,
   encodeRelayFrame,
-  verifyEd25519,
+  verifyIdSig,
   type PairStatus,
 } from "./signal.ts"
 import {
   DEFAULT_MAX_TX_BUF_BYTES,
+  MAX_PUBKEY_BYTES,
   MAX_RELAY_DATA_BYTES,
+  MAX_SIG_BYTES,
+  SigAlg,
+  computePeerId,
   fromHex,
   isValidProtocol,
   toHex,
@@ -58,7 +62,7 @@ export interface MockRelay {
 /** Local in-process WebSocket relay matching `pkg/p2p_relay/signal.blood` for deterministic tests. */
 export function startMockRelay(options?: MockRelayOptions): MockRelay {
   const peers = new Map<string, ServerWebSocket<PeerData>>()
-  const pairs = new Map<string, { peerKeyHex: string; seq: number; status: PairStatus; sigHex: string; expiresAt: number }>()
+  const pairs = new Map<string, { sigAlg: number; lookupPubHex: string; peerIdHex: string; seq: number; status: PairStatus; sigHex: string; expiresAt: number }>()
   const onForward = options?.onForward
   const limits = {
     maxRelayDataBytes: options?.limits?.maxRelayDataBytes ?? MAX_RELAY_DATA_BYTES,
@@ -121,7 +125,7 @@ export function startMockRelay(options?: MockRelayOptions): MockRelay {
             ws.send(JSON.stringify({ type: "error", code: "invalid_message", message: "bad binary frame" }))
             return
           }
-          const dst = peers.get(toHex(decoded.peerKey))
+          const dst = peers.get(toHex(decoded.peerId))
           if (!dst) {
             ws.send(JSON.stringify({ type: "error", code: "peer_not_found", message: "target offline" }))
             return
@@ -145,29 +149,45 @@ export function startMockRelay(options?: MockRelayOptions): MockRelay {
           return
         }
         if (!ws.data.authed) {
-          if (msg.type !== "auth" || typeof msg.peer_key_hex !== "string" || typeof msg.sig_hex !== "string") {
+          if (
+            msg.type !== "auth" ||
+            typeof msg.sig_alg !== "number" ||
+            !Number.isInteger(msg.sig_alg) ||
+            typeof msg.pub_key_hex !== "string" ||
+            typeof msg.sig_hex !== "string"
+          ) {
             ws.send(JSON.stringify({ type: "error", code: "unauthenticated", message: "auth required" }))
             ws.close(1008, "unauthenticated")
             return
           }
-          const pk = fromHex(msg.peer_key_hex)
+          if (
+            msg.sig_alg !== SigAlg.Ed25519 ||
+            msg.pub_key_hex.length > MAX_PUBKEY_BYTES * 2 ||
+            msg.sig_hex.length > MAX_SIG_BYTES * 2
+          ) {
+            ws.send(JSON.stringify({ type: "error", code: "auth_failed", message: "unsupported sig_alg" }))
+            ws.close(1008, "auth_failed")
+            return
+          }
+          const pk = fromHex(msg.pub_key_hex)
           const sig = fromHex(msg.sig_hex)
-          const ok = await verifyEd25519(pk, buildAuthMessage(ws.data.nonce), sig)
+          const ok = await verifyIdSig(msg.sig_alg, pk, buildAuthMessage(ws.data.nonce, msg.sig_alg), sig)
           if (!ok) {
             ws.send(JSON.stringify({ type: "error", code: "auth_failed", message: "invalid signature" }))
             ws.close(1008, "auth_failed")
             return
           }
-          const id = toHex(pk)
+          const peerId = await computePeerId(msg.sig_alg, pk)
+          const id = toHex(peerId)
           const prev = peers.get(id)
           if (prev && prev !== ws) prev.close(1008, "duplicate_login")
           ws.data.authed = true
           ws.data.id = id
-          ws.data.key = pk
+          ws.data.key = peerId
           peers.set(id, ws)
           ws.send(JSON.stringify({
             type: "authed",
-            peer_key_hex: id,
+            peer_id_hex: id,
             max_relay_data_bytes: limits.maxRelayDataBytes,
             max_tx_buf_bytes: limits.maxTxBufBytes,
             rate_per_sec: limits.ratePerSec,
@@ -238,14 +258,16 @@ export function startMockRelay(options?: MockRelayOptions): MockRelay {
           return
         }
         if (msg.type === "pair_publish") {
+          const sigAlg = typeof msg.sig_alg === "number" ? msg.sig_alg : -1
           const lpHex = typeof msg.lookup_pub_hex === "string" ? msg.lookup_pub_hex.toLowerCase() : ""
-          const pkHex = typeof msg.peer_key_hex === "string" ? msg.peer_key_hex.toLowerCase() : ""
           const sigHex = typeof msg.sig_hex === "string" ? msg.sig_hex.toLowerCase() : ""
           const seq = typeof msg.seq === "number" ? msg.seq : -1
           const status = msg.status
           const ttl = typeof msg.ttl_secs === "number" ? msg.ttl_secs : 0
           if (
-            lpHex.length !== 64 || pkHex.length !== 64 || sigHex.length !== 128 ||
+            sigAlg !== SigAlg.Ed25519 ||
+            lpHex.length === 0 || (lpHex.length & 1) !== 0 || lpHex.length > MAX_PUBKEY_BYTES * 2 ||
+            sigHex.length === 0 || (sigHex.length & 1) !== 0 || sigHex.length > MAX_SIG_BYTES * 2 ||
             !Number.isSafeInteger(seq) || seq < 0 ||
             (status !== "open" && status !== "used" && status !== "closed") ||
             !Number.isInteger(ttl) || ttl < 1
@@ -253,46 +275,47 @@ export function startMockRelay(options?: MockRelayOptions): MockRelay {
             ws.send(JSON.stringify({ type: "error", code: "invalid_message", message: "bad pair_publish" }))
             return
           }
-          if (pkHex !== ws.data.id) {
-            ws.send(JSON.stringify({ type: "error", code: "peer_mismatch", message: "peer mismatch" }))
-            return
-          }
-          const ok = await verifyEd25519(
-            fromHex(lpHex),
-            buildPairPublishMessage(seq, status, fromHex(pkHex)),
+          const lp = fromHex(lpHex)
+          const ok = await verifyIdSig(
+            sigAlg,
+            lp,
+            buildPairPublishMessage(seq, status, ws.data.key, sigAlg),
             fromHex(sigHex),
           )
           if (!ok) {
             ws.send(JSON.stringify({ type: "error", code: "invalid_signature", message: "bad sig" }))
             return
           }
-          const prev = pairs.get(lpHex)
+          const liHex = toHex(await computePeerId(sigAlg, lp))
+          const prev = pairs.get(liHex)
           const now = Date.now()
           if (prev && now < prev.expiresAt && seq <= prev.seq) {
             ws.send(JSON.stringify({ type: "error", code: "stale_seq", message: "stale seq" }))
             return
           }
           const clamped = Math.min(ttl, 300)
-          pairs.set(lpHex, { peerKeyHex: pkHex, seq, status, sigHex, expiresAt: now + clamped * 1000 })
-          ws.send(JSON.stringify({ type: "pair_published", lookup_pub_hex: lpHex, seq, status, ttl_secs: clamped }))
+          pairs.set(liHex, { sigAlg, lookupPubHex: lpHex, peerIdHex: ws.data.id, seq, status, sigHex, expiresAt: now + clamped * 1000 })
+          ws.send(JSON.stringify({ type: "pair_published", lookup_id_hex: liHex, seq, status, ttl_secs: clamped }))
           return
         }
         if (msg.type === "pair_lookup") {
-          const lpHex = typeof msg.lookup_pub_hex === "string" ? msg.lookup_pub_hex.toLowerCase() : ""
-          if (lpHex.length !== 64) {
-            ws.send(JSON.stringify({ type: "error", code: "invalid_message", message: "bad lookup_pub_hex" }))
+          const liHex = typeof msg.lookup_id_hex === "string" ? msg.lookup_id_hex.toLowerCase() : ""
+          if (liHex.length !== 64) {
+            ws.send(JSON.stringify({ type: "error", code: "invalid_message", message: "bad lookup_id_hex" }))
             return
           }
-          const rec = pairs.get(lpHex)
+          const rec = pairs.get(liHex)
           if (!rec || Date.now() >= rec.expiresAt) {
-            pairs.delete(lpHex)
+            pairs.delete(liHex)
             ws.send(JSON.stringify({ type: "error", code: "not_found", message: "pairing record not found" }))
             return
           }
           ws.send(JSON.stringify({
             type: "pair_found",
-            lookup_pub_hex: lpHex,
-            peer_key_hex: rec.peerKeyHex,
+            lookup_id_hex: liHex,
+            sig_alg: rec.sigAlg,
+            lookup_pub_hex: rec.lookupPubHex,
+            peer_id_hex: rec.peerIdHex,
             status: rec.status,
             seq: rec.seq,
             sig_hex: rec.sigHex,

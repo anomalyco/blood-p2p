@@ -46,7 +46,7 @@ pub struct AcceptPool {
 pub fn mn_accept_opencode_defaults() -> AcceptConfig {
     AcceptConfig {
         budgets: [
-            ProtoBudget { protocol: "opencode-pair-token/1", max_pending: 16 },
+            ProtoBudget { protocol: "opencode-pair-token/2", max_pending: 16 },
             ProtoBudget { protocol: "opencode-link/1", max_pending: 128 },
             ProtoBudget { protocol: "opencode-http/1", max_pending: 128 },
             ProtoBudget { protocol: "opencode-peer/1", max_pending: 64 },
