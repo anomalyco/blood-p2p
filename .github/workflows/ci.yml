@@ -148,8 +148,7 @@ jobs:
       - name: Build and verify libblood_p2p.so
         run: |
           set -euo pipefail
-          mkdir -p .build
-          blood --no-color build p2p_ffi.main --emit cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.so
+          bash scripts/build-linux.sh .build
           bp_count="$(nm -D --defined-only .build/libblood_p2p.so | awk '$3 ~ /^bp_/ { print $3 }' | wc -l | tr -d ' ')"
           echo "bp_* exports: $bp_count"
           test "$bp_count" -eq 42

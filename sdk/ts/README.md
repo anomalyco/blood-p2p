@@ -38,8 +38,10 @@ Native library resolution order: explicit `libPath` argument, `BLOOD_P2P_LIB`, t
 
 ## Build native library & run tests
 
+On Linux with glibc, use the repository build script. It keeps the library mapped until process exit so that worker cleanup can run safely after `dlclose`. Direct `blood build` skips this linker setting and the unload test.
+
 ```sh
-blood build p2p_ffi.main --emit cdylib --release --emit-header .build/blood_p2p.h -o .build/libblood_p2p.so
+bash scripts/build-linux.sh
 cd sdk/ts
 bun install
 bun run typecheck

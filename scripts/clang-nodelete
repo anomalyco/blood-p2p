@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ "$arg" == -shared ]]; then
+    exec "${P2P_CLANG:-clang}" "$@" -Wl,-z,nodelete
+  fi
+done
+exec "${P2P_CLANG:-clang}" "$@"

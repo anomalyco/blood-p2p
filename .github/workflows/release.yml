@@ -112,9 +112,7 @@ jobs:
           OUT=".build/out"
           SO="$OUT/libblood_p2p.so"
           HDR="$OUT/blood_p2p.h"
-          mkdir -p "$OUT"
-          # Omit --frozen so Blood can fetch the pinned crypto.awslc archive on demand.
-          blood --no-color build p2p_ffi.main --emit cdylib --release --emit-header "$HDR" -o "$SO"
+          bash scripts/build-linux.sh "$OUT"
           ls -lh "$SO" "$HDR"
           test -s "$HDR"
 
