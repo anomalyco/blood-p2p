@@ -315,7 +315,7 @@ priv fn cl_apply_outs(
 priv fn cl_start_handshake(
     mut io: ClusterIo, idx: u64, mut sig: p2p_relay.SigServer,
     mut poller: std.sys.Poller, now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
     let taken = std.mem.replace(mut io.conns[idx], .None)
     let .Some(conn) = taken else { return }
     let outbound = conn.outbound
@@ -335,7 +335,7 @@ priv fn cl_start_handshake(
 priv fn cl_finish_connect(
     mut io: ClusterIo, idx: u64, mut sig: p2p_relay.SigServer,
     mut poller: std.sys.Poller, now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
     if idx >= io.conns.len() { return }
     let taken = std.mem.replace(mut io.conns[idx], .None)
     let conn = match move taken { .Some(c) => c, .None => return }
@@ -416,7 +416,7 @@ priv fn cl_on_readable(
 
 priv fn cl_accept(
     mut io: ClusterIo, mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller, now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
     let lopt = std.mem.take(mut io.listen_fd)
     let listener = match move lopt { .Some(f) => f, .None => return }
     for _ in 0u64..32 {
@@ -481,7 +481,7 @@ priv fn cl_refresh_targets(mut io: ClusterIo, now_ns: u64) needs { std.sys.Fs } 
 priv fn cl_dial_target(
     mut io: ClusterIo, addr: std.sys.SocketAddr, key: str,
     mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller, now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
     let .Some(idx) = cl_alloc_slot(mut io.conns) else {
         cl_bump_backoff(mut io.targets, key, now_ns); return
     }
@@ -565,7 +565,7 @@ pub fn cluster_io_sync_presence(
 /// Runs periodic peer discovery, reconnect dials, connect timeouts, and cluster keepalives.
 pub fn cluster_io_on_timer(
     mut io: ClusterIo, mut sig: p2p_relay.SigServer, mut poller: std.sys.Poller, now_ns: u64,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, crypto.Crypto } {
     if !io.enabled { return }
     if now_ns >= io.next_refresh_ns { cl_refresh_targets(mut io, now_ns) }
     for idx in 0u64..io.conns.len() {

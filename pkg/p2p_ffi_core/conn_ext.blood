@@ -109,7 +109,7 @@ pub fn bp_conn_new_ex_impl(
     cfg_tlv: [u8],
     now_secs: u64,
     now_ns: u64,
-) -> u64 {
+) -> u64 needs { crypto.Crypto } {
     let slen = seed.len()
     if slen != 32u64 && slen != 64u64 { return 0u64 }
     let pin: Option<[u8; 32]> = if expected_peer_key.is_empty() {

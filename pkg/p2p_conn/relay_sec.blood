@@ -76,7 +76,7 @@ priv fn mn_relay_init(r: MnRelay, mut out: Vec<P2pAction>) {
     out.push(.SendRelay { bytes: b.into_vec() })
 }
 
-priv fn mn_relay_gen_local(mut rng: p2p_core.McPrng, mut r: MnRelay) {
+priv fn mn_relay_gen_local(mut rng: p2p_core.McPrng, mut r: MnRelay) needs { crypto.Crypto } {
     r.ready = true
     rng.fill(mut r.secret)
     let pk = p2p_core.mc_x25519_public(r.secret)
@@ -89,7 +89,7 @@ priv fn mn_relay_gen_local(mut rng: p2p_core.McPrng, mut r: MnRelay) {
     }
 }
 
-priv fn mn_relay_begin(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) {
+priv fn mn_relay_begin(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { crypto.Crypto } {
     if c.phase == .Init { c.phase = .Connecting }
     mn_relay_gen_local(mut c.rng, mut c.relay)
     c.relay.retry_ms = MN_RTO_MS
@@ -365,7 +365,7 @@ priv fn mn_relay_nonce(k: MnRelayKey, seq: u64) -> [u8; 12] {
     nonce
 }
 
-priv fn mn_relay_write(mut c: P2pConn, frame: [u8], mut out: Vec<P2pAction>) -> p2p_core.SendResult {
+priv fn mn_relay_write(mut c: P2pConn, frame: [u8], mut out: Vec<P2pAction>) -> p2p_core.SendResult needs { crypto.Crypto } {
     if !c.relay_verified { return .WouldBlock }
     let seq = c.relay.tx_seq
     if seq == 0 || seq >= std.u64.MAX - 1 || frame.len() > mn_message_limit(c) { return .Full }

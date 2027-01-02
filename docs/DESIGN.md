@@ -3,7 +3,7 @@
 ## 1. What `blood-p2p` is (and isn't)
 
 `blood-p2p` is a standalone, 1-to-1, key-addressed P2P transport written in pure Blood (pinned at
-`v0.0.28`). It replaces `iroh` for OpenCode (`Link.Carrier`) and Deadbolt, using standard WebRTC
+`v0.0.30`). It replaces `iroh` for OpenCode (`Link.Carrier`) and Deadbolt, using standard WebRTC
 protocols (STUN/TURN, ICE, DTLS 1.2, SCTP/DCEP) so browsers are first-class direct peers from day
 one alongside native desktop, server, and mobile binaries.
 
@@ -43,8 +43,8 @@ verification / host adapters (8 packages):
 | `p2p_pair` | Core | 22-char 128-bit token pairing, HKDF-SHA256, ephemeral X25519 + PSK AES-128-GCM, strict Ed25519 PoP, single-use `TokenTable` (`opencode-pair-token/1`) |
 | `p2p_verify` | Verify | BFS model checking, Tarjan liveness, real-code conformance, deterministic NAT/WAN simulator, fuzzing, and 33-mutant `break_gate` |
 | `p2p_io` | Host | Single-poll OS IPv4/IPv6 UDP, clock, and random adapter; builds the `p2p-peer` CLI (`control`, `doctor`, SDP interop) |
-| `p2p_endpoint` | Host | Reusable pure-Blood `Endpoint` runtime library (zero FFI, no `entry`, `needs { crypto.Crypto }`): shared IPv4/IPv6 UDP mux, STUN `srflx` + trickle ICE + refresh, optional TURN, `ws://`/`wss://` signaling, negotiated relay limits + `relay_bp`, carrier & `raw_datachannel` modes |
-| `p2p_probe` | Host | Standalone `p2p-probe` CLI (`listen`, `dial`, `keygen`, `stun`) wrapping `p2p_endpoint` with `crypto.awslc.Live` |
+| `p2p_endpoint` | Host | Reusable pure-Blood `Endpoint` runtime library (zero FFI, no `entry`, `needs { crypto.Crypto, tls.Tls }`): shared IPv4/IPv6 UDP mux, STUN `srflx` + trickle ICE + refresh, optional TURN, `ws://`/`wss://` signaling, negotiated relay limits + `relay_bp`, carrier & `raw_datachannel` modes |
+| `p2p_probe` | Host | Standalone `p2p-probe` CLI (`listen`, `dial`, `keygen`, `stun`) wrapping `p2p_endpoint` with `crypto.awslc.Live` and `tls.awslc.Live` |
 | `p2p_ffi_core` | Host | Shared, backend-agnostic handle registry and batched wire codec (zero FFI, `needs { crypto.Crypto }`) |
 | `p2p_ffi` | Host | Native batched C ABI (42 `bp_*` exports, ABI `2.1.0`, `--rt-prefix`, `cdylib`/`staticlib`) backed by `crypto.awslc.Live` |
 | `p2p_ffi_wasm` | Host | 0-import `wasm32-unknown-unknown` cdylib (42 `bp_*` exports, ABI `2.1.0`) backed by `crypto.Unaudited` |
@@ -54,26 +54,33 @@ verification / host adapters (8 packages):
 entropy, and return `Vec<Action>` plus `next_deadline_ns()`. They have no hidden threads, sockets,
 or ambient clock, and enforce `test_caps: []`, zero `unsafe`, zero `@intrinsic`, zero `std.rt.*`,
 and zero C FFI. `p2p_pair` declares `caps: []` and depends only on pure `crypto`; the other 7 core
-packages carry `caps: [.Fs]` solely because Blood `v0.0.28`'s `pkg/tls` widens `std.sys.TlsRoots`
+packages carry `caps: [.Fs]` solely because Blood `v0.0.30`'s `pkg/tls` widens `std.sys.TlsRoots`
 from `.Fs` (zero `Fs`/`TlsRoots` calls exist in core).
 
-**Crypto backend split (`crypto.Crypto`):** Core packages stay zero-FFI by declaring
-`needs { crypto.Crypto }` (from `pkg/crypto`, `caps: []`) for every operation `crypto.Crypto`
-covers: `HMAC-SHA256` (including TLS 1.2 PRF-SHA256 and `p2p_pair` HKDF-SHA256), `Ed25519`
-(`public_key`, `sign`, `verify`), and `AES-128-GCM` (`p2p_core`, DTLS 1.2 `0xC02B`, and
-`p2p_pair`). Native entry points (`p2p_io`,
-`p2p_relay_srv`, `p2p_ffi`, and `p2p_verify`) wire `crypto.awslc.Sys` + `crypto.awslc.Live`
-(pinned, SHA-256-verified, symbol-prefixed static archives for AWS-LC `v5.19.0` and
-`phc-winner-argon2` `20190702` across all 8 native targets; no dynamic `libcrypto`). Because
-`crypto.awslc` publishes no `wasm32` archive and Blood rejects an unsupported `Ffi.archives`
-dependency even when unused, `p2p_ffi_wasm` wraps `p2p_ffi_core` with `crypto.Unaudited`; pure
-core unit tests (and pure `verify.Sut` trait `apply` impls in `p2p_verify`) also wire
-`crypto.Unaudited`. Because AWS-LC's `ED25519_verify` performs cofactorless `S*B - k*A == R`
-without rejecting small-order/identity public keys, `mc_ed25519_verify` keeps a strict pre-check
-rejecting `y >= p`, `-0`, all 8 small-order torsion points (on both `A` and `R`), and `S >= L`.
-Operations not in `crypto.Crypto` remain in pure Blood: `X25519`, NIST `P-256` (`pkg/tls`),
-`ChaCha20-Poly1305`, `HMAC-SHA1`, `MD5` (TURN RFC 8656), and non-secret
-`SHA-1`/`SHA-256`/`SHA-512`. Every handle is generation-stamped (`ConnId`, `PeerId`,
+**Crypto and TLS backend split (`crypto.Crypto`, `tls.Tls`):** Core packages stay zero-FFI by
+declaring `needs { crypto.Crypto }` (from `pkg/crypto`, `caps: []`, pinned to `a99fb80fc1`
+post-`#15139`) for all cryptographic primitives: `AES-128-GCM`, `ChaCha20-Poly1305`, `X25519`,
+NIST `P-256` ECDH and ECDSA-SHA256 (with strict DER <-> IEEE P1363 conversion), `Ed25519`,
+`HKDF-SHA256` (including `p2p_pair` and `McPrng`'s fast-key-erasure ratchet), `HMAC-SHA256`
+(including TLS 1.2 PRF-SHA256), `HMAC-SHA1`, `SHA-256`, `SHA-1`, `MD5` (TURN RFC 8656), and
+`ct_eq`. `p2p_endpoint` stays zero-FFI and declares `needs { tls.Tls }` for `wss://` TLS 1.3.
+Native entry points (`p2p_io`, `p2p_probe`, `p2p_relay_srv`, `p2p_ffi`, and `p2p_verify`) wire
+`crypto.awslc.Sys` + `crypto.awslc.Live` (and `p2p_probe` / `p2p_verify` wire `tls.awslc.Sys` +
+`tls.awslc.Live`), using pinned, SHA-256-verified, symbol-prefixed static archives for AWS-LC
+`v5.19.0` and `phc-winner-argon2` `20190702` across all 8 native targets (no dynamic
+`libcrypto`/`libssl`). Because `crypto.awslc` publishes no `wasm32` archive and Blood rejects an
+unsupported `Ffi.archives` dependency even when unused, `p2p_ffi_wasm` wraps `p2p_ffi_core` with
+`crypto.Unaudited` (which returns `crypto.Error.Unsupported` for P-256, so P-256 cert signing and
+DTLS handshakes fail closed in `blood_p2p.wasm`; `@anomaly/p2p/browser` uses `RTCPeerConnection` +
+WebCrypto instead). Pure core unit tests and pure `verify.Sut` impls in `p2p_verify` wire
+`crypto.Unaudited` (or the test-only `p2p_core.McTestCrypto` wrapper adding `pkg/tls` P-256 where
+DTLS/P-256 is exercised). Because AWS-LC's `ED25519_verify` performs cofactorless
+`S*B - k*A == R` without rejecting small-order/identity public keys, `mc_ed25519_verify` keeps a
+strict pre-check rejecting `y >= p`, `-0`, all 8 small-order torsion points (on both `A` and `R`),
+and `S >= L`. The `p2p_dtls` protocol state machine and `pkg/p2p_core/cert.blood`
+(`tls.cert_ca_p256`, `tls.Cert.parse`) remain pure Blood until Phase 2 (`dtls.awslc`); only
+`std.crypto.Wipe`, `std.crypto.SipKey`, and streaming `std.crypto.Sha256` (for `p2p_probe`
+benchmark receipts) remain on `std.crypto`. Every handle is generation-stamped (`ConnId`, `PeerId`,
 `StreamId`, `AllocId`, `TokenPairId`), every deadline saturates at `u64::MAX`, queues are bounded with
 explicit `SendResult.Full`, and secrets are zeroized via `defer`/`errdefer`.
 

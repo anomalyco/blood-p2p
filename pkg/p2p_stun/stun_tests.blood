@@ -75,7 +75,7 @@ priv fn mst_rfc5769_lt_req_hex() -> str {
     s
 }
 
-test "RFC 5769 2.1 sample request decode integrity and fingerprint" {
+test "RFC 5769 2.1 sample request decode integrity and fingerprint" { provide { crypto.Unaudited } {
     let raw = mst_hex(mst_rfc5769_req_hex())?
     let pass = "VOkJxbRl1RmTxUk/WvJxBt"
     assert ms_is_stun_packet(raw)
@@ -91,9 +91,9 @@ test "RFC 5769 2.1 sample request decode integrity and fingerprint" {
     assert ms_find_priority(msg) == .Some(0x6e0001ff)
     assert ms_find_ice_controlled(msg) == .Some(0x932ff9b151263b36)
     assert ms_unknown_comprehension_required(msg).len() == 0
-}
+}}
 
-test "RFC 5769 2.2 sample IPv4 response" {
+test "RFC 5769 2.2 sample IPv4 response" { provide { crypto.Unaudited } {
     let raw = mst_hex(mst_rfc5769_respv4_hex())?
     let pass = "VOkJxbRl1RmTxUk/WvJxBt"
     assert ms_verify_integrity(raw, pass)
@@ -103,9 +103,9 @@ test "RFC 5769 2.2 sample IPv4 response" {
     assert msg.class == StunClass.Success
     assert msg.method == StunMethod.Binding
     assert ms_find_xor_mapped(msg) == .Some(mst_v4(192, 0, 2, 1, 32853))
-}
+}}
 
-test "RFC 5769 2.3 sample IPv6 response" {
+test "RFC 5769 2.3 sample IPv6 response" { provide { crypto.Unaudited } {
     let raw = mst_hex(mst_rfc5769_respv6_hex())?
     let pass = "VOkJxbRl1RmTxUk/WvJxBt"
     assert ms_verify_integrity(raw, pass)
@@ -119,9 +119,9 @@ test "RFC 5769 2.3 sample IPv6 response" {
         32853,
     )
     assert ms_find_xor_mapped(msg) == .Some(want_v6)
-}
+}}
 
-test "RFC 5769 2.4 long-term authentication byte-exact encode and verify" {
+test "RFC 5769 2.4 long-term authentication byte-exact encode and verify" { provide { crypto.Unaudited } {
     let raw = mst_hex(mst_rfc5769_lt_req_hex())?
     let user_bytes = mst_hex("e3839ee38388e383aae38383e382afe382b9")?
     let user: str = std.bytes.to_str(user_bytes)?
@@ -142,9 +142,9 @@ test "RFC 5769 2.4 long-term authentication byte-exact encode and verify" {
     }
     let encoded = ms_encode_signed(msg, .Some(key), false)
     assert mst_bytes_eq(encoded, raw)
-}
+}}
 
-test "every-single-bit-flip tamper rejection on MI and FINGERPRINT" {
+test "every-single-bit-flip tamper rejection on MI and FINGERPRINT" { provide { crypto.Unaudited } {
     let tx_id = mst_hex12("0102030405060708090a0b0c")?
     let msg = StunMsg {
         class: StunClass.Request,
@@ -173,7 +173,7 @@ test "every-single-bit-flip tamper rejection on MI and FINGERPRINT" {
         }
         flipped.set(i, orig)?
     }
-}
+}}
 
 test "all STUN/TURN classes and methods round-trip" {
     let classes: [StunClass; 4] = [StunClass.Request, StunClass.Indication, StunClass.Success, StunClass.Error]
@@ -270,7 +270,7 @@ test "comprehension-required vs optional unknown attributes" {
     assert unk.len() == 2 && unk[0] == 0x0077 && unk[1] == 0x7FFF
 }
 
-test "malformed STUN packets and strict fixed lengths rejected" {
+test "malformed STUN packets and strict fixed lengths rejected" { provide { crypto.Unaudited } {
     let lens: [u64; 11] = [0, 1, 2, 3, 7, 8, 15, 16, 19, 20, 21]
     for n in lens {
         let buf = std.bytes.Bytes.zeroed(n)
@@ -300,7 +300,7 @@ test "malformed STUN packets and strict fixed lengths rejected" {
     assert mst_decode_fails(wrong_uc)
     let wrong_xma = mst_hex("0001000c2112a44200000000000000000000000000200006000112340a000000")?
     assert mst_decode_fails(wrong_xma)
-}
+}}
 
 test "ChannelData round-trip UDP vs stream-framed and bounds" {
     let payload = "hello"
@@ -339,7 +339,7 @@ priv fn mst_expect_send(outs: Vec<TurnOut>) -> Vec<u8> {
     []
 }
 
-test "TurnClient end-to-end FSM 401 perm send channel 438 refresh and close" {
+test "TurnClient end-to-end FSM 401 perm send channel 438 refresh and close" { provide { crypto.Unaudited } {
     let server = mst_v4(203, 0, 113, 10, 3478)
     let relayed = mst_v4(198, 51, 100, 42, 49152)
     let peer = mst_v4(192, 0, 2, 99, 5000)
@@ -462,9 +462,9 @@ test "TurnClient end-to-end FSM 401 perm send channel 438 refresh and close" {
     let ocdone = turn_on_packet(mut c, cok, dl + 30)
     assert c.state == TurnState.Closed && !turn_has_secret(c) && ocdone.len() == 1 && ocdone[0] == TurnOut.Closed
     turn_wipe(mut c)
-}
+}}
 
-test "TurnClient RTO exponential backoff and failure after 7 tries" {
+test "TurnClient RTO exponential backoff and failure after 7 tries" { provide { crypto.Unaudited } {
     let server = mst_v4(203, 0, 113, 10, 3478)
     let aid = p2p_core.AllocId { slot: 2, gen: 1 }
     let now: u64 = 0
@@ -493,9 +493,9 @@ test "TurnClient RTO exponential backoff and failure after 7 tries" {
     assert turn_next_deadline_ns(c) == .None
     turn_wipe(mut c)
     assert !turn_has_secret(c)
-}
+}}
 
-test "max 64 attrs enforced and trailing attrs after MI or FP rejected" {
+test "max 64 attrs enforced and trailing attrs after MI or FP rejected" { provide { crypto.Unaudited } {
     let attrs64: Vec<StunAttr> = []
     for _i in 0u64..64 { attrs64.push(StunAttr.DontFragment) }
     let enc64 = ms_encode(StunMsg { class: StunClass.Request, method: StunMethod.Binding, tx_id: [1u8; 12], attrs: attrs64 })
@@ -576,9 +576,9 @@ test "max 64 attrs enforced and trailing attrs after MI or FP rejected" {
     ms_patch_u16_be(mut dup_mi, 2, (dup_mi.len() - 20).to_u16())
     assert !ms_verify_integrity(dup_mi, "pw")
     assert mst_decode_fails(dup_mi)
-}
+}}
 
-test "TurnClient auth retry cap permission refresh and saturating deadlines" {
+test "TurnClient auth retry cap permission refresh and saturating deadlines" { provide { crypto.Unaudited } {
     let server = mst_v4(203, 0, 113, 10, 3478)
     let relayed = mst_v4(198, 51, 100, 42, 49152)
     let peer = mst_v4(192, 0, 2, 99, 5000)
@@ -627,9 +627,9 @@ test "TurnClient auth retry cap permission refresh and saturating deadlines" {
     assert turn_has_secret(c)
     turn_wipe(mut c)
     assert !turn_has_secret(c)
-}
+}}
 
-priv fn mst_alloc_client(seed_b: u8, lifetime_s: u32, now_ns: u64) -> (TurnClient, [u8; 16]) {
+priv fn mst_alloc_client(seed_b: u8, lifetime_s: u32, now_ns: u64) -> (TurnClient, [u8; 16]) needs { crypto.Crypto } {
     let server = mst_v4(203, 0, 113, 10, 3478)
     let relayed = mst_v4(198, 51, 100, 42, 49152)
     let c = turn_new(p2p_core.AllocId { slot: 9, gen: 1 }, server, "alice", "pw", [seed_b; 32])
@@ -653,7 +653,7 @@ priv fn mst_alloc_client(seed_b: u8, lifetime_s: u32, now_ns: u64) -> (TurnClien
     (c, key)
 }
 
-test "ms_try_encode rejects oversized attrs atomically and turn_send_to_peer reports TooLarge" {
+test "ms_try_encode rejects oversized attrs atomically and turn_send_to_peer reports TooLarge" { provide { crypto.Unaudited } {
     let peer = mst_v4(192, 0, 2, 50, 4000)
     let big64k = std.bytes.Bytes.zeroed(65536).into_vec()
     let m_big = StunMsg {
@@ -703,9 +703,9 @@ test "ms_try_encode rejects oversized attrs atomically and turn_send_to_peer rep
     let oc = turn_send_to_peer(mut c, peer, huge, 4)
     assert oc.len() == 1 && oc[0] == TurnOut.Failed { err: p2p_core.P2pErr.TooLarge }
     turn_wipe(mut c)
-}
+}}
 
-test "TurnClient full pending queue leaves perm channel and state untouched" {
+test "TurnClient full pending queue leaves perm channel and state untouched" { provide { crypto.Unaudited } {
     let (c, _key) = mst_alloc_client(0x41, 100, 0)
     for i in 0u64..32 {
         let p = mst_v4(192, 0, 2, (i + 1).to_u8(), 5000)
@@ -728,9 +728,9 @@ test "TurnClient full pending queue leaves perm channel and state untouched" {
     assert c.state == TurnState.Allocated
     assert ot.len() == 1 && ot[0] == TurnOut.Failed { err: p2p_core.P2pErr.Full }
     turn_wipe(mut c)
-}
+}}
 
-test "TurnClient 401 realm change and 438 close retries and exhaustion" {
+test "TurnClient 401 realm change and 438 close retries and exhaustion" { provide { crypto.Unaudited } {
     let (c, key) = mst_alloc_client(0x51, 600, 0)
     let ocl = turn_close(mut c, 10)
     assert c.state == TurnState.Closing && turn_has_secret(c)
@@ -786,9 +786,9 @@ test "TurnClient 401 realm change and 438 close retries and exhaustion" {
     }
     assert c3.state == TurnState.Failed && last_out.len() == 1 && last_out[0] == TurnOut.Failed { err: p2p_core.P2pErr.BadAuth }
     turn_wipe(mut c3)
-}
+}}
 
-test "TurnClient 300s channel holdoff and 1s lifetime 750ms refresh" {
+test "TurnClient 300s channel holdoff and 1s lifetime 750ms refresh" { provide { crypto.Unaudited } {
     let (c, key) = mst_alloc_client(0x61, 3600, 1_000)
     let pa = mst_v4(192, 0, 2, 10, 6000)
     let pb = mst_v4(192, 0, 2, 11, 6000)
@@ -826,9 +826,9 @@ test "TurnClient 300s channel holdoff and 1s lifetime 750ms refresh" {
     assert c1.alloc_expires_ns == 5_000 + 1_000_000_000
     assert turn_next_deadline_ns(c1) == .Some(750_005_000)
     turn_wipe(mut c1)
-}
+}}
 
-test "TurnClient unknown comprehension-required attrs and method mismatch" {
+test "TurnClient unknown comprehension-required attrs and method mismatch" { provide { crypto.Unaudited } {
     let (c, key) = mst_alloc_client(0x71, 600, 0)
     let peer = mst_v4(192, 0, 2, 77, 7000)
 
@@ -875,4 +875,4 @@ test "TurnClient unknown comprehension-required attrs and method mismatch" {
     assert obade.len() == 1 && obade[0] == TurnOut.Failed { err: p2p_core.P2pErr.UnknownAttr }
     assert c.perms.len() == 0 && c.pending.len() == 0
     turn_wipe(mut c)
-}
+}}

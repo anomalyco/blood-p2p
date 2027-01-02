@@ -65,7 +65,7 @@ impl verify.Sut<MVRelayState, MVRelayAct> for MVRelaySecSut {
             auth_seen: t.auth_seen, have_e1_auth: !t.auth_epoch1.is_empty(), seq_mask: t.seq_mask,
         }
     }
-    fn apply(mut t: Self, act: MVRelayAct) fails { verify.Refused } { provide { crypto.Unaudited } {
+    fn apply(mut t: Self, act: MVRelayAct) fails { verify.Refused } { provide { p2p_core.McTestCrypto } {
         t.now += 1
         match act {
             .Wait => ()

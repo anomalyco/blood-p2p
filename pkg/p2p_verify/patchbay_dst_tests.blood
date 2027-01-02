@@ -136,13 +136,13 @@ priv fn mv_evict_after_detach(mut f: mv_Fabric, gen: u32) -> bool needs { crypto
     let eoc = p2p_conn.mn_on_remote_candidate(mut f.a, "a=end-of-candidates", f.now)
     if !eoc.is_empty() || f.a.ice.end_of_candidates { return false }
     let fresh = mv_build_cands(mut f, true, gen)
-    let _ = p2p_conn.mn_replace_local_candidates(mut f.a, fresh.clone(), f.now)
+    let _ = p2p_conn.mn_replace_local_candidates(mut f.a, fresh, f.now)
     if f.a.ice.local_candidates.len() != fresh.len() { return false }
     for i in 0u64..fresh.len() {
         if f.a.ice.local_candidates[i].addr != fresh[i].addr { return false }
     }
     let fresh_b = mv_build_cands(mut f, false, gen)
-    let _ = p2p_conn.mn_replace_local_candidates(mut f.b, fresh_b.clone(), f.now)
+    let _ = p2p_conn.mn_replace_local_candidates(mut f.b, fresh_b, f.now)
     mv_exchange(mut f, offer, true)
     for c in fresh {
         let act = p2p_conn.mn_on_remote_candidate(mut f.b, p2p_ice.mi_candidate_encode(c), f.now)
@@ -456,7 +456,7 @@ priv fn mv_chaos_restart(mut f: mv_Fabric, gen: u32) needs { crypto.Crypto } {
     mv_actions(mut f, true, move out)
     let ca = mv_build_cands(mut f, true, gen)
     let cb = mv_build_cands(mut f, false, gen)
-    let _ = p2p_conn.mn_replace_local_candidates(mut f.a, ca.clone(), f.now)
+    let _ = p2p_conn.mn_replace_local_candidates(mut f.a, ca, f.now)
     let _ = p2p_conn.mn_replace_local_candidates(mut f.b, cb, f.now)
     mv_exchange(mut f, offer, true)
     for c in ca {

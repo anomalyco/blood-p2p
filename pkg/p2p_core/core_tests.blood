@@ -17,7 +17,7 @@ priv fn mct_hex32(s: str) -> [u8; 32] fails { P2pErr } {
     out
 }
 
-test "RFC 1321 MD5 official test vectors" {
+test "RFC 1321 MD5 official test vectors" { provide { McTestCrypto } {
     assert mc_hex_encode(mc_md5("")) == "d41d8cd98f00b204e9800998ecf8427e"
     assert mc_hex_encode(mc_md5("a")) == "0cc175b9c0f1b6a831c399e269772661"
     assert mc_hex_encode(mc_md5("abc")) == "900150983cd24fb0d6963f7d28e17f72"
@@ -26,9 +26,9 @@ test "RFC 1321 MD5 official test vectors" {
     assert mc_hex_encode(mc_md5("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")) == "d174ab98d277d9f5a5611c2c9f419d9f"
     let rep = "12345678901234567890123456789012345678901234567890123456789012345678901234567890"
     assert mc_hex_encode(mc_md5(rep)) == "57edf4a22be3c955ac49da2e2107b67a"
-}
+}}
 
-test "RFC 2202 HMAC-SHA1 all 7 official vectors" {
+test "RFC 2202 HMAC-SHA1 all 7 official vectors" { provide { McTestCrypto } {
     let k1: [u8; 20] = [0x0b; 20]
     assert mc_hex_encode(mc_hmac_sha1(k1, "Hi There")) == "b617318655057264e28bc0b6fb378c8ef146be00"
 
@@ -52,9 +52,9 @@ test "RFC 2202 HMAC-SHA1 all 7 official vectors" {
 
     let d7 = "Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data"
     assert mc_hex_encode(mc_hmac_sha1(k6, d7)) == "e8e99d0f45237d786d6bbaa7965c7808bbff1a91"
-}
+}}
 
-test "RFC 3720 CRC-32C vectors and differential check vs oracle" {
+test "RFC 3720 CRC-32C vectors and differential check vs oracle" { provide { McTestCrypto } {
     assert mc_crc32c("123456789") == 0xe3069283
     assert mc_crc32c_oracle("123456789") == 0xe3069283
 
@@ -87,14 +87,14 @@ test "RFC 3720 CRC-32C vectors and differential check vs oracle" {
         rng.fill(mut buf)
         assert mc_crc32c(buf[0..len]) == mc_crc32c_oracle(buf[0..len])
     }
-}
+}}
 
 test "STUN IEEE CRC-32 standard check value" {
     assert mc_crc32_ieee("123456789") == 0xcbf43926
     assert mc_crc32_ieee("") == 0
 }
 
-test "RFC 5246 TLS 1.2 PRF-SHA256 official vector" { provide { crypto.Unaudited } {
+test "RFC 5246 TLS 1.2 PRF-SHA256 official vector" { provide { McTestCrypto } {
     let secret = mc_hex_decode("9bbe436ba940f017b17652849a71db35")?
     defer mc_wipe_vec(mut secret)
     let seed = mc_hex_decode("a0ba9f936cda311827a6f796ffd5198c")?
@@ -113,7 +113,7 @@ test "RFC 5246 TLS 1.2 PRF-SHA256 official vector" { provide { crypto.Unaudited 
     assert mc_hex_encode(mac) == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
 }}
 
-test "McDtlsCert generate fingerprint round-trip pubkey extract and ECDSA" {
+test "McDtlsCert generate fingerprint round-trip pubkey extract and ECDSA" { provide { McTestCrypto } {
     let seed_key: [u8; 32] = mct_hex32("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")?
     let serial_msb: [u8; 16] = [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     let cert = mc_dtls_cert_generate(seed_key, serial_msb, 1800000000)?
@@ -136,18 +136,15 @@ test "McDtlsCert generate fingerprint round-trip pubkey extract and ECDSA" {
     assert extracted[0] == 0x04
     assert mct_bytes_eq(extracted, expected)
 
-    let digest: [u8; 32] = mc_sha256("dtls-1.2-server-key-exchange")
-    let sig: Vec<u8> = mc_p256_sign(cert.key_p256, digest)?
-    assert mc_p256_verify(extracted, digest, sig.view_of())
-
-    let bad_digest: [u8; 32] = digest
-    bad_digest[0] = bad_digest[0] ^ 0x01
-    assert !mc_p256_verify(extracted, bad_digest, sig.view_of())
+    let msg = "dtls-1.2-server-key-exchange"
+    let sig: Vec<u8> = mc_p256_sign(cert.key_p256, msg)?
+    assert mc_p256_verify(extracted, msg, sig.view_of())
+    assert !mc_p256_verify(extracted, "dtls-1.2-server-key-exchangE", sig.view_of())
 
     let bad_sig: Vec<u8> = sig.clone()
     let last: u64 = bad_sig.len() - 1
     bad_sig[last] = bad_sig[last] ^ 0x01
-    assert !mc_p256_verify(extracted, digest, bad_sig.view_of())
+    assert !mc_p256_verify(extracted, msg, bad_sig.view_of())
 
     let zero_key: [u8; 32] = [0u8; 32]
     let bad_cert_err: P2pErr = try {
@@ -164,9 +161,9 @@ test "McDtlsCert generate fingerprint round-trip pubkey extract and ECDSA" {
 
     mc_wipe_cert(mut cert)
     assert mct_bytes_eq(cert.key_p256, zero_key)
-}
+}}
 
-test "AEAD AES-128-GCM and ChaCha20-Poly1305 round-trip and tamper rejection" { provide { crypto.Unaudited } {
+test "AEAD AES-128-GCM and ChaCha20-Poly1305 round-trip and tamper rejection" { provide { McTestCrypto } {
     let key16: [u8; 16] = [0x11; 16]
     let key32: [u8; 32] = [0x22; 32]
     let nonce: [u8; 12] = [0x33; 12]
@@ -222,7 +219,7 @@ test "AEAD AES-128-GCM and ChaCha20-Poly1305 round-trip and tamper rejection" { 
     assert err_cc_aad == P2pErr.BadAuth
 }}
 
-test "X25519 and P-256 ECDH agreement and low-order or invalid point rejection" {
+test "X25519 and P-256 ECDH agreement and low-order or invalid point rejection" { provide { McTestCrypto } {
     let xa: [u8; 32] = mct_hex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?
     let xb: [u8; 32] = mct_hex32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")?
     let xpa: [u8; 32] = mc_x25519_public(xa)
@@ -268,9 +265,9 @@ test "X25519 and P-256 ECDH agreement and low-order or invalid point rejection" 
         P2pErr.Closed
     } catch { e => e }
     assert p_err3 == P2pErr.Crypto
-}
+}}
 
-test "Ed25519 and McIdentityProof binding and tamper rejection" { provide { crypto.Unaudited } {
+test "Ed25519 and McIdentityProof binding and tamper rejection" { provide { McTestCrypto } {
     let seed: [u8; 32] = [0x5a; 32]
     let pk: [u8; 32] = mc_ed25519_public(seed)
     let sig: [u8; 64] = mc_ed25519_sign(seed, "p2p-msg")
@@ -381,7 +378,7 @@ test "mc_sat_add and mc_sat_sub saturation" {
     assert mc_sat_sub(20, 7) == 13
 }
 
-test "McReader boundary truncation hex base64 and mc_ct_eq" {
+test "McReader boundary truncation hex base64 and mc_ct_eq" { provide { McTestCrypto } {
     let b = std.bytes.Bytes.new()
     b.push_byte(0xab)
     mc_put_u16_be(mut b, 0x1234)
@@ -450,9 +447,9 @@ test "McReader boundary truncation hex base64 and mc_ct_eq" {
 
     let e_fp: P2pErr = try { let _ = mc_fingerprint_parse("AA:BB")?; P2pErr.Closed } catch { e => e }
     assert e_fp == P2pErr.InvalidFormat
-}
+}}
 
-test "McPrng determinism and non-trivial output" {
+test "McPrng determinism and non-trivial output" { provide { McTestCrypto } {
     let r1 = mc_prng([7u8; 32])
     let r2 = mc_prng([7u8; 32])
     defer r1.wipe()
@@ -465,9 +462,9 @@ test "McPrng determinism and non-trivial output" {
     r2.fill(mut b)
     assert mct_bytes_eq(a, b)
     assert !mct_bytes_eq(a, [0u8; 100])
-}
+}}
 
-test "Ed25519 rejects all 8 small-order points, non-canonical y >= p, and non-canonical S >= L" { provide { crypto.Unaudited } {
+test "Ed25519 rejects all 8 small-order points, non-canonical y >= p, and non-canonical S >= L" { provide { McTestCrypto } {
     // Standard 8 Ed25519 torsion points (ed25519-dalek / RFC 8032 strict verification).
     let bad_keys: Vec<[u8; 32]> = [
         [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],

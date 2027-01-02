@@ -89,7 +89,7 @@ pub fn me_stats(mut ep: Endpoint, conn: p2p_core.ConnId) -> Option<EndpointStats
 
 /// Begins graceful close of one connection.
 pub fn me_close_conn(mut ep: Endpoint, conn: p2p_core.ConnId)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls } {
     let now = std.sys.Clock.now()
     let taken = me_store_take(mut ep.store, conn)
     let .Some(entry_mut) = taken else { return }
@@ -103,7 +103,7 @@ pub fn me_close_conn(mut ep: Endpoint, conn: p2p_core.ConnId)
 
 /// Immediately aborts a connection, optionally rejecting and lingering for delivery.
 pub fn me_abort_conn(mut ep: Endpoint, conn: p2p_core.ConnId, reason: p2p_conn.CloseReason, linger_ms: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls } {
     let now = std.sys.Clock.now()
     let taken = me_store_take(mut ep.store, conn)
     let .Some(entry_mut) = taken else { return }
@@ -129,7 +129,7 @@ pub fn me_abort_conn(mut ep: Endpoint, conn: p2p_core.ConnId, reason: p2p_conn.C
 
 /// Waits until a connection is on a direct path, or closes, or times out.
 pub fn me_wait_direct(mut ep: Endpoint, conn: p2p_core.ConnId, timeout_ms: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls } {
     let deadline = me_deadline_opt(timeout_ms)
     loop {
         if me_path_info(mut ep, conn) is .Some(p) {
@@ -145,7 +145,7 @@ pub fn me_wait_direct(mut ep: Endpoint, conn: p2p_core.ConnId, timeout_ms: u64) 
 
 /// Waits until a connection finishes closing/draining.
 pub fn me_wait_drained(mut ep: Endpoint, conn: p2p_core.ConnId, timeout_ms: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls } {
     let deadline = me_deadline_opt(timeout_ms)
     loop {
         if me_conn_is_closed(ep, conn) { return true }
@@ -217,7 +217,7 @@ pub fn me_try_accept_stream(mut ep: Endpoint, conn: p2p_core.ConnId) -> Option<S
 
 /// Waits for the next peer-opened stream on a connection.
 pub fn me_accept_stream(mut ep: Endpoint, conn: p2p_core.ConnId, timeout_ms: u64) -> Result<Stream, EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls } {
     let deadline = me_deadline_opt(timeout_ms)
     loop {
         if me_try_accept_stream(mut ep, conn) is .Some(s) { return .Ok(s) }
@@ -236,7 +236,7 @@ pub fn me_accept_stream(mut ep: Endpoint, conn: p2p_core.ConnId, timeout_ms: u64
 
 /// Non-blocking single-frame send on a connection/stream.
 pub fn me_try_send(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16, bytes: [u8]) -> p2p_core.SendResult
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls } {
     let now = std.sys.Clock.now()
     let taken = me_store_take(mut ep.store, conn)
     let .Some(entry_mut) = taken else { return .Closed }
@@ -266,7 +266,7 @@ pub fn me_try_send(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16, byte
 
 /// Sends one frame, waiting for TX window/path availability up to timeout_ms.
 pub fn me_send(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16, bytes: [u8], timeout_ms: u64) -> Result<(), EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls } {
     let deadline = me_deadline_opt(timeout_ms)
     if me_conn_info(ep, conn) is .Some(info) {
         if bytes.len() > me_max_frame_bytes(ep, info.raw_datachannel) { return .Err(.TooLarge) }
@@ -299,7 +299,7 @@ pub fn me_send(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16, bytes: [
 
 /// Non-blocking single-frame receive on a connection/stream.
 pub fn me_try_recv(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16) -> RecvResult
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls } {
     let now = std.sys.Clock.now()
     let taken = me_store_take(mut ep.store, conn)
     let .Some(entry_mut) = taken else {
@@ -358,7 +358,7 @@ pub fn me_try_recv(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16) -> R
 
 /// Receives one frame from a stream, waiting up to timeout_ms.
 pub fn me_recv(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16, timeout_ms: u64) -> Result<Option<Vec<u8>>, EndpointErr>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls } {
     let deadline = me_deadline_opt(timeout_ms)
     loop {
         let res = me_try_recv(mut ep, conn, stream_id)
@@ -378,7 +378,7 @@ pub fn me_recv(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16, timeout_
 
 /// Half-closes the local send side of a stream.
 pub fn me_close_stream(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls } {
     let now = std.sys.Clock.now()
     let taken = me_store_take(mut ep.store, conn)
     let .Some(entry_mut) = taken else { return }
@@ -393,7 +393,7 @@ pub fn me_close_stream(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16)
 
 /// Resets a stream in both directions.
 pub fn me_reset_stream(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16, code: u16)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls } {
     let now = std.sys.Clock.now()
     let taken = me_store_take(mut ep.store, conn)
     let .Some(entry_mut) = taken else { return }
@@ -414,7 +414,7 @@ pub fn me_reset_stream(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16, 
 
 /// Reports application-consumed RX bytes to replenish manual stream credit.
 pub fn me_stream_rx_consumed(mut ep: Endpoint, conn: p2p_core.ConnId, stream_id: u16, bytes: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls } {
     let now = std.sys.Clock.now()
     let taken = me_store_take(mut ep.store, conn)
     let .Some(entry_mut) = taken else { return }

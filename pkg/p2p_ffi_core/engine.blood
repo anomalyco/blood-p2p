@@ -81,7 +81,7 @@ priv fn bp_take_or_retry_sdp(
     kind: BmPendingSdpKind,
     offer_hash: [u8; 32],
     mut out: [u8],
-) -> Option<i32> {
+) -> Option<i32> needs { crypto.Crypto } {
     if slot.pending_sdp_kind != kind { return .None }
     if (kind == .Answer || kind == .Restart) && !p2p_core.mc_ct_eq(slot.pending_offer_hash, offer_hash) { return .None }
     let .Some(cached) = std.mem.take(mut slot.pending_sdp) else {
@@ -153,7 +153,7 @@ pub fn bp_engine_free_impl(engine: u64) -> i32 {
     BP_OK
 }
 
-pub fn bp_conn_new_impl(engine: u64, is_initiator: u32, raw_dc: u32, seed: [u8], now_secs: u64, now_ns: u64) -> u64 {
+pub fn bp_conn_new_impl(engine: u64, is_initiator: u32, raw_dc: u32, seed: [u8], now_secs: u64, now_ns: u64) -> u64 needs { crypto.Crypto } {
     let empty: [u8; 0] = []
     bp_conn_new_ex_impl(engine, is_initiator, raw_dc, seed, empty, empty, now_secs, now_ns)
 }
@@ -181,7 +181,7 @@ pub fn bp_conn_add_candidate_impl(engine: u64, conn: u64, ip_v4_be: u32, port: u
     bp_conn_add_candidate_ex_impl(engine, conn, ip, port, kind, empty, 0u16, now_ns)
 }
 
-pub fn bp_conn_create_offer_impl(engine: u64, conn: u64, now_ns: u64, mut out: [u8]) -> i32 {
+pub fn bp_conn_create_offer_impl(engine: u64, conn: u64, now_ns: u64, mut out: [u8]) -> i32 needs { crypto.Crypto } {
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY

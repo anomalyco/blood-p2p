@@ -81,7 +81,7 @@ priv fn mv_relay_pair_up(mut a: p2p_conn.P2pConn, mut b: p2p_conn.P2pConn, now: 
     extra
 }
 
-priv fn mv_server_opts(block_private: bool, anti_amp: bool, v6: bool) -> p2p_relay.TurnServer {
+priv fn mv_server_opts(block_private: bool, anti_amp: bool, v6: bool) -> p2p_relay.TurnServer needs { crypto.Crypto } {
     let relay_ip = if v6 {
         let oct = [0u8; 16]
         oct[0] = 0x20
@@ -107,7 +107,7 @@ priv fn mv_server_opts(block_private: bool, anti_amp: bool, v6: bool) -> p2p_rel
     p2p_relay.mr_turn_new(cfg, [user.clone()])
 }
 
-priv fn mv_server() -> p2p_relay.TurnServer { mv_server_opts(true, true, false) }
+priv fn mv_server() -> p2p_relay.TurnServer needs { crypto.Crypto } { mv_server_opts(true, true, false) }
 
 priv struct MVTurn {
     server: p2p_relay.TurnServer
@@ -234,7 +234,7 @@ priv fn mv_conflict() -> bool needs { crypto.Crypto } {
 }
 
 priv fn mv_signed_stun_req(tx: [u8; 12], ufrag_pair: str, pwd: str, prio: u32,
-    controlling: bool, tie: u64, use_cand: bool) -> Vec<u8> {
+    controlling: bool, tie: u64, use_cand: bool) -> Vec<u8> needs { crypto.Crypto } {
     let msg = p2p_stun.ms_make_binding_req(tx)
     msg.attrs.push(.Username { value: ufrag_pair.clone() })
     msg.attrs.push(.Priority { value: prio })

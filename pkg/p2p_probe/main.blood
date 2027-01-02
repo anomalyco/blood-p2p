@@ -229,7 +229,7 @@ priv fn pp_lconn_pending_empty(lc: LConn) -> bool {
     for s in lc.streams { if !s.pending.is_empty() { return false } }
     true
 }
-priv fn pp_listen_finish(mut ep: p2p_endpoint.Endpoint, lc: LConn, sink: bool, expect_bytes: u64) -> (bool, PpReport) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+priv fn pp_listen_finish(mut ep: p2p_endpoint.Endpoint, lc: LConn, sink: bool, expect_bytes: u64) -> (bool, PpReport) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto, tls.Tls } {
     let cid = lc.conn.id; let remote_key = lc.conn.remote_key; let bytes_rx = lc.bytes_rx; let bytes_tx = lc.bytes_tx; let any_reset = pp_lconn_any_reset(lc); let delivered = if sink {
         pp_lconn_all_done(lc) && !any_reset && lc.streams.len() > 0 && (expect_bytes == 0 || bytes_rx >= expect_bytes)
     } else { if any_reset { false } else if expect_bytes > 0 { bytes_tx >= expect_bytes } else { bytes_tx == bytes_rx } }
@@ -241,7 +241,7 @@ priv fn pp_listen_finish(mut ep: p2p_endpoint.Endpoint, lc: LConn, sink: bool, e
     }
     (delivered, rep)
 }
-priv fn pp_listen_loop(mut ep: p2p_endpoint.Endpoint, a: ListenArgs) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+priv fn pp_listen_loop(mut ep: p2p_endpoint.Endpoint, a: ListenArgs) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls } {
     let raw_dc = a.common.raw_dc; let echo = a.echo; let sink = a.sink; let expect_bytes = a.expect_bytes
     let max_conns: u64 = if a.max_conns is .Some(n) { n } else if expect_bytes > 0 { 1u64 } else { 0u64 }; let rx_pause_ms = a.rx_pause_ms; let start_ns = std.sys.Clock.now()
     let deadline: Option<u64> = if a.common.timeout_ms == 0 { .None } else { .Some(p2p_core.mc_sat_add(start_ns, a.common.timeout_ms.saturating_mul(1_000_000u64))) }
@@ -377,7 +377,7 @@ priv fn pp_listen_loop(mut ep: p2p_endpoint.Endpoint, a: ListenArgs) -> u8 needs
     }
     if ok_all { 0 } else { 1 }
 }
-priv fn pp_listen_cmd(a: ListenArgs) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto } {
+priv fn pp_listen_cmd(a: ListenArgs) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
     let cfg = match pp_build_config(a.common) { .Ok(c) => c, .Err(msg) => { pp_emit_error(msg); return 1 } }
     if !a.common.protocol.is_empty() {
         cfg.accept_pool = .Some(p2p_conn.AcceptConfig {
@@ -413,7 +413,7 @@ priv fn pp_drain_events(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId) -> 
     }
     closed
 }
-priv fn pp_run_bench(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId, raw_dc: bool, bench_bytes: u64, streams_s: u64, chunk_bytes: u64, deadline: Option<u64>) -> PumpResult needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+priv fn pp_run_bench(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId, raw_dc: bool, bench_bytes: u64, streams_s: u64, chunk_bytes: u64, deadline: Option<u64>) -> PumpResult needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls } {
     let nstreams = if streams_s == 0 { 1u64 } else { streams_s }; let streams: Vec<DStream> = []
     if raw_dc { streams.push(pp_new_dstream(0u16, bench_bytes)) }
     else {
@@ -493,7 +493,7 @@ priv fn pp_run_bench(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId, raw_dc
         else { "bench DONE receipt mismatch" }
     PumpResult { ok, bytes_sent, bytes_recv, sha_local: local_comb.clone(), sha_remote: remote_comb.clone(), sha256_match: local_comb == remote_comb && local_comb.len() == 64, err }
 }
-priv fn pp_run_echo(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId, raw_dc: bool, total: u64, chunk_bytes: u64, deadline: Option<u64>) -> PumpResult needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+priv fn pp_run_echo(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId, raw_dc: bool, total: u64, chunk_bytes: u64, deadline: Option<u64>) -> PumpResult needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls } {
     let sid: u16 = 0u16
     if !raw_dc {
         match p2p_endpoint.me_open_stream(mut ep, cid) { .Ok(st) => sid = st.id, .Err(_) => return pp_pump_fail("me_open_stream failed") }
@@ -535,7 +535,7 @@ priv fn pp_run_echo(mut ep: p2p_endpoint.Endpoint, cid: p2p_core.ConnId, raw_dc:
         else if closed { "echo connection closed early" } else { "echo short read/write" }
     PumpResult { ok, bytes_sent: sent, bytes_recv: recv, sha_local: tx_hex.clone(), sha_remote: rx_hex.clone(), sha256_match: tx_hex == rx_hex && sent == total && recv == total, err }
 }
-priv fn pp_dial_cmd(a: DialArgs) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto } {
+priv fn pp_dial_cmd(a: DialArgs) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
     let raw_dc = a.common.raw_dc
     let cfg = match pp_build_config(a.common) { .Ok(c) => c, .Err(msg) => { pp_emit_error(msg); return 1 } }
     let ep = match p2p_endpoint.me_bind(cfg) { .Ok(e) => e, .Err(e) => { pp_emit_error("bind failed: $e"); return 1 } }
@@ -571,7 +571,7 @@ priv fn pp_dial_cmd(a: DialArgs) -> u8 needs { std.os.Libc, std.sys.Stdio, std.s
     if ok { 0 } else { 1 }
 }
 // ---------- entry ----------
-priv fn pp_run() -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto } {
+priv fn pp_run() -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
     let raw = std.os.args()
     match pp_parse_args(raw) {
         .Ok(.Help) => { pp_emit(pp_help_text()); 0 }
@@ -584,5 +584,5 @@ priv fn pp_run() -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.
 }
 /// Entry point for the `p2p-probe` CLI binary.
 pub fn main() -> u8 {
-    provide { std.os.Libc, std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } { pp_run() }
+    provide { std.os.Libc, std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } { pp_run() }
 }

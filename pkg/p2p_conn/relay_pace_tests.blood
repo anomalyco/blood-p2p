@@ -358,7 +358,7 @@ priv fn rp_retransmit_ratio_milli(r: RpResult) -> u64 {
     (r.bytes_tx_relay.saturating_mul(1000)) / r.delivered_bytes
 }
 
-test "drop_tail: 448 KiB relay queue pacing across 4 MiB and 10 MiB transfers" { provide { crypto.Unaudited } {
+test "drop_tail: 448 KiB relay queue pacing across 4 MiB and 10 MiB transfers" { provide { p2p_core.McTestCrypto } {
     let r1 = rp_run(4_194_304, 20, 10_000_000, false, 30_000)
     let r2 = rp_run(4_194_304, 50, 5_000_000, false, 30_000)
     let r3 = rp_run(10_485_760, 20, 10_000_000, true, 60_000)
@@ -452,7 +452,7 @@ priv fn rp_run_preauth(total_bytes: u64, max_ms: u64) -> RpResult needs { crypto
     result
 }
 
-test "relay limits adapt cwnd for 128 KiB and 2 MiB TX buffers with zero drops" { provide { crypto.Unaudited } {
+test "relay limits adapt cwnd for 128 KiB and 2 MiB TX buffers with zero drops" { provide { p2p_core.McTestCrypto } {
     assert MN_RELAY_WIRE_OVERHEAD == 82
     assert mn_relay_wire_len(65_511) == 65_579
     let def = mn_relay_limits_default()
@@ -467,14 +467,14 @@ test "relay limits adapt cwnd for 128 KiB and 2 MiB TX buffers with zero drops" 
     assert r128.bytes_tx_relay == 4_194_304 && r2m.bytes_tx_relay == 4_194_304
 }}
 
-test "pre-auth 4 MiB buffered burst drains over 448 KiB drop-tail relay with zero drops" { provide { crypto.Unaudited } {
+test "pre-auth 4 MiB buffered burst drains over 448 KiB drop-tail relay with zero drops" { provide { p2p_core.McTestCrypto } {
     let r = rp_run_preauth(4_194_304, 30_000)
     assert r.completed && r.dropped_frames == 0 && r.rate_dropped_frames == 0
     assert r.delivered_bytes == 4_194_304 && r.bytes_tx_relay == 4_194_304
     assert r.elapsed_ms < 3000
 }}
 
-test "relay bp: PAUSE stops send, 2s safety unpause, PAUSE|DROPPED halves cwnd and repairs quickly" { provide { crypto.Unaudited } {
+test "relay bp: PAUSE stops send, 2s safety unpause, PAUSE|DROPPED halves cwnd and repairs quickly" { provide { p2p_core.McTestCrypto } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -521,7 +521,7 @@ test "relay bp: PAUSE stops send, 2s safety unpause, PAUSE|DROPPED halves cwnd a
     assert q.right.frames.len() == 1 && q.right.frames[0].len() == 16 && q.right.frames[0][0] == 7u8
 }}
 
-test "relay bp: RESUME pumps queued unsent frames" { provide { crypto.Unaudited } {
+test "relay bp: RESUME pumps queued unsent frames" { provide { p2p_core.McTestCrypto } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     let lim = p2p_relay.RelayLimits { max_relay_data_bytes: 65_536, max_tx_buf_bytes: 131_072, rate_per_sec: 0, rate_burst: 0 }
@@ -555,7 +555,7 @@ test "relay bp: RESUME pumps queued unsent frames" { provide { crypto.Unaudited 
     assert p.right.frames.len() == 3 && !mn_car_has_unacked(p.a.carrier)
 }}
 
-test "relay fast retransmit repairs one dropped middle frame on third duplicate ACK" { provide { crypto.Unaudited } {
+test "relay fast retransmit repairs one dropped middle frame on third duplicate ACK" { provide { p2p_core.McTestCrypto } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -588,7 +588,7 @@ test "relay fast retransmit repairs one dropped middle frame on third duplicate 
     assert mn_relay_pace_stats(p.a).fast_rtx == 1
 }}
 
-test "restart ice with candidates embeds fresh host and srflx in offer from relayed state" { provide { crypto.Unaudited } {
+test "restart ice with candidates embeds fresh host and srflx in offer from relayed state" { provide { p2p_core.McTestCrypto } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -629,7 +629,7 @@ test "restart ice with candidates embeds fresh host and srflx in offer from rela
     assert has_signal
 }}
 
-test "direct path is not throttled by tiny relay limits or relay PAUSE" { provide { crypto.Unaudited } {
+test "direct path is not throttled by tiny relay limits or relay PAUSE" { provide { p2p_core.McTestCrypto } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -645,7 +645,7 @@ test "direct path is not throttled by tiny relay limits or relay PAUSE" { provid
     assert mn_relay_paused(p.a)
 }}
 
-test "expired relay pacing deadlines clear on timer for direct and relay paths" { provide { crypto.Unaudited } {
+test "expired relay pacing deadlines clear on timer for direct and relay paths" { provide { p2p_core.McTestCrypto } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -694,7 +694,7 @@ test "expired relay pacing deadlines clear on timer for direct and relay paths" 
     }
 }}
 
-test "relay RTO resends only head frame on delayed ACK burst without spurious fast_rtx" { provide { crypto.Unaudited } {
+test "relay RTO resends only head frame on delayed ACK burst without spurious fast_rtx" { provide { p2p_core.McTestCrypto } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -773,7 +773,7 @@ test "relay RTO resends only head frame on delayed ACK burst without spurious fa
     assert extra <= RP_CHUNK_BYTES
 }}
 
-test "shrinking relay payload limit aborts oversize queued frame instead of blocking" { provide { crypto.Unaudited } {
+test "shrinking relay payload limit aborts oversize queued frame instead of blocking" { provide { p2p_core.McTestCrypto } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)

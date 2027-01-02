@@ -143,7 +143,7 @@ priv fn mv_check_turn_alloc28(mut t: std.Tape) -> verify.Check needs { crypto.Cr
     verify.Check.Pass
 }
 
-priv fn mv_check_ice_amp(enforce: bool, mut t: std.Tape) -> verify.Check {
+priv fn mv_check_ice_amp(enforce: bool, mut t: std.Tape) -> verify.Check needs { crypto.Crypto } {
     let cfg = p2p_ice.IceConfig {
         role: .Controlled, local_ufrag: "right", local_pwd: "rightPasswordForTesting1",
         tie_breaker: 5, ta_ms: 50, rto_ms: 500, max_retransmits: 6,
@@ -265,7 +265,7 @@ priv fn mv_check_relay_tamper(skip_aead: bool, mut t: std.Tape) -> verify.Check 
     verify.Check.Pass
 }
 
-priv fn mv_signed_with_sw(salt: u64) -> Vec<u8> {
+priv fn mv_signed_with_sw(salt: u64) -> Vec<u8> needs { crypto.Crypto } {
     let tx = [0u8; 12]
     tx[0] = (salt & 0xff).to_u8()
     let msg = p2p_stun.ms_make_binding_req(tx)
@@ -334,7 +334,7 @@ priv fn mv_wire_mutants(mut checks: Vec<verify.BreakVerdict>) needs { crypto.Cry
         verify.simulate("relay_data_tamper_accepted", mv_sim_opts(8), |mut t, mut _rt| mv_check_relay_tamper(true, mut t))))
 }
 
-priv fn mv_diff_mutants(mut checks: Vec<verify.BreakVerdict>) {
+priv fn mv_diff_mutants(mut checks: Vec<verify.BreakVerdict>) needs { crypto.Crypto } {
     // 13. SCTP TSN wraparound: mc_seq32_lt vs unsigned `<`.
     let tsn_v = verify.check_compare<u64, bool>(verify.TrialOptions { seed: 42, trials: 64, shrink_replays: 32, name: "sctp_tsn_no_wrap" },
         |mut t| t.pick(16),

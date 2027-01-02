@@ -12,10 +12,12 @@ relay-first -> direct path migration, Ed25519 identity pinning, 128-bit token pa
   forbidden), and zero `std.sys.Fs` / `std.sys.TlsRoots` / `TrustStore` usage. Core packages
   request `needs { crypto.Crypto }` via pure `pkg/crypto` (`caps: []`, zero FFI); only native
   adapter/verify packages (`p2p_io`, `p2p_probe`, `p2p_relay_srv`, `p2p_ffi`, `p2p_verify`) depend on
-  `crypto.awslc` (`allow_ffi: true`). `p2p_pair` declares `caps: []` (depending only on
+  `crypto.awslc` (`allow_ffi: true, caps: [.Random]`), and only `p2p_probe` and `p2p_verify`
+  depend on `tls.awslc` (`allow_ffi: true, caps: [.Fs, .Random]`); `p2p_endpoint` stays zero-FFI
+  (`needs { crypto.Crypto, tls.Tls }`). `p2p_pair` declares `caps: []` (depending only on
   `crypto`); the other 7 core packages currently declare `caps: [.Fs]` solely because Blood
-  `v0.0.28`'s `pkg/tls` widens `std.sys.TlsRoots` from `.Fs`.
-- **Verified Blood `v0.0.28` discipline:**
+  `v0.0.30`'s `pkg/tls` widens `std.sys.TlsRoots` from `.Fs`.
+- **Verified Blood `v0.0.30` discipline:**
   - Never call `str.clear()` in pure code (taints `Pure` to `HostEffectful`); use `Bytes` or `""`.
   - Never put `@budget(max_heap_allocs: 0)` on production hot leaves (only on `priv fn` test wrappers).
   - Never use `/* */` comments (Blood uses `//` and `///` only).

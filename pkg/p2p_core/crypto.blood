@@ -22,81 +22,157 @@ pub fn mc_aes128_gcm_open(key: [u8; 16], nonce: [u8; 12], aad: [u8], sealed: [u8
     }
 }
 
-/// Appends ChaCha20-Poly1305 ciphertext followed by its 16-byte authentication tag into `out`.
-/// Callers remain responsible for wiping `key` when no longer needed.
-pub fn mc_chacha20_poly1305_seal(key: [u8; 32], nonce: [u8; 12], aad: [u8], plain: [u8], mut out: std.bytes.Bytes) fails { P2pErr } {
-    try {
-        std.crypto.chacha20_poly1305_seal(key, nonce, aad, plain, mut out)?
-    } catch {
-        std.crypto.AeadSealError.InputTooLong => fail .Crypto
+/// Appends ChaCha20-Poly1305 ciphertext followed by its 16-byte authentication tag into `out`
+/// via `crypto.Crypto`. Callers remain responsible for wiping `key` when no longer needed.
+pub fn mc_chacha20_poly1305_seal(key: [u8; 32], nonce: [u8; 12], aad: [u8], plain: [u8], mut out: std.bytes.Bytes) needs { crypto.Crypto } fails { P2pErr } {
+    let vec = std.bytes.Bytes.into_vec(std.mem.replace(mut out, std.bytes.Bytes.new()))
+    let res = try crypto.Crypto.chacha20_poly1305_seal_into(key, nonce, aad, plain, mut vec)
+    out = std.bytes.Bytes.from_vec(move vec)
+    if res is .Err(_) { fail .Crypto }
+}
+
+/// Verifies and decrypts ChaCha20-Poly1305 `ciphertext || tag` into `out` via `crypto.Crypto`.
+pub fn mc_chacha20_poly1305_open(key: [u8; 32], nonce: [u8; 12], aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) needs { crypto.Crypto } fails { P2pErr } {
+    let vec = std.bytes.Bytes.into_vec(std.mem.replace(mut out, std.bytes.Bytes.new()))
+    let res = try crypto.Crypto.chacha20_poly1305_open_into(key, nonce, aad, sealed, mut vec)
+    out = std.bytes.Bytes.from_vec(move vec)
+    match res {
+        .Ok(()) => {}
+        .Err(crypto.Error.AuthFailed) => fail .BadAuth
+        .Err(_) => fail .Crypto
     }
 }
 
-/// Verifies and decrypts ChaCha20-Poly1305 `ciphertext || tag` into `out`.
-pub fn mc_chacha20_poly1305_open(key: [u8; 32], nonce: [u8; 12], aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) fails { P2pErr } {
-    try {
-        std.crypto.chacha20_poly1305_open(key, nonce, aad, sealed, mut out)?
-    } catch {
-        std.crypto.AeadOpenError.BadTag => fail .BadAuth
-        std.crypto.AeadOpenError.InputTooLong => fail .Crypto
-    }
-}
-
-/// Derives the 32-byte X25519 public key from a 32-byte private scalar.
+/// Derives the 32-byte X25519 public key from a 32-byte private scalar via `crypto.Crypto`.
+/// Traps (fail-closed) on backend failure.
 @inline
-pub fn mc_x25519_public(secret: [u8; 32]) -> [u8; 32] { std.crypto.x25519_public(secret) }
+pub fn mc_x25519_public(secret: [u8; 32]) -> [u8; 32] needs { crypto.Crypto } {
+    match try crypto.Crypto.x25519_public_key(secret) {
+        .Ok(pk) => pk,
+        .Err(_) => { assert false; [0u8; 32] },
+    }
+}
 
-/// Computes X25519 ECDH shared secret; fails with `.Crypto` on low-order peer points (RFC 7748).
-pub fn mc_x25519_shared(secret: [u8; 32], peer: [u8; 32]) -> [u8; 32] fails { P2pErr } {
+/// Computes X25519 ECDH shared secret via `crypto.Crypto`; fails with `.Crypto` on low-order peer
+/// points (RFC 7748) or backend failure.
+pub fn mc_x25519_shared(secret: [u8; 32], peer: [u8; 32]) -> [u8; 32] needs { crypto.Crypto } fails { P2pErr } {
     let out: [u8; 32] = [0u8; 32]
     errdefer std.mem.volatile_zero(mut out)
-    try {
-        std.crypto.x25519_shared_into(secret, peer, mut out)?
-    } catch {
-        std.crypto.X25519Error.LowOrderPoint => fail .Crypto
+    match try crypto.Crypto.x25519_shared_into(secret, peer, mut out) {
+        .Ok(()) => out,
+        .Err(_) => fail .Crypto,
     }
-    out
 }
 
-/// Derives the 65-byte uncompressed NIST P-256 public key `0x04 || X || Y`.
-/// Fails with `.Crypto` if `secret` is not in `[1, n - 1]`.
-pub fn mc_p256_public(secret: [u8; 32]) -> [u8; 65] fails { P2pErr } {
-    if !tls.p256_scalar_valid(secret) { fail .Crypto }
-    let buf = std.bytes.Bytes.with_capacity(65)
-    tls.p256_public(secret, mut buf)
-    if buf.len() != 65 { fail .Crypto }
+/// Encodes one 32-byte unsigned big-endian scalar as a minimal ASN.1 DER `INTEGER` TLV.
+priv fn mc_der_push_uint(val: [u8], mut out: std.bytes.Bytes) {
+    let start: u64 = 0
+    while start + 1 < val.len() && val[start] == 0u8 {
+        start += 1
+    }
+    let need_pad = (val[start] & 0x80u8) != 0u8
+    let body_len = (val.len() - start) + (if need_pad { 1u64 } else { 0u64 })
+    out.push_byte(0x02u8)
+    out.push_byte(body_len.to_u8())
+    if need_pad { out.push_byte(0x00u8) }
+    out.push_bytes(val[start..])
+}
+
+/// Encodes a 64-byte IEEE P1363 `r || s` P-256 signature as canonical ASN.1 DER `SEQUENCE { r, s }`.
+pub fn mc_p256_p1363_to_der(rs: [u8; 64]) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(70)
+    mc_der_push_uint(rs[0..32], mut body)
+    mc_der_push_uint(rs[32..64], mut body)
+    let out = std.bytes.Bytes.with_capacity(2 + body.len())
+    out.push_byte(0x30u8)
+    out.push_byte(body.len().to_u8())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+/// Strictly parses one minimal, non-negative ASN.1 DER `INTEGER` (up to 32 unsigned bytes) into
+/// `dst` (32 bytes, big-endian, zero-padded on the left). Rejects long-form lengths, negative
+/// values, and redundant leading `0x00` padding.
+priv fn mc_der_read_uint32(sig: [u8], mut pos: u64, mut dst: [u8]) -> bool {
+    if sig.len() - pos < 2 || sig[pos] != 0x02u8 { return false }
+    let len = sig[pos + 1].to_u64()
+    if len == 0 || len > 33 || sig.len() - (pos + 2) < len { return false }
+    let start = pos + 2
+    if (sig[start] & 0x80u8) != 0u8 { return false }
+    if len > 1 && sig[start] == 0x00u8 && (sig[start + 1] & 0x80u8) == 0u8 { return false }
+    if len == 33 {
+        if sig[start] != 0x00u8 { return false }
+        let _ = std.slice.copy_bytes(mut dst, sig[start + 1..start + 33])
+    } else {
+        let pad = 32 - len
+        let _ = std.slice.copy_bytes(mut dst[pad..32], sig[start..start + len])
+    }
+    pos = start + len
+    true
+}
+
+/// Strictly decodes a canonical ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }` P-256 signature into
+/// 64-byte IEEE P1363 `r || s`. Rejects non-canonical lengths, trailing bytes, negative integers,
+/// and over-padded integers.
+pub fn mc_p256_der_to_p1363(sig: [u8]) -> Option<[u8; 64]> {
+    if sig.len() < 8 || sig.len() > 72 || sig[0] != 0x30u8 { return .None }
+    let seq_len = sig[1].to_u64()
+    if seq_len >= 0x80u64 || seq_len + 2 != sig.len() { return .None }
+    let out: [u8; 64] = [0u8; 64]
+    let pos: u64 = 2
+    if !mc_der_read_uint32(sig, mut pos, mut out[0..32]) { return .None }
+    if !mc_der_read_uint32(sig, mut pos, mut out[32..64]) { return .None }
+    if pos != sig.len() { return .None }
+    .Some(out)
+}
+
+/// Derives the 65-byte uncompressed NIST P-256 public key `0x04 || X || Y` via `crypto.Crypto`.
+/// Fails with `.Crypto` if `secret` is not in `[1, n - 1]` or the backend lacks P-256.
+pub fn mc_p256_public(secret: [u8; 32]) -> [u8; 65] needs { crypto.Crypto } fails { P2pErr } {
+    let xy: [u8; 64] = match try crypto.Crypto.p256_public_key(secret) {
+        .Ok(v) => v,
+        .Err(_) => fail .Crypto,
+    }
     let out: [u8; 65] = [0u8; 65]
-    let _ = std.slice.copy_bytes(mut out, buf.view_of())
+    out[0] = 0x04u8
+    let _ = std.slice.copy_bytes(mut out[1..65], xy)
     out
 }
 
-/// Computes NIST P-256 ECDH x-coordinate against a 65-byte uncompressed peer point.
-/// Rejects invalid scalars and off-curve or non-uncompressed peer points with `.Crypto`.
-pub fn mc_p256_shared(secret: [u8; 32], peer: [u8]) -> [u8; 32] fails { P2pErr } {
-    if !tls.p256_scalar_valid(secret) { fail .Crypto }
-    let shared: tls.Secret32 = try {
-        tls.p256_shared(secret, peer)?
-    } catch {
-        tls.BadKeyShare { .. } => fail .Crypto
+/// Computes NIST P-256 ECDH x-coordinate against a 65-byte uncompressed peer point via
+/// `crypto.Crypto`. Rejects invalid scalars, off-curve, or non-uncompressed peer points.
+pub fn mc_p256_shared(secret: [u8; 32], peer: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { P2pErr } {
+    if peer.len() != 65 || peer[0] != 0x04u8 { fail .Crypto }
+    let peer_xy: [u8; 64] = [0u8; 64]
+    let _ = std.slice.copy_bytes(mut peer_xy, peer[1..65])
+    let out: [u8; 32] = [0u8; 32]
+    errdefer std.mem.volatile_zero(mut out)
+    match try crypto.Crypto.p256_ecdh_into(secret, peer_xy, mut out) {
+        .Ok(()) => out,
+        .Err(_) => fail .Crypto,
     }
-    let out: [u8; 32] = shared.expose()
-    shared.wipe()
-    out
 }
 
-/// Signs a 32-byte digest with NIST P-256 deterministic RFC 6979 ECDSA (DER-encoded `(r, s)`).
-pub fn mc_p256_sign(secret: [u8; 32], digest: [u8; 32]) -> Vec<u8> fails { P2pErr } {
-    if !tls.p256_scalar_valid(secret) { fail .Crypto }
-    tls.ecdsa_p256_sign(secret, digest)
+/// Signs raw (unhashed) `msg` with NIST P-256 ECDSA-SHA256 via `crypto.Crypto`, returning a
+/// canonical ASN.1 DER-encoded `(r, s)` signature.
+pub fn mc_p256_sign(secret: [u8; 32], msg: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { P2pErr } {
+    let rs: [u8; 64] = match try crypto.Crypto.p256_sign(secret, msg) {
+        .Ok(v) => v,
+        .Err(_) => fail .Crypto,
+    }
+    mc_p256_p1363_to_der(rs)
 }
 
-/// Verifies a DER-encoded NIST P-256 ECDSA signature over a 32-byte digest.
-pub fn mc_p256_verify(pub_key: [u8], digest: [u8; 32], sig: [u8]) -> bool {
-    try {
-        tls.ecdsa_verify(tls.Curve.P256, pub_key, digest, sig)?
-        true
-    } catch {
-        tls.BadSignature { .. } => false
+/// Strictly verifies a canonical ASN.1 DER-encoded NIST P-256 ECDSA-SHA256 signature over raw
+/// (unhashed) `msg` under a 65-byte uncompressed `pub_key` (`0x04 || X || Y`) via `crypto.Crypto`.
+pub fn mc_p256_verify(pub_key: [u8], msg: [u8], sig: [u8]) -> bool needs { crypto.Crypto } {
+    if pub_key.len() != 65 || pub_key[0] != 0x04u8 { return false }
+    let .Some(rs) = mc_p256_der_to_p1363(sig) else { return false }
+    let xy: [u8; 64] = [0u8; 64]
+    let _ = std.slice.copy_bytes(mut xy, pub_key[1..65])
+    match try crypto.Crypto.p256_verify(xy, msg, rs) {
+        .Ok(ok) => ok,
+        .Err(_) => false,
     }
 }
 
@@ -204,7 +280,8 @@ pub fn mc_verify_identity(ed_pub: [u8; 32], role: u8, fp_local: [u8; 32], fp_rem
     mc_ed25519_verify(ed_pub, msg, proof.sig)
 }
 
-/// Deterministic ChaCha20-based PRNG seeded from 32 bytes for sans-IO tx_ids, cookies, and nonces.
+/// Deterministic HKDF-Expand-SHA256 fast-key-erasure PRNG seeded from 32 bytes for sans-IO
+/// tx_ids, cookies, and nonces, backed by `crypto.Crypto`.
 /// Intentionally non-`Copy` so duplicated state cannot silently reuse outputs.
 pub struct McPrng {
     priv key: [u8; 32]
@@ -213,19 +290,22 @@ pub struct McPrng {
     priv pos: u64
 }
 
-priv const MC_PRNG_DOMAIN: [u8; 8] = [0x6d, 0x63, 0x2d, 0x70, 0x72, 0x6e, 0x67, 0x31]
+priv const MC_PRNG_DOMAIN: [u8; 8] = [0x6d, 0x63, 0x2d, 0x70, 0x72, 0x6e, 0x67, 0x32]
 
 /// Initializes a deterministic PRNG from a 32-byte seed.
 pub fn mc_prng(seed: [u8; 32]) -> McPrng {
     McPrng { key: seed, counter: 0, buf: [0u8; 64], pos: 64 }
 }
 
-priv fn mc_prng_refill(mut r: McPrng) {
-    let nonce: [u8; 12] = [0u8; 12]
-    for i in 0u64..8 { nonce[i] = MC_PRNG_DOMAIN[i] }
-    std.bytes.store_u32_le_slice(mut nonce, 8, (r.counter >> 32).to_u32())
-    let ctr_lo: u32 = (r.counter & 0xffffffff).to_u32()
-    std.crypto.chacha20_block(r.key, ctr_lo, nonce, mut r.buf)
+priv fn mc_prng_refill(mut r: McPrng) needs { crypto.Crypto } {
+    let info: [u8; 16] = [0u8; 16]
+    for i in 0u64..8 { info[i] = MC_PRNG_DOMAIN[i] }
+    std.bytes.store_u32_le_slice(mut info, 8, (r.counter & 0xffffffff).to_u32())
+    std.bytes.store_u32_le_slice(mut info, 12, (r.counter >> 32).to_u32())
+    match try crypto.Crypto.hkdf_sha256_expand_into(r.key, info, mut r.buf) {
+        .Ok(()) => {}
+        .Err(_) => { assert false }
+    }
     // Fast-key-erasure ratchet: rekey from the first 32 bytes so past outputs stay unrecoverable.
     let _ = std.slice.copy_bytes(mut r.key, r.buf[..32])
     std.mem.volatile_zero(mut r.buf[..32])
@@ -233,8 +313,8 @@ priv fn mc_prng_refill(mut r: McPrng) {
     r.pos = 32
 }
 
-/// Fills `dst` with deterministic pseudorandom bytes.
-pub fn McPrng.fill(mut r: McPrng, mut dst: [u8]) {
+/// Fills `dst` with deterministic pseudorandom bytes via `crypto.Crypto`.
+pub fn McPrng.fill(mut r: McPrng, mut dst: [u8]) needs { crypto.Crypto } {
     let written: u64 = 0
     while written < dst.len() {
         if r.pos >= 64 { mc_prng_refill(mut r) }
@@ -249,14 +329,14 @@ pub fn McPrng.fill(mut r: McPrng, mut dst: [u8]) {
 }
 
 /// Returns the next pseudorandom `u32`.
-pub fn McPrng.next_u32(mut r: McPrng) -> u32 {
+pub fn McPrng.next_u32(mut r: McPrng) -> u32 needs { crypto.Crypto } {
     let b: [u8; 4] = [0u8; 4]
     r.fill(mut b)
     std.bytes.load_u32_le(b, 0)
 }
 
 /// Returns the next pseudorandom `u64`.
-pub fn McPrng.next_u64(mut r: McPrng) -> u64 {
+pub fn McPrng.next_u64(mut r: McPrng) -> u64 needs { crypto.Crypto } {
     let b: [u8; 8] = [0u8; 8]
     r.fill(mut b)
     std.bytes.load_u64_le(b, 0)

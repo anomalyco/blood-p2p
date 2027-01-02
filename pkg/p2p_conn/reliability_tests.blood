@@ -2,7 +2,7 @@
 /// direct-path re-probe after failover, and SDP glare / stale o= rejection.
 namespace p2p_conn
 
-test "relay: unauthenticated low-order Init and bad-tag Auth are dropped without breaking handshake or live session" { provide { crypto.Unaudited } {
+test "relay: unauthenticated low-order Init and bad-tag Auth are dropped without breaking handshake or live session" { provide { p2p_core.McTestCrypto } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     let ai = mn_wire(mn_set_relay_ready(mut p.a, true, 1), 1)
@@ -36,7 +36,7 @@ test "relay: unauthenticated low-order Init and bad-tag Auth are dropped without
     mn_ordered(p.right, 1)
 }}
 
-test "relay: differing Init stages in pending slot without wiping verified keys, promotes on valid Auth" { provide { crypto.Unaudited } {
+test "relay: differing Init stages in pending slot without wiping verified keys, promotes on valid Auth" { provide { p2p_core.McTestCrypto } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -79,7 +79,7 @@ test "relay: differing Init stages in pending slot without wiping verified keys,
     mn_ordered(p.right, 2)
 }}
 
-test "relay: pending rekey with WrongKey discards only pending slot and preserves verified session" { provide { crypto.Unaudited } {
+test "relay: pending rekey with WrongKey discards only pending slot and preserves verified session" { provide { p2p_core.McTestCrypto } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -126,7 +126,7 @@ test "relay: pending rekey with WrongKey discards only pending slot and preserve
 }}
 
 
-test "flow: receiver enforces rx_max_data on in-order and OOO data and resets stream on overrun" { provide { crypto.Unaudited } {
+test "flow: receiver enforces rx_max_data on in-order and OOO data and resets stream on overrun" { provide { p2p_core.McTestCrypto } {
     let ca = mn_test_config(true)
     ca.manual_rx_credit = true
     ca.max_stream_rx_bytes = 256
@@ -170,7 +170,7 @@ test "flow: receiver enforces rx_max_data on in-order and OOO data and resets st
     assert p.right.frames.len() == 2
 }}
 
-test "abort: direct-path ABORT is delivered even when SCTP cwnd and tx buffer are full" { provide { crypto.Unaudited } {
+test "abort: direct-path ABORT is delivered even when SCTP cwnd and tx buffer are full" { provide { p2p_core.McTestCrypto } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_upgrade(mut p)
@@ -192,7 +192,7 @@ test "abort: direct-path ABORT is delivered even when SCTP cwnd and tx buffer ar
     assert p.right.closed == .Some(.Revoked) && !p.right.retryable
 }}
 
-test "path: direct failover to relay schedules backed-off re-probe and initiator-only NeedIceRestart" { provide { crypto.Unaudited } {
+test "path: direct failover to relay schedules backed-off re-probe and initiator-only NeedIceRestart" { provide { p2p_core.McTestCrypto } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_relay(mut p)
@@ -224,7 +224,7 @@ test "path: direct failover to relay schedules backed-off re-probe and initiator
     assert p.left.restarts == 2 && p.right.restarts == 0
 }}
 
-test "signaling: simultaneous offer glare resolves cleanly and stale SDP o= versions are rejected" { provide { crypto.Unaudited } {
+test "signaling: simultaneous offer glare resolves cleanly and stale SDP o= versions are rejected" { provide { p2p_core.McTestCrypto } {
     let p = mn_pair(mn_test_config(true), mn_test_config(false))
     defer mn_test_wipe(mut p)
     mn_add_local_candidate(mut p.a, mn_cand(mn_test_addr(true, 44001), 0), p.now)

@@ -29,7 +29,7 @@ pub fn bp_engine_free(engine: u64) -> i32 { p2p_ffi_core.bp_engine_free_impl(eng
 pub fn bp_conn_new(
     engine: u64, is_initiator: u32, raw_dc: u32, seed: [u8], now_secs: u64, now_ns: u64,
 ) -> u64 {
-    p2p_ffi_core.bp_conn_new_impl(engine, is_initiator, raw_dc, seed, now_secs, now_ns)
+    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_new_impl(engine, is_initiator, raw_dc, seed, now_secs, now_ns) }
 }
 
 /// Allocates a new connection with optional 32-byte `expected_peer_key` (empty = unpinned)
@@ -40,7 +40,7 @@ pub fn bp_conn_new_ex(
     engine: u64, is_initiator: u32, raw_dc: u32, seed: [u8],
     expected_peer_key: [u8], cfg_tlv: [u8], now_secs: u64, now_ns: u64,
 ) -> u64 {
-    p2p_ffi_core.bp_conn_new_ex_impl(engine, is_initiator, raw_dc, seed, expected_peer_key, cfg_tlv, now_secs, now_ns)
+    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_new_ex_impl(engine, is_initiator, raw_dc, seed, expected_peer_key, cfg_tlv, now_secs, now_ns) }
 }
 
 /// Wipes and removes `conn` from `engine`. Returns `0` on success or negative error.
@@ -77,7 +77,7 @@ pub fn bp_conn_replace_local_candidates(engine: u64, conn: u64, cands: [u8], now
 /// Returns bytes written, `-2` if `out` is too small, or another negative error code.
 @export("bp_conn_create_offer")
 pub fn bp_conn_create_offer(engine: u64, conn: u64, now_ns: u64, mut out: [u8]) -> i32 {
-    p2p_ffi_core.bp_conn_create_offer_impl(engine, conn, now_ns, mut out)
+    provide { crypto.Unaudited } { p2p_ffi_core.bp_conn_create_offer_impl(engine, conn, now_ns, mut out) }
 }
 
 /// Applies a remote SDP offer, writes the UTF-8 answer into `out`, and queues any actions.

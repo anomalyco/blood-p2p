@@ -157,7 +157,7 @@ priv fn mn_prove(mut c: P2pConn, now: u64, mut out: Vec<P2pAction>) needs { cryp
     let _ = mn_write(mut c, true, move frame, now, mut out)
 }
 
-priv fn mn_key_allowed(c: P2pConn, key: [u8; 32]) -> bool {
+priv fn mn_key_allowed(c: P2pConn, key: [u8; 32]) -> bool needs { crypto.Crypto } {
     if c.expected_peer_key is .Some(pin) && !p2p_core.mc_ct_eq(key, pin) { return false }
     if c.peer_key is .Some(prev) && !p2p_core.mc_ct_eq(key, prev) { return false }
     !p2p_core.mc_ct_eq(key, [0u8; 32])

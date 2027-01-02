@@ -473,7 +473,7 @@ priv fn mr_cl_fail_link(mut cl: Cluster, mut sig: SigServer, idx: u64, link: Lin
 }
 
 /// Registers a newly connected TCP link and returns its `LinkId` plus the initial `Hello` frame.
-pub fn mr_cl_open_link(mut cl: Cluster, outbound: bool, now_ns: u64) -> Result<(LinkId, Vec<ClusterOut>), p2p_core.P2pErr> {
+pub fn mr_cl_open_link(mut cl: Cluster, outbound: bool, now_ns: u64) -> Result<(LinkId, Vec<ClusterOut>), p2p_core.P2pErr> needs { crypto.Crypto } {
     if cl.active_count >= MR_CL_MAX_LINKS { return .Err(p2p_core.P2pErr.Full) }
     let slot_u32: u32 = if cl.free_list.len() > 0 {
         cl.free_list.pop() catch { std.NotFound { .. } => return .Err(p2p_core.P2pErr.Full) }

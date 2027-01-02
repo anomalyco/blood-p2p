@@ -9,7 +9,7 @@ priv fn mft_connect_relay(mut p: MnPair) needs { crypto.Crypto } {
     mn_route(mut p, false, move rb)
 }
 
-test "authenticated protocol binding succeeds on match and fails closed on mismatch (relay + direct)" { provide { crypto.Unaudited } {
+test "authenticated protocol binding succeeds on match and fails closed on mismatch (relay + direct)" { provide { p2p_core.McTestCrypto } {
     // 1. Matching protocol over relay.
     let ca = mn_test_config(true); ca.protocol = "opencode-http/1"
     let cb = mn_test_config(false); cb.protocol = "opencode-http/1"
@@ -68,7 +68,7 @@ test "authenticated protocol binding succeeds on match and fails closed on misma
     assert mn_phase(bc) == .Closed
 }}
 
-test "mn_abort delivers exact CloseReason over relay and direct, unknown code maps to Aborted" { provide { crypto.Unaudited } {
+test "mn_abort delivers exact CloseReason over relay and direct, unknown code maps to Aborted" { provide { p2p_core.McTestCrypto } {
     // Relay delivery: WrongRole (non-retryable), Busy (retryable), Shutdown (retryable).
     let cases: [(CloseReason, bool); 3] = [(.WrongRole, false), (.Busy, true), (.Shutdown, true)]
     for (reason, want_retry) in cases {
@@ -102,7 +102,7 @@ test "mn_abort delivers exact CloseReason over relay and direct, unknown code ma
     assert pu.right.closed == .Some(.Aborted) && !pu.right.retryable
 }}
 
-test "manual_rx_credit enforces per-stream RX backpressure without stalling sibling streams" { provide { crypto.Unaudited } {
+test "manual_rx_credit enforces per-stream RX backpressure without stalling sibling streams" { provide { p2p_core.McTestCrypto } {
     let ca = mn_test_config(true)
     ca.manual_rx_credit = true
     ca.max_stream_rx_bytes = 1024
@@ -147,7 +147,7 @@ test "manual_rx_credit enforces per-stream RX backpressure without stalling sibl
     assert p.right.frames.len() == 4
 }}
 
-test "manual_rx_credit sender interoperates with auto-credit receiver" { provide { crypto.Unaudited } {
+test "manual_rx_credit sender interoperates with auto-credit receiver" { provide { p2p_core.McTestCrypto } {
     let ca = mn_test_config(true)
     ca.manual_rx_credit = true
     ca.max_stream_rx_bytes = 512
@@ -219,7 +219,7 @@ priv fn mft_drain_direct(mut p: MnPair, mut qa: std.VecDeque<P2pAction>, mut qb:
     }
 }
 
-test "manual_rx_credit: WINDOW_UPDATE dropped on full SCTP TX permanently stalls sender" { provide { crypto.Unaudited } {
+test "manual_rx_credit: WINDOW_UPDATE dropped on full SCTP TX permanently stalls sender" { provide { p2p_core.McTestCrypto } {
     let ca = mn_test_config(true)
     ca.manual_rx_credit = true
     ca.max_stream_rx_bytes = 8388608
@@ -284,7 +284,7 @@ test "manual_rx_credit: WINDOW_UPDATE dropped on full SCTP TX permanently stalls
     assert still == .Sent
 }}
 
-test "manual_rx_credit: WINDOW_UPDATE dropped on relay is re-emitted on probe" { provide { crypto.Unaudited } {
+test "manual_rx_credit: WINDOW_UPDATE dropped on relay is re-emitted on probe" { provide { p2p_core.McTestCrypto } {
     let ca = mn_test_config(true)
     ca.manual_rx_credit = true
     ca.max_stream_rx_bytes = 1024

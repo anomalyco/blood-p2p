@@ -338,8 +338,8 @@ pub fn pp_fmt_mb_per_sec(bytes: u64, elapsed_ns: u64) -> str {
     "${x1000 / 1000u64}.${pp_pad3(x1000 % 1000u64)}"
 }
 /// Lowercase hex SHA-256 of `data`.
-pub fn pp_sha256_hex(data: [u8]) -> str {
-    let digest = std.crypto.sha256(data)
+pub fn pp_sha256_hex(data: [u8]) -> str needs { crypto.Crypto } {
+    let digest = p2p_core.mc_sha256(data)
     std.enc.hex_str(digest)
 }
 /// Writes a big-endian `u64` into `buf` at `at` when in bounds.
@@ -367,7 +367,7 @@ pub fn pp_stream_len(total: u64, streams: u64, index: u64) -> u64 {
     if index < rem { base + 1 } else { base }
 }
 /// Combines per-stream SHA-256 hex digests into one hex digest (identity for 1 stream).
-pub fn pp_combine_digests_hex(hexes: [str]) -> str {
+pub fn pp_combine_digests_hex(hexes: [str]) -> str needs { crypto.Crypto } {
     if hexes.len() == 0 { return pp_sha256_hex([]) }
     if hexes.len() == 1 { return hexes[0].clone() }
     let cat = std.bytes.Bytes.new()

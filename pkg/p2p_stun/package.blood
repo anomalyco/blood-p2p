@@ -2,7 +2,10 @@ Package {
     name: "p2p_stun"
     caps: [.Fs]
     test_caps: []
-    deps: [Dep { name: "p2p_core", caps: [.Fs] }]
+    deps: [
+        Dep { name: "crypto", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "a99fb80fc193c6652a80bef2328066ec4ecdc5a5", path: "pkg/crypto" }, caps: [] }
+        Dep { name: "p2p_core", caps: [.Fs] }
+    ]
     batches: [
         Batch { name: "p2p_stun", include: ["pkg/p2p_stun/*.blood"], exclude: ["pkg/p2p_stun/*_tests.blood"] }
         Batch { name: "p2p_stun-tests", marks: [.Leaf], include: ["pkg/p2p_stun/*_tests.blood"] }

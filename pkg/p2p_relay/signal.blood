@@ -320,7 +320,7 @@ priv fn mr_sig_take_token(mut s: SigServer, idx: u64, now_ns: u64) -> bool {
 }
 
 /// Accepts a new peer connection, allocates a generation-stamped `PeerId`, and emits a challenge.
-pub fn mr_sig_accept(mut s: SigServer, now_ns: u64) -> Result<(p2p_core.PeerId, Vec<SigOut>), p2p_core.P2pErr> {
+pub fn mr_sig_accept(mut s: SigServer, now_ns: u64) -> Result<(p2p_core.PeerId, Vec<SigOut>), p2p_core.P2pErr> needs { crypto.Crypto } {
     let unauthed_cap = std.num.min(s.cfg.max_peers, s.cfg.max_unauthed)
     if s.active_count >= s.cfg.max_peers || p2p_core.mc_sat_sub(s.active_count, s.authed_count) >= unauthed_cap {
         return .Err(p2p_core.P2pErr.Full)

@@ -35,7 +35,7 @@ priv fn mtt_rand64(a: [u8; 32], b: [u8; 32]) -> [u8; 64] {
     out
 }
 
-test "token: encode, canonical base64url, and URL parsing (vectors/token-pair-v1.json)" {
+test "token: encode, canonical base64url, and URL parsing (vectors/token-pair-v1.json)" { provide { crypto.Unaudited } {
     let b1 = mtt_hex16("00112233445566778899aabbccddeeff")?
     let b2 = mtt_hex16("fbfefdfcfbfaf9f8f7f6f5f4f3f2f1f2")?
     let b0 = [0u8; 16]
@@ -75,7 +75,7 @@ test "token: encode, canonical base64url, and URL parsing (vectors/token-pair-v1
     assert (try mp_parse_token("https://opencode.ai/pair#short")) is .Err(PairErr.InvalidToken)
     assert (try mp_parse_token("#ABEiM0RVZneImaq7zN3u_w")) is .Err(PairErr.InvalidToken)
     assert (try mp_parse_token("AAAAAAAAAAAAAAAAAAAAAé")) is .Err(PairErr.NonAscii)
-}
+}}
 
 test "token: full and minimal session match vectors/token-pair-v1.json byte-for-byte" { provide { crypto.Unaudited } {
     let token = "ABEiM0RVZneImaq7zN3u_w"

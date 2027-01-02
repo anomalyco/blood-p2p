@@ -204,7 +204,7 @@ priv fn mio_random_u64(src: [u8], off: u64) -> u64 {
     v
 }
 
-priv fn mio_init_conn(args: PeerArgs, now_ns: u64) -> p2p_conn.P2pConn needs { std.sys.Clock, std.sys.Random } fails { p2p_core.P2pErr } {
+priv fn mio_init_conn(args: PeerArgs, now_ns: u64) -> p2p_conn.P2pConn needs { std.sys.Clock, std.sys.Random, crypto.Crypto } fails { p2p_core.P2pErr } {
     let entropy = std.sys.Random.bytes(96) catch { std.os.Errno { .. } => fail .Crypto }
     defer p2p_core.mc_wipe_vec(mut entropy)
     if entropy.len() < 96 { fail .Crypto }

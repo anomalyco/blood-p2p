@@ -25,7 +25,7 @@ priv fn mi_forget_through(mut ids: Vec<u32>, id: u32) {
     ids.truncate(keep)
 }
 
-priv fn mi_select(mut a: IceAgent, i: u64, now: u64, force: bool) {
+priv fn mi_select(mut a: IceAgent, i: u64, now: u64, force: bool) needs { crypto.Crypto } {
     let p = a.pairs[i]
     if a.selected == .Some(p.id) { return }
     if !force && !mi_better(a, p) { return }
@@ -124,7 +124,7 @@ priv fn mi_spend(mut a: IceAgent, remote: p2p_core.SocketAddr, n: u64) -> bool {
 
 /// Unvalidated peers are capped at 3x bytes received until a valid Binding
 /// Response proves return routability for that remote address.
-priv fn mi_reply(mut a: IceAgent, local: p2p_core.SocketAddr, b: u64, msg: p2p_stun.StunMsg, signed: bool) {
+priv fn mi_reply(mut a: IceAgent, local: p2p_core.SocketAddr, b: u64, msg: p2p_stun.StunMsg, signed: bool) needs { crypto.Crypto } {
     let key: Option<[u8]> = if signed { .Some(a.local_pwd.view_of()) } else { .None }
     let bytes = p2p_stun.ms_encode_signed(msg, key, true)
     let budget = a.budgets[b]
@@ -159,7 +159,7 @@ priv fn mi_incoming_pair(a: IceAgent, local: p2p_core.SocketAddr, remote: p2p_co
     .None
 }
 
-priv fn mi_request(mut a: IceAgent, local: p2p_core.SocketAddr, b: u64, msg: p2p_stun.StunMsg, raw: [u8], now: u64) {
+priv fn mi_request(mut a: IceAgent, local: p2p_core.SocketAddr, b: u64, msg: p2p_stun.StunMsg, raw: [u8], now: u64) needs { crypto.Crypto } {
     let remote = a.budgets[b].remote
     let expected = "${a.local_ufrag}:${a.remote_ufrag}"
     if !mi_ready(a) || p2p_stun.ms_find_username(msg) != .Some(expected) || !p2p_stun.ms_verify_integrity(raw, a.local_pwd) {
@@ -230,7 +230,7 @@ priv fn mi_request(mut a: IceAgent, local: p2p_core.SocketAddr, b: u64, msg: p2p
     }
 }
 
-priv fn mi_emit(mut a: IceAgent, i: u64, tx: MiTx) {
+priv fn mi_emit(mut a: IceAgent, i: u64, tx: MiTx) needs { crypto.Crypto } {
     let p = a.pairs[i]
     let local = mi_from(a, p)
     let msg = p2p_stun.ms_make_binding_req(tx.tx_id)
@@ -256,7 +256,7 @@ priv fn mi_emit(mut a: IceAgent, i: u64, tx: MiTx) {
     if !tx.consent { a.pairs[i].tries = p.tries.saturating_add(1) }
 }
 
-priv fn mi_check(mut a: IceAgent, i: u64, nominate: bool, consent: bool, now: u64) {
+priv fn mi_check(mut a: IceAgent, i: u64, nominate: bool, consent: bool, now: u64) needs { crypto.Crypto } {
     let tx_id = [0u8; 12]
     a.rng.fill(mut tx_id)
     let tx = MiTx {
@@ -279,7 +279,7 @@ priv fn mi_revoke(mut a: IceAgent, i: u64) {
     if !a.revoked.contains(route) { a.revoked.push(route) }
 }
 
-priv fn mi_failed(mut a: IceAgent, i: u64, now: u64) {
+priv fn mi_failed(mut a: IceAgent, i: u64, now: u64) needs { crypto.Crypto } {
     let id = a.pairs[i].id
     if a.selected == .Some(id) { mi_revoke(mut a, i) }
     mi_cancel(mut a, id)
@@ -324,7 +324,7 @@ priv fn mi_failed(mut a: IceAgent, i: u64, now: u64) {
     }
 }
 
-priv fn mi_response(mut a: IceAgent, local: p2p_core.SocketAddr, b: u64, msg: p2p_stun.StunMsg, raw: [u8], now: u64) {
+priv fn mi_response(mut a: IceAgent, local: p2p_core.SocketAddr, b: u64, msg: p2p_stun.StunMsg, raw: [u8], now: u64) needs { crypto.Crypto } {
     let index = a.pending.len()
     for j in 0u64..a.pending.len() {
         if a.pending[j].tx_id == msg.tx_id { index = j; break }
@@ -389,7 +389,7 @@ priv fn mi_trailers(msg: p2p_stun.StunMsg, raw: [u8]) -> bool {
     true
 }
 
-pub fn mi_on_stun(mut a: IceAgent, local: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> Vec<IceOut> {
+pub fn mi_on_stun(mut a: IceAgent, local: p2p_core.SocketAddr, remote: p2p_core.SocketAddr, raw: [u8], now_ns: u64) -> Vec<IceOut> needs { crypto.Crypto } {
     if a.state == IceState.Closed || local.ip.is_v4() != remote.ip.is_v4() { return [] }
     let msg = p2p_stun.ms_decode(raw) catch { err => { let _ = err; return [] } }
     if msg.method != p2p_stun.StunMethod.Binding || !mi_trailers(msg, raw) { return [] }
@@ -456,7 +456,7 @@ pub fn mi_next_deadline_ns(a: IceAgent) -> Option<u64> {
     next
 }
 
-priv fn mi_expire(mut a: IceAgent, now: u64) {
+priv fn mi_expire(mut a: IceAgent, now: u64) needs { crypto.Crypto } {
     if mi_selected_pair(a) is .Some(p) && now >= p2p_core.mc_sat_add(p.last_recv_ns, a.timeout) {
         if mi_idx(a, p.id) is .Some(i) { mi_failed(mut a, i, now) }
     }
@@ -472,7 +472,7 @@ priv fn mi_expire(mut a: IceAgent, now: u64) {
 
 /// Consent requests have fresh transaction IDs and are never retransmitted.
 /// Retransmitted checks keep the original transaction ID and nomination flag.
-priv fn mi_retransmit(mut a: IceAgent, now: u64) {
+priv fn mi_retransmit(mut a: IceAgent, now: u64) needs { crypto.Crypto } {
     let j: u64 = 0
     while j < a.pending.len() {
         let tx = a.pending[j]
@@ -493,7 +493,7 @@ priv fn mi_retransmit(mut a: IceAgent, now: u64) {
     }
 }
 
-priv fn mi_schedule(mut a: IceAgent, now: u64) {
+priv fn mi_schedule(mut a: IceAgent, now: u64) needs { crypto.Crypto } {
     if now < a.pace { return }
     let n = a.triggered.len()
     let drop_n: u64 = 0
@@ -527,13 +527,13 @@ priv fn mi_schedule(mut a: IceAgent, now: u64) {
 
 /// Vary spacing between 80% and 120%
 /// of the configured interval (RFC 7675 §5.1). Never retransmit a probe.
-priv fn mi_consent_delay(mut a: IceAgent) -> u64 {
+priv fn mi_consent_delay(mut a: IceAgent) -> u64 needs { crypto.Crypto } {
     let span = a.interval / 5
     let delta = a.rng.next_u64() % (2 * span + 1)
     p2p_core.mc_sat_add(p2p_core.mc_sat_sub(a.interval, span), delta)
 }
 
-pub fn mi_on_timer(mut a: IceAgent, now_ns: u64) -> Vec<IceOut> {
+pub fn mi_on_timer(mut a: IceAgent, now_ns: u64) -> Vec<IceOut> needs { crypto.Crypto } {
     if a.state == IceState.Closed || !mi_ready(a) { return [] }
     mi_expire(mut a, now_ns)
     mi_retransmit(mut a, now_ns)

@@ -488,7 +488,7 @@ pub fn me_entry_wipe_streams(mut entry: ConnEntry) {
 }
 
 /// Returns the number of pending manual-authorization offers for `peer_key`.
-pub fn me_auth_has_peer(auths: [PendingAuth], peer_key: [u8; 32]) -> bool {
+pub fn me_auth_has_peer(auths: [PendingAuth], peer_key: [u8; 32]) -> bool needs { crypto.Crypto } {
     for a in auths {
         if p2p_core.mc_ct_eq(a.peer_key, peer_key) { return true }
     }

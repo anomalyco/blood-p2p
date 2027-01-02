@@ -141,7 +141,7 @@ impl verify.Sut<MVPath, MVPathAct> for MVPathSut {
             flap: t.flap,
         }
     }
-    fn apply(mut t: Self, a: MVPathAct) fails { verify.Refused } { provide { crypto.Unaudited } {
+    fn apply(mut t: Self, a: MVPathAct) fails { verify.Refused } { provide { p2p_core.McTestCrypto } {
         match a {
             .Wait => ()
             .RelayToggle => {
@@ -325,7 +325,7 @@ impl verify.Sut<MVSlots, MVSlotAct> for MVSlotSut {
     fn observe(t: Self) -> MVSlots {
         MVSlots { a: mv_live(t.table, 0), b: mv_live(t.table, 1), issued: t.table.next_gen - 1, stale_ok: t.stale_ok }
     }
-    fn apply(mut t: Self, a: MVSlotAct) fails { verify.Refused } { provide { crypto.Unaudited } {
+    fn apply(mut t: Self, a: MVSlotAct) fails { verify.Refused } { provide { p2p_core.McTestCrypto } {
         match a {
             .Insert => {
                 let c = t.template.clone()
@@ -403,7 +403,7 @@ priv struct MVSctpSut {
     now: u64 = 10
 }
 
-priv fn mv_sctp_start() -> MVSctpSut {
+priv fn mv_sctp_start() -> MVSctpSut needs { crypto.Crypto } {
     MVSctpSut {
         a: p2p_sctp.sc_new(true, [11u8; 32]),
         b: p2p_sctp.sc_new(false, [22u8; 32]),
@@ -426,10 +426,10 @@ priv fn mv_first_sctp(out: Vec<p2p_sctp.SctpOut>) -> Vec<u8> fails { verify.Refu
 }
 
 impl verify.Sut<MVLife, MVLifeAct> for MVSctpSut {
-    fn reset(mut t: Self) {
+    fn reset(mut t: Self) { provide { p2p_core.McTestCrypto } {
         mv_sctp_wipe(mut t)
         t = mv_sctp_start()
-    }
+    }}
     fn observe(t: Self) -> MVLife {
         MVLife {
             phase: mv_assoc_of(p2p_sctp.sc_state(t.a)),
@@ -438,7 +438,7 @@ impl verify.Sut<MVLife, MVLifeAct> for MVSctpSut {
             finished: t.a.finished,
         }
     }
-    fn apply(mut t: Self, act: MVLifeAct) fails { verify.Refused } { provide { crypto.Unaudited } {
+    fn apply(mut t: Self, act: MVLifeAct) fails { verify.Refused } { provide { p2p_core.McTestCrypto } {
         t.now += 1
         match act {
             .Wait => ()
@@ -549,7 +549,7 @@ test "mv_conform_replay_window" {
     mv_counts(proof, g.space.states_len(), g.space.generated_edges())
 }
 
-test "mv_conform_sctp_lifecycle" {
+test "mv_conform_sctp_lifecycle" { provide { crypto.awslc.Sys, crypto.awslc.Live } {
     let spec = SctpLifecycleModel {}
     let g = verify.spec<SctpLifecycleModel, MVLife, MVLifeAct>(spec).try_explore(verify.ExploreOptions { name: "sctp" })
     let t = mv_sctp_start()
@@ -558,5 +558,5 @@ test "mv_conform_sctp_lifecycle" {
         g.space, mut t, verify.ConformOptions { name: "sctp", mode: .FirstFailure })
     assert proof is .Proved { .. }
     mv_counts(proof, g.space.states_len(), g.space.generated_edges())
-}
+}}
 

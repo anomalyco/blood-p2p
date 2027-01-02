@@ -180,7 +180,7 @@ priv fn mv_frame_payload(from_left: bool, seq: u64) -> Vec<u8> {
     out
 }
 
-priv fn mv_frame_matches(from_left: bool, seq: u64, bytes: [u8]) -> bool {
+priv fn mv_frame_matches(from_left: bool, seq: u64, bytes: [u8]) -> bool needs { crypto.Crypto } {
     let want = mv_frame_payload(from_left, seq)
     bytes.len() == want.len() && p2p_core.mc_ct_eq(bytes, want)
 }
@@ -226,7 +226,7 @@ priv fn mv_schedule(mut f: mv_Fabric, move p: MVPacket) {
     assert f.peak <= 512
 }
 
-priv fn mv_actions(mut f: mv_Fabric, left: bool, move out: Vec<p2p_conn.P2pAction>) {
+priv fn mv_actions(mut f: mv_Fabric, left: bool, move out: Vec<p2p_conn.P2pAction>) needs { crypto.Crypto } {
     for item in mut out {
         let x = std.mem.replace(mut item, p2p_conn.P2pAction.SendRelay { bytes: [] })
         match move x {
