@@ -178,14 +178,7 @@ jobs:
           export BLOOD_WASM_LD="$(command -v wasm-ld-23)"
           blood --no-color --frozen build p2p_ffi_wasm.main --target wasm32-unknown-unknown --cdylib --release -o .build/wasm/blood_p2p.wasm
           ls -lh .build/wasm/blood_p2p.wasm
-          node -e '
-            const fs = require("fs");
-            const m = new WebAssembly.Module(fs.readFileSync(".build/wasm/blood_p2p.wasm"));
-            const imps = WebAssembly.Module.imports(m);
-            const exps = WebAssembly.Module.exports(m);
-            console.log("wasm imports:", imps.length, "exports:", exps.length);
-            if (imps.length !== 0) { console.error(imps); process.exit(1); }
-          '
+          node scripts/test-wasm.mjs .build/wasm/blood_p2p.wasm
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

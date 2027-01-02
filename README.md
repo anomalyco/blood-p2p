@@ -27,6 +27,14 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture and design over
   - `pkg/p2p_ffi_wasm` — freestanding `wasm32-unknown-unknown` (`--emit cdylib`, 0 imports) wrapper wiring `p2p_ffi_core` to `crypto.Unaudited` (`crypto.awslc` has no `wasm32` archive).
   - `pkg/p2p_relay_srv` — deployable STUN/TURN (with Linux `IP_PKTINFO` for BGP VIPs) + HTTP `/health` + WebSocket `/ws` signaling + binary `relay_data` + cross-box `wg0` clustering relay server (`p2p-relay`), deployed on Inferno at `p2p.anoma.ly` (production) and `p2p.dev.anoma.ly` (dev).
 
+## Security and migration
+
+- `p2p_endpoint.me_config` starts dial-only. Set `cfg.listen = true` to receive new offers. Set `authorize` or `manual_authorize` to enforce your application's admission policy. At this point the peer key is a signaling claim. `me_authorize_offer` returns a provisional handle; wait for `Connected`. Automatic `IncomingConn` and `me_accept` delivery now wait for connection establishment. Raw DataChannels require application authentication.
+- By default, signaled private-network and loopback destinations are blocked. Only enable `allow_lan` or `allow_loopback` for trusted use cases. Blood 0.0.28's UDP API does not expose packet destination metadata, so the native endpoint binds one concrete IPv4 address. Set `bind_v6` explicitly for non-loopback IPv6. Rebind the endpoint if the chosen interface disappears.
+- Stream IDs retire for the lifetime of the connection. An opener can allocate at most 32,768 IDs of its parity. Reconnect on exhaustion. Native and WASM handles are opaque and scoped to one loaded library or module. Native callers must check `blood_last_trap_code()` on the calling thread immediately after each export, before using the result or output buffers.
+- TURN now enforces per-principal and source-prefix allocation quotas, plus forwarding budgets shared across allocations. The defaults are 16 allocations per principal and 32 per IPv4 /24 or IPv6 /64, each also capped at half the available pool for multi-port pools. Forwarding accounts for at least 512 bytes per packet, with 4 MiB per principal and 2 MiB per destination IP per one-second window. Shared credentials and NATs share capacity.
+- See the [SDK migration notes](sdk/ts/README.md#security-and-migration) for inbound connections and browser relay compatibility.
+
 ## Quickstart
 
 Requires Blood `v0.0.28` (see `workspace.blood` and `scripts/blood-rev`). First-party dependencies (`crypto`, `crypto.awslc`, `tls`, `verify`) are fetched from public `anomalyco/blood` and pinned by commit and BLAKE3 hash in `package.lock`.
