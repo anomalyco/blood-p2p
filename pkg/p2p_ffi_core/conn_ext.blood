@@ -263,6 +263,37 @@ pub fn bp_conn_add_candidate_ex_impl(
     res
 }
 
+// Preserve the original description and ICE generation, but require the host to
+// trickle replacement addresses. Both the retry buffer and action queue own SDP.
+priv fn bp_without_candidates(sdp: str) -> str {
+    let out = ""
+    for raw in sdp.lines() {
+        let line = raw.trim_view()
+        if line.is_empty() || line.starts_with("a=candidate:") || line == "a=end-of-candidates" { continue }
+        out.push(line)
+        out.push("\r\n")
+    }
+    out
+}
+
+priv fn bp_retire_candidates(mut slot: BmConnSlot) {
+    if std.mem.take(mut slot.pending_sdp) is .Some(bytes) {
+        defer p2p_core.mc_wipe_vec(mut bytes)
+        let sdp = std.bytes.to_str(bytes) ?? ""
+        slot.pending_sdp = .Some(std.bytes.of_str(bp_without_candidates(sdp)))
+    }
+    let n = slot.queue.len()
+    for _ in 0u64..n {
+        let .Some(item) = slot.queue.pop_front() else { break }
+        match move item {
+            .SendSignal { kind, sdp_or_cand } => slot.queue.push_back(.SendSignal {
+                kind, sdp_or_cand: bp_without_candidates(sdp_or_cand),
+            })
+            other => slot.queue.push_back(move other)
+        }
+    }
+}
+
 /// Decodes `[kind: u8][addr: sockaddr][related: opt_sockaddr]*` and replaces all local candidates.
 pub fn bp_conn_replace_local_candidates_impl(
     engine: u64,
@@ -312,6 +343,7 @@ pub fn bp_conn_replace_local_candidates_impl(
     }
     let actions = p2p_conn.mn_replace_local_candidates(mut c, list, now_ns)
     eng.slots[idx].conn = .Some(move c)
+    bp_retire_candidates(mut eng.slots[idx])
     bp_enqueue(mut eng.slots[idx].queue, move actions)
     BP_OK
 }

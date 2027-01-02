@@ -865,6 +865,29 @@ test "ffi: IPv6 candidates, related raddr/rport, trickle ICE, replace_local_cand
     assert t_get_u32_le(st, 8u64) == 1u32
 }
 
+test "ffi: replacing candidates retires addresses in queued and sizing-retry SDP" {
+    let eng = bp_engine_new(1u32)
+    defer { let _ = bp_engine_free(eng) }
+    let c = bp_conn_new(eng, 1u32, 0u32, t_seed(61u8), T_SECS, 100u64)
+    assert bp_conn_add_candidate(eng, c, 0xc0000201u32, 5555u16, 0u8, 101u64) == 0
+    let empty: [u8; 0] = []
+    assert bp_conn_create_offer(eng, c, 102u64, mut empty) == p2p_ffi_core.BP_ERR_BUF_TOO_SMALL
+    assert bp_conn_replace_local_candidates(eng, c, empty, 103u64) == 0
+    let buf = std.bytes.Bytes.zeroed(4096u64)
+    let out = buf.slice_mut(0u64, 4096u64)
+    let n = bp_conn_create_offer(eng, c, 104u64, mut out)
+    assert n > 16
+    let sdp = std.bytes.to_str(buf.view_range(0, n.to_u64())) ?? ""
+    assert sdp.contains("a=ice-ufrag:") && !sdp.contains("192.0.2.1")
+    let dst = buf.slice_mut(0u64, 4096u64)
+    let size = bp_conn_poll_batch(eng, c, mut dst)
+    assert size > n
+    let raw = buf.view_range(0, size.to_u64())
+    let (_, signals) = t_count_actions(raw)
+    assert signals == 1
+    assert t_bytes_eq(raw[size.to_u64() - n.to_u64()..size.to_u64()], std.bytes.of_str(sdp))
+}
+
 test "ffi: 32-byte seed separates connections across engines and reused slots" {
     let eng = bp_engine_new(4u32)
     defer { let _ = bp_engine_free(eng) }
