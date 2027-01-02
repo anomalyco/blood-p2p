@@ -298,6 +298,19 @@ test "streams: tombstone eviction bounds memory over sequential stream churn" { 
     }
     assert mn_stream_count(p.a) == 0 && mn_stream_count(p.b) == 0
     assert p.a.carrier.streams.len() <= 72 && p.b.carrier.streams.len() <= 72
+    // Both directions have evicted stream zero. Neither implicit sends nor
+    // delayed wire frames can give an outstanding handle a new incarnation.
+    assert mn_st_find(p.a.carrier, 0) is .None && mn_st_find(p.b.carrier, 0) is .None
+    let (status, _) = mn_send(mut p.b, 0, "new", p.now)
+    assert status == .Closed
+    for kind in [1u8, 7u8, 8u8] {
+        let late = mn_car_header(kind, 0, 0, 0, 0).into_vec()
+        let rx = mn_car_on_frame(mut p.a.carrier, late, p.now)
+        assert rx.stream_opened is .None && rx.delivered.is_empty() && rx.stream_reset is .None
+        if kind == 7 || kind == 8 { assert rx.ack_bytes is .Some(_) }
+    }
+    assert mn_reset_stream(mut p.a, 0, 7, p.now).is_empty()
+    assert mn_stream_count(p.a) == 0 && mn_stream_count(p.b) == 0
 }}
 
 test "streams: independent per-stream RTO, conn FIN overtaking stream FIN, fence tightening, max_streams=1" { provide { crypto.Unaudited } {
@@ -378,3 +391,85 @@ test "streams: connection half-close fences multiple unacked streams and wraps h
     }
     assert q.right.streams == [1023u16, 1024u16, 1025u16, 65534u16]
 }}
+test "streams: early resets retire legacy IDs without allocating stream slots" {
+    let cs = mn_car_new(256, 256)
+    cs.max_streams = 1
+    for n in 0u64..100 {
+        let reset = mn_car_header(8, n.to_u16(), 1, 0, 0).into_vec()
+        assert mn_car_on_frame(mut cs, reset, 1).ack_bytes is .Some(_)
+    }
+    assert cs.streams.is_empty() && cs.retired.len() == 1024
+    assert mn_car_enqueue(mut cs, 0, "late", 2) is .Err(.Closed)
+    let late = mn_car_header(1, 0, 0, 0, 0).into_vec()
+    assert mn_car_on_frame(mut cs, late, 3).delivered.is_empty()
+    assert mn_car_enqueue(mut cs, 65535, "legacy", 4) is .Ok(_)
+}
+
+test "streams: exhausted parity cannot wrap into retired or active IDs" { provide { crypto.Unaudited } {
+    let p = mn_pair(mn_test_config(true), mn_test_config(false))
+    defer mn_test_wipe(mut p)
+    p.a.carrier.next_local_stream = 65534
+    p.a.carrier.local_candidates = 1
+    assert mn_open_stream(mut p.a) == .Ok(65534u16)
+    assert mn_open_stream(mut p.a) == .Err(.Full)
+    p.b.carrier.next_local_stream = 65535
+    p.b.carrier.local_candidates = 1
+    mn_st_retire(mut p.b.carrier, 65535)
+    assert mn_open_stream(mut p.b) == .Err(.Full)
+    assert mn_open_stream(mut p.b) == .Err(.Full)
+}}
+
+priv fn mn_test_fence(ids: Vec<u16>) -> Vec<u8> {
+    let b = mn_car_header(3, 0, 0, 0, ids.len() * 6)
+    for sid in ids {
+        b.push_u16_be(sid)
+        b.push_u32_be(2)
+    }
+    b.into_vec()
+}
+
+test "streams: FIN capacity, duplicate rejection, indexed progress and shrinking retries" {
+    let cs = mn_car_new(256, 256)
+    cs.max_streams = 2
+    let _ = mn_car_on_frame(mut cs, mn_test_fence([1, 2, 3, 4, 5]), 1)
+    let _ = mn_car_on_frame(mut cs, mn_test_fence([1, 2, 1]), 2)
+    assert !cs.remote_end_set
+    let _ = mn_car_on_frame(mut cs, mn_test_fence([1, 2, 3, 4]), 3)
+    assert cs.remote_fence.len() == 4
+    let reset = mn_car_header(8, 2, 0, 0, 0).into_vec()
+    let _ = mn_car_on_frame(mut cs, reset, 4)
+    assert cs.remote_fence.len() == 3 && mn_car_fence_of(cs, 2) is .None
+    let _ = mn_car_on_frame(mut cs, mn_test_fence([1, 1]), 5)
+    assert cs.remote_fence.len() == 3
+    let _ = mn_car_on_frame(mut cs, mn_test_fence([2, 3]), 6)
+    assert cs.remote_fence.len() == 1 && mn_car_fence_of(cs, 3) == .Some(2u32)
+    let second = mn_car_header(1, 3, 1, 0, 0).into_vec()
+    let first = mn_car_header(1, 3, 0, 0, 0).into_vec()
+    let short = mn_car_header(7, 3, 0, 0, 0).into_vec()
+    assert mn_car_on_frame(mut cs, short, 7).stream_opened is .None
+    assert !mn_car_on_frame(mut cs, second, 7).half_closed
+    assert mn_car_on_frame(mut cs, first, 8).half_closed
+    assert cs.remote_fence.is_empty()
+}
+test "streams: disjoint full table and FIN fence do not churn tombstones on RESET" {
+    let cs = mn_car_new(256, 256)
+    for n in 0u64..3072 {
+        let .Some(i) = mn_st_create(mut cs, n.to_u16(), true) else { assert false; return }
+        cs.streams[i].remote_reset = true
+        mn_st_maybe_done(mut cs, i)
+    }
+    let ids: Vec<u16> = []
+    for n in 4096u64..6144 { ids.push(n.to_u16()) }
+    let _ = mn_car_on_frame(mut cs, mn_test_fence(ids), 1)
+    assert cs.remote_fence.len() == 2048
+    for n in 8192u64..8256 {
+        let reset = mn_car_header(8, n.to_u16(), 1, 0, 0).into_vec()
+        let _ = mn_car_on_frame(mut cs, reset, 2)
+    }
+    assert cs.completed.len() == 3072 && mn_st_find(cs, 0) is .Some(_)
+    assert cs.remote_fence.len() == 2048
+    let first = mn_car_header(1, 4096, 0, 0, 0).into_vec()
+    assert mn_car_on_frame(mut cs, first, 3).stream_opened == .Some(4096u16)
+    assert cs.completed.len() == 3071 && mn_st_retired(cs, 0)
+    assert mn_st_find(cs, 3071) == .Some(0u64)
+}

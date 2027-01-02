@@ -127,9 +127,25 @@ priv fn mn_st_wipe_queues(mut cs: CarrierState, i: u64) {
     cs.streams[i].rx_bytes = 0
 }
 
-priv fn mn_st_in_fence(cs: CarrierState, sid: u16) -> bool {
-    for (fid, _) in cs.remote_fence { if fid == sid { return true } }
-    false
+// Full stream state is evictable, but the wire has no generation field.
+// Keep one bit per retired ID until teardown (8 KiB, allocated lazily).
+priv fn mn_st_retired(cs: CarrierState, sid: u16) -> bool {
+    let n = sid.to_u64()
+    !cs.retired.is_empty() && (cs.retired[n / 64] & (1u64 << (n % 64))) != 0
+}
+
+priv fn mn_st_retire(mut cs: CarrierState, sid: u16) {
+    if cs.retired.is_empty() { cs.retired = Vec.filled(1024, 0u64) }
+    let n = sid.to_u64()
+    cs.retired[n / 64] = cs.retired[n / 64] | (1u64 << (n % 64))
+}
+
+// A FIN can be retried after the full tombstone was evicted and its ACK
+// lost. Acknowledge closure without inventing a cumulative DATA sequence.
+priv fn mn_car_ack_retired(cs: CarrierState, sid: u16) -> Vec<u8> {
+    let ack = mn_car_header(2, sid, 0, 0, 0).into_vec()
+    ack[3] = MN_NO_STREAM_ACK | MN_HALF_ACK | if cs.remote_half_closed { MN_CONN_HALF_ACK } else { 0u8 }
+    ack
 }
 
 priv fn mn_st_remove(mut cs: CarrierState, i: u64) {
@@ -147,19 +163,12 @@ priv fn mn_st_remove(mut cs: CarrierState, i: u64) {
 }
 
 priv fn mn_st_evict_done(mut cs: CarrierState) -> bool {
-    let best: Option<u64> = .None
-    let best_seq: u64 = std.u64.MAX
-    for i in 0u64..cs.streams.len() {
-        let st = cs.streams[i]
-        if st.done && !mn_st_has_pending_tx(st) && st.rx_ooo.is_empty() && !mn_st_in_fence(cs, st.id) {
-            if best is .None || st.done_seq < best_seq {
-                best = .Some(i)
-                best_seq = st.done_seq
-            }
-        }
-    }
-    let .Some(idx) = best else { return false }
-    mn_st_remove(mut cs, idx)
+    // Completion implies both directions are terminal. A completed stream
+    // can never be pending in a valid fence. Queue IDs survive swap removal.
+    let .Some(sid) = cs.completed.pop_front() else { return false }
+    let .Some(i) = mn_st_find(cs, sid) else { return false }
+    mn_st_retire(mut cs, sid)
+    mn_st_remove(mut cs, i)
     true
 }
 
@@ -176,7 +185,7 @@ priv fn mn_st_ensure_room(mut cs: CarrierState) -> bool {
 
 priv fn mn_st_create(mut cs: CarrierState, sid: u16, local: bool) -> Option<u64> {
     let used = if local { cs.local_active } else { cs.remote_active }
-    if used >= cs.max_streams || !mn_st_ensure_room(mut cs) { return .None }
+    if mn_st_retired(cs, sid) || used >= cs.max_streams || !mn_st_ensure_room(mut cs) { return .None }
     let idx = cs.streams.len()
     let st = mn_st_new(sid, local)
     mn_fc_init_stream(cs, mut st)
@@ -185,21 +194,6 @@ priv fn mn_st_create(mut cs: CarrierState, sid: u16, local: bool) -> Option<u64>
     if local { cs.local_active += 1 } else { cs.remote_active += 1 }
     cs.active_streams += 1
     .Some(idx)
-}
-
-/// Record a completed tombstone for an unsolicited/early reset so a late
-/// reordered DATA frame for the cancelled stream cannot reopen it.
-priv fn mn_st_record_reset_tombstone(mut cs: CarrierState, sid: u16) {
-    if cs.max_streams == 0 || mn_st_find(cs, sid) is .Some(_) { return }
-    if !mn_st_ensure_room(mut cs) { return }
-    let st = mn_st_new(sid, true)
-    st.remote_reset = true
-    st.done = true
-    cs.next_done_seq = cs.next_done_seq.saturating_add(1)
-    st.done_seq = cs.next_done_seq
-    let idx = cs.streams.len()
-    cs.streams.push(move st)
-    cs.stream_index.insert(sid, idx)
 }
 
 priv fn mn_st_maybe_done(mut cs: CarrierState, i: u64) {
@@ -216,6 +210,7 @@ priv fn mn_st_maybe_done(mut cs: CarrierState, i: u64) {
     }
     if finished {
         cs.streams[i].done = true
+        cs.completed.push_back(cs.streams[i].id)
         cs.next_done_seq = cs.next_done_seq.saturating_add(1)
         cs.streams[i].done_seq = cs.next_done_seq
         if local_opened && cs.local_active > 0 { cs.local_active -= 1 }
@@ -282,71 +277,76 @@ priv fn mn_st_cap(conn_lim: u64, stream_lim: u64) -> u64 {
 }
 
 priv fn mn_car_fence_of(cs: CarrierState, sid: u16) -> Option<u32> {
-    for (fid, end) in cs.remote_fence { if fid == sid { return .Some(end) } }
-    .None
+    cs.remote_fence.get_cloned(sid)
 }
 
-priv fn mn_car_check_fence(mut cs: CarrierState) -> bool {
+// A stream FIN and the outstanding connection fence describe the same
+// final sequence. Don't allow a shorter FIN to complete a fenced stream.
+priv fn mn_car_fin_matches(cs: CarrierState, sid: u16, seq: u32) -> bool {
+    if mn_car_fence_of(cs, sid) is .Some(end) { return seq == end }
+    true
+}
+
+// Only the affected stream can make progress between connection FINs.
+priv fn mn_car_check_fence(mut cs: CarrierState, sid: u16) -> bool {
     if !cs.remote_end_set || cs.remote_half_closed { return false }
-    let keep: Vec<(u16, u32)> = []
-    let old = std.mem.take(mut cs.remote_fence)
-    for (sid, end) in old {
+    if mn_car_fence_of(cs, sid) is .Some(end) {
         let done = match mn_st_find(cs, sid) {
-            .None => end == 0
+            .None => mn_st_retired(cs, sid)
             .Some(i) => cs.streams[i].remote_reset || p2p_core.mc_seq32_le(end, cs.streams[i].expected_rx_seq)
         }
-        if !done { keep.push((sid, end)) }
+        if done { let _ = cs.remote_fence.remove(sid) }
     }
-    cs.remote_fence = move keep
-    if cs.remote_fence.is_empty() {
-        cs.remote_half_closed = true
-        return true
-    }
-    false
+    if !cs.remote_fence.is_empty() { return false }
+    cs.remote_half_closed = true
+    true
 }
 
 priv fn mn_car_apply_fence(mut cs: CarrierState, raw: [u8]) {
     if cs.remote_half_closed { return }
     let count = (raw.len() - MN_HEADER) / 6
-    let parsed: Vec<(u16, u32)> = []
+    // Either side can originate a bidirectional stream. The frame validator
+    // also enforces the absolute protocol limit.
+    if count > cs.max_streams.saturating_mul(2) { return }
+    let parsed: Map<u16, u32> = Map.new()
     for k in 0u64..count {
         let off = MN_HEADER + k * 6
         let sid = std.bytes.load_u16_be(raw, off)
         let end = std.bytes.load_u32_be(raw, off + 2)
-        for (fid, _) in parsed { if fid == sid { return } }
-        parsed.push((sid, end))
+        if parsed.get_cloned(sid) is .Some(_) { return }
+        parsed.insert(sid, end)
     }
     if cs.remote_end_set {
-        // Sender stops emitting new DATA after mn_close, so its unacked fence
-        // can only shrink. Intersecting lets a retried FIN drop a stream the
-        // sender already got ACKed even if the receiver evicted its tombstone.
-        let keep: Vec<(u16, u32)> = []
-        let old = std.mem.take(mut cs.remote_fence)
-        for (fid, fend) in old {
-            let still = for (psid, pend) in parsed {
-                if psid == fid && pend == fend { break true }
-            } else { false }
-            if still { keep.push((fid, fend)) }
-        }
-        cs.remote_fence = move keep
-    } else {
-        let fence: Vec<(u16, u32)> = []
-        for (sid, end) in parsed {
-            let cur: u32 = 0
-            let reset = false
-            let fin = false
-            if mn_st_find(cs, sid) is .Some(i) {
-                cur = cs.streams[i].expected_rx_seq
-                reset = cs.streams[i].remote_reset
-                fin = cs.streams[i].remote_fin
+        // Retries may only shrink the fence. Drop buffered data only for
+        // streams that left it; unchanged entries were pruned on first FIN.
+        let ids = cs.remote_fence.keys()
+        for sid in ids {
+            if parsed.get_cloned(sid) == mn_car_fence_of(cs, sid) { continue }
+            let _ = cs.remote_fence.remove(sid)
+            if mn_st_find(cs, sid) is .Some(i) && !cs.streams[i].rx_ooo.is_empty() {
+                mn_st_prune_ooo(mut cs, i, .None)
             }
-            if reset || p2p_core.mc_seq32_le(end, cur) { continue }
-            if fin || !p2p_core.mc_seq32_le(cur, end) { return }
-            fence.push((sid, end))
         }
-        cs.remote_fence = move fence
-        cs.remote_end_set = true
+        return
     }
+    let ids = parsed.keys()
+    for sid in ids {
+        let .Some(end) = parsed.get_cloned(sid) else { return }
+        let cur: u32 = 0
+        let reset = mn_st_retired(cs, sid)
+        let fin = false
+        if mn_st_find(cs, sid) is .Some(i) {
+            cur = cs.streams[i].expected_rx_seq
+            reset = cs.streams[i].remote_reset
+            fin = cs.streams[i].remote_fin
+            if !reset && cs.streams[i].remote_end is .Some(limit) && end != limit { return }
+        }
+        if reset || p2p_core.mc_seq32_le(end, cur) {
+            let _ = parsed.remove(sid)
+        } else if fin || !p2p_core.mc_seq32_le(cur, end) { return }
+    }
+    cs.remote_fence = move parsed
+    cs.remote_end_set = true
     for i in 0u64..cs.streams.len() {
         if !cs.streams[i].rx_ooo.is_empty() {
             let sid = cs.streams[i].id
@@ -374,27 +374,16 @@ pub fn mn_open_stream(mut c: P2pConn) -> Result<u16, p2p_core.P2pErr> {
     if c.phase == .Closed || c.phase == .Draining || c.carrier.local_half_closed { return .Err(.Closed) }
     if c.raw { return .Err(.Unsupported) }
     if c.carrier.local_active >= c.carrier.max_streams { return .Err(.Full) }
-    // Pass 1: prefer IDs absent from the stream table so tombstones stay intact.
-    // Pass 2: only if every ID of this parity is occupied, reclaim a done tombstone.
-    for reuse_done in [false, true] {
+    // Never wrap into a previous incarnation. Implicit opens may use either
+    // parity, so skip occupied IDs even on our own side.
+    while c.carrier.local_candidates > 0 {
         let cand = c.carrier.next_local_stream
-        for _ in 0u64..32768u64 {
-            if !mn_st_in_fence(c.carrier, cand) {
-                if mn_st_find(c.carrier, cand) is .Some(i) {
-                    if !reuse_done || !c.carrier.streams[i].done {
-                        cand = cand.wrapping_add(2)
-                        continue
-                    }
-                    mn_st_remove(mut c.carrier, i)
-                }
-                if mn_st_create(mut c.carrier, cand, true) is .Some(_) {
-                    c.carrier.next_local_stream = cand.wrapping_add(2)
-                    return .Ok(cand)
-                }
-                return .Err(.Full)
-            }
-            cand = cand.wrapping_add(2)
-        }
+        let free = !mn_st_retired(c.carrier, cand) && mn_st_find(c.carrier, cand) is .None
+            && mn_car_fence_of(c.carrier, cand) is .None
+        if free && mn_st_create(mut c.carrier, cand, true) is .None { return .Err(.Full) }
+        c.carrier.next_local_stream = cand.wrapping_add(2)
+        c.carrier.local_candidates -= 1
+        if free { return .Ok(cand) }
     }
     .Err(.Full)
 }
@@ -437,7 +426,7 @@ pub fn mn_reset_stream(mut c: P2pConn, stream_id: u16, code: u16, now_ns: u64) -
     c.carrier.streams[i].remote_reset = true
     c.carrier.streams[i].reset_acked = already_remote
     mn_st_maybe_done(mut c.carrier, i)
-    let conn_half = mn_car_check_fence(mut c.carrier)
+    let conn_half = mn_car_check_fence(mut c.carrier, stream_id)
     if !already_remote {
         let frame = mn_car_header(8, stream_id, code.to_u32(), rx_seq, 0).into_vec()
         if c.path.active != .None {

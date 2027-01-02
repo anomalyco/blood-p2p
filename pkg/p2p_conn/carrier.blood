@@ -30,7 +30,10 @@ pub struct CarrierState {
     priv half_close_sent: bool
     priv half_close_acked: bool
     priv remote_end_set: bool
-    priv remote_fence: Vec<(u16, u32)>
+    priv remote_fence: Map<u16, u32>
+    priv retired: Vec<u64> = []
+    priv completed: std.VecDeque<u16> = std.VecDeque.new()
+    priv local_candidates: u64 = 32768
     priv next_local_stream: u16
     priv rr_cursor: u64
     priv next_done_seq: u64
@@ -72,7 +75,7 @@ pub fn mn_car_new(max_tx_bytes: u64, max_rx_bytes: u64) -> CarrierState {
         tx_bytes: 0, rx_bytes: 0, tx_msgs: 0, rx_msgs: 0, rto_ms: MN_RTO_MS, next_rtx_ns: .None,
         conn_rto_ms: MN_RTO_MS, conn_rtx_ns: .None,
         remote_half_closed: false, local_half_closed: false, half_close_sent: false, half_close_acked: false,
-        remote_end_set: false, remote_fence: [], next_local_stream: 0, rr_cursor: 0, next_done_seq: 0,
+        remote_end_set: false, remote_fence: Map.new(), next_local_stream: 0, rr_cursor: 0, next_done_seq: 0,
         manual_rx_credit: false, peer_wants_fc: false, peer_init_rx_win: .None,
         init_win_pending: false, next_fc_rtx_ns: .None, fc_rtx_ms: 0,
     }
@@ -155,7 +158,7 @@ priv fn mn_car_has_pending_tx(cs: CarrierState) -> bool {
 }
 
 priv fn mn_car_enqueue_inner(mut cs: CarrierState, stream_id: u16, payload: [u8], now_ns: u64) -> Result<(Vec<u8>, bool), p2p_core.SendResult> {
-    if cs.local_half_closed { return .Err(.Closed) }
+    if cs.local_half_closed || mn_st_retired(cs, stream_id) { return .Err(.Closed) }
     let max_msgs = std.num.min(cs.max_tx_msgs, 0x7fffffff)
     if cs.tx_msgs >= max_msgs || payload.len() > p2p_core.mc_sat_sub(cs.max_tx_bytes, cs.tx_bytes) {
         return .Err(.Full)
@@ -405,10 +408,11 @@ pub fn mn_car_on_frame(mut cs: CarrierState, raw: [u8], now_ns: u64) -> CarrierR
         } else {
             let idx_opt = mn_st_find(cs, sid)
             if idx_opt is .None {
-                if cs.remote_half_closed {
+                if cs.remote_half_closed || mn_st_retired(cs, sid) {
+                    mn_st_retire(mut cs, sid)
                     post_close_fin = true
                 } else {
-                    let allowed = !cs.remote_end_set || (mn_car_fence_of(cs, sid) is .Some(fe) && p2p_core.mc_seq32_le(seq, fe))
+                    let allowed = !cs.remote_end_set || mn_car_fence_of(cs, sid) == .Some(seq)
                     if allowed && p2p_core.mc_seq32_le(0u32, seq) {
                         idx_opt = mn_st_create(mut cs, sid, false)
                         should_ack = idx_opt is .Some(_)
@@ -421,6 +425,7 @@ pub fn mn_car_on_frame(mut cs: CarrierState, raw: [u8], now_ns: u64) -> CarrierR
                     rx.stream_opened = .Some(sid)
                 }
                 let seq_ok = p2p_core.mc_seq32_le(cs.streams[i].expected_rx_seq, seq)
+                    && mn_car_fin_matches(cs, sid, seq)
                     && (!cs.remote_half_closed || seq == cs.streams[i].expected_rx_seq)
                 if cs.streams[i].remote_end is .None && !cs.streams[i].remote_reset && seq_ok {
                     cs.streams[i].remote_end = .Some(seq)
@@ -429,11 +434,9 @@ pub fn mn_car_on_frame(mut cs: CarrierState, raw: [u8], now_ns: u64) -> CarrierR
             }
         }
         mn_car_finish_stream_rx(mut cs, sid, mut rx)
-        if mn_car_check_fence(mut cs) { rx.half_closed = true }
+        if mn_car_check_fence(mut cs, sid) { rx.half_closed = true }
         if post_close_fin {
-            let fa = mn_car_header(2, sid, 0, 0, 0).into_vec()
-            fa[3] = MN_NO_STREAM_ACK | MN_HALF_ACK | MN_CONN_HALF_ACK
-            rx.ack_bytes = .Some(move fa)
+            rx.ack_bytes = .Some(mn_car_ack_retired(cs, sid))
         } else if should_ack {
             rx.ack_bytes = .Some(mn_car_encode_stream_ack(cs, sid))
         }
@@ -441,22 +444,24 @@ pub fn mn_car_on_frame(mut cs: CarrierState, raw: [u8], now_ns: u64) -> CarrierR
         let code = (std.bytes.load_u32_be(raw, 6) & 0xffffu32).to_u16()
         match mn_st_find(cs, sid) {
             .Some(i) => {
-                if !cs.streams[i].remote_reset && !cs.streams[i].local_reset {
+                if cs.streams[i].done { cs.streams[i].remote_reset = true }
+                else if !cs.streams[i].remote_reset && !cs.streams[i].local_reset {
                     mn_st_wipe_queues(mut cs, i)
                     cs.streams[i].remote_reset = true
                     rx.stream_reset = .Some((sid, code))
                 } else if cs.streams[i].local_reset {
                     cs.streams[i].reset_acked = true
                 }
+                let armed = cs.streams[i].next_rtx_ns is .Some(_)
                 cs.streams[i].next_rtx_ns = .None
                 mn_st_maybe_done(mut cs, i)
-                mn_car_sync_rtx(mut cs)
-                if mn_car_check_fence(mut cs) { rx.half_closed = true }
+                if armed { mn_car_sync_rtx(mut cs) }
+                if mn_car_check_fence(mut cs, sid) { rx.half_closed = true }
                 rx.ack_bytes = .Some(mn_car_encode_stream_ack(cs, sid))
             }
             .None => {
-                mn_st_record_reset_tombstone(mut cs, sid)
-                if mn_car_check_fence(mut cs) { rx.half_closed = true }
+                mn_st_retire(mut cs, sid)
+                if mn_car_check_fence(mut cs, sid) { rx.half_closed = true }
                 let ra = mn_car_header(2, sid, 0, 0, 0).into_vec()
                 ra[3] = MN_NO_STREAM_ACK | MN_RST_ACK | if cs.remote_half_closed { MN_CONN_HALF_ACK } else { 0u8 }
                 rx.ack_bytes = .Some(move ra)
@@ -464,7 +469,7 @@ pub fn mn_car_on_frame(mut cs: CarrierState, raw: [u8], now_ns: u64) -> CarrierR
         }
     } else if kind == 3 {
         mn_car_apply_fence(mut cs, raw)
-        if mn_car_check_fence(mut cs) { rx.half_closed = true }
+        if mn_car_check_fence(mut cs, sid) { rx.half_closed = true }
         rx.ack_bytes = .Some(mn_car_encode_ack(cs))
     }
     rx.need_pong = kind == 4
@@ -532,7 +537,9 @@ priv fn mn_car_wipe(mut cs: CarrierState) {
     }
     cs.streams = []
     cs.stream_index = Map.new()
-    cs.remote_fence = []
+    cs.remote_fence = Map.new()
+    cs.retired = []
+    cs.completed = std.VecDeque.new()
     cs.active_streams = 0
     cs.local_active = 0
     cs.remote_active = 0
