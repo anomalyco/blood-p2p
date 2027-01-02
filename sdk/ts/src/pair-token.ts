@@ -497,11 +497,11 @@ function checkNonce32(nonce?: Uint8Array): Uint8Array {
  * from a 22-char token (or URL) or raw 16-byte token using RFC 5869 HKDF-SHA256.
  */
 export async function deriveTokenLookupKey(token: string | Uint8Array): Promise<TokenLookupKey> {
-  const owned = typeof token === "string"
-  const raw = typeof token === "string" ? parsePairToken(token) : token
-  if (raw.byteLength !== PAIR_TOKEN_BYTES) {
+  if (typeof token !== "string" && token.byteLength !== PAIR_TOKEN_BYTES) {
     throw new TokenPairError("invalid_token", `token must be ${PAIR_TOKEN_BYTES} bytes`)
   }
+  // Callers may wipe their token as soon as the operation starts. Buffer.slice aliases.
+  const raw = typeof token === "string" ? parsePairToken(token) : new Uint8Array(token)
   let prk: Uint8Array | undefined
   let lookupSeed: Uint8Array | undefined
   try {
@@ -541,7 +541,7 @@ export async function deriveTokenLookupKey(token: string | Uint8Array): Promise<
     }
     return keys
   } finally {
-    if (owned) raw.fill(0)
+    raw.fill(0)
     prk?.fill(0)
     lookupSeed?.fill(0)
   }
@@ -753,16 +753,21 @@ export class TokenPairJoiner {
 
   /** Creates a `TokenPairJoiner` and its encrypted, signed `TokenReq` frame. */
   static async start(options: TokenJoinerStartOptions): Promise<{ joiner: TokenPairJoiner; request: Uint8Array }> {
-    const joinerId = await resolveIdentity(options.joinerKey)
-    if (!ctEq(options.req.ed25519Pub, joinerId.publicKey)) {
-      throw new TokenPairError("identity_mismatch", "req.ed25519Pub does not match joinerKey")
-    }
-    const { keys, owned } = await resolveKeys(options.token)
+    // Start both snapshots synchronously. Keep ownership of derived keys even if identity fails.
+    const identity = resolveIdentity(options.joinerKey)
+    const [keyResult, idResult] = await Promise.allSettled([resolveKeys(options.token), identity])
+    if (keyResult.status === "rejected") throw keyResult.reason
+    const { keys, owned } = keyResult.value
     let nonceJ: Uint8Array | undefined
     let kReq: Uint8Array | undefined
     let body: Uint8Array | undefined
     let pt: Uint8Array | undefined
     try {
+      if (idResult.status === "rejected") throw idResult.reason
+      const joinerId = idResult.value
+      if (!ctEq(options.req.ed25519Pub, joinerId.publicKey)) {
+        throw new TokenPairError("identity_mismatch", "req.ed25519Pub does not match joinerKey")
+      }
       requireLiveKeys(keys)
       nonceJ = checkNonce32(options.nonceJ)
       const eph = await x25519KeyPair(options.ephJSeed)

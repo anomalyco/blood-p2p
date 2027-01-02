@@ -35,6 +35,27 @@ async function expectCode(p: Promise<unknown> | (() => unknown), code: TokenPair
 }
 
 describe("opencode-pair-token/1 (pure WebCrypto)", () => {
+  test("host and joiner snapshot raw tokens before the caller wipes them", async () => {
+    const s = vectors.session
+    const table = new TokenPairTable()
+    const host = Buffer.from(parsePairToken(s.token))
+    const pending = table.insert(host)
+    host.fill(0)
+    const { keys, id } = await pending
+    expect(keys.lookupPubHex).toBe(s.lookup_pub_hex)
+    const token = parsePairToken(s.token)
+    const joining = TokenPairJoiner.start({
+      token,
+      joinerKey: fromHex(s.joiner_sk_hex),
+      req: { ...s.enroll_req, ed25519Pub: fromHex(s.joiner_pub_hex) },
+    })
+    token.fill(0)
+    const { joiner, request } = await joining
+    expect((await table.claim(request)).id).toEqual(id)
+    joiner.wipe()
+    keys.wipe()
+  })
+
   test("encode, generate, and URL parsing match vectors/token-pair-v1.json", async () => {
     expect(TOKEN_PAIR_PROTOCOL).toBe("opencode-pair-token/1")
     expect(PAIR_TOKEN_BYTES).toBe(16)
