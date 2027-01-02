@@ -1,0 +1,90 @@
+/// Offline regression tests for me_dial when a tracked connection leaves ep.store
+/// and its snapshot is evicted from recent_closed.
+namespace p2p_endpoint
+
+priv fn mede_insert_pending(mut ep: Endpoint, peer_key: [u8; 32], deadline: Option<u64>, now_ns: u64) -> Option<p2p_core.ConnId>
+    needs { std.sys.Clock, std.sys.Random } {
+    let .Ok((idx, id)) = me_store_reserve_id(mut ep.store) else { return .None }
+    let made = me_make_entry(
+        ep, id, peer_key, true, false, "", .RemoteKey, .None,
+        ep.rx_high_water_bytes, ep.conn_opts.manual_rx_credit, 0u64, now_ns,
+    )
+    let .Ok(entry) = made else {
+        me_store_unreserve(mut ep.store, idx)
+        return .None
+    }
+    entry.accept_deadline = deadline
+    me_store_insert(mut ep.store, idx, id, move entry)
+    .Some(id)
+}
+
+test "ep_dial_returns_closed_after_recent_closed_eviction" {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Dns.Memory, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+    } {
+        let cfg = me_config([0x11u8; 32])
+        cfg.relay_urls = []
+        cfg.stun = .Disabled
+        cfg.udp = false
+        cfg.max_conns = ME_RECENT_CLOSED_MAX + 4
+        let .Ok(ep) = me_bind(cfg) else { assert false; return }
+        defer me_close(move ep, .None, 0u64)
+
+        let now = std.sys.Clock.now()
+        let target_key = [0x42u8; 32]
+        // Slot 0 closes first during me_run_timers; the next ME_RECENT_CLOSED_MAX
+        // expired slots close in the same step and evict its recent_closed snapshot.
+        let .Some(target_id) = mede_insert_pending(mut ep, target_key, .Some(1u64), now) else {
+            assert false
+            return
+        }
+        for i in 0u64..ME_RECENT_CLOSED_MAX {
+            let other = [0x80u8; 32]
+            other[0] = i.to_u8()
+            other[1] = 0x55u8
+            let .Some(_) = mede_insert_pending(mut ep, other, .Some(1u64), now) else {
+                assert false
+                return
+            }
+        }
+
+        let opts = me_dial_options()
+        opts.timeout_ms = 0
+        let res = me_dial(mut ep, target_key, opts)
+        assert res is .Err(.Closed)
+        assert !me_store_contains(ep.store, target_id)
+        assert !me_conn_is_closed(ep, target_id)
+        assert ep.store.recent_closed.len() == ME_RECENT_CLOSED_MAX
+    }
+}
+
+test "ep_dial_returns_closed_on_evicted_glare_redirect" {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Dns.Memory, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+    } {
+        let cfg = me_config([0x12u8; 32])
+        cfg.relay_urls = []
+        cfg.stun = .Disabled
+        cfg.udp = false
+        let .Ok(ep) = me_bind(cfg) else { assert false; return }
+        defer me_close(move ep, .None, 0u64)
+
+        let now = std.sys.Clock.now()
+        let target_key = [0x43u8; 32]
+        let .Some(target_id) = mede_insert_pending(mut ep, target_key, .None, now) else {
+            assert false
+            return
+        }
+        let gone_id = p2p_core.ConnId { slot: 99u32, gen: 999u64 }
+        me_store_push_glare(mut ep.store, target_id, gone_id)
+
+        let opts = me_dial_options()
+        opts.timeout_ms = 0
+        let res = me_dial(mut ep, target_key, opts)
+        assert res is .Err(.Closed)
+        assert !me_store_contains(ep.store, gone_id)
+        assert !me_conn_is_closed(ep, gone_id)
+    }
+}

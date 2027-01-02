@@ -3099,6 +3099,41 @@ test "ep_net_ipv6_loopback" {
     }
 }
 
+test "ep_net_reuse_receive_limits" {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+    } {
+        let rl = ment_relay_new(ment_sig_cfg(p2p_relay.MR_SIG_DEFAULT_MAX_TX_BUF))?
+        defer ment_relay_close(move rl)
+        let url = ment_relay_url(rl)
+        let a = ment_bind_auth(mut rl, ment_cfg([0xE1; 32], [url.clone()], false))?
+        defer me_close(move a, .None, 0u64)
+        let b = ment_bind_auth(mut rl, ment_cfg([0xE2; 32], [url], false))?
+        defer me_close(move b, .None, 0u64)
+        let ids = ment_connect_pair(mut rl, mut a, mut b, "reuse/1", false)
+        let .Some(pair) = ids else { assert false; return }
+        let peer = me_public_key(a)
+        let opts = me_dial_options()
+        opts.protocol = "reuse/1"
+        opts.rx_high_water_bytes = .Some(1024u64)
+        assert me_dial_start(mut b, peer, opts) is .Err(.ProtocolConflict)
+        assert me_dial(mut b, peer, opts) is .Err(.ProtocolConflict)
+
+        let co = me_conn_options()
+        co.max_stream_rx_bytes = 1024u64
+        opts.conn = .Some(me_clone_conn_opts(co))
+        opts.rx_high_water_bytes = .None
+        assert me_dial_start(mut b, peer, opts) is .Err(.ProtocolConflict)
+        opts.rx_high_water_bytes = .Some(ME_DEFAULT_RX_HIGH_WATER)
+        assert me_dial(mut b, peer, opts) is .Ok(c) && c.id == pair.1
+        co.max_rx_bytes = 4096u64
+        opts.conn = .Some(co)
+        assert me_dial(mut b, peer, opts) is .Err(.ProtocolConflict)
+        assert ment_send_recv_seq(mut rl, mut a, mut b, pair.0, pair.1, 0u16, 1u64, "still live")
+    }
+}
+
 test "ep_net_fix_security_regressions" {
     provide {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
