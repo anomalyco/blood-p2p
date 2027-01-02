@@ -111,14 +111,25 @@ priv fn mn_origin_stale(c: P2pConn, origin: Option<(u64, u64)>) -> bool {
     false
 }
 
+// Raw peers have no carrier identity proof. A certificate change needs a new
+// connection and a fresh application authentication decision. Check both SDP
+// directions before consuming glare, origin or ICE state.
+priv fn mn_check_description(c: P2pConn, d: p2p_ice.SdpDesc) fails { p2p_core.P2pErr } {
+    if c.raw {
+        if c.remote_fp is .Some(fp) && fp != d.fingerprint { fail .BadAuth }
+    } else if d.max_message_size > 0 && d.max_message_size < MN_HEADER + 96 {
+        // RFC 8841: zero means unlimited. The direct identity proof needs 110 bytes.
+        fail .InvalidFormat
+    }
+}
+
 pub fn mn_on_offer(mut c: P2pConn, sdp_raw: str, now_ns: u64) -> Result<(str, Vec<P2pAction>), p2p_core.P2pErr> needs { crypto.Crypto } {
     if c.phase == .Closed || c.phase == .Draining { return .Err(.Closed) }
     // Glare resolution: initiator is impolite (keeps its pending offer);
     // responder is polite (yields its pending offer and answers).
     if c.awaiting_answer && c.initiator { return .Err(.BadState) }
     let d = p2p_ice.mi_sdp_decode(sdp_raw) catch { e => return .Err(e) }
-    // RFC 8841: zero means unlimited. The direct identity proof needs 110 bytes.
-    if !c.raw && d.max_message_size > 0 && d.max_message_size < MN_HEADER + 96 { return .Err(.InvalidFormat) }
+    mn_check_description(c, d) catch { e => return .Err(e) }
     let origin = mn_sdp_origin(sdp_raw)
     if mn_origin_stale(c, origin) { return .Err(.BadState) }
     let client = if d.setup == .Actpass && c.remote_fp is .Some(_) { c.client }
@@ -135,8 +146,7 @@ pub fn mn_on_answer(mut c: P2pConn, sdp_raw: str, now_ns: u64) -> Result<Vec<P2p
     if c.phase == .Closed || c.phase == .Draining { return .Err(.Closed) }
     if !c.awaiting_answer { return .Err(.BadState) }
     let d = p2p_ice.mi_sdp_decode(sdp_raw) catch { e => return .Err(e) }
-    // RFC 8841: zero means unlimited. The direct identity proof needs 110 bytes.
-    if !c.raw && d.max_message_size > 0 && d.max_message_size < MN_HEADER + 96 { return .Err(.InvalidFormat) }
+    mn_check_description(c, d) catch { e => return .Err(e) }
     if d.setup == .Actpass { return .Err(.InvalidFormat) }
     let origin = mn_sdp_origin(sdp_raw)
     if mn_origin_stale(c, origin) { return .Err(.BadState) }

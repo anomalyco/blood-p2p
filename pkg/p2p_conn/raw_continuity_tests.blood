@@ -1,0 +1,36 @@
+namespace p2p_conn
+
+test "raw renegotiation pins both fingerprints without consuming the pending offer" { provide { crypto.Unaudited } {
+    let left = mn_test_config(true)
+    let right = mn_test_config(false)
+    left.raw_datachannel_mode = true
+    right.raw_datachannel_mode = true
+    let p = mn_pair(left, right)
+    defer mn_test_wipe(mut p)
+    mn_upgrade(mut p)
+    let origin = p.b.remote_origin
+    let gen = p2p_ice.mi_gen(p.b.ice)
+    left.ice_ufrag = "freshA"
+    left.ice_pwd = "freshPassword1234567890"
+    left.ed25519_seed = [91u8; 32]
+    let stranger = mn_new(left, [90u8; 32], 1797700000, p.now)
+    defer mn_wipe(mut stranger)
+    let (replacement, _) = mn_create_offer(mut stranger, p.now)
+    assert mn_on_offer(mut p.b, replacement, p.now) is .Err(.BadAuth)
+    assert p.b.remote_origin == origin && p2p_ice.mi_gen(p.b.ice) == gen
+    assert p.b.remote_fp == .Some(p.a.cert.fingerprint)
+
+    let (offer, _) = mn_create_offer(mut p.a, p.now)
+    right.ed25519_seed = [92u8; 32]
+    let other = mn_new(right, [95u8; 32], 1797700000, p.now)
+    defer mn_wipe(mut other)
+    let .Ok((bad, _)) = mn_on_offer(mut other, offer, p.now) else { assert false; return }
+    assert mn_on_answer(mut p.a, bad, p.now) is .Err(.BadAuth)
+    assert p.a.awaiting_answer && p.a.remote_fp == .Some(p.b.cert.fingerprint)
+    let .Ok((answer, _)) = mn_on_offer(mut p.b, offer, p.now) else { assert false; return }
+    assert mn_on_answer(mut p.a, answer, p.now) is .Ok(_)
+    let (status, packets) = mn_send(mut p.a, 1, "original", p.now)
+    assert status == .Sent
+    mn_route(mut p, true, move packets)
+    assert p.right.frames.len() == 1 && p.right.connected.len() == 1
+}}

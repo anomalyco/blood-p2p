@@ -29,6 +29,8 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture and design over
 
 ## Security and migration
 
+- The Blood raw DataChannel client keeps the first remote DTLS certificate fingerprint across renegotiation. To rotate certificates, open a new connection and authenticate it at the application layer. First contact still requires application authentication.
+
 - Native and WASM FFI callers should pass 64 bytes to `bp_conn_new`: the identity seed followed by 32 fresh cryptographically random bytes for each connection. The 32-byte shortcut separates engines within a running instance only. Never reuse a master seed across process or module restarts. Bun supplies fresh randomness automatically.
 
 - `p2p_endpoint.me_config` starts dial-only. Set `cfg.listen = true` to receive new offers. Set `authorize` or `manual_authorize` to enforce your application's admission policy. At this point the peer key is a signaling claim. `me_authorize_offer` returns a provisional handle; wait for `Connected`. Automatic `IncomingConn` and `me_accept` delivery now wait for connection establishment. Raw DataChannels require application authentication.
