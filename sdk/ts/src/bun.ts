@@ -441,6 +441,8 @@ export class PeerStream implements StreamLike {
   private rxFrames = 0
   private failure?: Error
   private localClosed = false
+  private finSent = false
+  private pendingReads = 0
   private _rxBytes = 0
   private _pendingCredit = 0
 
@@ -476,11 +478,20 @@ export class PeerStream implements StreamLike {
       this._onConsumed(immediate.byteLength)
       return Promise.resolve(immediate)
     }
-    return this._rx.shift().then((chunk) => {
+    return this.readPending()
+  }
+
+  private async readPending(): Promise<Uint8Array | null> {
+    this.pendingReads++
+    try {
+      const chunk = await this._rx.shift()
       if (this.failure) throw this.failure
       if (chunk !== null) this._onConsumed(chunk.byteLength)
       return chunk
-    })
+    } finally {
+      this.pendingReads--
+      this.releaseIfFinished()
+    }
   }
 
   /** Half-closes the local send side of this stream (after any queued TX frames drain). */
@@ -537,12 +548,29 @@ export class PeerStream implements StreamLike {
       if (this._rx.isClosed) this._rx = new AsyncQueue<Uint8Array>()
     }
     this._rx.close(err)
+    if (!err) this.releaseIfFinished()
+  }
+
+  /** @internal */
+  _finSent(): void {
+    this.finSent = true
+    this.releaseIfFinished()
+  }
+
+  private releaseIfFinished(): void {
+    if (this.finSent && this._rx.isClosed && this.rxFrames === 0 && this.pendingReads === 0) {
+      this.conn._releaseStream(this)
+    }
   }
 
   private _onConsumed(n: number): void {
     this.rxFrames--
     this.conn._releaseRx(1, n)
-    if (n <= 0) return
+    if (n > 0) this.returnCredit(n)
+    if (this.rxFrames === 0) this.releaseIfFinished()
+  }
+
+  private returnCredit(n: number): void {
     this._rxBytes = this._rxBytes > n ? this._rxBytes - n : 0
     if (this.conn.rawDataChannel || this.conn.closed) return
     this._pendingCredit += n
@@ -1067,7 +1095,7 @@ export class PeerConn {
         const sendFin = q.finPending
         this.txQueues.delete(streamId)
         if (sendFin && !this._closed && this._handle !== 0n) {
-          this.ep._lib.bp_conn_close_stream(this.ep._engine, this._handle, streamId, now)
+          this.sendStreamFin(streamId, now)
           sentAny = true
         }
       } else if (q.head > 512 && q.head * 2 >= q.items.length) {
@@ -1093,8 +1121,19 @@ export class PeerConn {
       q.finPending = true
       return
     }
-    this.ep._lib.bp_conn_close_stream(this.ep._engine, this._handle, streamId, nowNs())
+    this.sendStreamFin(streamId, nowNs())
     this.ep._pollAndSchedule(this)
+  }
+
+  private sendStreamFin(streamId: number, now: bigint): void {
+    if (this.ep._lib.bp_conn_close_stream(this.ep._engine, this._handle, streamId, now) === BP_OK) {
+      this.streams.get(streamId)?._finSent()
+    }
+  }
+
+  /** @internal */
+  _releaseStream(stream: PeerStream): void {
+    if (this.streams.get(stream.id) === stream) this.streams.delete(stream.id)
   }
 
   /** @internal */

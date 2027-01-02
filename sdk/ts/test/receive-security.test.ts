@@ -19,6 +19,54 @@ async function pair(run: (a: PeerConn, b: PeerConn) => Promise<void>, window = 6
   }
 }
 
+test("finished streams leave both maps after the last frame and FIN", () =>
+  pair(async (a, b) => {
+    for (let i = 0; i < 32; i++) {
+      const s = a.openStream()
+      await s.write(new Uint8Array([i]))
+      s.close()
+      const r = (await b.acceptStream())!
+      r.close()
+      expect(await s.read()).toBeNull()
+      expect(a["streams"].size).toBe(0)
+      expect(b["streams"].get(r.id)).toBe(r)
+      expect(await r.read()).toEqual(new Uint8Array([i]))
+      expect(await r.read()).toBeNull()
+      expect(b["streams"].size).toBe(0)
+    }
+  }))
+
+test("reset can still invalidate an empty frame handed to a pending reader after both FINs", () =>
+  pair(async (a) => {
+    const s = a.openStream()
+    const read = s.read()
+    expect(a._onFrame(s.id, new Uint8Array())).toBe(true)
+    a._onStreamHalfClosed(s.id)
+    s.close()
+    a._onStreamReset(s.id, 42)
+    await expect(read).rejects.toBeInstanceOf(StreamResetError)
+    expect(a["streams"].size).toBe(0)
+    expect(a["unreadFrames"]).toBe(0)
+  }))
+
+test("queued FIN keeps the stream until blocked writes drain", () =>
+  pair(async (a, b) => {
+    const s = a.openStream()
+    await s.write(new Uint8Array(4096))
+    const next = s.write(new Uint8Array([9]))
+    s.close()
+    const r = (await b.acceptStream())!
+    r.close()
+    expect(await s.read()).toBeNull()
+    expect(a["streams"].get(s.id)).toBe(s)
+    expect((await r.read())?.length).toBe(4096)
+    await next
+    expect(await r.read()).toEqual(new Uint8Array([9]))
+    expect(await r.read()).toBeNull()
+    expect(a["streams"].size).toBe(0)
+    expect(b["streams"].size).toBe(0)
+  }, 4096))
+
 test("empty frames exhaust the stream budget and abort instead of silently dropping data", () =>
   pair(async (a, b) => {
     const s = a.openStream()
