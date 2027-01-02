@@ -2,6 +2,7 @@ Package {
     name: "p2p_endpoint"
     caps: [.Fs, .Random, .Clock, .Net]
     test_caps: [.Fs, .Random, .Clock, .Net]
+    ffi: Ffi { symbols: [] }
     deps: [
         Dep { name: "crypto", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/crypto" }, caps: [] }
         Dep { name: "dtls", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/dtls" }, caps: [] }

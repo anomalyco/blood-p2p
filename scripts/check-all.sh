@@ -40,4 +40,59 @@ if grep -RIn --include='package.blood' -E 'caps: \[[^]]*\]' "${CORE_PKGS[@]}" | 
   echo "error: core package may only carry .Fs (propagated from pkg/tls)" >&2; exit 1
 fi
 
+echo "==> external .Git consumer check (p2p_endpoint)"
+if git rev-parse --verify HEAD >/dev/null 2>&1; then
+  EXT_TMP="$(mktemp -d "${TMPDIR:-/tmp}/p2p-ext-check.XXXXXX")"
+  trap 'rm -rf "$EXT_TMP"' EXIT
+  EXT_REV="$(git rev-parse HEAD)"
+  EXT_TC="$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' workspace.blood | head -n 1)"
+  # shellcheck disable=SC1091
+  source "$ROOT/scripts/blood-rev"
+  mkdir -p "$EXT_TMP/ws/pkg/consumer" "$EXT_TMP/db"
+  chmod 700 "$EXT_TMP/db"
+  cat > "$EXT_TMP/ws/workspace.blood" <<EOF
+Workspace {
+    toolchain: "$EXT_TC"
+    members: ["pkg/consumer"]
+    default: ["pkg/consumer"]
+    grants: [
+        Grant { via: ["p2p_conn", "p2p_dtls"], source: .Git { url: "file://$ROOT", path: "pkg/p2p_dtls" }, caps: [.Fs] }
+        Grant { via: ["p2p_conn", "p2p_sctp"], source: .Git { url: "file://$ROOT", path: "pkg/p2p_sctp" }, caps: [.Fs] }
+        Grant { via: ["p2p_core", "tls"], source: .Blood, caps: [.Fs] }
+    ]
+}
+EOF
+  cat > "$EXT_TMP/ws/pkg/consumer/package.blood" <<EOF
+Package {
+    name: "consumer"
+    caps: [.Fs, .Random, .Clock, .Net]
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "crypto", source: .Git { url: "https://github.com/${BLOOD_REPO}.git", rev: "$BLOOD_CRYPTO_REV", path: "pkg/crypto" }, caps: [] }
+        Dep { name: "dtls", source: .Git { url: "https://github.com/${BLOOD_REPO}.git", rev: "$BLOOD_CRYPTO_REV", path: "pkg/dtls" }, caps: [] }
+        Dep { name: "p2p_core", source: .Git { url: "file://$ROOT", rev: "$EXT_REV", path: "pkg/p2p_core" }, caps: [.Fs] }
+        Dep { name: "p2p_conn", source: .Git { url: "file://$ROOT", rev: "$EXT_REV", path: "pkg/p2p_conn" }, caps: [.Fs] }
+        Dep { name: "p2p_ice", source: .Git { url: "file://$ROOT", rev: "$EXT_REV", path: "pkg/p2p_ice" }, caps: [.Fs] }
+        Dep { name: "p2p_stun", source: .Git { url: "file://$ROOT", rev: "$EXT_REV", path: "pkg/p2p_stun" }, caps: [.Fs] }
+        Dep { name: "p2p_relay", source: .Git { url: "file://$ROOT", rev: "$EXT_REV", path: "pkg/p2p_relay" }, caps: [.Fs] }
+        Dep { name: "p2p_endpoint", source: .Git { url: "file://$ROOT", rev: "$EXT_REV", path: "pkg/p2p_endpoint" }, allow_ffi: true, caps: [.Fs, .Random, .Clock, .Net] }
+    ]
+}
+EOF
+  cat > "$EXT_TMP/ws/pkg/consumer/main.blood" <<'EOF'
+namespace consumer
+pub fn tune(ep: p2p_endpoint.Endpoint) needs { std.os.Libc } {
+    p2p_endpoint.me_tune_udp(ep)
+}
+EOF
+  (
+    cd "$EXT_TMP/ws"
+    BLOOD_PKG_ALLOW_LOCAL=1 "$BLOOD" --no-color pkg update
+    BLOOD_PKG_ALLOW_LOCAL=1 "$BLOOD" --no-color --frozen --db "$EXT_TMP/db" check --all-errors .
+    BLOOD_PKG_ALLOW_LOCAL=1 "$BLOOD" --no-color --frozen --db "$EXT_TMP/db" lint .
+  )
+  rm -rf "$EXT_TMP"
+  trap - EXIT
+fi
+
 echo "==> all checks passed"

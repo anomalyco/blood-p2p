@@ -15,7 +15,7 @@ Package {
         Dep { name: "p2p_stun", caps: [.Fs] }
         Dep { name: "p2p_relay", caps: [.Fs] }
         Dep { name: "p2p_conn", caps: [.Fs] }
-        Dep { name: "p2p_endpoint", caps: [.Fs, .Random, .Clock, .Net] }
+        Dep { name: "p2p_endpoint", allow_ffi: true, caps: [.Fs, .Random, .Clock, .Net] }
     ]
     batches: [
         Batch { name: "p2p_probe", include: ["pkg/p2p_probe/*.blood"], exclude: ["pkg/p2p_probe/*_tests.blood"] }
