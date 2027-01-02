@@ -1518,6 +1518,18 @@ export class PeerEndpoint {
       throw new RangeError("rxHighWaterBytes must be a positive safe integer")
     }
     const acceptCfg = options.acceptPool !== undefined ? encodeAcceptConfig(options.acceptPool) : null
+    const relayUrls = resolveRelayUrls(options)
+    const offline = relayUrls.length === 0
+    const bindHost = options.bindHost ?? "0.0.0.0"
+    const bindHostV6 = options.bindHostV6 ?? "::"
+    const udpEnabled = options.udp !== false
+    const wantV6 = udpEnabled && (options.ipv6 ?? (options.bindHostV6 !== undefined || bindHost === "0.0.0.0"))
+    const { ifaces, primaryBe, hasLoopback } = udpEnabled
+      ? collectLocalIfaces(bindHost)
+      : { ifaces: [] as LocalIface[], primaryBe: 0, hasLoopback: false }
+    const ifacesV6 = wantV6 ? collectLocalIfacesV6(bindHostV6) : []
+    const identity = await identityFromSeed(options.secretKey)
+
     const engine = lib.bp_engine_new(maxConns)
     if (engine === 0n) throw new Error(`bp_engine_new(${maxConns}) failed`)
     let acceptPool = 0n
@@ -1528,20 +1540,11 @@ export class PeerEndpoint {
         throw new Error("bp_accept_new failed (invalid acceptPool config)")
       }
     }
-    const relayUrls = resolveRelayUrls(options)
-    const offline = relayUrls.length === 0
-
-    const identity = await identityFromSeed(options.secretKey)
-    const bindHost = options.bindHost ?? "0.0.0.0"
-    const bindHostV6 = options.bindHostV6 ?? "::"
-    const wantV6 = options.ipv6 ?? (options.bindHostV6 !== undefined || bindHost === "0.0.0.0")
-    const { ifaces, primaryBe, hasLoopback } = collectLocalIfaces(bindHost)
-    const ifacesV6 = wantV6 ? collectLocalIfacesV6(bindHostV6) : []
 
     let ep: PeerEndpoint | null = null
     let udp: UdpSock | null = null
     let udp6: UdpSock | null = null
-    if (options.udp !== false) {
+    if (udpEnabled) {
       try {
         udp = await Bun.udpSocket({
           hostname: bindHost,
@@ -1585,7 +1588,7 @@ export class PeerEndpoint {
 
     ep = new PeerEndpoint(
       lib, engine, identity, options.secretKey, bindHost, bindHostV6,
-      udp, udp6, ifaces, ifacesV6, primaryBe, hasLoopback, acceptPool, relayUrls, options,
+      udp, udp6, ifaces, udp6 ? ifacesV6 : [], primaryBe, hasLoopback, acceptPool, relayUrls, options,
     )
     try {
       const stunAddr = options.stunAddr === undefined ? (offline ? false : DEFAULT_STUN_ADDR) : options.stunAddr
@@ -1809,9 +1812,10 @@ export class PeerEndpoint {
   /**
    * Refreshes local network interfaces and triggers a local ICE restart (replacing
    * local candidates and trickling the refreshed set) on every live connection.
+   * No-op when UDP is disabled (`udp: false`).
    */
   onNetworkChange(): void {
-    if (this.closed) return
+    if (this.closed || !this.udp) return
     const v4 = collectLocalIfaces(this.bindHost)
     this.ifaces = v4.ifaces
     this.primaryIpBe = v4.primaryBe
