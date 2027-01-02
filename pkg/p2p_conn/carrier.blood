@@ -31,14 +31,13 @@ pub struct CarrierState {
     priv half_close_acked: bool
     priv remote_end_set: bool
     priv remote_fence: Map<u16, u32>
-    priv retired: Vec<u64> = []
-    priv final_bits: Vec<u64> = []
+    priv retired: std.BitSet = std.BitSet.new()
+    priv final_bits: std.BitSet = std.BitSet.new()
     priv final_pages: Vec<Vec<u32>> = []
     priv completed: std.VecDeque<u16> = std.VecDeque.new()
     priv local_candidates: u64 = 32768
     priv next_local_stream: u16
     priv rr_cursor: u64
-    priv next_done_seq: u64
     priv manual_rx_credit: bool
     priv peer_wants_fc: bool
     priv peer_init_rx_win: Option<u64>
@@ -77,7 +76,7 @@ pub fn mn_car_new(max_tx_bytes: u64, max_rx_bytes: u64) -> CarrierState {
         tx_bytes: 0, rx_bytes: 0, tx_msgs: 0, rx_msgs: 0, rto_ms: MN_RTO_MS, next_rtx_ns: .None,
         conn_rto_ms: MN_RTO_MS, conn_rtx_ns: .None,
         remote_half_closed: false, local_half_closed: false, half_close_sent: false, half_close_acked: false,
-        remote_end_set: false, remote_fence: Map.new(), next_local_stream: 0, rr_cursor: 0, next_done_seq: 0,
+        remote_end_set: false, remote_fence: Map.new(), next_local_stream: 0, rr_cursor: 0,
         manual_rx_credit: false, peer_wants_fc: false, peer_init_rx_win: .None,
         init_win_pending: false, next_fc_rtx_ns: .None, fc_rtx_ms: 0,
     }
@@ -106,7 +105,9 @@ pub fn mn_car_encode_stream_ack(cs: CarrierState, stream_id: u16) -> Vec<u8> {
     let conn_flag: u8 = if cs.remote_half_closed { MN_CONN_HALF_ACK } else { 0u8 }
     match mn_st_find(cs, stream_id) {
         .None => {
-            if mn_st_final(cs, stream_id) is .Some(seq) {
+            let n = stream_id.to_u64()
+            if cs.final_bits.get(n) {
+                let seq = cs.final_pages[n / 256][n % 256]
                 let ack = mn_car_header(2, stream_id, 0, seq, 0).into_vec()
                 ack[3] = MN_HALF_ACK | conn_flag
                 return ack
@@ -394,9 +395,13 @@ pub fn mn_car_on_frame(mut cs: CarrierState, raw: [u8], now_ns: u64) -> CarrierR
     if kind == 1 || kind == 7 {
         let seq = std.bytes.load_u32_be(raw, 6)
         let should_ack = true
-        let post_close_fin = false
-        if mn_st_final(cs, sid) is .Some(_) {
-            rx.ack_bytes = .Some(mn_car_encode_stream_ack(cs, sid))
+        if kind == 7 && cs.remote_half_closed && mn_st_find(cs, sid) is .None {
+            let _ = cs.retired.set(sid.to_u64())
+        }
+        if cs.final_bits.get(sid.to_u64()) || (kind == 7 && mn_st_retired(cs, sid)) {
+            let reply = mn_car_encode_stream_ack(cs, sid)
+            if kind == 7 { reply[3] = reply[3] | MN_HALF_ACK }
+            rx.ack_bytes = .Some(move reply)
             return rx
         }
         if kind == 1 {
@@ -404,15 +409,10 @@ pub fn mn_car_on_frame(mut cs: CarrierState, raw: [u8], now_ns: u64) -> CarrierR
         } else {
             let idx_opt = mn_st_find(cs, sid)
             if idx_opt is .None {
-                if cs.remote_half_closed || mn_st_retired(cs, sid) {
-                    mn_st_retire(mut cs, sid)
-                    post_close_fin = true
-                } else {
-                    let allowed = !cs.remote_end_set || mn_car_fence_of(cs, sid) == .Some(seq)
-                    if allowed && p2p_core.mc_seq32_le(0u32, seq) {
-                        idx_opt = mn_st_create(mut cs, sid, false)
-                        should_ack = idx_opt is .Some(_)
-                    }
+                let allowed = !cs.remote_end_set || mn_car_fence_of(cs, sid) == .Some(seq)
+                if allowed && p2p_core.mc_seq32_le(0u32, seq) {
+                    idx_opt = mn_st_create(mut cs, sid, false)
+                    should_ack = idx_opt is .Some(_)
                 }
             }
             if idx_opt is .Some(i) {
@@ -431,9 +431,7 @@ pub fn mn_car_on_frame(mut cs: CarrierState, raw: [u8], now_ns: u64) -> CarrierR
         }
         mn_car_finish_stream_rx(mut cs, sid, mut rx)
         if mn_car_check_fence(mut cs, sid) { rx.half_closed = true }
-        if post_close_fin {
-            rx.ack_bytes = .Some(mn_car_ack_retired(cs, sid))
-        } else if should_ack {
+        if should_ack {
             rx.ack_bytes = .Some(mn_car_encode_stream_ack(cs, sid))
         }
     } else if kind == 8 {
@@ -456,7 +454,7 @@ pub fn mn_car_on_frame(mut cs: CarrierState, raw: [u8], now_ns: u64) -> CarrierR
                 rx.ack_bytes = .Some(mn_car_encode_stream_ack(cs, sid))
             }
             .None => {
-                mn_st_retire(mut cs, sid)
+                let _ = cs.retired.set(sid.to_u64())
                 if mn_car_check_fence(mut cs, sid) { rx.half_closed = true }
                 let ra = mn_car_header(2, sid, 0, 0, 0).into_vec()
                 ra[3] = MN_NO_STREAM_ACK | MN_RST_ACK | if cs.remote_half_closed { MN_CONN_HALF_ACK } else { 0u8 }
@@ -534,8 +532,8 @@ priv fn mn_car_wipe(mut cs: CarrierState) {
     cs.streams = []
     cs.stream_index = Map.new()
     cs.remote_fence = Map.new()
-    cs.retired = []
-    cs.final_bits = []
+    cs.retired = std.BitSet.new()
+    cs.final_bits = std.BitSet.new()
     cs.final_pages = []
     cs.completed = std.VecDeque.new()
     cs.active_streams = 0

@@ -47,7 +47,6 @@ pub struct CarrierStream {
     rto_ms: u64
     next_rtx_ns: Option<u64>
     done: bool
-    done_seq: u64
     priv tx_sent_bytes: u64
     priv tx_max_data: u64
     priv tx_fc_active: bool
@@ -72,7 +71,7 @@ priv fn mn_st_new(id: u16, local: bool) -> CarrierStream {
         local_reset: false, reset_code: 0, reset_acked: false,
         remote_end: .None, remote_fin: false, remote_reset: false,
         local_opened: local, rx_announced: local, rto_ms: MN_RTO_MS, next_rtx_ns: .None,
-        done: false, done_seq: 0,
+        done: false,
         tx_sent_bytes: 0, tx_max_data: 0, tx_fc_active: false, tx_win_seen: false,
         rx_delivered_bytes: 0, rx_consumed_bytes: 0, rx_max_data: 0, rx_win_sent: false,
         rx_win_pending: false,
@@ -127,38 +126,11 @@ priv fn mn_st_wipe_queues(mut cs: CarrierState, i: u64) {
     cs.streams[i].rx_bytes = 0
 }
 
-// Full stream state is evictable, but the wire has no generation field.
-// Keep one bit per retired ID until teardown (8 KiB, allocated lazily).
+// Wire IDs have no generation. Keep retired IDs for the connection lifetime.
+// Only graceful eviction needs a cumulative ACK. Its presence bit distinguishes
+// wrapped zero from a reset; sequence storage is paged (256 × 1 KiB maximum).
 priv fn mn_st_retired(cs: CarrierState, sid: u16) -> bool {
-    let n = sid.to_u64()
-    !cs.retired.is_empty() && (cs.retired[n / 64] & (1u64 << (n % 64))) != 0
-}
-
-priv fn mn_st_retire(mut cs: CarrierState, sid: u16) {
-    if cs.retired.is_empty() { cs.retired = Vec.filled(1024, 0u64) }
-    let n = sid.to_u64()
-    cs.retired[n / 64] = cs.retired[n / 64] | (1u64 << (n % 64))
-}
-
-// Each graceful retirement needs all 32 sequence bits (including wrapped
-// zero). Allocate 1 KiB pages on demand, at most 256 pages + 8 KiB of bits.
-// Early resets and unknown post-close FINs only need the retired bitmap.
-priv fn mn_st_save_final(mut cs: CarrierState, sid: u16, seq: u32) {
-    if cs.final_bits.is_empty() {
-        cs.final_bits = Vec.filled(1024, 0u64)
-        for _ in 0u64..256 { cs.final_pages.push([]) }
-    }
-    let n = sid.to_u64()
-    let page = n / 256
-    if cs.final_pages[page].is_empty() { cs.final_pages[page] = Vec.filled(256, 0u32) }
-    cs.final_pages[page][n % 256] = seq
-    cs.final_bits[n / 64] = cs.final_bits[n / 64] | (1u64 << (n % 64))
-}
-
-priv fn mn_st_final(cs: CarrierState, sid: u16) -> Option<u32> {
-    let n = sid.to_u64()
-    if cs.final_bits.is_empty() || (cs.final_bits[n / 64] & (1u64 << (n % 64))) == 0 { return .None }
-    .Some(cs.final_pages[n / 256][n % 256])
+    cs.retired.get(sid.to_u64())
 }
 
 // An empty stream has no DATA to announce it. Fence its pending FIN so
@@ -187,14 +159,6 @@ priv fn mn_car_encode_conn_fin(cs: CarrierState) -> Vec<u8> {
     b.into_vec()
 }
 
-// A FIN can be retried after the full tombstone was evicted and its ACK
-// lost. Acknowledge closure without inventing a cumulative DATA sequence.
-priv fn mn_car_ack_retired(cs: CarrierState, sid: u16) -> Vec<u8> {
-    let ack = mn_car_header(2, sid, 0, 0, 0).into_vec()
-    ack[3] = MN_NO_STREAM_ACK | MN_HALF_ACK | if cs.remote_half_closed { MN_CONN_HALF_ACK } else { 0u8 }
-    ack
-}
-
 priv fn mn_st_remove(mut cs: CarrierState, i: u64) {
     let last = cs.streams.len() - 1
     let sid = cs.streams[i].id
@@ -214,10 +178,14 @@ priv fn mn_st_evict_done(mut cs: CarrierState) -> bool {
     // can never be pending in a valid fence. Queue IDs survive swap removal.
     let .Some(sid) = cs.completed.pop_front() else { return false }
     let .Some(i) = mn_st_find(cs, sid) else { return false }
-    mn_st_retire(mut cs, sid)
+    let n = sid.to_u64()
+    let _ = cs.retired.set(n)
     if cs.streams[i].remote_fin && !cs.streams[i].remote_reset {
-        let seq = cs.streams[i].expected_rx_seq
-        mn_st_save_final(mut cs, sid, seq)
+        let page = n / 256
+        for _ in cs.final_pages.len()..(page + 1) { cs.final_pages.push([]) }
+        if cs.final_pages[page].is_empty() { cs.final_pages[page] = Vec.filled(256, 0u32) }
+        cs.final_pages[page][n % 256] = cs.streams[i].expected_rx_seq
+        let _ = cs.final_bits.set(n)
     }
     mn_st_remove(mut cs, i)
     true
@@ -262,8 +230,6 @@ priv fn mn_st_maybe_done(mut cs: CarrierState, i: u64) {
     if finished {
         cs.streams[i].done = true
         cs.completed.push_back(cs.streams[i].id)
-        cs.next_done_seq = cs.next_done_seq.saturating_add(1)
-        cs.streams[i].done_seq = cs.next_done_seq
         if local_opened && cs.local_active > 0 { cs.local_active -= 1 }
         else if !local_opened && cs.remote_active > 0 { cs.remote_active -= 1 }
         if cs.active_streams > 0 { cs.active_streams -= 1 }

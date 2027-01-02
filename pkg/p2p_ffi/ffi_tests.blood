@@ -89,10 +89,14 @@ test "ffi: version, engine bounds, and handle lifecycle" {
     // Engine capacity enforced.
     assert bp_conn_new(e1, 1u32, 0u32, t_seed(3u8), T_SECS, 1u64) == 0u64
 
-    // Cross-engine handle rejected.
+    // Both engines have a live connection in slot zero.
+    let other = bp_conn_new(e2, 1u32, 0u32, t_seed(1u8), T_SECS, 1u64)
+    assert other != 0u64 && other != c1
+    assert bp_conn_phase(e1, other) == p2p_ffi_core.BP_ERR_INVALID
     assert bp_conn_phase(e2, c1) == p2p_ffi_core.BP_ERR_INVALID
     assert bp_conn_free(e2, c1) == p2p_ffi_core.BP_ERR_INVALID
     assert bp_conn_next_deadline_ns(e2, c1) == p2p_ffi_core.BP_NO_DEADLINE
+    assert bp_conn_phase(e2, other) == 0i32
     assert bp_conn_phase(e1, c1) == 0i32
     assert bp_conn_phase(e1, 0u64) == p2p_ffi_core.BP_ERR_INVALID
 
@@ -911,7 +915,7 @@ test "ffi: 32-byte seed separates connections across engines and reused slots" {
     let n = bp_conn_create_offer(other, first, 101u64, mut dst)
     assert n > 16i32
     assert !t_bytes_eq(o1.view_range(0u64, n1.to_u64()), buf.view_range(0u64, n.to_u64()))
-    // Reusing slot 0 after closing c1 still gets fresh creds via next_gen.
+    // Reusing slot 0 after closing c1 still gets fresh credentials.
     assert bp_conn_free(eng, c1) == p2p_ffi_core.BP_OK
     let c3 = bp_conn_new(eng, 1u32, 0u32, seed, T_SECS, 100u64)
     let o3 = std.bytes.Bytes.zeroed(4096u64)

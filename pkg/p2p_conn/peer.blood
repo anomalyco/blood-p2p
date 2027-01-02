@@ -495,9 +495,7 @@ priv fn mn_try_send(mut c: P2pConn, stream_id: u16, bytes: [u8], now_ns: u64) ->
     }
     // A relay send may need replay on the channel, and vice versa.
     if bytes.len() > mn_relay_max_payload(c) { return (.InvalidFormat, []) }
-    // Credit replenishes only after delivery of a whole frame. Waiting for
-    // WINDOW_UPDATE cannot make a frame larger than the peer's window fit.
-    if c.carrier.peer_init_rx_win is .Some(win) && bytes.len() > win { return (.InvalidFormat, []) }
+    if bytes.len() > mn_peer_frame_window(c) { return (.InvalidFormat, []) }
     let via = c.path.via_channel
     match mn_car_enqueue_inner(mut c.carrier, stream_id, bytes, now_ns) {
         .Err(status) => (status, [])

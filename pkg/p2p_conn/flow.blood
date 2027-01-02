@@ -218,6 +218,12 @@ priv fn mn_fc_init_stream(cs: CarrierState, mut st: CarrierStream) {
     }
 }
 
+/// Only the peer's advertised initial window imposes a permanent frame limit.
+/// Remaining credit can recover after reads; our own receive window is unrelated.
+pub fn mn_peer_frame_window(c: P2pConn) -> u64 {
+    c.carrier.peer_init_rx_win ?? std.u64.MAX
+}
+
 /// Returns `true` iff `payload_len` fits within the peer's advertised stream RX window.
 priv fn mn_fc_can_send(cs: CarrierState, existing: Option<u64>, payload_len: u64) -> bool {
     if payload_len == 0 { return true }

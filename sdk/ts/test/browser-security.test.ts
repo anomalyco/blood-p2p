@@ -89,9 +89,13 @@ async function bind(options: Partial<BrowserBindOptions> = {}) {
   return { endpoint, socket }
 }
 
-async function relayPair() {
+async function relayPair(waitForDialTimeout = false) {
   const a = await bind({ relayFallback: true })
-  const b = await bind({ relayFallback: true, listen: true, secretKey: new Uint8Array(32).fill(1) })
+  const b = await bind({
+    relayFallback: true, listen: true, secretKey: new Uint8Array(32).fill(1),
+    acceptTimeoutMs: waitForDialTimeout ? 10 : undefined,
+    maxRxBytes: waitForDialTimeout ? 2 : undefined,
+  })
   const answer = Promise.withResolvers<void>()
   const commit = Promise.withResolvers<void>()
   const applied = Promise.withResolvers<void>()
@@ -111,13 +115,13 @@ async function relayPair() {
       else frames.push(frame)
     }
   }
-  const dial = a.endpoint.connect(b.endpoint.id)
+  const dial = a.endpoint.connect(b.endpoint.id, { protocol: "link", timeoutMs: waitForDialTimeout ? 40 : undefined })
   const dialer = Pc.all[0]!
   dialer.delay = applied.promise
   await answer.promise
   Pc.all[1]!.failIce()
   await commit.promise
-  dialer.failIce()
+  if (!waitForDialTimeout) dialer.failIce()
   applied.resolve()
   const [sender, receiver] = await Promise.all([dial, b.endpoint.accept()])
   return { a, b, sender, receiver: receiver!, frames, close() { a.endpoint.close(); b.endpoint.close() } }
@@ -135,56 +139,75 @@ describe("Browser security", () => {
     else globals.RTCPeerConnection = original
   })
 
-  for (const outcome of ["rejected", "direct"]) {
-    test(`pending commitment is discarded on ${outcome} SDP path`, async () => {
+  test("fallback needs peer opt-in for the same protocol", async () => {
+    for (const attr of ["", "a=x-blood-relay:seq32:other\r\n"]) {
       const { endpoint, socket } = await bind({ relayFallback: true })
       try {
-        const dial = endpoint.connect(peer)
-        const pc = Pc.all[0]!
-        const gate = Promise.withResolvers<void>()
-        pc.delay = gate.promise
+        const dial = endpoint.connect(peer, { protocol: "link" })
         await Bun.sleep(0)
-        socket.emit({ type: "answer", from: peer, sdp: `v=0\r\na=x-blood-relay-v2:${other}\r\n` })
-        const conn = endpoint["conns"].get(peer)!
-        const first = new Uint8Array(72)
-        conn._onRelay(first)
-        first[0] = 1
-        conn._onRelay(first)
-        expect(conn["pendingCommit"]?.[0]).toBe(0)
-        if (outcome === "direct") {
-          pc.dc.open()
-          expect(conn["pendingCommit"]).toBeUndefined()
-          gate.resolve()
-        } else {
-          gate.reject(new Error("invalid answer"))
-          await Bun.sleep(0)
-          expect(conn["pendingCommit"]).toBeUndefined()
-          pc.dc.open()
-        }
-        expect((await dial).mode).toBe("direct")
-        expect(conn["peerNonce"]).toBeUndefined()
+        socket.emit({ type: "answer", from: peer, sdp: `v=0\r\n${attr}` })
+        await Bun.sleep(0)
+        endpoint["conns"].get(peer)!._onRelay(new Uint8Array(4))
+        Pc.all.at(-1)!.failIce()
+        await expect(dial).rejects.toMatchObject({ reason: CloseReason.IceFailed })
       } finally {
         endpoint.close()
       }
-    })
-  }
+    }
+  })
 
-  test("commit while applying answer survives ICE failure and preserves the relay message cap", async () => {
+  test("peer fallback cannot select the path or disturb a direct connection", async () => {
+    const { endpoint, socket } = await bind({ relayFallback: true })
+    try {
+      const dial = endpoint.connect(peer)
+      const pc = Pc.all[0]!
+      await Bun.sleep(0)
+      socket.emit({ type: "answer", from: peer, sdp: "v=0\r\na=x-blood-relay:seq32:\r\n" })
+      await Bun.sleep(0)
+      const conn = endpoint["conns"].get(peer)!
+      conn._onRelay(new Uint8Array(4))
+      expect(conn.mode).toBe("none")
+      pc.dc.open()
+      expect((await dial).mode).toBe("direct")
+      conn._onRelay(Uint8Array.of(0, 0, 0, 1, 42))
+      conn._onRelayDropped()
+      pc.dc.emit(3)
+      expect(await conn.receive()).toEqual(Uint8Array.of(3))
+      pc.failIce()
+      expect(conn.closed).toBe(true)
+    } finally {
+      endpoint.close()
+    }
+  })
+
+  test("ICE failure during answer falls back once and keeps one relay frame per message", async () => {
     const pair = await relayPair()
     const { sender, receiver, frames, b } = pair
     try {
       expect([sender.mode, receiver.mode]).toEqual(["relay", "relay"])
-      const full = Uint8Array.from({ length: 4096 - 64 }, (_, i) => i)
+      const pc = Pc.all[1]!
+      pc.dc.open()
+      pc.dc.emit(1)
+      expect(receiver.mode).toBe("relay")
+      const full = Uint8Array.from({ length: 4096 - 4 }, (_, i) => i)
       await sender.send(full)
       expect(await receiver.receive()).toEqual(full)
-      expect(frames.at(-1)!.length).toBe(4096 + 33)
+      expect(frames.map(f => f.length)).toEqual([33 + 4, 33 + 4096])
       b.socket.emit(frames.at(-1)!)
-      const forged = frames.at(-1)!.slice()
-      new DataView(forged.buffer).setBigUint64(33 + 64, 999n)
-      b.socket.emit(forged)
       await sender.send(new Uint8Array())
       expect(await receiver.receive()).toEqual(new Uint8Array())
       await expect(sender.send(new Uint8Array(full.length + 1))).rejects.toThrow(RangeError)
+    } finally {
+      pair.close()
+    }
+  })
+
+  test("fallback waits for the other peer's timeout and enforces maxRxBytes", async () => {
+    const pair = await relayPair(true)
+    try {
+      await pair.sender.send(Uint8Array.of(1, 2))
+      await pair.sender.send(Uint8Array.of(3))
+      await expect(pair.receiver.receive()).rejects.toMatchObject({ reason: CloseReason.Aborted })
     } finally {
       pair.close()
     }
@@ -207,7 +230,7 @@ describe("Browser security", () => {
     }
   })
 
-  test("authenticated sequence gap fails the receiver even without DROPPED", async () => {
+  test("sequence gap fails the receiver even without DROPPED", async () => {
     const pair = await relayPair()
     const { a, sender, receiver } = pair
     try {

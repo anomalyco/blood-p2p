@@ -93,14 +93,18 @@ test("impossible writes and excessive batches reject without blocking valid writ
     expect(await r.read()).toEqual(new Uint8Array([9]))
   }, 4096))
 
-test("an advertised smaller peer window rejects impossible writes without stalling the stream", () =>
+test("each peer's receive window limits only incoming frames", () =>
   pair(async (a, b) => {
     const s = a.openStream()
     await s.write(new Uint8Array([1]))
     const r = (await b.acceptStream())!
     expect(await r.read()).toEqual(new Uint8Array([1]))
-    await r.write(new Uint8Array([2]))
-    expect(await s.read()).toEqual(new Uint8Array([2]))
+    const large = new Uint8Array(4097).fill(2)
+    await r.write(large)
+    expect(await s.read()).toEqual(large)
+    await r.writeMany([large, large])
+    expect(await s.read()).toEqual(large)
+    expect(await s.read()).toEqual(large)
     await expect(s.write(new Uint8Array(4097))).rejects.toBeInstanceOf(RangeError)
     await s.write(new Uint8Array([3]))
     expect(await r.read()).toEqual(new Uint8Array([3]))

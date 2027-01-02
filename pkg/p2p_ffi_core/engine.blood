@@ -28,21 +28,16 @@ priv struct BmConnSlot {
 priv struct BmEngine {
     slots: Vec<BmConnSlot>
     wasm: bool
-    next_gen: u32
     max_conns: u64
 }
 
-// Blood 0.0.28 std.hot: [image:28 | non-wrapping generation:20 | global slot:16].
-// Mint and immediately retire a ticket so active connections don't consume the
-// host table (only 1023 usable slots on wasm32). The low 36 bits never repeat
-// within a runtime: spent slots retire, and table exhaustion fails creation.
-// Preserve 11 image bits, separate the two ABIs and keep O(1) local indexing.
-// As with engines, handles are scoped to one loaded library/module instance.
+// [ABI:1 | runtime generation:47 | local slot:16]. Reject overflow before
+// packing. As with engines, handles are scoped to one library/module instance.
 priv fn bp_make_handle(wasm: bool, slot: u64) -> u64 {
-    let .Ok(ticket) = std.hot.try_box_new_shared<u64>(slot) else { return 0u64 }
-    std.hot.box_drop<u64>(ticket)
+    let gen = std.sync.next_unique_id()
+    if gen == 0u64 || gen > 0x7fffffffffffu64 { return 0u64 }
     let domain = if wasm { 0x8000000000000000u64 } else { 0u64 }
-    domain | ((ticket & 0x7fffffffffffu64) << 16u64) | slot
+    domain | (gen << 16u64) | slot
 }
 
 priv fn bp_find_slot(eng: BmEngine, conn: u64) -> Option<u64> {
@@ -148,7 +143,7 @@ priv fn bp_slot_wipe(mut slot: BmConnSlot) {
 
 pub fn bp_engine_new_impl(max_conns: u32, wasm: bool) -> u64 {
     if max_conns == 0u32 || max_conns > BP_MAX_CONNS { return 0u64 }
-    let eng = BmEngine { wasm, slots: [], next_gen: 1u32, max_conns: max_conns.to_u64() }
+    let eng = BmEngine { wasm, slots: [], max_conns: max_conns.to_u64() }
     match std.hot.try_box_new_shared<BmEngine>(move eng) {
         .Ok(handle) => handle
         .Err(_) => 0u64
@@ -361,7 +356,6 @@ pub fn bp_conn_send_impl(engine: u64, conn: u64, stream_id: u16, data: [u8], now
 /// Returns the count of frames accepted (`0` if the first frame hits `Full`), stopping
 /// cleanly on the first non-`Sent` outcome so the caller can retry the tail.
 pub fn bp_conn_send_batch_impl(engine: u64, conn: u64, batch: [u8], now_ns: u64) -> i32 needs { crypto.Crypto } {
-    if !bp_validate_send_batch(batch) { return BP_ERR_INVALID_FORMAT }
     let eng = match std.hot.try_box_claim<BmEngine>(engine) {
         .Claimed { value } => value
         .Busy => return BP_ERR_BUSY
@@ -370,6 +364,10 @@ pub fn bp_conn_send_batch_impl(engine: u64, conn: u64, batch: [u8], now_ns: u64)
     defer { std.hot.box_put<BmEngine>(engine, move eng) }
     let .Some(idx) = bp_find_slot(eng, conn) else { return BP_ERR_INVALID }
     let .Some(c) = std.mem.take(mut eng.slots[idx].conn) else { return BP_ERR_INVALID }
+    if !bp_validate_send_batch(batch, p2p_conn.mn_peer_frame_window(c)) {
+        eng.slots[idx].conn = .Some(move c)
+        return BP_ERR_INVALID_FORMAT
+    }
     let n = batch.len()
     let pos: u64 = 0u64
     let accepted: i32 = 0i32

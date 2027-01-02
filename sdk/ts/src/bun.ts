@@ -116,7 +116,7 @@ interface PendingTx {
 }
 
 interface StreamTxQueue {
-  items: PendingTx[]
+  items: (PendingTx | undefined)[]
   head: number
   finPending: boolean
 }
@@ -728,46 +728,37 @@ export class PeerConn {
    * pre-allocated scratch buffer. Returns the number of frames accepted in order.
    */
   sendBatch(frames: readonly BatchFrame[]): number {
-    if (frames.length === 0) return 0
-    if (this._closed || this._handle === 0n) {
-      throw new ConnClosedError(this._closeReason, this._closeRetryable)
-    }
+    return this.sendFrames(frames.length, i => frames[i]!.streamId, i => frames[i]!.data)
+  }
+
+  private sendFrames(count: number, streamAt: (i: number) => number, dataAt: (i: number) => Uint8Array): number {
+    if (!count) return 0
+    if (this._closed || this._handle === 0n) throw new ConnClosedError(this._closeReason, this._closeRetryable)
     const writer = this.ep._sendBatch
-    let totalAccepted = 0
-    let idx = 0
     const now = nowNs()
-    while (idx < frames.length) {
+    let sent = 0
+    while (sent < count) {
       writer.reset()
-      const start = idx
-      while (idx < frames.length) {
-        const f = frames[idx]!
-        this.checkFrameSize(f.data.byteLength)
-        if (!writer.push(f.streamId, f.data)) break
-        idx++
+      for (let i = sent; i < count; i++) {
+        const data = dataAt(i)
+        this.checkFrameSize(data.byteLength)
+        if (!writer.push(streamAt(i), data)) break
       }
-      const rc = this.ep._lib.bp_conn_send_batch(
-        this.ep._engine,
-        this._handle,
-        writer.bufPtr,
-        BigInt(writer.byteLength),
-        now,
-      )
+      const rc = this.ep._lib.bp_conn_send_batch(this.ep._engine, this._handle, writer.bufPtr, BigInt(writer.byteLength), now)
+      if (rc === BP_ERR_WOULD_BLOCK || rc === BP_ERR_FULL) break
       if (rc < 0) {
-        if (rc === BP_ERR_WOULD_BLOCK || rc === BP_ERR_FULL) break
         this.ep._pollAndSchedule(this)
         if (rc === BP_ERR_INVALID_FORMAT) throw new RangeError("frame in batch rejected as invalid format")
         if (rc === BP_ERR_CLOSED) throw new ConnClosedError(this._closeReason, this._closeRetryable)
         throw new Error(`bp_conn_send_batch failed (${rc})`)
       }
-      for (let i = 0; i < rc; i++) {
-        this._bytesTx += frames[start + i]!.data.byteLength
-      }
+      for (let i = 0; i < rc; i++) this._bytesTx += dataAt(sent + i).byteLength
       this._framesTx += rc
-      totalAccepted += rc
+      sent += rc
       if (rc < writer.count) break
     }
     this.ep._pollAndSchedule(this)
-    return totalAccepted
+    return sent
   }
 
   /** Subscribes to path changes (`relay` <-> `direct-*`). Returns an unsubscribe function. */
@@ -947,41 +938,17 @@ export class PeerConn {
 
   /** @internal */
   _writeStream(streamId: number, bytes: Uint8Array): Promise<void> {
-    if (bytes.byteLength > this.maxFrameBytes) return Promise.reject(this.frameSizeError(bytes.byteLength))
-    if (this._closed || this._handle === 0n) {
-      return Promise.reject(new ConnClosedError(this._closeReason, this._closeRetryable))
-    }
-    const existing = this.txQueues.get(streamId)
-    if (!existing || existing.head === existing.items.length) {
-      const rc = this.ep._lib.bp_conn_send(
-        this.ep._engine,
-        this._handle,
-        streamId,
-        slicePtr(bytes),
-        BigInt(bytes.byteLength),
-        nowNs(),
-      )
-      if (rc === BP_OK) {
-        this._bytesTx += bytes.byteLength
-        this._framesTx++
-        this.ep._pollAndSchedule(this)
-        return RESOLVED
-      }
-      if (rc === BP_ERR_CLOSED) {
-        this.ep._pollAndSchedule(this)
-        return Promise.reject(new ConnClosedError(this._closeReason, this._closeRetryable))
-      }
-      if (rc === BP_ERR_INVALID_FORMAT) {
-        return Promise.reject(new RangeError(`frame of ${bytes.byteLength} bytes rejected as invalid format`))
-      }
-      if (rc !== BP_ERR_FULL && rc !== BP_ERR_WOULD_BLOCK) {
-        return Promise.reject(new Error(`bp_conn_send failed (${rc})`))
-      }
-      this.ep._pollAndSchedule(this)
+    try {
+      const q = this.txQueues.get(streamId)
+      if (!q || q.head === q.items.length) {
+        if (this.send(bytes, streamId)) return RESOLVED
+      } else this.checkFrameSize(bytes.byteLength)
+      this.checkPendingWrites(1, bytes.byteLength)
+    } catch (error) {
+      return Promise.reject(error)
     }
     return new Promise<void>((resolve, reject) => {
       if (this._closed) throw new ConnClosedError(this._closeReason, this._closeRetryable)
-      this.checkPendingWrites(1, bytes.byteLength)
       this.enqueueWrite(this.getTxQueue(streamId), bytes, resolve, reject)
     })
   }
@@ -989,64 +956,22 @@ export class PeerConn {
   /** @internal */
   _writeStreamMany(streamId: number, chunks: readonly Uint8Array[]): Promise<void> {
     if (chunks.length === 0) return RESOLVED
-    if (this._closed || this._handle === 0n) {
-      return Promise.reject(new ConnClosedError(this._closeReason, this._closeRetryable))
-    }
-    // Check room for the worst case before sending any prefix of the batch.
-    let total = 0
-    for (const c of chunks) {
-      if (c.byteLength > this.maxFrameBytes) return Promise.reject(this.frameSizeError(c.byteLength))
-      total += c.byteLength
-    }
-    try {
-      this.checkPendingWrites(chunks.length, total)
-    } catch (err) {
-      return Promise.reject(err)
-    }
     let idx = 0
-    const existing = this.txQueues.get(streamId)
-    if (!existing || existing.head === existing.items.length) {
-      const writer = this.ep._sendBatch
-      const now = nowNs()
-      while (idx < chunks.length) {
-        writer.reset()
-        const start = idx
-        while (idx < chunks.length) {
-          const c = chunks[idx]!
-          this.checkFrameSize(c.byteLength)
-          if (!writer.push(streamId, c)) break
-          idx++
-        }
-        const rc = this.ep._lib.bp_conn_send_batch(
-          this.ep._engine,
-          this._handle,
-          writer.bufPtr,
-          BigInt(writer.byteLength),
-          now,
-        )
-        if (rc < 0) {
-          if (rc === BP_ERR_FULL || rc === BP_ERR_WOULD_BLOCK) {
-            idx = start
-            break
-          }
-          this.ep._pollAndSchedule(this)
-          if (rc === BP_ERR_CLOSED) {
-            return Promise.reject(new ConnClosedError(this._closeReason, this._closeRetryable))
-          }
-          if (rc === BP_ERR_INVALID_FORMAT) {
-            return Promise.reject(new RangeError("frame in batch rejected as invalid format"))
-          }
-          return Promise.reject(new Error(`bp_conn_send_batch failed (${rc})`))
-        }
-        for (let i = 0; i < rc; i++) this._bytesTx += chunks[start + i]!.byteLength
-        this._framesTx += rc
-        if (rc < writer.count) {
-          idx = start + rc
-          break
-        }
+    try {
+      // Check room for the worst case before sending any prefix of the batch.
+      let total = 0
+      for (const chunk of chunks) {
+        this.checkFrameSize(chunk.byteLength)
+        total += chunk.byteLength
       }
-      this.ep._pollAndSchedule(this)
-      if (idx === chunks.length) return RESOLVED
+      this.checkPendingWrites(chunks.length, total)
+      const q = this.txQueues.get(streamId)
+      if (!q || q.head === q.items.length) {
+        idx = this.sendFrames(chunks.length, () => streamId, i => chunks[i]!)
+        if (idx === chunks.length) return RESOLVED
+      }
+    } catch (error) {
+      return Promise.reject(error)
     }
     return new Promise<void>((resolve, reject) => {
       if (this._closed) throw new ConnClosedError(this._closeReason, this._closeRetryable)
@@ -1054,7 +979,6 @@ export class PeerConn {
       const noop = () => {}
       for (let i = idx; i < chunks.length; i++) {
         const c = chunks[i]!
-        this.checkFrameSize(c.byteLength)
         const isLast = i === chunks.length - 1
         this.enqueueWrite(q, c, isLast ? resolve : noop, reject)
       }
@@ -1072,106 +996,69 @@ export class PeerConn {
     const data = new Uint8Array(bytes)
     this.pendingWrites++
     this.pendingBytes += data.byteLength
-    const release = () => {
-      this.pendingWrites--
-      this.pendingBytes -= data.byteLength
-    }
-    q.items.push({
-      data,
-      resolve: () => { release(); resolve() },
-      reject: (err) => { release(); reject(err) },
-    })
+    q.items.push({ data, resolve, reject })
   }
 
-  /** @internal Flushes per-stream backpressured writes independently (no cross-stream HOL blocking). */
+  private takeWrite(q: StreamTxQueue): PendingTx {
+    const item = q.items[q.head]!
+    q.items[q.head++] = undefined
+    this.pendingWrites--
+    this.pendingBytes -= item.data.byteLength
+    return item
+  }
+
+  // Probe a blocked stream with one frame before paying to copy a batch.
+  private flushWrites(streamId: number, q: StreamTxQueue, now: bigint, probe: boolean): number {
+    const data = q.items[q.head]!.data
+    const { _lib, _engine, _sendBatch: writer } = this.ep
+    if (probe || data.length >= 16384 || q.head + 1 === q.items.length) {
+      const rc = _lib.bp_conn_send(_engine, this._handle, streamId, slicePtr(data), BigInt(data.length), now)
+      return rc === BP_OK ? 1 : rc
+    }
+    writer.reset()
+    for (let i = q.head; i < q.items.length; i++) {
+      const item = q.items[i]!
+      if (item.data.length >= 16384 || !writer.push(streamId, item.data)) break
+    }
+    return _lib.bp_conn_send_batch(_engine, this._handle, writer.bufPtr, BigInt(writer.byteLength), now)
+  }
+
+  /** @internal Flushes backpressured writes independently for each stream. */
   _flushTx(): boolean {
     if (this._closed || this._handle === 0n || this.txQueues.size === 0) return false
     const now = nowNs()
     let sentAny = false
-    for (const [streamId, q] of [...this.txQueues.entries()]) {
-      if (this._closed || this._handle === 0n) break
-      let streamSent = false
-      let streamFailed = false
+    for (const [streamId, q] of this.txQueues) {
+      let probe = true
       while (q.head < q.items.length) {
-        const head = q.items[q.head]!
-        // Zero-copy probe/send for the first item and for large frames (>= 16 KiB) so a full
-        // TX window never triggers a wasted 512 KiB memcpy into the batch scratch buffer.
-        if (!streamSent || head.data.byteLength >= 16 * 1024 || q.items.length - q.head === 1) {
-          const rc = this.ep._lib.bp_conn_send(
-            this.ep._engine,
-            this._handle,
-            streamId,
-            slicePtr(head.data),
-            BigInt(head.data.byteLength),
-            now,
-          )
-          if (rc === BP_OK) {
-            q.items[q.head++] = undefined as unknown as PendingTx
-            this._bytesTx += head.data.byteLength
-            this._framesTx++
-            streamSent = true
-            sentAny = true
-            head.resolve()
+        const count = this.flushWrites(streamId, q, now, probe)
+        if (count === BP_ERR_FULL || count === BP_ERR_WOULD_BLOCK || count === 0) break
+        if (count === BP_ERR_CLOSED) {
+          this.failStreamTxQueue(streamId, new ConnClosedError(this._closeReason, this._closeRetryable))
+          break
+        }
+        if (count < 0) {
+          // A batch may contain one oversize frame. Retry individually to
+          // identify it without rejecting unrelated writes.
+          if (!probe) {
+            probe = true
             continue
           }
-          if (rc === BP_ERR_CLOSED) {
-            this.failStreamTxQueue(streamId, new ConnClosedError(this._closeReason, this._closeRetryable))
-            streamFailed = true
-            break
-          }
-          if (rc === BP_ERR_FULL || rc === BP_ERR_WOULD_BLOCK) break
-          const err =
-            rc === BP_ERR_INVALID_FORMAT
-              ? new RangeError(`frame of ${head.data.byteLength} bytes rejected as invalid format`)
-              : new Error(`bp_conn_send failed (${rc})`)
-          q.items[q.head++] = undefined as unknown as PendingTx
-          head.reject(err)
+          const item = this.takeWrite(q)
+          item.reject(count === BP_ERR_INVALID_FORMAT
+            ? new RangeError(`frame of ${item.data.length} bytes rejected as invalid format`)
+            : new Error(`bp_conn_send failed (${count})`))
           continue
         }
-        const writer = this.ep._sendBatch
-        writer.reset()
-        const start = q.head
-        let end = start
-        while (end < q.items.length) {
-          const item = q.items[end]!
-          if (item.data.byteLength >= 16 * 1024 || !writer.push(streamId, item.data)) break
-          end++
-        }
-        const rc = this.ep._lib.bp_conn_send_batch(
-          this.ep._engine,
-          this._handle,
-          writer.bufPtr,
-          BigInt(writer.byteLength),
-          now,
-        )
-        if (rc <= 0) {
-          if (rc === BP_ERR_CLOSED) {
-            this.failStreamTxQueue(streamId, new ConnClosedError(this._closeReason, this._closeRetryable))
-            streamFailed = true
-            break
-          }
-          if (rc === BP_ERR_FULL || rc === BP_ERR_WOULD_BLOCK || rc === 0) break
-          const head = q.items[q.head]!
-          const err =
-            rc === BP_ERR_INVALID_FORMAT
-              ? new RangeError(`frame of ${head.data.byteLength} bytes rejected as invalid format`)
-              : new Error(`bp_conn_send_batch failed (${rc})`)
-          q.items[q.head++] = undefined as unknown as PendingTx
-          head.reject(err)
-          continue
-        }
-        for (let i = 0; i < rc; i++) {
-          const item = q.items[start + i]!
-          q.items[start + i] = undefined as unknown as PendingTx
-          this._bytesTx += item.data.byteLength
+        for (let i = 0; i < count; i++) {
+          const item = this.takeWrite(q)
+          this._bytesTx += item.data.length
           item.resolve()
         }
-        this._framesTx += rc
-        q.head = start + rc
+        this._framesTx += count
         sentAny = true
-        if (rc < writer.count) break
+        probe = false
       }
-      if (streamFailed) continue
       if (q.head === q.items.length) {
         const sendFin = q.finPending
         this.txQueues.delete(streamId)
@@ -1342,23 +1229,11 @@ export class PeerConn {
     if (!q) return
     this.txQueues.delete(streamId)
     q.finPending = false
-    while (q.head < q.items.length) {
-      const item = q.items[q.head++]!
-      item.reject(err)
-    }
-    q.items.length = 0
+    while (q.head < q.items.length) this.takeWrite(q).reject(err)
   }
 
   private failTxQueue(err: Error): void {
-    for (const q of this.txQueues.values()) {
-      q.finPending = false
-      while (q.head < q.items.length) {
-        const item = q.items[q.head++]!
-        item.reject(err)
-      }
-      q.items.length = 0
-    }
-    this.txQueues.clear()
+    for (const id of this.txQueues.keys()) this.failStreamTxQueue(id, err)
   }
 
   private checkFrameSize(len: number): void {
@@ -2039,12 +1914,7 @@ export class PeerEndpoint {
     }
     const maxRxBytes = merged.maxRxBytes ?? 8 * 1024 * 1024
     const maxTxBytes = merged.maxTxBytes ?? 8 * 1024 * 1024
-    // Match the native fallback window until the FFI exposes negotiated peer credit.
-    const maxWriteBytes = rawDc ? maxTxBytes : Math.min(
-      maxTxBytes,
-      merged.maxStreamTxBytes || maxTxBytes,
-      merged.manualRxCredit ? Math.min(rxHighWater || maxRxBytes, maxRxBytes) : Infinity,
-    )
+    const maxWriteBytes = rawDc ? maxTxBytes : Math.min(maxTxBytes, merged.maxStreamTxBytes || maxTxBytes)
     return { rawDc, pin: expectedPeerKey, tlv: encodeConnConfig(merged), rxHighWater, protocol, maxRxBytes, maxWriteBytes }
   }
 

@@ -398,7 +398,7 @@ test "streams: early resets retire legacy IDs without allocating stream slots" {
         let reset = mn_car_header(8, n.to_u16(), 1, 0, 0).into_vec()
         assert mn_car_on_frame(mut cs, reset, 1).ack_bytes is .Some(_)
     }
-    assert cs.streams.is_empty() && cs.retired.len() == 1024
+    assert cs.streams.is_empty() && cs.retired.count_ones() == 100 && cs.final_pages.is_empty()
     assert mn_car_enqueue(mut cs, 0, "late", 2) is .Err(.Closed)
     let late = mn_car_header(1, 0, 0, 0, 0).into_vec()
     assert mn_car_on_frame(mut cs, late, 3).delivered.is_empty()
@@ -414,7 +414,7 @@ test "streams: exhausted parity cannot wrap into retired or active IDs" { provid
     assert mn_open_stream(mut p.a) == .Err(.Full)
     p.b.carrier.next_local_stream = 65535
     p.b.carrier.local_candidates = 1
-    mn_st_retire(mut p.b.carrier, 65535)
+    let _ = p.b.carrier.retired.set(65535)
     assert mn_open_stream(mut p.b) == .Err(.Full)
     assert mn_open_stream(mut p.b) == .Err(.Full)
 }}
@@ -545,6 +545,19 @@ test "streams: retired FIN replays wrapped zero but early reset never ACKs DATA"
     let late = mn_car_header(7, 65534, 42, 0, 0).into_vec()
     let .Some(ack) = mn_car_on_frame(mut cs, late, 5).ack_bytes else { assert false; return }
     assert (ack[3] & MN_NO_STREAM_ACK) != 0 && cs.streams.is_empty()
+    // Saving a lower page must not disturb the wrapped ACK on the last page.
+    for id in [256u16, 255u16] {
+        let .Some(j) = mn_st_create(mut cs, id, false) else { assert false; return }
+        cs.streams[j].expected_rx_seq = id.to_u32()
+        cs.streams[j].local_fin = true
+        cs.streams[j].fin_acked = true
+        cs.streams[j].remote_fin = true
+        mn_st_maybe_done(mut cs, j)
+        assert mn_st_evict_done(mut cs)
+    }
+    assert std.bytes.load_u32_be(mn_car_encode_stream_ack(cs, 255), 10) == 255
+    assert std.bytes.load_u32_be(mn_car_encode_stream_ack(cs, 256), 10) == 256
+    assert std.bytes.load_u32_be(mn_car_encode_stream_ack(cs, sid), 10) == 0
     mn_car_wipe(mut cs)
     assert cs.final_bits.is_empty() && cs.final_pages.is_empty()
 }

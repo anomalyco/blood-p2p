@@ -2055,7 +2055,7 @@ describe("BrowserEndpoint & BrowserConn", () => {
     }
   })
 
-  test("inbound signaling reject fails pending connect and signed fallback respects the relay cap", async () => {
+  test("inbound signaling reject fails pending connect and sequenced fallback respects the relay cap", async () => {
     const rtc = installFakeRtc({ autoOpen: false })
     let lastFrame = new Uint8Array()
     const a = await bindBrowser({
@@ -2105,14 +2105,14 @@ describe("BrowserEndpoint & BrowserConn", () => {
       expect((deniedErr as ConnClosedError).reason).toBe(CloseReason.PolicyDenied)
       expect((deniedErr as ConnClosedError).retryable).toBe(false)
 
-      // Both peers commit to fallback on timeout. The signature consumes 64 bytes.
+      // Both peers commit to fallback on timeout. The sequence number consumes four bytes.
       const [ca, cb] = await Promise.all([
         a.connect(b.id, { relayFallback: true, timeoutMs: 60 }),
         b.accept(),
       ])
       expect(ca.mode).toBe("relay")
       expect(cb!.mode).toBe("relay")
-      const full = new Uint8Array(MAX_RELAY_DATA_BYTES - 64).fill(0x33)
+      const full = new Uint8Array(MAX_RELAY_DATA_BYTES - 4).fill(0x33)
       cb!._onRelay(new Uint8Array(65))
       await ca.send(full)
       expect(await cb!.receive()).toEqual(full)

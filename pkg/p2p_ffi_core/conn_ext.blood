@@ -137,22 +137,21 @@ pub fn bp_conn_new_ex_impl(
     defer { std.hot.box_put<BmEngine>(engine, move eng) }
     let i: u64 = 0u64
     while i < eng.slots.len() && eng.slots[i].handle != 0u64 { i += 1u64 }
-    if i >= eng.max_conns || eng.next_gen == 0u32 { return 0u64 }
+    if i >= eng.max_conns { return 0u64 }
+    let handle = bp_make_handle(eng.wasm, i)
+    if handle == 0u64 { return 0u64 }
 
-    let gen = eng.next_gen
     let ed_seed: [u8; 32] = [0u8; 32]
     let rng_seed: [u8; 32] = [0u8; 32]
     defer p2p_core.mc_wipe(mut ed_seed)
     defer p2p_core.mc_wipe(mut rng_seed)
     if slen == 32u64 {
         ed_seed = std.hash.blake3_derive_key("blood-p2p.ffi.ed25519.v1", seed)
-        // Local generations restart in every engine. Include its generation-stamped
-        // handle too. This separates connections only within one loaded runtime.
+        // Bind the seed to both opaque handles within this runtime.
         let rng_in: [u8; 48] = [0u8; 48]
         defer p2p_core.mc_wipe(mut rng_in)
         for k in 0u64..32u64 { rng_in[k] = seed[k] }
-        let tag: u64 = (gen.to_u64() << 32u64) | (i & 0xffffffffu64)
-        std.bytes.store_u64_le_slice(mut rng_in, 32u64, tag)
+        std.bytes.store_u64_le_slice(mut rng_in, 32u64, handle)
         std.bytes.store_u64_le_slice(mut rng_in, 40u64, engine)
         rng_seed = std.hash.blake3_derive_key("blood-p2p.ffi.rng.v1", rng_in)
     } else {
@@ -167,7 +166,7 @@ pub fn bp_conn_new_ex_impl(
     let ufrag = p2p_core.mc_hex_encode(ice_mat[0u64..8u64])
     let pwd = p2p_core.mc_hex_encode(ice_mat[8u64..24u64])
     let tie = std.bytes.load_u64_le(ice_mat, 24u64)
-    let cid = p2p_core.ConnId { slot: i.to_u32(), gen: gen.to_u64() }
+    let cid = p2p_core.ConnId { slot: i.to_u32(), gen: handle >> 16u64 }
     let cfg = p2p_conn.mn_config(cid, ed_seed, is_initiator != 0u32, ufrag, pwd, tie)
     defer p2p_core.mc_wipe(mut cfg.ed25519_seed)
     cfg.raw_datachannel_mode = raw_dc != 0u32
@@ -180,12 +179,6 @@ pub fn bp_conn_new_ex_impl(
         return 0u64
     }
 
-    let handle = bp_make_handle(eng.wasm, i)
-    if handle == 0u64 {
-        p2p_conn.mn_wipe(mut conn)
-        return 0u64
-    }
-    eng.next_gen = if gen == std.u32.MAX { 0u32 } else { gen + 1u32 }
     let slot = BmConnSlot {
         handle,
         conn: .Some(move conn),
