@@ -32,7 +32,7 @@ Prebuilt native libraries (plus `blood_p2p.h`) are installed automatically via `
 - `@anomaly/p2p-darwin-x64`
 - `@anomaly/p2p-win32-x64`
 
-Native library resolution order: explicit `libPath` argument, `BLOOD_P2P_LIB`, `@anomaly/p2p-<platform>-<arch>`, then the in-repo `.build/` directory. Set `BLOOD_P2P_LIB` (or pass `libPath` to `bind()`) to load a custom build.
+Native library resolution order: explicit `libPath` argument, `BLOOD_P2P_LIB`, then `@anomaly/p2p-<platform>-<arch>`. Only the repository's TypeScript source also checks `.build/`. For custom builds, supply a trusted absolute path.
 
 `blood_p2p.wasm`, `BloodP2P.xcframework.zip`, and `libblood_p2p-android-arm64.so` are attached to GitHub Releases rather than bundled into `@anomaly/p2p` (browsers use `RTCPeerConnection`).
 

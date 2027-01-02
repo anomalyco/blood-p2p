@@ -158,7 +158,7 @@ const EMPTY = new Uint8Array(0)
 /**
  * Resolves `libblood_p2p.{so,dylib}` / `blood_p2p.dll` from the matching
  * `@anomaly/p2p-<platform>-<arch>` optional package, falling back to the
- * in-repo `.build/` directory for local development.
+ * in-repo `.build/` directory only when running the SDK source directly.
  */
 export function defaultLibPath(): string {
   const file = process.platform === "win32" ? "blood_p2p.dll" : `libblood_p2p.${suffix}`
@@ -174,9 +174,13 @@ export function defaultLibPath(): string {
     tried.push(`${specifier} (package not installed)`)
   }
 
-  const repoBuild = fileURLToPath(new URL(`../../../.build/${file}`, import.meta.url))
-  if (existsSync(repoBuild)) return repoBuild
-  tried.push(`${repoBuild} (missing)`)
+  // In the published dist/ tree this relative path would point into
+  // node_modules/.build, outside the package that owns the native library.
+  if (import.meta.url.endsWith("/sdk/ts/src/ffi.ts")) {
+    const repoBuild = fileURLToPath(new URL(`../../../.build/${file}`, import.meta.url))
+    if (existsSync(repoBuild)) return repoBuild
+    tried.push(`${repoBuild} (missing)`)
+  }
 
   throw new Error(
     `Could not find native blood-p2p library for ${process.platform}-${process.arch}.\n` +
