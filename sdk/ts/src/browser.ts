@@ -13,6 +13,7 @@ import {
   DEFAULT_RELAY_URL,
   MAX_RAW_FRAME_BYTES,
   MAX_RELAY_DATA_BYTES,
+  RELAY_BP_FLAG_DROPPED,
   isRetryableCloseReason,
   isValidProtocol,
   normalizePeerKey,
@@ -38,7 +39,10 @@ const MAX_RX_MESSAGES = 1024
 const MAX_AUTHORIZATIONS = 32
 const MAX_CANDIDATES = 128
 const RELAY_SIGNATURE_BYTES = 64
-const RELAY_ATTRIBUTE = "a=x-blood-relay-v1:"
+const RELAY_SEQUENCE_BYTES = 8
+const RELAY_HEADER_BYTES = RELAY_SIGNATURE_BYTES + RELAY_SEQUENCE_BYTES
+const RELAY_MORE = 1n << 63n
+const RELAY_ATTRIBUTE = "a=x-blood-relay-v2:"
 
 function relayNonce(sdp: string): string | undefined {
   const attrs = sdp.split(/\r?\n/).filter((line) => line.startsWith(RELAY_ATTRIBUTE))
@@ -86,7 +90,8 @@ export interface BrowserBindOptions {
   readonly gatherTimeoutMs?: number
   /**
    * Allow signed browser-to-browser WebSocket fallback on initial WebRTC timeout (default false).
-   * Both sides must opt in. Signatures consume 64 bytes per frame and provide no confidentiality.
+   * Both sides must opt in to v2. Each frame carries a 64-byte signature and an 8-byte
+   * sequence word. The largest messages use two frames. There is no confidentiality.
    * Note: browser peers run without `p2p_conn`'s carrier/relay-AEAD envelope (`raw_datachannel_mode`);
    * always run an end-to-end encrypted layer such as OpenCode's Noise XX `Link` on top.
    */
@@ -161,6 +166,9 @@ export class BrowserConn implements Carrier {
   private readonly maxRxBytes: number
   private readonly localNonce: string | undefined
   private peerNonce?: string
+  private applyingAnswer = false
+  private pendingCommit?: Uint8Array
+  private relayPrefix?: Uint8Array
   private relayStarting = false
   private relaySent = false
   private relayTimer?: ReturnType<typeof setTimeout>
@@ -220,6 +228,7 @@ export class BrowserConn implements Carrier {
       if (this._closed || this.relayStarting) return
       const st = this.pc.iceConnectionState
       if (st === "failed") {
+        if (this.applyingAnswer && this._mode === "none") return
         if (this._mode === "none" && this.peerNonce && this.signal.authed) {
           this.startRelay()
         } else {
@@ -250,8 +259,8 @@ export class BrowserConn implements Carrier {
   }
 
   /**
-   * Sends a single framed message over the DataChannel or relay fallback without
-   * splitting it. Waits for the channel to open if still connecting, and throws
+   * Sends a single framed message over the DataChannel or relay fallback,
+   * preserving message boundaries. Waits for the channel to open if still connecting, and throws
    * `RangeError` if `message` exceeds the active transport's single-message cap
    * (`min(MAX_RAW_FRAME_BYTES, pc.sctp.maxMessageSize)` on direct, negotiated relay maximum minus 64 bytes on relay).
    */
@@ -283,7 +292,13 @@ export class BrowserConn implements Carrier {
       if (this.sending >= MAX_RX_MESSAGES) throw new Error("too many pending relay sends")
       this.sending++
       const copy = new Uint8Array(message)
-      const sent = this.txTail.then(() => this.sendSigned(copy))
+      const sent = this.txTail.then(async () => {
+        // Preserve the public message cap. Only the top eight sizes need a prefix.
+        if (copy.length > max - RELAY_SEQUENCE_BYTES) {
+          await this.sendSigned(copy.subarray(0, RELAY_SEQUENCE_BYTES), true)
+          await this.sendSigned(copy.subarray(RELAY_SEQUENCE_BYTES))
+        } else await this.sendSigned(copy)
+      })
       this.txTail = sent.catch(() => this.fail(new ConnClosedError(CloseReason.Transient, true)))
       return sent.finally(() => this.sending--)
     }
@@ -320,6 +335,7 @@ export class BrowserConn implements Carrier {
 
   close(): void {
     if (this._closed) return
+    this.pendingCommit = this.relayPrefix = undefined
     clearTimeout(this.relayTimer)
     this.pendingCandidates.length = 0
     this._closed = true
@@ -376,8 +392,23 @@ export class BrowserConn implements Carrier {
 
   /** @internal */
   async _onAnswer(sdp: string): Promise<void> {
-    await this.pc.setRemoteDescription({ type: "answer", sdp })
-    if (this.localNonce && this._mode === "none") this.peerNonce = relayNonce(sdp)
+    const nonce = this.localNonce && this._mode === "none" ? relayNonce(sdp) : undefined
+    this.applyingAnswer = !!nonce
+    try {
+      await this.pc.setRemoteDescription({ type: "answer", sdp })
+      if (this._closed) return
+      if (nonce && this._mode === "none") {
+        this.peerNonce = nonce
+        if (this.pendingCommit) this._onRelay(this.pendingCommit)
+        if (this.pc.iceConnectionState === "failed" && this.signal.authed) {
+          this.startRelay()
+          return
+        }
+      }
+    } finally {
+      this.applyingAnswer = false
+      this.pendingCommit = undefined
+    }
     await this.flushCandidates()
   }
 
@@ -395,32 +426,64 @@ export class BrowserConn implements Carrier {
   }
 
   /** @internal */
+  _onRelayDropped(): void {
+    if (this.relayStarting) this.fail(new ConnClosedError(CloseReason.Transient, true))
+  }
+
+  /** @internal */
   _onRelay(payload: Uint8Array): void {
-    if (!this.peerNonce || this._closed || this._mode === "direct") return
+    if (this._closed || this._mode === "direct") return
     const size = payload.byteLength
-    if (size < RELAY_SIGNATURE_BYTES || size > (this.signal.limits?.maxRelayDataBytes ?? MAX_RELAY_DATA_BYTES)) return
+    if (size < RELAY_HEADER_BYTES || size > (this.signal.limits?.maxRelayDataBytes ?? MAX_RELAY_DATA_BYTES)) return
+    const word = new DataView(payload.buffer, payload.byteOffset).getBigUint64(RELAY_SIGNATURE_BYTES)
+    const seq = word & (RELAY_MORE - 1n)
+    const commitment = word === 0n && size === RELAY_HEADER_BYTES
+    if (!this.peerNonce) {
+      if (this.applyingAnswer && commitment) this.pendingCommit ??= new Uint8Array(payload)
+      return
+    }
     // Before local fallback, remember only a verified peer commitment. It cannot switch our path.
-    if (!this.relayStarting && (this.rxSeq !== 0n || size !== RELAY_SIGNATURE_BYTES || this.verifying)) return
-    if (this.verifying >= MAX_RX_MESSAGES || this.verifyingBytes + size - RELAY_SIGNATURE_BYTES > this.maxRxBytes) {
+    if (seq < this.rxSeq || (!this.relayStarting && (!commitment || this.verifying))) return
+    if (this.verifying >= MAX_RX_MESSAGES || this.verifyingBytes + size - RELAY_HEADER_BYTES > this.maxRxBytes) {
       this.fail(new ConnClosedError(CloseReason.Aborted, false))
       return
     }
     const frame = new Uint8Array(payload)
     this.verifying++
-    this.verifyingBytes += size - RELAY_SIGNATURE_BYTES
+    this.verifyingBytes += size - RELAY_HEADER_BYTES
     this.rxTail = this.rxTail.then(async () => {
       if (this._closed || this._mode === "direct") return
-      const body = frame.subarray(RELAY_SIGNATURE_BYTES)
-      if (this.rxSeq === 0n && body.length !== 0) return
+      if (seq < this.rxSeq) return
+      const body = frame.subarray(RELAY_HEADER_BYTES)
       const valid = await verifyEd25519(
-        this.remoteKey, this.signedMessage(false, this.rxSeq, body), frame.subarray(0, RELAY_SIGNATURE_BYTES),
+        this.remoteKey, this.signedMessage(false, word, body), frame.subarray(0, RELAY_SIGNATURE_BYTES),
       )
       if (this._closed || this.mode === "direct" || !valid) return
-      if (this.rxSeq++ === 0n) this.finishRelay()
-      else if (this._mode === "relay") this.enqueueRx(body)
+      // Only an authenticated future sequence proves loss. Replays and forged gaps are inert.
+      if (seq !== this.rxSeq || (seq === 0n && !commitment)) {
+        this.fail(new ConnClosedError(CloseReason.Transient, true))
+        return
+      }
+      this.rxSeq++
+      if (commitment) return this.finishRelay()
+      if (this._mode !== "relay") {
+        this.fail(new ConnClosedError(CloseReason.Transient, true))
+        return
+      }
+      if (word & RELAY_MORE) {
+        if (this.relayPrefix || body.length !== RELAY_SEQUENCE_BYTES) {
+          this.fail(new ConnClosedError(CloseReason.Aborted, false))
+        } else this.relayPrefix = body
+      } else if (this.relayPrefix) {
+        const message = new Uint8Array(this.relayPrefix.length + body.length)
+        message.set(this.relayPrefix)
+        message.set(body, this.relayPrefix.length)
+        this.relayPrefix = undefined
+        this.enqueueRx(message)
+      } else this.enqueueRx(body)
     }).catch(() => this.fail(new ConnClosedError(CloseReason.Aborted, false))).finally(() => {
       this.verifying--
-      this.verifyingBytes -= size - RELAY_SIGNATURE_BYTES
+      this.verifyingBytes -= size - RELAY_HEADER_BYTES
     })
   }
 
@@ -430,7 +493,7 @@ export class BrowserConn implements Carrier {
     const local = [this.signal.id, this.localNonce]
     const remote = [this.remoteId, this.peerNonce]
     const header = new TextEncoder().encode(JSON.stringify([
-      "blood-p2p.v1.browser-relay", outgoing ? local : remote, outgoing ? remote : local,
+      "blood-p2p.v2.browser-relay", outgoing ? local : remote, outgoing ? remote : local,
       this.protocol, seq.toString(),
     ]))
     const msg = new Uint8Array(header.length + body.length)
@@ -439,12 +502,15 @@ export class BrowserConn implements Carrier {
     return msg
   }
 
-  private async sendSigned(body: Uint8Array): Promise<void> {
+  private async sendSigned(body: Uint8Array, more = false): Promise<void> {
     if (this._closed) throw new ConnClosedError()
-    const sig = await this.signal.identity.sign(this.signedMessage(true, this.txSeq, body))
-    const frame = new Uint8Array(RELAY_SIGNATURE_BYTES + body.length)
+    if (this.txSeq >= RELAY_MORE) throw new Error("relay sequence exhausted")
+    const word = more ? this.txSeq | RELAY_MORE : this.txSeq
+    const sig = await this.signal.identity.sign(this.signedMessage(true, word, body))
+    const frame = new Uint8Array(RELAY_HEADER_BYTES + body.length)
     frame.set(sig)
-    frame.set(body, RELAY_SIGNATURE_BYTES)
+    new DataView(frame.buffer).setBigUint64(RELAY_SIGNATURE_BYTES, word)
+    frame.set(body, RELAY_HEADER_BYTES)
     if (this._closed || !this.signal.sendRelay(this.remoteKey, frame)) {
       throw new ConnClosedError(CloseReason.Transient, true)
     }
@@ -486,6 +552,7 @@ export class BrowserConn implements Carrier {
     const onOpen = () => {
       if (this._closed || this.relayStarting || this.dc !== dc) return
       this._mode = "direct"
+      this.pendingCommit = undefined
       this.resolveOpenWaiters()
     }
     dc.onopen = onOpen
@@ -588,6 +655,7 @@ export class BrowserConn implements Carrier {
 
   private fail(err: Error): void {
     if (this._closed) return
+    this.pendingCommit = this.relayPrefix = undefined
     clearTimeout(this.relayTimer)
     this.pendingCandidates.length = 0
     this._closed = true
@@ -659,6 +727,9 @@ export class BrowserEndpoint {
       onRelay: (fromKey, payload) => {
         this.conns.get(toHex(fromKey))?._onRelay(payload)
       },
+      onBackpressure: ({ flags, peerKey }) => {
+        if (flags & RELAY_BP_FLAG_DROPPED) this.conns.get(toHex(peerKey))?._onRelayDropped()
+      },
       onStateChange: (authed) => {
         if (authed) return
         this.cancelPending()
@@ -715,6 +786,7 @@ export class BrowserEndpoint {
       relayFallback,
       (c) => {
         if (this.conns.get(c.remoteId) === c) this.conns.delete(c.remoteId)
+        this.describing.delete(c)
       },
       protocol,
       maxRxBytes,
@@ -813,6 +885,7 @@ export class BrowserEndpoint {
       this.signal, key.bytes, key.hex, this.iceServers, this.gatherTimeoutMs, this.relayFallback,
       (c) => {
         if (this.conns.get(from) === c) this.conns.delete(from)
+        this.describing.delete(c)
         this.opening.delete(c)
         this.inbound.delete(c)
         this.incoming.delete(c)

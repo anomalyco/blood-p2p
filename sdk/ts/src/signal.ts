@@ -65,7 +65,7 @@ export interface PairPublishOptions {
   readonly status: PairStatus
   /** TTL in seconds (`>= 1`, clamped to `300` by the relay; default `300`). */
   readonly ttlSecs?: number
-  /** Request timeout in ms (default `10000`). */
+  /** Request timeout in ms (default `10000`). A timeout retires the socket and rejects all pending pair requests. */
   readonly timeoutMs?: number
 }
 
@@ -90,7 +90,7 @@ export interface PairFound {
 export interface PairLookupOptions {
   /** Verify the host's Ed25519 signature under `lookup_pub` (default `true`). */
   readonly verify?: boolean
-  /** Request timeout in ms (default `10000`). */
+  /** Request timeout in ms (default `10000`). A timeout retires the socket and rejects all pending pair requests. */
   readonly timeoutMs?: number
 }
 
@@ -337,6 +337,10 @@ export interface SignalClientOptions {
   readonly identity: Identity
   /** Interval for JSON `ping` keepalives while authenticated (default 30s; server idle timeout is 120s). */
   readonly keepaliveMs?: number
+  /** Per-socket connection and authentication deadline in ms (default 15000). */
+  readonly authTimeoutMs?: number
+  /** Maximum time without WebSocket send queue progress in ms (default 15000). */
+  readonly writeTimeoutMs?: number
   /** Automatically reconnect with jittered exponential backoff (default true). */
   readonly reconnect?: boolean
   readonly minBackoffMs?: number
@@ -373,7 +377,7 @@ interface RawSigMsg {
   rate_burst?: unknown
 }
 
-type PendingPairReq =
+type PendingPairReq = { timer?: ReturnType<typeof setTimeout> } & (
   | {
       readonly kind: "publish"
       readonly lookupPubHex: string
@@ -387,6 +391,7 @@ type PendingPairReq =
       readonly resolve: (val: PairFound | null) => void
       readonly reject: (err: Error) => void
     }
+)
 
 /**
  * Computes equal-jittered exponential backoff in `[cap/2, cap]` to avoid
@@ -427,6 +432,12 @@ export class SignalClient {
   private closed = false
   private fatal = false
   private attempt = 0
+  private generation = 0
+  private readonly authTimeoutMs: number
+  private readonly writeTimeoutMs: number
+  private authTimer: ReturnType<typeof setTimeout> | null = null
+  private drainTimer: ReturnType<typeof setTimeout> | null = null
+  private lastBuffered = 0
   private pingTimer: ReturnType<typeof setInterval> | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private readyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = []
@@ -438,6 +449,8 @@ export class SignalClient {
     else if (options.url !== undefined) this._urls = [options.url]
     else this._urls = [DEFAULT_RELAY_URL]
     this.identity = options.identity
+    this.authTimeoutMs = options.authTimeoutMs ?? 15_000
+    this.writeTimeoutMs = options.writeTimeoutMs ?? 15_000
     this.keepaliveMs = options.keepaliveMs ?? 30_000
     this.shouldReconnect = options.reconnect ?? true
     this.minBackoffMs = options.minBackoffMs ?? 250
@@ -479,6 +492,7 @@ export class SignalClient {
     if (this._authed) return Promise.resolve()
     if (this.closed || this.fatal) return Promise.reject(new Error("signal client closed"))
     if (this._urls.length === 0) return Promise.reject(new Error("signal client is offline"))
+    if (!this.ws && !this.shouldReconnect) return Promise.reject(new Error("signal disconnected"))
     if (this.readyWaiters.length >= 1024) return Promise.reject(new Error("too many pending signal waiters"))
     return new Promise<void>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | null = null
@@ -503,12 +517,13 @@ export class SignalClient {
     })
   }
 
-  /** Sends a JSON signaling envelope. Returns `false` if not currently authenticated. */
+  /** Sends a JSON signaling envelope. Returns `false` if disconnected or backpressured. */
   sendSignal(msg: OutboundSignal): boolean {
     const ws = this.ws
     if (!this._authed || !ws || ws.readyState !== WebSocket.OPEN) return false
     if (msg.type === "candidate") {
-      ws.send(
+      return this.write(
+        ws,
         JSON.stringify(
           msg.sdpMid !== undefined
             ? { type: "candidate", to: msg.to, candidate: msg.candidate, sdp_mid: msg.sdpMid }
@@ -519,7 +534,8 @@ export class SignalClient {
       if (msg.protocol !== undefined && !isValidProtocol(msg.protocol)) {
         throw new RangeError("invalid protocol identifier")
       }
-      ws.send(
+      return this.write(
+        ws,
         JSON.stringify(
           msg.protocol !== undefined
             ? { type: "reject", to: msg.to, reason: msg.reason, protocol: msg.protocol }
@@ -530,7 +546,8 @@ export class SignalClient {
       if (msg.protocol !== undefined && !isValidProtocol(msg.protocol)) {
         throw new RangeError("invalid protocol identifier")
       }
-      ws.send(
+      return this.write(
+        ws,
         JSON.stringify(
           msg.protocol !== undefined
             ? { type: "offer", to: msg.to, sdp: msg.sdp, protocol: msg.protocol }
@@ -538,12 +555,11 @@ export class SignalClient {
         ),
       )
     } else {
-      ws.send(JSON.stringify({ type: msg.type, to: msg.to, sdp: msg.sdp }))
+      return this.write(ws, JSON.stringify({ type: msg.type, to: msg.to, sdp: msg.sdp }))
     }
-    return true
   }
 
-  /** Sends a binary `relay_data` frame using a reused scratch buffer. Returns `false` if not authed. */
+  /** Sends a binary `relay_data` frame using a reused scratch buffer. Returns `false` if disconnected or backpressured. */
   sendRelay(dstKey: Uint8Array, payload: Uint8Array): boolean {
     const ws = this.ws
     if (!this._authed || !ws || ws.readyState !== WebSocket.OPEN) return false
@@ -552,8 +568,7 @@ export class SignalClient {
       throw new RangeError(`relay_data payload of ${payload.byteLength} bytes exceeds max ${maxBytes}`)
     }
     const frame = encodeRelayFrame(dstKey, payload, this.txScratch)
-    ws.send(frame as BufferSource)
-    return true
+    return this.write(ws, frame)
   }
 
   /**
@@ -568,47 +583,27 @@ export class SignalClient {
     if (!Number.isInteger(ttlSecs) || ttlSecs < 1) {
       throw new RangeError("ttlSecs must be an integer >= 1")
     }
-    const lookupId =
-      options.lookupKey instanceof Uint8Array
-        ? await identityFromSeed(options.lookupKey)
-        : options.lookupKey
-    const sig = await signPairPublish(lookupId, options.seq, options.status, this.identity.publicKey)
     const ws = this.ws
     if (!this._authed || !ws || ws.readyState !== WebSocket.OPEN) {
       throw new Error("signal client not authenticated")
     }
-    if (this.pendingPair.length >= 1024) throw new Error("too many pending pair requests")
-    const timeoutMs = options.timeoutMs ?? 10_000
+    const generation = this.generation
+    const { lookupKey, seq, status, timeoutMs = 10_000 } = options
+    const lookupId = lookupKey instanceof Uint8Array ? await identityFromSeed(lookupKey) : lookupKey
     const lookupPubHex = lookupId.id
+    const sig = await signPairPublish(lookupId, seq, status, this.identity.publicKey)
+    if (generation !== this.generation) throw new Error("signal relay changed during publication")
+    if (this.pendingPair.length >= 1024) throw new Error("too many pending pair requests")
     return new Promise<PairPublished>((resolve, reject) => {
-      let timer: ReturnType<typeof setTimeout> | null = null
-      const entry: PendingPairReq = {
-        kind: "publish",
-        lookupPubHex,
-        seq: options.seq,
-        resolve: (val) => {
-          if (timer !== null) clearTimeout(timer)
-          resolve(val)
-        },
-        reject: (err) => {
-          if (timer !== null) clearTimeout(timer)
-          reject(err)
-        },
-      }
-      if (timeoutMs > 0) {
-        timer = setTimeout(() => {
-          const idx = this.pendingPair.indexOf(entry)
-          if (idx >= 0) this.pendingPair.splice(idx, 1)
-          reject(new Error(`pair_publish timed out after ${timeoutMs}ms`))
-        }, timeoutMs)
-      }
-      this.pendingPair.push(entry)
-      ws.send(
+      this.sendPair(
+        ws,
+        { kind: "publish", lookupPubHex, seq, resolve, reject },
+        timeoutMs,
         JSON.stringify({
           type: "pair_publish",
           lookup_pub_hex: lookupPubHex,
-          seq: options.seq,
-          status: options.status,
+          seq,
+          status,
           peer_key_hex: this.identity.id,
           ttl_secs: ttlSecs,
           sig_hex: toHex(sig),
@@ -634,28 +629,12 @@ export class SignalClient {
     if (this.pendingPair.length >= 1024) throw new Error("too many pending pair requests")
     const timeoutMs = options?.timeoutMs ?? 10_000
     const found = await new Promise<PairFound | null>((resolve, reject) => {
-      let timer: ReturnType<typeof setTimeout> | null = null
-      const entry: PendingPairReq = {
-        kind: "lookup",
-        lookupPubHex,
-        resolve: (val) => {
-          if (timer !== null) clearTimeout(timer)
-          resolve(val)
-        },
-        reject: (err) => {
-          if (timer !== null) clearTimeout(timer)
-          reject(err)
-        },
-      }
-      if (timeoutMs > 0) {
-        timer = setTimeout(() => {
-          const idx = this.pendingPair.indexOf(entry)
-          if (idx >= 0) this.pendingPair.splice(idx, 1)
-          reject(new Error(`pair_lookup timed out after ${timeoutMs}ms`))
-        }, timeoutMs)
-      }
-      this.pendingPair.push(entry)
-      ws.send(JSON.stringify({ type: "pair_lookup", lookup_pub_hex: lookupPubHex }))
+      this.sendPair(
+        ws,
+        { kind: "lookup", lookupPubHex, resolve, reject },
+        timeoutMs,
+        JSON.stringify({ type: "pair_lookup", lookup_pub_hex: lookupPubHex }),
+      )
     })
     if (found && options?.verify !== false) {
       const ok = await verifyPairRecord(found)
@@ -671,71 +650,81 @@ export class SignalClient {
     this.urlIndex = 0
     this.attempt = 0
     this.fatal = false
-    this.clearTimers()
-    const wasAuthed = this._authed
-    this._authed = false
-    this._limits = null
-    const ws = this.ws
-    this.ws = null
-    if (ws) {
-      ws.onmessage = null
-      ws.onclose = null
-      ws.onerror = null
-      try {
-        ws.close(1000, "relay_update")
-      } catch {
-        // Ignore close errors on half-open sockets.
-      }
-    }
-    this.rejectPendingPair(new Error("signal relay updated"))
-    if (this._urls.length === 0) {
-      this.rejectWaiters(new Error("signal client is offline"))
-    }
+    const wasAuthed = this.detach(new Error("signal relay updated"), 1000, "relay_update")
+    if (this._urls.length === 0) this.rejectWaiters(new Error("signal client is offline"))
     if (wasAuthed) this.onStateChange?.(false)
-    if (this._urls.length > 0) this.open()
+    this.open()
   }
 
   close(): void {
     if (this.closed) return
     this.closed = true
+    const err = new Error("signal client closed")
+    const wasAuthed = this.detach(err, 1000, "closed")
+    this.rejectWaiters(err)
+    if (wasAuthed) this.onStateChange?.(false)
+  }
+
+  private detach(err: Error, code?: number, reason?: string): boolean {
+    this.generation++
     this.clearTimers()
     const wasAuthed = this._authed
     this._authed = false
     this._limits = null
     const ws = this.ws
     this.ws = null
+    this.rejectPendingPair(err)
     if (ws) {
       ws.onmessage = null
       ws.onclose = null
       ws.onerror = null
-      try {
-        ws.close(1000, "closed")
-      } catch {
-        // Ignore close errors on half-open sockets.
+      if (code !== undefined) {
+        try {
+          ws.close(code, reason)
+        } catch {
+          // Ignore close errors on half-open sockets.
+        }
       }
     }
-    const err = new Error("signal client closed")
-    this.rejectWaiters(err)
-    this.rejectPendingPair(err)
+    return wasAuthed
+  }
+
+  private disconnect(err: Error, reason?: string, report?: SignalError): void {
+    const wasAuthed = this.detach(err, reason ? 4000 : undefined, reason)
+    // Finish the transition before callbacks can synchronously replace the relay.
+    if (this.shouldReconnect && !this.fatal) this.scheduleReconnect()
+    else this.rejectWaiters(err)
+    const generation = this.generation
     if (wasAuthed) this.onStateChange?.(false)
+    if (report && generation === this.generation) this.onError?.(report)
   }
 
   private open(): void {
-    if (this.closed || this.fatal || this._urls.length === 0) return
-    const target = this._urls[this.urlIndex % this._urls.length]!
+    if (this.closed || this.fatal || this.ws || this.reconnectTimer !== null || !this._urls.length) return
+    const generation = ++this.generation
     let ws: WebSocket
     try {
-      ws = this.createWs(target)
+      ws = this.createWs(this.url)
     } catch {
-      this.scheduleReconnect()
+      if (generation !== this.generation) return
+      if (this.shouldReconnect) this.scheduleReconnect()
+      else this.rejectWaiters(new Error("signal socket creation failed"))
+      return
+    }
+    if (generation !== this.generation) {
+      ws.close()
       return
     }
     ws.binaryType = "arraybuffer"
     this.ws = ws
     this.challenged = false
+    this.authTimer = setTimeout(() => {
+      if (generation !== this.generation || this._authed) return
+      this.disconnect(new Error("signal auth timed out"), "auth_timeout")
+    }, this.authTimeoutMs)
 
     ws.onmessage = (ev) => {
-      if (this.ws !== ws) return
+      if (generation !== this.generation) return
       const data = ev.data
       if (typeof data === "string") {
         this.handleText(ws, data)
@@ -751,25 +740,75 @@ export class SignalClient {
     }
 
     ws.onclose = (ev) => {
-      if (this.ws !== ws) return
-      this.ws = null
-      this.stopPing()
-      const wasAuthed = this._authed
-      this._authed = false
-      this._limits = null
-      this.rejectPendingPair(new Error(`signal closed (${ev.code})`))
+      if (generation !== this.generation) return
+      const message = `signal closed (${ev.code})`
       if (ev.reason === "duplicate_login" || ev.reason === "auth_failed") {
-        const wasFatal = this.fatal
         this.fatal = true
-        this.rejectWaiters(new SignalRequestError(ev.reason, `signal closed (${ev.code})`))
-        if (!wasFatal) this.onError?.({ code: ev.reason, message: `signal closed (${ev.code})` })
-      }
-      if (wasAuthed) this.onStateChange?.(false)
-      if (!this.closed && !this.fatal) {
-        if (this.shouldReconnect) this.scheduleReconnect()
-        else this.rejectWaiters(new Error(`signal closed (${ev.code})`))
+        this.disconnect(new SignalRequestError(ev.reason, message), undefined, { code: ev.reason, message })
+      } else {
+        this.disconnect(new Error(message))
       }
     }
+  }
+
+  private write(ws: WebSocket, data: string | Uint8Array): boolean {
+    if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return false
+    const generation = this.generation
+    const buffered = ws.bufferedAmount ?? 0
+    this.watchDrain(ws, buffered)
+    const size = typeof data === "string" ? textEncoder.encode(data).length : data.byteLength
+    if (buffered + size > 1024 * 1024) return false
+    try {
+      ws.send(data as string | ArrayBufferView<ArrayBuffer>)
+    } catch {
+      if (generation === this.generation) this.disconnect(new Error("signal send failed"), "send_failed")
+      return false
+    }
+    if (generation !== this.generation) return false
+    this.watchDrain(ws, ws.bufferedAmount ?? 0)
+    return true
+  }
+
+  // Only actual drain extends the deadline. Additional writes can increase
+  // the observed queue length but must not keep a stalled socket alive.
+  private watchDrain(ws: WebSocket, buffered: number): void {
+    const progressed = buffered < this.lastBuffered
+    this.lastBuffered = buffered
+    if (this.drainTimer !== null) {
+      if (!progressed) return
+      clearTimeout(this.drainTimer)
+      this.drainTimer = null
+    }
+    if (!buffered) return
+    const timer = setTimeout(() => {
+      if (this.drainTimer !== timer) return
+      this.drainTimer = null
+      if (ws.bufferedAmount < this.lastBuffered) this.watchDrain(ws, ws.bufferedAmount)
+      else this.disconnect(new Error("signal write timed out"), "write_timeout")
+    }, this.writeTimeoutMs)
+    this.drainTimer = timer
+  }
+
+  private sendPair(ws: WebSocket, entry: PendingPairReq, timeoutMs: number, data: string): void {
+    this.pendingPair.push(entry)
+    if (timeoutMs > 0) {
+      entry.timer = setTimeout(() => {
+        if (!this.pendingPair.includes(entry)) return
+        // v1 errors (including not_found) have no request ID. A late error
+        // cannot safely be assigned to any other request on this socket.
+        this.disconnect(new Error(`pair_${entry.kind} timed out after ${timeoutMs}ms`), "pair_timeout")
+      }, timeoutMs)
+    }
+    if (!this.write(ws, data)) {
+      const idx = this.pendingPair.indexOf(entry)
+      if (idx >= 0) this.takePair(idx).reject(new Error("signal write blocked"))
+    }
+  }
+
+  private takePair(idx: number): PendingPairReq {
+    const entry = this.pendingPair.splice(idx, 1)[0]!
+    clearTimeout(entry.timer)
+    return entry
   }
 
   private handleText(ws: WebSocket, raw: string): void {
@@ -798,9 +837,11 @@ export class SignalClient {
         const msg = buildAuthMessage(nonce)
         nonce.fill(0)
         this.challenged = true
+        const generation = this.generation
         void this.identity.sign(msg).then((sig) => {
-          if (this.ws !== ws || this.closed || this.fatal || this._authed || ws.readyState !== WebSocket.OPEN) return
-          ws.send(
+          if (generation !== this.generation || this.closed || this.fatal || this._authed || ws.readyState !== WebSocket.OPEN) return
+          this.write(
+            ws,
             JSON.stringify({
               type: "auth",
               peer_key_hex: this.identity.id,
@@ -808,7 +849,7 @@ export class SignalClient {
             }),
           )
         }).catch(() => {
-          if (this.ws === ws) ws.close(4000, "auth_failed")
+          if (generation === this.generation) this.disconnect(new Error("signal signing failed"), "auth_failed")
         }).finally(() => msg.fill(0))
         return
       }
@@ -816,29 +857,12 @@ export class SignalClient {
         if (this._authed) return
         const limits = parseAuthedLimits(parsed as unknown as Record<string, unknown>)
         if (limits === null || parsed.peer_key_hex !== this.identity.id) {
-          const wasAuthed = this._authed
-          this._authed = false
-          this._limits = null
-          this.stopPing()
-          if (this.ws === ws) {
-            this.ws = null
-            ws.onmessage = null
-            ws.onclose = null
-            ws.onerror = null
-            try {
-              ws.close(4000, "invalid_authed")
-            } catch {
-              // Ignore close errors on half-open sockets.
-            }
-          }
-          const err = new SignalRequestError("invalid_authed", "authed missing or invalid relay limits")
-          this.rejectPendingPair(err)
-          this.onError?.({ code: "invalid_authed", message: "authed missing or invalid relay limits" })
-          if (wasAuthed) this.onStateChange?.(false)
-          if (!this.closed && !this.fatal && this.shouldReconnect) this.scheduleReconnect()
-          else this.rejectWaiters(err)
+          const message = "authed missing or invalid relay limits"
+          this.disconnect(new SignalRequestError("invalid_authed", message), "invalid_authed", { code: "invalid_authed", message })
           return
         }
+        if (this.authTimer !== null) clearTimeout(this.authTimer)
+        this.authTimer = null
         this._limits = limits
         this._authed = true
         this.attempt = 0
@@ -914,7 +938,7 @@ export class SignalClient {
           (p) => p.kind === "publish" && p.lookupPubHex === lookupPubHex && p.seq === parsed.seq,
         )
         if (idx >= 0) {
-          const entry = this.pendingPair.splice(idx, 1)[0]!
+          const entry = this.takePair(idx)
           if (entry.kind === "publish") {
             entry.resolve({ lookupPubHex, seq: parsed.seq, status: parsed.status, ttlSecs: parsed.ttl_secs })
           }
@@ -937,7 +961,7 @@ export class SignalClient {
         const lookupPubHex = parsed.lookup_pub_hex.toLowerCase()
         const idx = this.pendingPair.findIndex((p) => p.kind === "lookup" && p.lookupPubHex === lookupPubHex)
         if (idx < 0) return
-        const entry = this.pendingPair.splice(idx, 1)[0]!
+        const entry = this.takePair(idx)
         if (entry.kind !== "lookup") return
         try {
           const peerKeyHex = parsed.peer_key_hex.toLowerCase()
@@ -962,14 +986,8 @@ export class SignalClient {
         const message = typeof parsed.message === "string" ? parsed.message : ""
         if (code === "auth_failed" || code === "duplicate_login") {
           this.fatal = true
-          const wasAuthed = this._authed
-          this._authed = false
-          this._limits = null
-          this.stopPing()
-          if (wasAuthed) this.onStateChange?.(false)
-          const err = new SignalRequestError(code, message)
-          this.rejectWaiters(err)
-          this.rejectPendingPair(err)
+          this.disconnect(new SignalRequestError(code, message), code, { code, message })
+          return
         } else if (this.settlePairError(code, message)) {
           if (code !== "rate_limited") return
         }
@@ -998,7 +1016,7 @@ export class SignalClient {
     if (code === "not_found") {
       const idx = this.pendingPair.findIndex((p) => p.kind === "lookup")
       if (idx >= 0) {
-        const entry = this.pendingPair.splice(idx, 1)[0]!
+        const entry = this.takePair(idx)
         if (entry.kind === "lookup") entry.resolve(null)
         return true
       }
@@ -1007,14 +1025,14 @@ export class SignalClient {
     if (PAIR_PUBLISH_ERR_CODES.has(code)) {
       const idx = this.pendingPair.findIndex((p) => p.kind === "publish")
       if (idx >= 0) {
-        const entry = this.pendingPair.splice(idx, 1)[0]!
+        const entry = this.takePair(idx)
         entry.reject(new SignalRequestError(code, message))
         return true
       }
       return false
     }
     if (code === "invalid_message" || code === "rate_limited") {
-      const entry = this.pendingPair.shift()!
+      const entry = this.takePair(0)
       entry.reject(new SignalRequestError(code, message))
       return true
     }
@@ -1024,9 +1042,10 @@ export class SignalClient {
   private startPing(ws: WebSocket): void {
     this.stopPing()
     if (this.keepaliveMs <= 0) return
+    const generation = this.generation
     this.pingTimer = setInterval(() => {
-      if (this.ws === ws && this._authed && ws.readyState === WebSocket.OPEN) {
-        ws.send('{"type":"ping"}')
+      if (generation === this.generation && this._authed && ws.readyState === WebSocket.OPEN) {
+        this.write(ws, '{"type":"ping"}')
       }
     }, this.keepaliveMs)
   }
@@ -1048,13 +1067,19 @@ export class SignalClient {
     } else {
       delay = jitteredBackoffMs(this.attempt++, this.minBackoffMs, this.maxBackoffMs)
     }
+    const generation = this.generation
     this.reconnectTimer = setTimeout(() => {
+      if (generation !== this.generation) return
       this.reconnectTimer = null
       this.open()
     }, delay)
   }
 
   private clearTimers(): void {
+    if (this.authTimer !== null) clearTimeout(this.authTimer)
+    if (this.drainTimer !== null) clearTimeout(this.drainTimer)
+    this.authTimer = this.drainTimer = null
+    this.lastBuffered = 0
     this.stopPing()
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer)
@@ -1071,6 +1096,9 @@ export class SignalClient {
   private rejectPendingPair(err: Error): void {
     const pending = this.pendingPair
     this.pendingPair = []
-    for (const p of pending) p.reject(err)
+    for (const p of pending) {
+      clearTimeout(p.timer)
+      p.reject(err)
+    }
   }
 }

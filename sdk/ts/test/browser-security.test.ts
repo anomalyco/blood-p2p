@@ -1,16 +1,18 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { bindBrowser, type BrowserBindOptions, type BrowserConn } from "../src/browser.ts"
-import { SignalClient, identityFromSeed } from "../src/signal.ts"
-import { CloseReason } from "../src/types.ts"
+import { SignalClient, encodeRelayBpFrame, identityFromSeed } from "../src/signal.ts"
+import { CloseReason, RELAY_BP_FLAG_DROPPED, RELAY_BP_FLAG_PAUSE } from "../src/types.ts"
 
 const peer = "11".repeat(32)
 const other = "22".repeat(32)
 
 class Socket {
   readyState = WebSocket.OPEN
-  onmessage?: (event: { data: string }) => void
+  onmessage?: (event: { data: string | ArrayBuffer }) => void
+  forward?: (data: string | Uint8Array) => void
   sent: string[] = []
-  send(text: string) {
+  send(text: string | Uint8Array) {
+    if (text instanceof Uint8Array) return this.forward?.(text)
     const msg = JSON.parse(text)
     this.sent.push(msg.type)
     if (msg.type === "auth") {
@@ -18,10 +20,10 @@ class Socket {
         type: "authed", peer_key_hex: msg.peer_key_hex, max_relay_data_bytes: 4096,
         max_tx_buf_bytes: 8192, rate_per_sec: 60, rate_burst: 120,
       })
-    }
+    } else this.forward?.(text)
   }
   emit(msg: object) {
-    this.onmessage?.({ data: JSON.stringify(msg) })
+    this.onmessage?.({ data: msg instanceof Uint8Array ? new Uint8Array(msg).buffer : JSON.stringify(msg) })
   }
   challenge() {
     this.emit({ type: "challenge", nonce_hex: "aa".repeat(32) })
@@ -53,13 +55,23 @@ class Pc {
   static all: Pc[] = []
   constructor() { Pc.all.push(this) }
   dc = new Channel()
+  delay?: Promise<void>
+  iceConnectionState = "new"
+  oniceconnectionstatechange?: () => void
+  failIce() {
+    this.iceConnectionState = "failed"
+    this.oniceconnectionstatechange?.()
+  }
   localDescription?: RTCSessionDescriptionInit
   ondatachannel?: (event: { channel: Channel }) => void
   createDataChannel() { return this.dc }
   async createOffer() { return { type: "offer", sdp: "v=0\r\n" } }
   async createAnswer() { return { type: "answer", sdp: "v=0\r\n" } }
   async setLocalDescription(desc: RTCSessionDescriptionInit) { this.localDescription = desc }
-  async setRemoteDescription() { this.ondatachannel?.({ channel: this.dc }) }
+  async setRemoteDescription(desc: RTCSessionDescriptionInit) {
+    if (this.delay) await this.delay
+    if (desc.type === "offer") this.ondatachannel?.({ channel: this.dc })
+  }
   close() {}
 }
 
@@ -77,6 +89,40 @@ async function bind(options: Partial<BrowserBindOptions> = {}) {
   return { endpoint, socket }
 }
 
+async function relayPair() {
+  const a = await bind({ relayFallback: true })
+  const b = await bind({ relayFallback: true, listen: true, secretKey: new Uint8Array(32).fill(1) })
+  const answer = Promise.withResolvers<void>()
+  const commit = Promise.withResolvers<void>()
+  const applied = Promise.withResolvers<void>()
+  const frames: Uint8Array[] = []
+  for (const [src, dst] of [[a, b], [b, a]] as const) {
+    src.socket.forward = (data) => {
+      if (typeof data === "string") {
+        const msg = JSON.parse(data)
+        dst.socket.emit({ ...msg, from: src.endpoint.id })
+        if (msg.type === "answer") answer.resolve()
+        return
+      }
+      const frame = new Uint8Array(data)
+      frame.set(src.endpoint.publicKey, 1)
+      dst.socket.emit(frame)
+      if (src === b) commit.resolve()
+      else frames.push(frame)
+    }
+  }
+  const dial = a.endpoint.connect(b.endpoint.id)
+  const dialer = Pc.all[0]!
+  dialer.delay = applied.promise
+  await answer.promise
+  Pc.all[1]!.failIce()
+  await commit.promise
+  dialer.failIce()
+  applied.resolve()
+  const [sender, receiver] = await Promise.all([dial, b.endpoint.accept()])
+  return { a, b, sender, receiver: receiver!, frames, close() { a.endpoint.close(); b.endpoint.close() } }
+}
+
 describe("Browser security", () => {
   const globals = globalThis as Record<string, unknown>
   const original = globals.RTCPeerConnection
@@ -87,6 +133,111 @@ describe("Browser security", () => {
   afterEach(() => {
     if (original === undefined) delete globals.RTCPeerConnection
     else globals.RTCPeerConnection = original
+  })
+
+  for (const outcome of ["rejected", "direct"]) {
+    test(`pending commitment is discarded on ${outcome} SDP path`, async () => {
+      const { endpoint, socket } = await bind({ relayFallback: true })
+      try {
+        const dial = endpoint.connect(peer)
+        const pc = Pc.all[0]!
+        const gate = Promise.withResolvers<void>()
+        pc.delay = gate.promise
+        await Bun.sleep(0)
+        socket.emit({ type: "answer", from: peer, sdp: `v=0\r\na=x-blood-relay-v2:${other}\r\n` })
+        const conn = endpoint["conns"].get(peer)!
+        const first = new Uint8Array(72)
+        conn._onRelay(first)
+        first[0] = 1
+        conn._onRelay(first)
+        expect(conn["pendingCommit"]?.[0]).toBe(0)
+        if (outcome === "direct") {
+          pc.dc.open()
+          expect(conn["pendingCommit"]).toBeUndefined()
+          gate.resolve()
+        } else {
+          gate.reject(new Error("invalid answer"))
+          await Bun.sleep(0)
+          expect(conn["pendingCommit"]).toBeUndefined()
+          pc.dc.open()
+        }
+        expect((await dial).mode).toBe("direct")
+        expect(conn["peerNonce"]).toBeUndefined()
+      } finally {
+        endpoint.close()
+      }
+    })
+  }
+
+  test("commit while applying answer survives ICE failure and preserves the relay message cap", async () => {
+    const pair = await relayPair()
+    const { sender, receiver, frames, b } = pair
+    try {
+      expect([sender.mode, receiver.mode]).toEqual(["relay", "relay"])
+      const full = Uint8Array.from({ length: 4096 - 64 }, (_, i) => i)
+      await sender.send(full)
+      expect(await receiver.receive()).toEqual(full)
+      expect(frames.at(-1)!.length).toBe(4096 + 33)
+      b.socket.emit(frames.at(-1)!)
+      const forged = frames.at(-1)!.slice()
+      new DataView(forged.buffer).setBigUint64(33 + 64, 999n)
+      b.socket.emit(forged)
+      await sender.send(new Uint8Array())
+      expect(await receiver.receive()).toEqual(new Uint8Array())
+      await expect(sender.send(new Uint8Array(full.length + 1))).rejects.toThrow(RangeError)
+    } finally {
+      pair.close()
+    }
+  })
+
+  test("DROPPED fails only the matching fallback sender", async () => {
+    const pair = await relayPair()
+    const { a, b, sender } = pair
+    try {
+      a.socket.forward = undefined
+      await sender.send(Uint8Array.of(1))
+      a.socket.emit(encodeRelayBpFrame(b.endpoint.publicKey, RELAY_BP_FLAG_PAUSE, 0))
+      a.socket.emit(encodeRelayBpFrame(a.endpoint.publicKey, RELAY_BP_FLAG_DROPPED, 0))
+      expect(sender.closed).toBe(false)
+      a.socket.emit(encodeRelayBpFrame(b.endpoint.publicKey, RELAY_BP_FLAG_PAUSE | RELAY_BP_FLAG_DROPPED, 0))
+      expect(sender.closed).toBe(true)
+      await expect(sender.receive()).rejects.toMatchObject({ reason: CloseReason.Transient, retryable: true })
+    } finally {
+      pair.close()
+    }
+  })
+
+  test("authenticated sequence gap fails the receiver even without DROPPED", async () => {
+    const pair = await relayPair()
+    const { a, sender, receiver } = pair
+    try {
+      const forward = a.socket.forward
+      a.socket.forward = undefined
+      await sender.send(Uint8Array.of(1))
+      a.socket.forward = forward
+      await sender.send(Uint8Array.of(2))
+      await expect(receiver.receive()).rejects.toMatchObject({ reason: CloseReason.Transient, retryable: true })
+      expect(receiver.closed).toBe(true)
+    } finally {
+      pair.close()
+    }
+  })
+
+  test("close releases a pending ICE restart even if SDP never settles", async () => {
+    const { endpoint, socket } = await bind({ listen: true })
+    try {
+      socket.offer()
+      const pc = Pc.all[0]!
+      pc.dc.open()
+      const conn = (await endpoint.accept())!
+      pc.delay = new Promise(() => {})
+      socket.emit({ type: "ice_restart", from: peer, sdp: "v=0\r\n" })
+      expect(endpoint["describing"].has(conn)).toBe(true)
+      conn.close()
+      expect(endpoint["describing"].has(conn)).toBe(false)
+    } finally {
+      endpoint.close()
+    }
   })
 
   test("text signaling dispatch requires an authenticated socket", async () => {
