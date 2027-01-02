@@ -224,6 +224,29 @@ test "authenticated NAT rebinding discovers both reflexive addresses and nominat
     assert mi_selected(done, .DirectV4)
 }
 
+test "a different mapped address through TURN keeps later pairs relayed" {
+    let a = mi_peer(true, .Controlling)
+    let b = mi_peer(false, .Controlled)
+    defer mi_wipe(mut a)
+    defer mi_wipe(mut b)
+    mi_add_local_candidate(mut a, mi_c(mi_a(), .Relay), 0)
+    mi_add_remote_candidate(mut a, mi_c(mi_b(), .Host), 0)
+    mi_add_local_candidate(mut b, mi_c(mi_b(), .Host), 0)
+    let mapped = mi_addr("198.51.100.1", 33333)
+    let check = mi_on_timer(mut a, 0)
+    let reply = mi_on_stun(mut b, mi_b(), mapped, mi_packet(check), 1)
+    let nom = mi_on_stun(mut a, mi_a(), mi_b(), mi_packet(reply), 2)
+    let ack = mi_on_stun(mut b, mi_b(), mapped, mi_packet(nom), 3)
+    let done = mi_on_stun(mut a, mi_a(), mi_b(), mi_packet(ack), 4)
+    assert mi_selected(done, .Relay)
+    assert a.local_candidates.len() == 1
+    mi_add_remote_candidate(mut a, mi_c(mi_addr("192.0.2.3", 55003), .Host), 5)
+    assert a.pairs.len() == 2
+    for p in a.pairs {
+        assert a.local_candidates[p.local_idx.to_u64()].kind == CandKind.Relay
+    }
+}
+
 test "wrong username, wrong MAC and corrupted fingerprint never validate or nominate" {
     let b = mi_peer(false, .Controlled)
     defer mi_wipe(mut b)

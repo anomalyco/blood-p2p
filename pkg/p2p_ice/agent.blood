@@ -376,8 +376,10 @@ priv fn mi_response(mut a: IceAgent, local: p2p_core.SocketAddr, b: u64, msg: p2
     if mapped.ip.is_v4() != local.ip.is_v4() || mapped.port == 0 || mapped.ip.is_unspecified() || mapped.ip.is_multicast() { return }
     let _ = a.pending.swap_remove(index) ?? tx
     a.budgets[b].validated = true
-    let component = a.local_candidates[p.local_idx.to_u64()].component
-    if mi_lookup(a.local_candidates, mapped, component) is .None && a.local_candidates.len() < 1024 {
+    let candidate = a.local_candidates[p.local_idx.to_u64()]
+    let component = candidate.component
+    // A mapping observed through TURN still uses the relay, even for later trickled pairs.
+    if candidate.kind != CandKind.Relay && mi_lookup(a.local_candidates, mapped, component) is .None && a.local_candidates.len() < 1024 {
         let c = mi_prflx(mapped, component, mi_candidate_priority(.Prflx, component, mapped.ip), .Some(local), a.ice_gen)
         a.local_candidates.push(c.clone())
         a.events.push(.NewCandidate { candidate: c })
