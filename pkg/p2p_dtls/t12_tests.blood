@@ -1,0 +1,64 @@
+namespace p2p_dtls
+
+test "unsupported epoch zero ServerHello leaves pinned client ready for real flight" { provide { crypto.Unaudited } {
+    let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    let _ = md_start(mut p.server, 0)
+    let ch0 = md_packets(md_start(mut p.client, 0))
+    let before = p2p_core.mc_sha256(p.client.transcript)
+    let rec = md_raw_frag(0, 2, 0, 2, 0, [0u8, 0])?
+    assert rec.len() == 27
+    assert md_on_datagram(mut p.client, "peer", rec, 1).is_empty()
+    assert md_state(p.client) == DtlsState.Handshaking
+    assert p.client.phase == DtlsPhase.ServerHello && p.client.recv_number == 0
+    assert p2p_core.mc_ct_eq(before, p2p_core.mc_sha256(p.client.transcript))
+    let hvr = md_deliver(mut p.server, ch0, 2)
+    let ch1 = md_deliver(mut p.client, hvr, 3)
+    let srv = md_deliver(mut p.server, ch1, 4)
+    let reply = md_deliver(mut p.client, srv, 5)
+    let done = md_deliver(mut p.server, reply, 6)
+    let _ = md_deliver(mut p.client, done, 7)
+    assert md_state(p.client) == DtlsState.Established && md_state(p.server) == DtlsState.Established
+}}
+
+test "future certificate conflicts leave credit for the cookie retry and server flight" { provide { crypto.Unaudited } {
+    let p = md_pair(MD_AES, MD_X25519, true, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    let _ = md_start(mut p.server, 0)
+    let ch0 = md_packets(md_start(mut p.client, 0))
+    let hvr = md_deliver(mut p.server, ch0, 1)
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..2 { md_fragment(mut b, 11, 2, 32768, 0, [i.to_u8()]) }
+    let rec = md_encode(p.server.tx, 0, 0, 0, 22, b)?
+    assert rec.len() == 39
+    for i in 0u64..8 { let _ = md_on_datagram(mut p.client, "peer", rec, i + 2) }
+    let spent = p.client.budget.total_bytes
+    assert spent > 0 && spent < 589824
+    let ch1 = md_deliver(mut p.client, hvr, 10)
+    assert p.client.budget.total_bytes == spent
+    let srv = md_deliver(mut p.server, ch1, 11)
+    assert !srv.is_empty()
+    let reply = md_deliver(mut p.client, srv, 12)
+    let done = md_deliver(mut p.server, reply, 13)
+    let _ = md_deliver(mut p.client, done, 14)
+    assert md_state(p.client) == DtlsState.Established && md_state(p.server) == DtlsState.Established
+    assert p.client.budget.total_bytes <= 589824 && p.client.budget.total_slots <= 128
+}}
+
+test "future slot exhaustion leaves room for a cookie-free server flight" { provide { crypto.Unaudited } {
+    let p = md_pair(MD_AES, MD_X25519, false, true, true, 1200)?
+    defer md_pair_wipe(mut p)
+    let _ = md_start(mut p.server, 0)
+    let ch = md_packets(md_start(mut p.client, 0))
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..16 { md_fragment(mut b, 11, 1, 2, 0, [(i % 2).to_u8()]) }
+    let rec = md_encode(p.server.tx, 0, 0, 0, 22, b)?
+    for i in 0u64..10 { let _ = md_on_datagram(mut p.client, "peer", rec, i) }
+    assert p.client.budget.total_slots == 122
+    let srv = md_deliver(mut p.server, ch, 11)
+    let reply = md_deliver(mut p.client, srv, 12)
+    let done = md_deliver(mut p.server, reply, 13)
+    let _ = md_deliver(mut p.client, done, 14)
+    assert md_state(p.client) == DtlsState.Established && md_state(p.server) == DtlsState.Established
+    assert p.client.budget.total_slots <= 128
+}}

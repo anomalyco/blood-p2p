@@ -738,11 +738,13 @@ test "md_require_ems rejects legacy peer and allows when disabled" { provide { c
     let _ = md_start(mut s2, 0)
     let h2 = md_packets(md_start(mut c2, 0))
     let r2 = md_deliver(mut s2, h2, 1)
-    let rejected = false
     for pkt in r2 {
-        if md_has_err(md_on_datagram(mut c2, "peer", pkt, 2), .Unsupported) { rejected = true }
+        assert md_on_datagram(mut c2, "peer", pkt, 2).is_empty()
     }
-    assert rejected && md_state(c2) == DtlsState.Failed
+    assert c2.phase == DtlsPhase.ServerHello && c2.recv_number == 0
+    assert md_state(c2) == DtlsState.Handshaking
+    let _ = md_on_timer(mut c2, 60000000001)
+    assert md_state(c2) == DtlsState.Failed
     // Both require_ems = false succeeds without EMS.
     let ok_pair = md_pair(MD_AES, MD_X25519, false, false, false, 1200)?
     defer md_pair_wipe(mut ok_pair)
@@ -818,7 +820,7 @@ test "md_epoch0_poison_hvr_clear_and_pending_byte_cap" { provide { crypto.Unaudi
     assert over && md_pending_bytes(slots) == 65536
     // Later slot 6 is evicted to make room for earlier slot 1; slot 7 cannot evict 1 or 5.
     let budget = md_budget()
-    md_insert_unauth(mut slots, mut budget, DtlsFragment { kind: 2, number: 1, size: 100, offset: 0, len: 1 }, [0x01])?
+    md_insert_unauth(0, mut slots, mut budget, DtlsFragment { kind: 2, number: 1, size: 100, offset: 0, len: 1 }, [0x01])?
     assert md_pending_bytes(slots) <= MD_MAX_PENDING_BYTES
     assert slots.len() == 2 && (slots[0].number == 1 || slots[1].number == 1)
 
@@ -869,7 +871,7 @@ test "epoch zero conflict work is bounded across records and retransmits continu
         let _ = md_on_datagram(mut p.client, "peer", packet, i)
         assert p.client.budget.packet_bytes <= 73728 && p.client.budget.packet_slots <= 2
     }
-    assert p.client.budget.total_bytes == 589824 && p.client.budget.total_slots == 16
+    assert p.client.budget.total_bytes == 368640 && p.client.budget.total_slots == 10
     let b = std.bytes.Bytes.new()
     md_fragment(mut b, 11, 1, 32768, 0, [1u8, 2])
     let rec = md_encode(p.server.tx, 0, 0, 90, 22, b)?

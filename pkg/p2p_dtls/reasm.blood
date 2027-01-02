@@ -103,7 +103,24 @@ priv fn md_budget() -> DtlsReassemblyBudget {
     DtlsReassemblyBudget { packet_bytes: 0, packet_slots: 0, total_bytes: 0, total_slots: 0 }
 }
 
-priv fn md_insert_unauth(mut slots: Vec<DtlsPartial>, mut budget: DtlsReassemblyBudget, f: DtlsFragment, part: [u8]) fails { p2p_core.P2pErr } {
+// Keep one maximum-size allocation for each remaining client receive step.
+// The first cookie retry also gets a fresh ServerHello allowance. Repeated
+// challenges cannot reset either cumulative counter.
+priv fn md_reserved(s: DtlsSession, number: u16) -> u64 {
+    if s.server { return 0 }
+    let remaining: u64 = match s.phase {
+        .ServerHello => if s.hvr_count == 0 { 6 } else { 5 }
+        .ServerCert => 4
+        .ServerKey => 3
+        .RequestOrDone => 2
+        .Done => 1
+        _ => return 0
+    }
+    if number == s.recv_number { return remaining - 1 }
+    remaining
+}
+
+priv fn md_insert_unauth(reserved: u64, mut slots: Vec<DtlsPartial>, mut budget: DtlsReassemblyBudget, f: DtlsFragment, part: [u8]) fails { p2p_core.P2pErr } {
     // Matching retransmits and continuations never consume allocation credit.
     // Check before dropping a conflict so excess input cannot erase progress.
     for i in 0..slots.len() {
@@ -118,7 +135,8 @@ priv fn md_insert_unauth(mut slots: Vec<DtlsPartial>, mut budget: DtlsReassembly
     // One pending window plus its bitmap per datagram, eight per handshake.
     let window = MD_MAX_PENDING_BYTES + MD_MAX_PENDING_BYTES / 8
     if budget.packet_bytes + cost > window || budget.packet_slots >= 16
-        || budget.total_bytes + cost > 8 * window || budget.total_slots >= 128 { return }
+        || budget.total_bytes + cost > 8 * window - reserved * (window / 2)
+        || budget.total_slots >= 128 - reserved { return }
     let _ = md_drop(mut slots, f.number)
     while slots.len() >= 16 || md_pending_bytes(slots) + f.size > MD_MAX_PENDING_BYTES {
         if !md_evict_after(mut slots, f.number) { return }

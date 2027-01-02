@@ -480,7 +480,12 @@ priv fn md_step(mut s: DtlsSession, p: DtlsPartial, now: u64, mut out: Vec<DtlsO
         }
         .ServerHello => {
             if kind != 2 { fail .BadState }
-            md_parse_hello(mut s, body)?
+            // An unsupported plaintext offer (including missing required EMS)
+            // must be discarded before committing negotiation or transcript.
+            md_parse_hello(mut s, body) catch {
+                p2p_core.P2pErr.Unsupported => fail .InvalidFormat
+                e => fail e
+            }
             s.phase = .ServerCert
         }
         .ClientCert | .ServerCert => {
