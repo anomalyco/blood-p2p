@@ -69,6 +69,7 @@ priv struct TurnPerm {
     expires_ns: u64
     refresh_ns: u64
     ready: bool
+    used: bool
 }
 
 @derive(Copy, Eq)
@@ -78,6 +79,7 @@ priv struct TurnChan {
     expires_ns: u64
     refresh_ns: u64
     ready: bool
+    used: bool
 }
 
 /// Pure sans-IO TURN client managing one allocation, its permissions, channels, and pending RTOs.
@@ -187,9 +189,7 @@ pub fn turn_state(c: TurnClient) -> TurnState { c.state }
 
 /// Returns true iff `c` holds a ready permission for `ip` that expires after `now_ns`.
 pub fn turn_has_permission(c: TurnClient, ip: p2p_core.IpAddr, now_ns: u64) -> bool {
-    for p in c.perms {
-        if p.ip == ip && p.ready && now_ns < p.expires_ns { return true }
-    }
+    for p in c.perms { if p.ip == ip && p.ready && now_ns < p.expires_ns { return true } }
     false
 }
 
@@ -269,18 +269,18 @@ priv fn turn_upsert_perm(mut c: TurnClient, ip: p2p_core.IpAddr, now_ns: u64, re
     let exp: u64 = p2p_core.mc_sat_add(now_ns, TURN_PERM_TTL_NS)
     let ref_ns: u64 = p2p_core.mc_sat_add(now_ns, TURN_PERM_REFRESH_NS)
     for p in mut c.perms {
-        if p.ip == ip { p.expires_ns = exp; p.refresh_ns = ref_ns; p.ready = ready; return }
+        if p.ip == ip { p.expires_ns = exp; p.refresh_ns = ref_ns; p.ready = ready; p.used = false; return }
     }
-    if c.perms.len() < TURN_MAX_PERMS { c.perms.push(TurnPerm { ip, expires_ns: exp, refresh_ns: ref_ns, ready }) }
+    if c.perms.len() < TURN_MAX_PERMS { c.perms.push(TurnPerm { ip, expires_ns: exp, refresh_ns: ref_ns, ready, used: false }) }
 }
 
 priv fn turn_upsert_chan(mut c: TurnClient, peer: p2p_core.SocketAddr, channel: u16, now_ns: u64, ready: bool) {
     let exp: u64 = p2p_core.mc_sat_add(now_ns, TURN_CHAN_TTL_NS)
     let ref_ns: u64 = p2p_core.mc_sat_add(now_ns, TURN_CHAN_REFRESH_NS)
     for ch in mut c.channels {
-        if ch.peer == peer { ch.channel = channel; ch.expires_ns = exp; ch.refresh_ns = ref_ns; ch.ready = ready; return }
+        if ch.peer == peer { ch.channel = channel; ch.expires_ns = exp; ch.refresh_ns = ref_ns; ch.ready = ready; ch.used = false; return }
     }
-    if c.channels.len() < TURN_MAX_CHANNELS { c.channels.push(TurnChan { peer, channel, expires_ns: exp, refresh_ns: ref_ns, ready }) }
+    if c.channels.len() < TURN_MAX_CHANNELS { c.channels.push(TurnChan { peer, channel, expires_ns: exp, refresh_ns: ref_ns, ready, used: false }) }
 }
 
 priv fn turn_drop_unready(mut c: TurnClient, kind: TurnTxKind) {
@@ -329,7 +329,7 @@ priv fn turn_expire_channels(mut c: TurnClient, now_ns: u64) -> Vec<TurnChan> {
         if ch.ready && now_ns >= ch.expires_ns {
             turn_record_holdoff(mut c, ch.peer, ch.channel, p2p_core.mc_sat_add(ch.expires_ns, TURN_CHAN_HOLDOFF_NS), now_ns)
         } else {
-            if ch.ready && now_ns >= ch.refresh_ns { ref_chans.push(ch) }
+            if ch.ready && ch.used && now_ns >= ch.refresh_ns { ref_chans.push(ch) }
             live_chans.push(ch)
         }
     }
@@ -364,11 +364,11 @@ pub fn turn_ensure_permission(mut c: TurnClient, peer: p2p_core.SocketAddr, now_
     let out: Vec<TurnOut> = []
     if !turn_live(c, now_ns) { return out }
     let exists: bool = false
-    for p in c.perms {
-        if p.ip == peer.ip {
-            exists = true
-            if p.ready && now_ns < p.refresh_ns { return out }
-        }
+    for p in mut c.perms {
+        if p.ip != peer.ip { continue }
+        p.used = true
+        exists = true
+        if p.ready && now_ns < p.refresh_ns { return out }
     }
     let kind = TurnTxKind.CreatePermission { peer_ip: peer.ip }
     if turn_has_pending(c, kind) { return out }
@@ -383,11 +383,11 @@ pub fn turn_bind_channel(mut c: TurnClient, peer: p2p_core.SocketAddr, now_ns: u
     if !turn_live(c, now_ns) { return out }
     let _ = turn_expire_channels(mut c, now_ns)
     let existing: Option<u16> = .None
-    for ch in c.channels {
-        if ch.peer == peer {
-            if ch.ready && now_ns < ch.refresh_ns { return out }
-            existing = .Some(ch.channel)
-        }
+    for ch in mut c.channels {
+        if ch.peer != peer { continue }
+        ch.used = true
+        if ch.ready && now_ns < ch.refresh_ns { return out }
+        existing = .Some(ch.channel)
     }
     if turn_has_pending_chan(c, peer) { return out }
     let saved_next: u16 = c.next_channel
@@ -414,10 +414,12 @@ pub fn turn_bind_channel(mut c: TurnClient, peer: p2p_core.SocketAddr, now_ns: u
 pub fn turn_send_to_peer(mut c: TurnClient, peer: p2p_core.SocketAddr, data: [u8], now_ns: u64) -> Vec<TurnOut> {
     let out: Vec<TurnOut> = []
     if !turn_live(c, now_ns) { return out }
-    for ch in c.channels {
+    // Outbound traffic includes ICE consent. Inbound packets alone cannot pin a route.
+    for p in mut c.perms { if p.ip == peer.ip { p.used = true; break } }
+    for ch in mut c.channels {
         if ch.peer == peer && ch.ready && now_ns < ch.expires_ns {
             match ms_try_encode_channel_data(ch.channel, data) {
-                .Ok(pkt) => out.push(TurnOut.Send { to: c.server, data: pkt })
+                .Ok(pkt) => { ch.used = true; out.push(TurnOut.Send { to: c.server, data: pkt }) }
                 .Err(err) => out.push(TurnOut.Failed { err })
             }
             return out
@@ -618,20 +620,21 @@ pub fn turn_on_timer(mut c: TurnClient, now_ns: u64) -> Vec<TurnOut> {
     let live_perms: Vec<TurnPerm> = []
     for p in c.perms {
         if !(p.ready && now_ns >= p.expires_ns) {
-            if p.ready && now_ns >= p.refresh_ns { ref_ips.push(p.ip) }
+            if p.ready && p.used && now_ns >= p.refresh_ns { ref_ips.push(p.ip) }
             live_perms.push(p)
         }
     }
     c.perms = live_perms
     for ip in ref_ips {
+        if c.pending.len() >= TURN_MAX_PENDING { break }
         let k = TurnTxKind.CreatePermission { peer_ip: ip }
         if !turn_has_pending(c, k) { let _ = turn_enqueue(mut c, k, now_ns, 0, mut out) }
     }
     let ref_chans: Vec<TurnChan> = turn_expire_channels(mut c, now_ns)
     for ch in ref_chans {
-        if !turn_has_pending_chan(c, ch.peer) {
-            let _ = turn_enqueue(mut c, TurnTxKind.ChannelBind { peer: ch.peer, channel: ch.channel }, now_ns, 0, mut out)
-        }
+        if c.pending.len() >= TURN_MAX_PENDING { break }
+        if turn_has_pending_chan(c, ch.peer) { continue }
+        let _ = turn_enqueue(mut c, TurnTxKind.ChannelBind { peer: ch.peer, channel: ch.channel }, now_ns, 0, mut out)
     }
     out
 }
@@ -659,21 +662,19 @@ pub fn turn_next_deadline_ns(c: TurnClient) -> Option<u64> {
     if turn_is_stopped(c.state) { return .None }
     let best: Option<u64> = .None
     for p in c.pending { best = turn_min_opt(best, p.deadline_ns) }
-    if c.state == TurnState.Allocated { best = turn_min_opt(best, c.alloc_refresh_ns) }
-    if turn_is_active(c.state) {
-        best = turn_min_opt(best, c.alloc_expires_ns)
-        for p in c.perms {
-            if p.ready {
-                let pend: bool = turn_has_pending(c, TurnTxKind.CreatePermission { peer_ip: p.ip })
-                best = turn_min_opt(best, if pend { p.expires_ns } else { p.refresh_ns })
-            }
-        }
-        for ch in c.channels {
-            if ch.ready {
-                let pend: bool = turn_has_pending_chan(c, ch.peer)
-                best = turn_min_opt(best, if pend { ch.expires_ns } else { ch.refresh_ns })
-            }
-        }
+    let full = c.pending.len() >= TURN_MAX_PENDING
+    if c.state == TurnState.Allocated && !full { best = turn_min_opt(best, c.alloc_refresh_ns) }
+    if !turn_is_active(c.state) { return best }
+    best = turn_min_opt(best, c.alloc_expires_ns)
+    for p in c.perms {
+        if !p.ready { continue }
+        let refresh = p.used && !full && !turn_permission_pending(c, p.ip)
+        best = turn_min_opt(best, if refresh { p.refresh_ns } else { p.expires_ns })
+    }
+    for ch in c.channels {
+        if !ch.ready { continue }
+        let refresh = ch.used && !full && !turn_channel_pending(c, ch.peer)
+        best = turn_min_opt(best, if refresh { ch.refresh_ns } else { ch.expires_ns })
     }
     best
 }

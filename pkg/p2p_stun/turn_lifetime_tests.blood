@@ -15,3 +15,58 @@ test "turn_channel_exhaustion" {
     let send = ms_decode(mst_expect_send(turn_send_to_peer(mut c, pb, [1u8], 1_002)))?
     assert send.method == .Send && send.class == .Indication
 }
+
+test "turn_unused_permissions_expire_and_active_refresh_waits_for_capacity" {
+    let (c, key) = mst_alloc_client(0x71, 3600, 0)
+    defer turn_wipe(mut c)
+    defer p2p_core.mc_wipe(mut key)
+    for i in 1u64..65 {
+        let peer = mst_v4(192, 0, 2, i.to_u8(), 5000)
+        turn_upsert_perm(mut c, peer.ip, 0, true)
+        if i <= 33 { let _ = mst_expect_send(turn_send_to_peer(mut c, peer, [1u8], 1)) }
+    }
+    let now = TURN_PERM_REFRESH_NS
+    let batch = turn_on_timer(mut c, now)
+    assert batch.len() == 32 && c.pending.len() == 32
+    assert turn_next_deadline_ns(c) == .Some(now + TURN_RTO_INIT_NS)
+    for i in 0u64..33 {
+        let ack = StunMsg { class: .Success, method: .CreatePermission, tx_id: c.pending[0].tx_id, attrs: [] }
+        let ready = turn_on_packet(mut c, ms_encode_signed(ack, .Some(key), false), now + 1)
+        assert ready.len() == 1 && ready[0] is TurnOut.PermissionReady { .. }
+        if i == 0 {
+            assert turn_next_deadline_ns(c) == .Some(now)
+            let _ = mst_expect_send(turn_on_timer(mut c, now + 1))
+        }
+    }
+    assert turn_next_deadline_ns(c) == .Some(TURN_PERM_TTL_NS)
+    assert turn_on_timer(mut c, TURN_PERM_TTL_NS).len() == 0
+    assert c.perms.len() == 33
+    let extra = mst_v4(192, 0, 2, 99, 5000)
+    let _ = mst_expect_send(turn_ensure_permission(mut c, extra, TURN_PERM_TTL_NS))
+}
+
+test "turn_channel_consent_keeps_permission_and_only_the_used_channel_alive" {
+    let (c, key) = mst_alloc_client(0x72, 3600, 0)
+    defer turn_wipe(mut c)
+    defer p2p_core.mc_wipe(mut key)
+    let peer = mst_v4(192, 0, 2, 1, 5000)
+    let idle = mst_v4(192, 0, 2, 1, 5001)
+    turn_upsert_perm(mut c, peer.ip, 0, true)
+    turn_upsert_chan(mut c, peer, 0x4000, 0, true)
+    turn_upsert_chan(mut c, idle, 0x4001, 0, true)
+    let consent = ms_encode(StunMsg { class: .Request, method: .Binding, tx_id: [1u8; 12], attrs: [] })
+    let _ = mst_expect_send(turn_send_to_peer(mut c, peer, consent, 1))
+    let req = ms_decode(mst_expect_send(turn_on_timer(mut c, TURN_PERM_REFRESH_NS)))?
+    assert req.method == .CreatePermission
+    let ok = StunMsg { class: .Success, method: req.method, tx_id: req.tx_id, attrs: [] }
+    let _ = turn_on_packet(mut c, ms_encode_signed(ok, .Some(key), false), TURN_PERM_REFRESH_NS + 1)
+    let _ = mst_expect_send(turn_send_to_peer(mut c, peer, consent, TURN_CHAN_REFRESH_NS - 1))
+    let bind = ms_decode(mst_expect_send(turn_on_timer(mut c, TURN_CHAN_REFRESH_NS)))?
+    assert bind.method == .ChannelBind && ms_find_channel_number(bind) == .Some(0x4000)
+    let ack = StunMsg { class: .Success, method: bind.method, tx_id: bind.tx_id, attrs: [] }
+    let _ = turn_on_packet(mut c, ms_encode_signed(ack, .Some(key), false), TURN_CHAN_REFRESH_NS + 1)
+    assert turn_on_timer(mut c, TURN_CHAN_TTL_NS).len() == 0
+    assert turn_channel_for(c, idle) == .None && turn_channel_for(c, peer) == .Some(0x4000)
+    assert turn_on_timer(mut c, TURN_CHAN_REFRESH_NS + 1 + TURN_CHAN_TTL_NS).len() == 0
+    assert c.channels.len() == 0 && c.perms.len() == 0
+}
