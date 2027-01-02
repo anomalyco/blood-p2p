@@ -1541,6 +1541,33 @@ test "ep_unit_sig_challenge_and_authed_limits" {
     }
 }
 
+test "ep_unit_pending_candidate_size_limit" {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Empty, crypto.Unaudited,
+    } {
+        let cfg = me_config([0x11; 32])
+        cfg.relay_urls = []
+        cfg.stun = .Disabled
+        cfg.udp = false
+        let .Ok(ep) = me_bind(cfg) else { assert false; return }
+        defer me_close(move ep, .None, 0u64)
+        let .Ok((idx, cid)) = me_store_reserve_id(mut ep.store) else { assert false; return }
+        let entry = met_entry(cid)
+        let peer = entry.remote_key
+        let _ = p2p_conn.mn_create_offer(mut entry.conn, 0)
+        me_store_insert(mut ep.store, idx, cid, move entry)
+        let line = "candidate:1 1 udp 1 192.0.2.1 5000 typ host"
+        while line.len() < 4096 { line.push(" ") }
+        me_handle_sig_candidate(mut ep, peer, "${line} ", 1)
+        me_handle_sig_candidate(mut ep, peer, line, 2)
+        let .Some(saved) = me_store_take(mut ep.store, cid) else { assert false; return }
+        assert saved.pending_remote_cands.len() == 1
+        assert saved.pending_remote_cands.pop_front() == .Some(line)
+        me_store_restore(mut ep.store, move saved)
+    }
+}
+
 test "ep_unit_sig_offer_answer_candidate" {
     provide { crypto.Unaudited } {
         let seed: [u8; 32] = [0x20u8; 32]
@@ -1924,6 +1951,9 @@ test "ep_unit_udp_demux_validation_and_namespaces" {
     me_demux_note_outbound(mut d, c2, .Some(local2), remote_s, ok5)
     assert me_demux_lookup(d, remote_s, dtls_raw) == .Some((c1, .Some(local_sel)))
     me_demux_note_selected(mut d, c2, local2, remote_s, false)
+    assert me_demux_lookup(d, remote_s, dtls_raw) == .Some((c1, .Some(local_sel)))
+    me_demux_note_selected(mut d, c1, local_sel, remote1, false)
+    me_demux_note_selected(mut d, c2, local2, remote_s, false)
     assert me_demux_lookup(d, remote_s, dtls_raw) == .Some((c2, .Some(local2)))
 
     let tx_t = [0x77u8; 12]
@@ -1951,6 +1981,31 @@ test "ep_unit_udp_demux_validation_and_namespaces" {
     assert me_demux_lookup_turn(d, remote_t, dtls_raw) is .None
     assert me_demux_lookup(d, remote_e, uf_req) is .None
     assert me_demux_lookup(d, remote_s, dtls_raw) == .Some((c2, .Some(local2)))
+}
+
+test "ep_unit_udp_demux_selected_survives_probe_flood" {
+    let d = me_demux_new([0x44u8; 16])
+    let a = p2p_core.ConnId { slot: 1u32, gen: 1u64 }
+    let b = p2p_core.ConnId { slot: 2u32, gen: 1u64 }
+    let local = meut_v4(127, 0, 0, 1, 4000)
+    let peer = meut_v4(127, 0, 0, 1, 5000)
+    let dtls = [0x16u8, 0xfeu8, 0xfdu8]
+    let ok = p2p_stun.ms_encode(p2p_stun.ms_make_binding_resp([7u8; 12], peer))
+    me_demux_note_selected(mut d, a, local, peer, false)
+    for i in 0u64..ME_MAX_UDP_ROUTES {
+        let remote = meut_v4(127, 20, (i / 256).to_u8(), (i % 256).to_u8(), 5000)
+        me_demux_note_outbound(mut d, b, .Some(local), remote, ok)
+    }
+    assert d.routes.len() <= 101
+    assert me_demux_lookup(d, peer, dtls) == .Some((a, .Some(local)))
+    me_demux_note_selected(mut d, b, local, peer, true)
+    me_demux_remove_conn(mut d, b)
+    assert d.routes.len() == 1
+    me_demux_note_selected(mut d, a, local, peer, true)
+    assert me_demux_lookup(d, peer, dtls) is .None
+    assert me_demux_lookup_turn(d, peer, dtls) == .Some((a, .Some(local)))
+    me_demux_remove_conn(mut d, a)
+    assert d.routes.len() == 0
 }
 
 test "ep_unit_udp_skip_loopback_source" {

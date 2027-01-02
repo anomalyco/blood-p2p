@@ -434,6 +434,8 @@ priv fn me_handle_sig_answer(mut ep: Endpoint, from: [u8; 32], sdp: str, now_ns:
 
 priv fn me_handle_sig_candidate(mut ep: Endpoint, from: [u8; 32], candidate: str, now_ns: u64)
     needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    // Match mi_candidate_decode before cloning a line into the pre-answer queue.
+    if candidate.len() > 4096 { return }
     let .Some(cid) = me_store_find_live(ep.store, from) else { return }
     let taken = me_store_take(mut ep.store, cid)
     let .Some(entry_mut) = taken else { return }
