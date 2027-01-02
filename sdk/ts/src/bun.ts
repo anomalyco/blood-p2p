@@ -1553,6 +1553,9 @@ export class PeerEndpoint {
             drain() {
               ep?.flushUdpRetry()
             },
+            // Ignore transient ICMP UDP errors (e.g. Port Unreachable -> ECONNREFUSED on Linux)
+            // so probes to a closed peer socket never surface as uncaught exceptions in Bun.
+            error() {},
           },
         })
       } catch (err) {
@@ -1569,6 +1572,9 @@ export class PeerEndpoint {
               data(_sock, buf, port, addr) {
                 ep?.handleUdpV6(buf, port, addr)
               },
+              // Ignore transient ICMPv6 UDP errors (e.g. Port Unreachable -> ECONNREFUSED on Linux)
+              // so probes to a closed peer socket never surface as uncaught exceptions in Bun.
+              error() {},
             },
           })
         } catch (err) {

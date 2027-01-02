@@ -1033,6 +1033,51 @@ describe("Bun native PeerEndpoint (bun:ffi)", () => {
       await Promise.all([a.close(), b.close()])
     }
   }, 60_000)
+
+  test("ignores transient ICMP UDP socket errors (ECONNREFUSED) on IPv4 and IPv6 probes", async () => {
+    const uncaught: unknown[] = []
+    const onUncaught = (err: unknown) => {
+      uncaught.push(err)
+    }
+    process.on("uncaughtException", onUncaught)
+    let ep: Awaited<ReturnType<typeof bind>> | null = null
+    try {
+      const tmp4 = await Bun.udpSocket({ hostname: "127.0.0.1", port: 0, socket: { data() {} } })
+      const deadPort4 = tmp4.port
+      tmp4.close()
+
+      let deadPort6 = 0
+      try {
+        const tmp6 = await Bun.udpSocket({ hostname: "::1", port: 0, socket: { data() {} } })
+        deadPort6 = tmp6.port
+        tmp6.close()
+      } catch {
+        // IPv6 loopback unavailable on this host.
+      }
+
+      ep = await bind({
+        secretKey: randomSeed(),
+        relayUrl: false,
+        stunAddr: false,
+        bindHost: "0.0.0.0",
+      })
+      // Probing an unreachable IPv4 port triggers ICMP Port Unreachable (ECONNREFUSED on Linux).
+      expect(await ep.probeStun(`127.0.0.1:${deadPort4}`, 50)).toBeNull()
+      const udp6 = (ep as unknown as { udp6: Bun.udp.Socket<"buffer"> | null }).udp6
+      if (udp6 && deadPort6 > 0) {
+        try {
+          udp6.send(new Uint8Array([0, 1, 0, 0]), deadPort6, "::1")
+        } catch {
+          // best-effort UDP
+        }
+      }
+      await Bun.sleep(50)
+      expect(uncaught).toEqual([])
+    } finally {
+      await ep?.close()
+      process.off("uncaughtException", onUncaught)
+    }
+  })
 })
 
 describe("Pairing rendezvous (signal.ts) & native FFI", () => {
