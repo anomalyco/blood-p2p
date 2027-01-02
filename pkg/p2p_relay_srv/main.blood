@@ -127,7 +127,8 @@ priv fn mrs_run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.St
     while true {
         let mono_ns = std.sys.Clock.now()
         let wall_ns = turn_io_now_ns(mut turn_io)
-        let wait_ns = mrs_wait_ns(sig, cluster, mono_ns, turn_io.server, wall_ns)
+        let pending = std.mem.take(mut ct.deferred)
+        let wait_ns = if pending.is_empty() { mrs_wait_ns(sig, cluster, mono_ns, turn_io.server, wall_ns) } else { 0u64 }
         let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))? } catch {
             std.sys.IoError { .. } => 0u64
         }
@@ -145,11 +146,14 @@ priv fn mrs_run() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.St
                 if !cl_outs.is_empty() { mrs_dispatch_sig_outs(mut ct, cl_outs, mut sig, mut cluster, mut poller, now_mono) }
             } else if tok >= MRS_TOKEN_CONN_BASE && tok < MRS_TOKEN_CONN_END {
                 let idx = tok - MRS_TOKEN_CONN_BASE
-                if ev.readable { mrs_on_conn_readable(mut ct, idx, mut sig, mut cluster, mut poller, now_mono) }
+                if ev.readable && idx < ct.slots.len() && (ct.slots[idx] is .Some(c) && !c.deferred) {
+                    mrs_on_conn_readable(mut ct, idx, mut sig, mut cluster, mut poller, now_mono)
+                }
                 if ev.writable { mrs_conn_flush_bp(mut ct, idx, mut sig, mut cluster, mut poller, now_mono) }
                 if ev.hangup || ev.error { mrs_conn_close(mut ct, idx, mut sig, mut poller) }
             }
         }
+        mrs_resume_deferred(mut ct, pending, mut sig, mut cluster, mut poller, now_mono)
         mrs_ct_on_timer(mut ct, mut sig, mut poller, now_mono)
         let sig_timer_outs = p2p_relay.mr_sig_on_timer(mut sig, now_mono)
         if !sig_timer_outs.is_empty() {

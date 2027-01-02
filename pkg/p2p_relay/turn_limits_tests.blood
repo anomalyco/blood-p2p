@@ -1,0 +1,73 @@
+namespace p2p_relay
+
+priv fn mrt_quota_allocate(mut srv: TurnServer, client: p2p_core.SocketAddr, user: str, now_ns: u64) -> u16 needs { crypto.Crypto } fails { p2p_core.P2pErr } {
+    let (nonce, _) = mrt_get_nonce(mut srv, client, now_ns, 1)?
+    let key = p2p_stun.ms_long_term_key(user, "turn.example", "s3cr3t")
+    defer p2p_core.mc_wipe(mut key)
+    let req = mrt_raw_signed_req(p2p_stun.StunMethod.Allocate, [2; 12],
+        move [p2p_stun.StunAttr.RequestedTransport { proto: 17 }], user, "turn.example", nonce, key)
+    let raw = mrt_srv_client_pkt(mr_turn_on_client_packet(mut srv, client, req, now_ns))
+    assert p2p_stun.ms_verify_integrity(raw, key)
+    let msg = p2p_stun.ms_decode(raw)?
+    if p2p_stun.ms_find_error(msg) is .Some(err) { return err.code }
+    assert msg.class == p2p_stun.StunClass.Success
+    200
+}
+
+test "TURN reserves ports across principals and source prefixes" { provide { crypto.Unaudited } {
+    let users = mrt_turn_users()
+    users.push(TurnUser { username: "bob", key: p2p_stun.ms_long_term_key("bob", "turn.example", "s3cr3t") })
+    let cfg = mrt_turn_cfg()
+    cfg.max_allocs = 256
+    let s = mr_turn_new(cfg, users)
+    defer mr_turn_wipe(mut s)
+    let a = mrt_v4(192, 0, 2, 1, 50000)
+    let b = mrt_v4(192, 0, 2, 2, 50001)
+    let c = mrt_v4(198, 51, 100, 3, 50002)
+    assert mrt_quota_allocate(mut s, a, "alice", 0)? == 200
+    assert mrt_quota_allocate(mut s, b, "alice", 0)? == 200
+    assert mrt_quota_allocate(mut s, a, "alice", 0)? == 200
+    assert mrt_quota_allocate(mut s, c, "alice", 0)? == 486
+    assert mrt_quota_allocate(mut s, mrt_v4(192, 0, 2, 3, 50002), "bob", 0)? == 486
+    assert mr_turn_alloc_count(s) == 2 && mr_turn_alloc_epoch(s) == 2
+    assert mrt_quota_allocate(mut s, c, "bob", 0)? == 200
+    assert mrt_quota_allocate(mut s, a, "alice", 301 * T_SEC)? == 200
+    assert mr_turn_principal(s, "100:user") == mr_turn_principal(s, "200:user")
+    assert mr_turn_principal(s, "100:user") != mr_turn_principal(s, "100:other")
+    let v6 = mrt_v6([1,2,3,4,5,6,7,8,0,0,0,0,0,0,0,1], 1)
+    let v6b = mrt_v6([1,2,3,4,5,6,7,8,1,0,0,0,0,0,0,2], 2)
+    assert mr_turn_ip_key(v6.ip, true) == mr_turn_ip_key(v6b.ip, true)
+    assert mr_turn_ip_key(v6.ip, false) != mr_turn_ip_key(v6b.ip, false)
+}}
+
+test "TURN egress shares destination and account budgets across all forwarding paths" { provide { crypto.Unaudited } {
+    let s = mr_turn_new(mrt_turn_cfg(), mrt_turn_users())
+    defer mr_turn_wipe(mut s)
+    let client = mrt_v4(192, 0, 2, 1, 50000)
+    let peer = mrt_v4(198, 51, 100, 3, 7000)
+    let other = mrt_v4(198, 51, 100, 3, 7001)
+    let (relay, nonce, key) = mrt_alloc_via_raw(mut s, client, 0, 1)?
+    defer p2p_core.mc_wipe(mut key)
+    let bind = mrt_raw_signed_req(p2p_stun.StunMethod.ChannelBind, [3; 12],
+        move [p2p_stun.StunAttr.ChannelNumber { number: 0x4000 }, p2p_stun.StunAttr.XorPeerAddr { addr: peer }],
+        "alice", "turn.example", nonce, key)
+    let resp = mrt_srv_client_pkt(mr_turn_on_client_packet(mut s, client, bind, T_MS))
+    assert p2p_stun.ms_decode(resp)?.class == p2p_stun.StunClass.Success
+    let data = Vec.filled(32768, 1u8)
+    let cd = p2p_stun.ms_encode_channel_data(0x4000, data)
+    let send = p2p_stun.ms_encode(p2p_stun.StunMsg {
+        class: p2p_stun.StunClass.Indication, method: p2p_stun.StunMethod.Send, tx_id: [4; 12],
+        attrs: [p2p_stun.StunAttr.XorPeerAddr { addr: other }, p2p_stun.StunAttr.Data { bytes: [1] }],
+    })
+    for _ in 0u64..64 { assert mr_turn_on_client_packet(mut s, client, cd, T_MS).len() == 1 }
+    assert mr_turn_on_client_packet(mut s, client, cd, T_MS).len() == 0
+    assert mr_turn_on_client_packet(mut s, client, send, T_MS).len() == 0
+    for _ in 0u64..64 { assert mr_turn_on_peer_packet(mut s, relay, peer, data[0..32764], T_MS).len() == 1 }
+    assert mr_turn_on_peer_packet(mut s, relay, peer, [1], T_MS).len() == 0
+    assert mr_turn_on_peer_packet(mut s, relay, other, [1], T_MS).len() == 0
+    let second = mrt_v4(192, 0, 2, 4, 50001)
+    let (_, _, _) = mrt_alloc_via_raw(mut s, second, T_MS, 5)?
+    assert !mr_turn_forward(mut s, 1, second.ip, 0, 2 * T_MS)
+    assert mr_turn_on_client_packet(mut s, client, send, T_SEC).len() == 1
+    assert mr_turn_on_peer_packet(mut s, relay, other, [1], T_SEC).len() == 1
+}}

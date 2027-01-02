@@ -37,6 +37,10 @@ priv struct HttpConn {
     frag: std.bytes.Bytes
     in_frag: bool
     frag_is_bin: bool
+    source_v4: Option<u32> = .None
+    deferred: bool = false
+    control_until_ns: u64 = 0
+    controls: u64 = 0
     want_writable: bool
 }
 
@@ -54,6 +58,7 @@ priv struct ConnTable {
     buf_bytes: u64
     max_buf_bytes: u64
     partial_dl: Map<u64, PartialDeadline>
+    deferred: Vec<p2p_core.PeerId> = []
     bp: BpState
     rx_scratch: std.bytes.Bytes
 }
@@ -313,17 +318,6 @@ priv fn mrs_send_ws_peer(
     let _ = mrs_send_ws_idx(mut ct, idx, opcode, payload, discardable, mut sig, mut poller, now_ns)
 }
 
-priv fn mrs_find_crlfcrlf(buf: [u8]) -> Option<u64> {
-    if buf.len() < 4 { return .None }
-    let limit = buf.len() - 3
-    for i in 0u64..limit {
-        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
 /// Parses an HTTP/1.1 header block from `buf[off..]`, advancing `off` past `\r\n\r\n`.
 /// Returns `.Some(peer)` if upgraded to WebSocket so any pipelined bytes are processed immediately.
 priv fn mrs_handle_http_head(
@@ -332,7 +326,7 @@ priv fn mrs_handle_http_head(
 ) -> Option<p2p_core.PeerId> needs { std.sys.Net, std.sys.Poll } {
     let slice = buf[off..buf.len()]
     let .Some(end_pos) = mrs_find_crlfcrlf(slice) else {
-        if slice.len() > MRS_MAX_HTTP_HEAD {
+        if slice.len() >= MRS_MAX_HTTP_HEAD {
             let taken = mrs_conn_take(mut ct, idx)
             match move taken {
                 .Some(conn) => {
@@ -361,7 +355,7 @@ priv fn mrs_handle_http_head(
             conn.phase = .Closing { deadline_ns: close_dl }
         }
         .Upgrade { accept } => {
-            match p2p_relay.mr_sig_accept(mut sig, now_ns) {
+            match p2p_relay.mr_sig_accept_from(mut sig, now_ns, conn.source_v4) {
                 .Ok((peer, outs)) => {
                     let _ = mrs_conn_queue(mut conn, std.bytes.of_str(ws_upgrade_response(accept)), ct.max_tx_bytes)
                     conn.phase = .WebSocket { peer }
@@ -397,10 +391,21 @@ priv fn mrs_process_ws_frames(
     mut ct: ConnTable, idx: u64, peer: p2p_core.PeerId, buf: [u8], mut off: u64,
     mut sig: p2p_relay.SigServer, mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    let frames: u64 = 0
+    let controls: u64 = 0
     while off < buf.len() {
         if idx >= ct.slots.len() { return }
         let alive = ct.slots[idx] is .Some(c) && c.phase == (.WebSocket { peer })
         if !alive { return }
+        let control = (buf[off] & 0x08) != 0
+        if frames >= MRS_FRAMES_PER_TURN || (control && controls >= MRS_CONTROLS_PER_TURN) {
+            if mrs_conn_take(mut ct, idx) is .Some(c) {
+                c.deferred = true
+                ct.deferred.push(peer)
+                mrs_conn_put(mut ct, idx, move c)
+            }
+            return
+        }
         let decoded = ws_decode_frame(buf[off..buf.len()], p2p_relay.MR_SIG_MAX_JSON_BYTES)
         match decoded {
             .NeedMore => return
@@ -413,11 +418,13 @@ priv fn mrs_process_ws_frames(
                 off += consumed
                 let taken = mrs_conn_take(mut ct, idx)
                 let .Some(conn) = taken else { return }
+                frames += 1
+                if control { controls += 1 }
                 let text_opt: Option<str> = .None
                 let bin_opt: Option<Vec<u8>> = .None
                 let pong_opt: Option<Vec<u8>> = .None
                 let send_close = false
-                let proto_err = false
+                let proto_err = control && !mrs_allow_control(mut conn, now_ns)
                 match frame {
                     .Text { payload, fin } => {
                         if conn.in_frag { proto_err = true }
@@ -522,7 +529,10 @@ priv fn mrs_on_conn_readable(
         std.mem.replace(mut conn.rx, std.bytes.Bytes.new())
     }
     let eof = false
-    for _ in 0u64..8 {
+    // Drain deferred frames before reading more; the next poll remains level-triggered.
+    let reads = if conn.deferred { 0u64 } else { 8u64 }
+    conn.deferred = false
+    for _ in 0u64..reads {
         if buf.len() >= MRS_MAX_RX_BYTES { break }
         let room = std.num.min(MRS_RECV_CHUNK, MRS_MAX_RX_BYTES - buf.len())
         let n = try { std.sys.Net.recv_upto(fd, mut buf, room)? } catch {
@@ -553,7 +563,7 @@ priv fn mrs_on_conn_readable(
         }
     }
 
-    // Retain only an unconsumed partial-frame tail; drained connections hold 0 heap bytes.
+    // Retain the deferred or partial-frame tail; drained connections hold 0 heap bytes.
     if off < buf.len() && !eof && idx < ct.slots.len() {
         let t2 = mrs_conn_take(mut ct, idx)
         match move t2 {
@@ -652,7 +662,12 @@ priv fn mrs_accept_conns(
                 continue
             }
         }
-        mrs_conn_put(mut ct, idx, mrs_conn_new(move fd, now_ns))
+        let source_v4: Option<u32> = if is_tcp {
+            try { .Some(std.os.peer_addr(fd)?) } catch { std.os.Errno { .. } => .None }
+        } else { .None }
+        let conn = mrs_conn_new(move fd, now_ns)
+        conn.source_v4 = source_v4
+        mrs_conn_put(mut ct, idx, move conn)
         ct.timed_count += 1
     }
 }

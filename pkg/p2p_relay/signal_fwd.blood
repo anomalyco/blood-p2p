@@ -58,3 +58,12 @@ priv fn mr_sig_build_fwd(msg: SigMsg) -> Result<SigMsg, str> {
     }
     .Err("unsupported message type")
 }
+
+/// The endpoint limit covers the canonical wire message, including trusted routing fields.
+priv fn mr_sig_encode_fwd(mut fwd: SigMsg, src: [u8; 32], dst: [u8; 32]) -> Option<str> {
+    fwd.from_peer = .Some(p2p_core.mc_hex_encode(src))
+    fwd.to = .Some(p2p_core.mc_hex_encode(dst))
+    let json = std.json.encode(fwd)
+    if json.len() > MR_SIG_MAX_JSON_BYTES { return .None }
+    .Some(json)
+}

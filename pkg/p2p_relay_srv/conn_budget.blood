@@ -68,3 +68,44 @@ priv fn mrs_partial_expired(ct: ConnTable, now_ns: u64) -> Vec<u64> {
     }
     out
 }
+
+priv const MRS_FRAMES_PER_TURN: u64 = 128
+priv const MRS_CONTROLS_PER_TURN: u64 = 16
+priv const MRS_CONTROLS_PER_SECOND: u64 = 64
+
+/// Control frames bypass signaling rate limits; bound sustained work separately.
+priv fn mrs_allow_control(mut conn: HttpConn, now_ns: u64) -> bool {
+    if now_ns >= conn.control_until_ns && conn.control_until_ns != std.u64.MAX {
+        conn.controls = 0
+        conn.control_until_ns = p2p_core.mc_sat_add(now_ns, 1_000_000_000)
+    }
+    if conn.controls >= MRS_CONTROLS_PER_SECOND { return false }
+    conn.controls += 1
+    true
+}
+
+/// Search only the permitted header bytes, including the complete terminator.
+/// A pipelined WebSocket frame does not count toward the HTTP limit.
+priv fn mrs_find_crlfcrlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 { return .None }
+    let limit = std.num.min(buf.len(), MRS_MAX_HTTP_HEAD) - 3
+    for i in 0u64..limit {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Poll readiness cannot wake a connection whose bytes are already in userspace.
+/// Check the generation again in case another event closed or replaced the peer.
+priv fn mrs_resume_deferred(
+    mut ct: ConnTable, pending: [p2p_core.PeerId], mut sig: p2p_relay.SigServer,
+    mut cluster: ClusterIo, mut poller: std.sys.Poller, now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    for peer in pending {
+        if mrs_find_peer_conn(ct, peer) is .Some(idx) {
+            mrs_on_conn_readable(mut ct, idx, mut sig, mut cluster, mut poller, now_ns)
+        }
+    }
+}

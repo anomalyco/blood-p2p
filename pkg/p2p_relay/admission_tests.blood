@@ -1,0 +1,102 @@
+namespace p2p_relay
+
+test "stamped JSON fits endpoint on local and cluster delivery" { provide { crypto.Unaudited } {
+    let s = mr_sig_new(mrt_sig_cfg(), [7u8; 32])
+    defer mr_sig_wipe(mut s)
+    let (pa, pka, _) = msft_auth(mut s, [1u8; 32], 100)
+    let (pb, pkb, kb) = msft_auth(mut s, [2u8; 32], 200)
+    let offer = mr_sig_msg("offer")
+    offer.to = .Some(kb.clone())
+    offer.sdp = .Some("")
+    let n = MR_SIG_MAX_JSON_BYTES - std.json.encode(offer).len()
+    let sdp = ""
+    for _ in 0u64..n { sdp.push("x") }
+    offer.sdp = .Some(sdp.clone())
+    let msg = std.json.encode(offer)
+    assert msg.len() == MR_SIG_MAX_JSON_BYTES
+    let outs = mr_sig_on_text(mut s, pa, msg, 300)
+    assert outs.len() == 1
+    assert mrt_expect_json(outs, 0, pa)?.code == .Some("too_large")
+    let remote: Vec<ClusterOut> = []
+    mr_sig_deliver_remote_json(s, pka, pkb, msg, mut remote)
+    assert remote.is_empty()
+    offer.from_peer = .Some(p2p_core.mc_hex_encode(pka))
+    let extra = std.json.encode(offer).len() - MR_SIG_MAX_JSON_BYTES
+    offer.from_peer = .None
+    offer.sdp = .Some(sdp[0..(n - extra)].clone())
+    let ok = std.json.encode(offer)
+    let sent = mr_sig_on_text(mut s, pa, ok, 400)
+    assert sent.len() == 1
+    assert sent[0] is .SendJson { peer, json, discardable: true } && peer == pb && json.len() == MR_SIG_MAX_JSON_BYTES
+    mr_sig_deliver_remote_json(s, pka, pkb, ok, mut remote)
+    assert remote.len() == 1
+}}
+
+test "pair admissions persist across reconnects and isolate cluster churn" { provide { crypto.Unaudited } {
+    let s = mr_sig_new(mrt_sig_cfg(), [7u8; 32])
+    defer mr_sig_wipe(mut s)
+    s.pairs.local.tokens = 2
+    s.pairs.remote.tokens = 1
+    for i in 1u8..4u8 {
+        let (peer, host, _) = msft_auth(mut s, [i; 32], 100)
+        let (msg, lookup_pub, sig) = mrt_pair_pub_msg([i; 32], host, 1, "open", 300)
+        let reply = mrt_expect_json(mr_sig_on_text(mut s, peer, std.json.encode(msg), 1000), 0, peer)?
+        if i < 3 {
+            assert reply.kind == "pair_published"
+        } else {
+            assert reply.code == .Some("quota_exceeded")
+            assert s.pairs.records.len() == 2
+            let delta = PairPubDelta { lookup_pub, host_pub: host, seq: 1, status: MR_PAIR_STATUS_OPEN, ttl_secs: 300, sig }
+            mr_sig_apply_remote_pair_pub(mut s, delta, 1000)
+            assert s.pairs.records.len() == 3
+        }
+        mr_sig_disconnect(mut s, peer)
+    }
+    let (peer, host, _) = msft_auth(mut s, [4u8; 32], 2000)
+    let (msg, lookup_pub, sig) = mrt_pair_pub_msg([4u8; 32], host, 1, "open", 300)
+    let delta = PairPubDelta { lookup_pub, host_pub: host, seq: 1, status: MR_PAIR_STATUS_OPEN, ttl_secs: 300, sig }
+    mr_sig_apply_remote_pair_pub(mut s, delta, 3000)
+    assert s.pairs.records.len() == 3
+    assert mrt_expect_json(mr_sig_on_text(mut s, peer, std.json.encode(msg), MR_NS_PER_SEC), 0, peer)?.kind == "pair_published"
+}}
+
+test "rate notices are shared across signaling and binary traffic" { provide { crypto.Unaudited } {
+    let cfg = mrt_sig_cfg()
+    cfg.rate_burst = 1
+    cfg.rate_per_sec = 1
+    let s = mr_sig_new(cfg, [7u8; 32])
+    defer mr_sig_wipe(mut s)
+    let (peer, _, _) = msft_auth(mut s, [1u8; 32], 100)
+    let ping = "{\"type\":\"ping\"}"
+    assert mrt_expect_json(mr_sig_on_text(mut s, peer, ping, 1000), 0, peer)?.code == .Some("rate_limited")
+    assert mr_sig_on_binary(mut s, peer, [], 1001).is_empty()
+    assert mr_sig_on_text(mut s, peer, ping, 1002).is_empty()
+    assert mrt_expect_json(mr_sig_on_text(mut s, peer, ping, MR_NS_PER_SEC + 1000), 0, peer)?.kind == "pong"
+    assert mrt_expect_json(mr_sig_on_binary(mut s, peer, [], MR_NS_PER_SEC + 1001), 0, peer)?.code == .Some("rate_limited")
+}}
+
+
+test "pair source quota survives address churn within a prefix and refills" {
+    let t = mr_pair_table_new()
+    for i in 0u32..64u32 {
+        assert mr_pair_allow_source(mut t, .Some(0xc0000200u32 + i), 0)
+    }
+    assert !mr_pair_allow_source(mut t, .Some(0xc00002feu32), 1)
+    assert mr_pair_allow_source(mut t, .Some(0xc0000301u32), 1)
+    assert mr_pair_allow_source(mut t, .None, 1)
+    assert mr_pair_allow_source(mut t, .Some(0xc00002feu32), 250_000_000)
+    assert !mr_pair_allow_source(mut t, .Some(0xc00002feu32), 250_000_001)
+}
+
+test "cluster binary delivery respects the receiver node payload limit" { provide { crypto.Unaudited } {
+    let cfg = mrt_sig_cfg()
+    cfg.max_relay_data_bytes = 256
+    let s = mr_sig_new(cfg, [7u8; 32])
+    defer mr_sig_wipe(mut s)
+    let (_, pk, _) = msft_auth(mut s, [1u8; 32], 100)
+    let out: Vec<ClusterOut> = []
+    mr_sig_deliver_remote_bin(s, [2u8; 32], pk, [0u8; 257], mut out)
+    assert out.is_empty()
+    mr_sig_deliver_remote_bin(s, [2u8; 32], pk, [0u8; 256], mut out)
+    assert out.len() == 1
+}}

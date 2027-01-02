@@ -99,6 +99,8 @@ priv struct SigSlot {
     accepted_ns: u64
     last_active_ns: u64
     tokens: u32
+    next_rate_notice_ns: u64 = 0
+    source_v4: Option<u32> = .None
     rem_num: u64
     last_refill_ns: u64
     t_prev: u32
@@ -319,8 +321,26 @@ priv fn mr_sig_take_token(mut s: SigServer, idx: u64, now_ns: u64) -> bool {
     true
 }
 
+/// Share a single error cooldown across binary and text messages.
+priv fn mr_sig_admit(mut s: SigServer, idx: u64, peer: p2p_core.PeerId, now_ns: u64, mut out: Vec<SigOut>) -> bool {
+    if !mr_sig_take_token(mut s, idx, now_ns) {
+        if now_ns >= s.slots[idx].next_rate_notice_ns && s.slots[idx].next_rate_notice_ns != std.u64.MAX {
+            s.slots[idx].next_rate_notice_ns = p2p_core.mc_sat_add(now_ns, MR_NS_PER_SEC)
+            mr_sig_send_err(mut out, peer, "rate_limited", "rate limit exceeded")
+        }
+        return false
+    }
+    true
+}
+
 /// Accepts a new peer connection, allocates a generation-stamped `PeerId`, and emits a challenge.
 pub fn mr_sig_accept(mut s: SigServer, now_ns: u64) -> Result<(p2p_core.PeerId, Vec<SigOut>), p2p_core.P2pErr> {
+    mr_sig_accept_from(mut s, now_ns, .None)
+}
+
+/// Supply only the transport-observed IPv4 address, in host byte order.
+/// Clients without an address share the node-wide admission budget.
+pub fn mr_sig_accept_from(mut s: SigServer, now_ns: u64, source_v4: Option<u32>) -> Result<(p2p_core.PeerId, Vec<SigOut>), p2p_core.P2pErr> {
     let unauthed_cap = std.num.min(s.cfg.max_peers, s.cfg.max_unauthed)
     if s.active_count >= s.cfg.max_peers || p2p_core.mc_sat_sub(s.active_count, s.authed_count) >= unauthed_cap {
         return .Err(p2p_core.P2pErr.Full)
@@ -339,7 +359,7 @@ pub fn mr_sig_accept(mut s: SigServer, now_ns: u64) -> Result<(p2p_core.PeerId, 
     s.rng.fill(mut nonce)
     let idx: u64 = slot_u32.to_u64()
     s.slots[idx] = SigSlot {
-        occupied: true, gen, authed: false, nonce, peer_key: [0u8; 32], epoch: 0,
+        occupied: true, gen, source_v4, authed: false, nonce, peer_key: [0u8; 32], epoch: 0,
         accepted_ns: now_ns, last_active_ns: now_ns, tokens: s.cfg.rate_burst,
         rem_num: 0, last_refill_ns: now_ns, t_prev: MR_NO_SLOT, t_next: MR_NO_SLOT,
     }
@@ -458,17 +478,16 @@ priv fn mr_sig_forward(s: SigServer, sender_peer: p2p_core.PeerId, sender_key: [
             mr_sig_send_err(mut out, sender_peer, "queue_full", "target peer queue full")
             return
         }
-        fwd.from_peer = .Some(p2p_core.mc_hex_encode(sender_key))
-        fwd.to = .Some(p2p_core.mc_hex_encode(target_key))
-        out.push(SigOut.SendJson { peer: target_peer, json: std.json.encode(fwd), discardable: true })
+        let .Some(json) = mr_sig_encode_fwd(mut fwd, sender_key, target_key) else {
+            mr_sig_send_err(mut out, sender_peer, "too_large", "message exceeds 192 KiB")
+            return
+        }
+        out.push(SigOut.SendJson { peer: target_peer, json, discardable: true })
         return
     }
     if s.cluster_enabled {
         if s.remote.get_cloned(tk) is .Some(route) {
-            fwd.from_peer = .Some(p2p_core.mc_hex_encode(sender_key))
-            fwd.to = .Some(p2p_core.mc_hex_encode(target_key))
-            let json = std.json.encode(fwd)
-            if json.len() > MR_SIG_MAX_JSON_BYTES {
+            let .Some(json) = mr_sig_encode_fwd(mut fwd, sender_key, target_key) else {
                 mr_sig_send_err(mut out, sender_peer, "too_large", "message exceeds 192 KiB")
                 return
             }
@@ -509,10 +528,7 @@ pub fn mr_sig_on_text(mut s: SigServer, peer: p2p_core.PeerId, json: str, now_ns
         mr_sig_drop_peer(mut s, idx, peer, "too_large", "message exceeds 192 KiB", mut out)
         return out
     }
-    if !mr_sig_take_token(mut s, idx, now_ns) {
-        mr_sig_send_err(mut out, peer, "rate_limited", "rate limit exceeded")
-        return out
-    }
+    if !mr_sig_admit(mut s, idx, peer, now_ns, mut out) { return out }
     let msg: SigMsg = std.json.decode<SigMsg>(json) catch {
         std.json.Bad { .. } => {
             if s.slots[idx].authed {
@@ -547,10 +563,7 @@ pub fn mr_sig_on_binary(mut s: SigServer, peer: p2p_core.PeerId, data: [u8], now
         mr_sig_drop_peer(mut s, idx, peer, "unauthenticated", "authentication required", mut out)
         return out
     }
-    if !mr_sig_take_token(mut s, idx, now_ns) {
-        mr_sig_send_err(mut out, peer, "rate_limited", "rate limit exceeded")
-        return out
-    }
+    if !mr_sig_admit(mut s, idx, peer, now_ns, mut out) { return out }
     mr_sig_touch_idle(mut s, idx, now_ns)
     if data.len() > 0 && data[0] == MR_SIG_BIN_TAG_RELAY_BP {
         mr_sig_send_err(mut out, peer, "unknown_type", "unsupported binary frame tag")

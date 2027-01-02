@@ -398,17 +398,16 @@ pub fn mr_sig_apply_remote_presence(
 /// Re-validates `kind` and re-stamps `from`/`to` from the authenticated ingress envelope.
 pub fn mr_sig_deliver_remote_json(sig: SigServer, from_key: [u8; 32], to_key: [u8; 32], json: str, mut out: Vec<ClusterOut>) {
     let .Some(target) = mr_sig_lookup_local_key(sig, mr_key32(to_key)) else { return }
-    let to_hex = p2p_core.mc_hex_encode(to_key)
+    if json.len() > MR_SIG_MAX_JSON_BYTES { return }
     let msg: SigMsg = std.json.decode<SigMsg>(json) catch { std.json.Bad { .. } => return }
     let .Ok(fwd) = mr_sig_build_fwd(msg) else { return }
-    fwd.from_peer = .Some(p2p_core.mc_hex_encode(from_key))
-    fwd.to = .Some(to_hex)
-    out.push(.Deliver { out: SigOut.SendJson { peer: target, json: std.json.encode(fwd), discardable: true } })
+    let .Some(wire) = mr_sig_encode_fwd(mut fwd, from_key, to_key) else { return }
+    out.push(.Deliver { out: SigOut.SendJson { peer: target, json: wire, discardable: true } })
 }
 
 /// Delivers a 1-hop forwarded binary `relay_data` payload to a locally connected peer only.
 pub fn mr_sig_deliver_remote_bin(sig: SigServer, from_key: [u8; 32], to_key: [u8; 32], payload: [u8], mut out: Vec<ClusterOut>) {
-    if payload.len() > MR_SIG_MAX_RELAY_DATA { return }
+    if payload.len() > mr_sig_limits_from_cfg(sig.cfg).max_relay_data_bytes { return }
     let .Some(target) = mr_sig_lookup_local_key(sig, mr_key32(to_key)) else { return }
     out.push(.Deliver { out: SigOut.SendBinary { peer: target, data: mr_sig_encode_relay_bin(from_key, payload) } })
 }

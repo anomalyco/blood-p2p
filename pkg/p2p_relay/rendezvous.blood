@@ -55,8 +55,54 @@ pub struct PairPubDelta {
     sig: [u8; 64]
 }
 
+/// Node-wide buckets survive peer churn. Separate replication capacity permits a
+/// full local-origin snapshot (512 + 16 * 300) without spending local tokens.
+/// Combined admissions over a maximum TTL stay below the physical table cap.
+@derive(Copy)
+priv struct PairAdmission {
+    tokens: u64
+    last_ns: u64
+}
+
+priv fn mr_pair_take(mut bucket: PairAdmission, burst: u64, rate: u64, now_ns: u64) -> bool {
+    let period = MR_NS_PER_SEC / rate
+    let refill = p2p_core.mc_sat_sub(now_ns, bucket.last_ns) / period
+    if refill > 0 {
+        bucket.tokens = std.num.min(burst, bucket.tokens.saturating_add(refill))
+        bucket.last_ns = now_ns - (p2p_core.mc_sat_sub(now_ns, bucket.last_ns) % period)
+    }
+    if bucket.tokens == 0 { return false }
+    bucket.tokens -= 1
+    true
+}
+
+priv const MR_PAIR_LOCAL_BURST: u64 = 512
+priv const MR_PAIR_REMOTE_BURST: u64 = 6144
+
+priv fn mr_pair_admit(mut t: PairTable, remote: bool, now_ns: u64) -> bool {
+    if remote { return mr_pair_take(mut t.remote, MR_PAIR_REMOTE_BURST, 16, now_ns) }
+    mr_pair_take(mut t.local, MR_PAIR_LOCAL_BURST, 16, now_ns)
+}
+
+/// Limit attempts before signature verification. Fold IPv4 /24s into a bounded
+/// number of shared buckets so source churn cannot grow an unbounded map.
+/// Unix sockets and IPv6 use a separate fallback bucket; never trust HTTP headers.
+priv fn mr_pair_allow_source(mut t: PairTable, source_v4: Option<u32>, now_ns: u64) -> bool {
+    let .Some(ip) = source_v4 else { return mr_pair_take(mut t.unknown, 512, 64, now_ns) }
+    let prefix = ip >> 8
+    let shard = (prefix ^ (prefix >> 10) ^ (prefix >> 20)) & 1023u32
+    let bucket = t.sources.get_cloned(shard) ?? PairAdmission { tokens: 64, last_ns: 0 }
+    let allowed = mr_pair_take(mut bucket, 64, 4, now_ns)
+    let _ = t.sources.insert(shard, bucket)
+    allowed
+}
+
 /// Bounded, TTL-capped in-memory pairing rendezvous table.
 priv struct PairTable {
+    sources: Map<u32, PairAdmission>
+    unknown: PairAdmission
+    local: PairAdmission
+    remote: PairAdmission
     records: Map<Key32, PairRecord>
     per_peer: Map<Key32, u32>
     next_prune_ns: u64
@@ -69,6 +115,10 @@ priv struct PairTable {
 
 priv fn mr_pair_table_new() -> PairTable {
     PairTable {
+        sources: Map.new(),
+        unknown: PairAdmission { tokens: 512, last_ns: 0 },
+        local: PairAdmission { tokens: MR_PAIR_LOCAL_BURST, last_ns: 0 },
+        remote: PairAdmission { tokens: MR_PAIR_REMOTE_BURST, last_ns: 0 },
         records: Map.new(),
         per_peer: Map.new(),
         next_prune_ns: 0,
@@ -175,6 +225,7 @@ priv fn mr_pair_prune_on_cap(mut t: PairTable, now_ns: u64) {
 
 priv fn mr_pair_upsert(
     mut t: PairTable,
+    remote: bool,
     lookup_pub: [u8; 32],
     host_pub: [u8; 32],
     seq: u64,
@@ -205,6 +256,12 @@ priv fn mr_pair_upsert(
                 if mr_pair_peer_count(t, hk) >= t.max_per_peer {
                     return .Err(("quota_exceeded", "per-peer pairing record limit reached"))
                 }
+            }
+            // Updates that do not prolong retention can always retire an open record.
+            if expires_ns > prev.expires_ns && !mr_pair_admit(mut t, remote, now_ns) {
+                return .Err(("quota_exceeded", "pairing admission limit reached"))
+            }
+            if prev_hk != hk {
                 mr_pair_dec_peer(mut t, prev_hk)
                 mr_pair_inc_peer(mut t, hk)
             }
@@ -224,6 +281,9 @@ priv fn mr_pair_upsert(
     }
     if t.records.len() >= t.max_records {
         return .Err(("table_full", "pairing rendezvous table full"))
+    }
+    if !mr_pair_admit(mut t, remote, now_ns) {
+        return .Err(("quota_exceeded", "pairing admission limit reached"))
     }
     let _ = t.records.insert(lk, PairRecord { lookup_pub, host_pub, seq, status, sig, expires_ns })
     if expires_ns < t.min_expires_ns { t.min_expires_ns = expires_ns }
@@ -302,7 +362,12 @@ priv fn mr_sig_handle_pair_publish(
         mr_sig_send_err(mut out, peer, "peer_mismatch", "peer_key_hex must match authenticated peer")
         return
     }
-    let ttl_u16 = match mr_pair_upsert(mut s.pairs, lookup_pub, host_pub, seq, status, ttl_secs, sig, now_ns) {
+    let source = s.slots[peer.slot.to_u64()].source_v4
+    if !mr_pair_allow_source(mut s.pairs, source, now_ns) {
+        mr_sig_send_err(mut out, peer, "quota_exceeded", "pairing source limit reached")
+        return
+    }
+    let ttl_u16 = match mr_pair_upsert(mut s.pairs, false, lookup_pub, host_pub, seq, status, ttl_secs, sig, now_ns) {
         .Ok(t) => t
         .Err((code, detail)) => {
             mr_sig_send_err(mut out, peer, code, detail)
@@ -375,5 +440,5 @@ priv fn mr_cl_decode_pair_pub(body: [u8]) -> Option<PairPubDelta> {
 /// Applies a 1-hop replicated `PairPub` from an authenticated cluster link.
 /// Re-verifies `sig` and `seq > prev_seq` and never re-queues onto `pending_pairs`.
 priv fn mr_sig_apply_remote_pair_pub(mut s: SigServer, d: PairPubDelta, now_ns: u64) needs { crypto.Crypto } {
-    let _ = mr_pair_upsert(mut s.pairs, d.lookup_pub, d.host_pub, d.seq, d.status, d.ttl_secs.to_u64(), d.sig, now_ns)
+    let _ = mr_pair_upsert(mut s.pairs, true, d.lookup_pub, d.host_pub, d.seq, d.status, d.ttl_secs.to_u64(), d.sig, now_ns)
 }

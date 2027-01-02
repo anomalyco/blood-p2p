@@ -1,0 +1,52 @@
+namespace p2p_relay_srv
+
+test "HTTP header cap includes the terminator and excludes pipelined bytes" {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0u64..(MRS_MAX_HTTP_HEAD - 4) { buf.push_byte('x') }
+    buf.push_bytes(std.bytes.of_str("\r\n\r\npipelined"))
+    assert mrs_find_crlfcrlf(buf.view_of()) == .Some(MRS_MAX_HTTP_HEAD - 4)
+    let over = std.bytes.Bytes.new()
+    over.push_byte('x')
+    over.push_bytes(buf.view_of())
+    assert mrs_find_crlfcrlf(over.view_of()) is .None
+}
+
+test "WS work yields on data and control frames and resumes without new input" {
+    provide { std.os.Libc, std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let poller = std.sys.Poll.open() catch { _ => { assert false; return } }
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+        let sig = p2p_relay.mr_sig_new(mrst_sig_cfg(), [0x55; 32])
+        defer p2p_relay.mr_sig_wipe(mut sig)
+        let cluster = cluster_io_disabled()
+        defer cluster_io_close(move cluster, mut sig, mut poller)
+        let ct = mrs_ct_new(16)
+        defer mrst_ct_drop(move ct, mut sig, mut poller)
+        let t: u64 = 10_000_000_000
+        let .Some((cli, idx)) = mrst_tcp_pair(mut poller, mut ct, t) else { assert false; return }
+        defer std.sys.Net.close_quiet(move cli)
+        let .Some(peer) = mrst_upgrade_ws(mut ct, idx, mut sig, t) else { assert false; return }
+        let controls = std.bytes.Bytes.new()
+        let pong = mrst_masked_ws_frame(true, WS_OP_PONG, 0, 0)
+        for _ in 0u64..(MRS_CONTROLS_PER_TURN + 1) { controls.push_bytes(pong.view_of()) }
+        assert mrst_send_all(cli, controls)
+        mrs_on_conn_readable(mut ct, idx, mut sig, mut cluster, mut poller, t)
+        assert ct.deferred.len() == 1 && ct.deferred[0] == peer
+        assert ct.slots[idx] is .Some(c) && c.rx.len() == pong.len() && c.controls == MRS_CONTROLS_PER_TURN
+        let pending = std.mem.take(mut ct.deferred)
+        mrs_resume_deferred(mut ct, pending, mut sig, mut cluster, mut poller, t)
+        assert ct.deferred.is_empty() && ct.partial_dl.is_empty()
+        assert ct.slots[idx] is .Some(c2) && c2.rx.is_empty() && c2.controls == MRS_CONTROLS_PER_TURN + 1
+
+        let fragments = mrst_masked_ws_frame(false, WS_OP_TEXT, 0, 0)
+        let cont = mrst_masked_ws_frame(false, WS_OP_CONT, 0, 0)
+        for _ in 0u64..MRS_FRAMES_PER_TURN { fragments.push_bytes(cont.view_of()) }
+        assert mrst_send_all(cli, fragments)
+        mrs_on_conn_readable(mut ct, idx, mut sig, mut cluster, mut poller, t)
+        assert ct.deferred.len() == 1 && ct.deferred[0] == peer
+        assert ct.slots[idx] is .Some(c3) && c3.in_frag && c3.rx.len() == cont.len()
+        let rest = std.mem.take(mut ct.deferred)
+        mrs_resume_deferred(mut ct, rest, mut sig, mut cluster, mut poller, t)
+        assert ct.slots[idx] is .Some(c4) && c4.in_frag && c4.rx.is_empty()
+        assert ct.deferred.is_empty() && !ct.partial_dl.is_empty()
+    }
+}
