@@ -3,7 +3,7 @@ Package {
     caps: [.Fs]
     test_caps: []
     deps: [
-        Dep { name: "crypto", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "ff63008b35da78cc6c3212886e1a1e615d7b332a", path: "pkg/crypto" }, caps: [] }
+        Dep { name: "crypto", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "91eb6f8c07c68b1763a29b334ae9996a225d42a7", path: "pkg/crypto" }, caps: [] }
         Dep { name: "p2p_core", caps: [.Fs] }
     ]
     batches: [

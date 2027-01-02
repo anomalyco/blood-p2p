@@ -58,7 +58,7 @@ packages carry `caps: [.Fs]` solely because Blood `v0.0.30`'s `pkg/tls` widens `
 from `.Fs` (zero `Fs`/`TlsRoots` calls exist in core).
 
 **Crypto and TLS backend split (`crypto.Crypto`, `tls.Tls`):** Core packages stay zero-FFI by
-declaring `needs { crypto.Crypto }` (from `pkg/crypto`, `caps: []`, pinned to `ff63008b35`
+declaring `needs { crypto.Crypto }` (from `pkg/crypto`, `caps: []`, pinned to `91eb6f8c07`
 post-`#15139`/`#15150`) for all cryptographic primitives: `AES-128-GCM`, `ChaCha20-Poly1305`, `X25519`,
 NIST `P-256` ECDH and ECDSA-SHA256 (with strict DER <-> IEEE P1363 conversion), `Ed25519`,
 `HKDF-SHA256` (including `p2p_pair` and `McPrng`'s fast-key-erasure ratchet), `HMAC-SHA256`

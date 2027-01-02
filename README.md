@@ -29,7 +29,7 @@ See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture and design over
 
 ## Quickstart
 
-Requires Blood `v0.0.30` (see `workspace.blood` and `scripts/blood-rev`). First-party dependencies are fetched from public `anomalyco/blood` and pinned by commit and BLAKE3 hash in `package.lock`: `crypto`, `crypto.awslc`, `dtls`, and `dtls.awslc` at `ff63008b35` (post-`#15139` and `#15150`), and `tls`, `tls.awslc`, and `verify` at `v0.0.30` (`c28f09053c`, since `origin/dev`'s `pkg/tls` references `std.sys` helpers added after `v0.0.30`).
+Requires Blood `v0.0.30` (see `workspace.blood` and `scripts/blood-rev`). First-party dependencies are fetched from public `anomalyco/blood` and pinned by commit and BLAKE3 hash in `package.lock`: `crypto`, `crypto.awslc`, `dtls`, and `dtls.awslc` at `91eb6f8c07` (post-`#15139` and `#15150`), and `tls`, `tls.awslc`, and `verify` at `v0.0.30` (`c28f09053c`, since `origin/dev`'s `pkg/tls` references `std.sys` helpers added after `v0.0.30`).
 
 ### Crypto, DTLS, and TLS backend split
 
