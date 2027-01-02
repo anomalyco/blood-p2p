@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto"
 import { lookup } from "node:dns/promises"
 import { networkInterfaces } from "node:os"
 import {
@@ -296,6 +297,18 @@ function sleepMs(ms: number): Promise<void> {
   return ms > 0 ? new Promise<void>((r) => setTimeout(r, ms)) : RESOLVED
 }
 
+function keysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  return a.byteLength === b.byteLength && timingSafeEqual(a, b)
+}
+
+function pinAllowsExisting(pin: Uint8Array, existing: PeerConn): boolean {
+  if (pin.byteLength === 0) return true
+  if (existing._isConnected) {
+    return existing._peerKey !== null && keysEqual(existing._peerKey, pin)
+  }
+  return existing._dialPin.byteLength > 0 && keysEqual(existing._dialPin, pin)
+}
+
 function collectLocalIfaces(bindHost: string): { ifaces: LocalIface[]; primaryBe: number; hasLoopback: boolean } {
   if (bindHost !== "0.0.0.0") {
     const ipBe = parseIpv4Be(bindHost)
@@ -493,6 +506,8 @@ export class PeerConn {
   _ignoreRelayUntilAnswer = false
   /** @internal */
   _dialPin: Uint8Array = EMPTY
+  /** @internal */
+  _peerKey: Uint8Array | null = null
   /** @internal */
   _dialConnConfig: ConnConfig | undefined = undefined
 
@@ -1083,9 +1098,16 @@ export class PeerConn {
 
   /** @internal Returns `false` if identity pinning failed and the connection must be aborted. */
   _onConnected(mode: PathMode, peerKey: Uint8Array | null, deferred: Array<() => void>): boolean {
-    if (!this.rawDataChannel && peerKey !== null && toHex(peerKey) !== this.remoteId) {
+    if (
+      !this.rawDataChannel &&
+      this._dialPin.byteLength > 0 &&
+      peerKey !== null &&
+      !keysEqual(peerKey, this._dialPin)
+    ) {
       return false
     }
+    // Copy out of the shared poll scratch buffer before the next bp_conn_poll_batch call.
+    this._peerKey = peerKey !== null ? peerKey.slice() : null
     this._mode = mode
     this._connected = true
     this.ep._releaseConnAcceptToken(this)
@@ -1576,6 +1598,13 @@ export class PeerEndpoint {
       throw new RangeError("protocol must be 1..=64 printable non-whitespace ASCII bytes")
     }
     const { bytes, hex } = normalizePeerKey(peerKey)
+    const rawDc = options?.rawDataChannel ?? false
+    const pin =
+      rawDc || options?.expectedPeerKey === false
+        ? EMPTY
+        : options?.expectedPeerKey !== undefined
+          ? normalizePeerKey(options.expectedPeerKey).bytes
+          : bytes
     const timeoutMs = options?.timeoutMs ?? 15_000
     const existing = this.conns.get(hex)
     if (existing && !existing.closed) {
@@ -1584,18 +1613,18 @@ export class PeerEndpoint {
           `connection to ${hex} already open with protocol ${existing.protocol ?? "<none>"} (requested ${protocol ?? "<none>"}); concurrent multi-protocol connections to the same peer are not supported`,
         )
       }
+      if (existing.rawDataChannel !== rawDc) {
+        throw new Error(
+          `connection to ${hex} already open with rawDataChannel=${existing.rawDataChannel} (requested ${rawDc}); concurrent connections with different transport modes to the same peer are not supported`,
+        )
+      }
+      if (!rawDc && !pinAllowsExisting(pin, existing)) {
+        throw new ConnClosedError(CloseReason.IdentityMismatch, false)
+      }
       return existing._isConnected ? existing : await existing._waitConnected(timeoutMs)
     }
 
-    const rawDc = options?.rawDataChannel ?? false
-    const pin =
-      rawDc || options?.expectedPeerKey === false
-        ? EMPTY
-        : options?.expectedPeerKey !== undefined
-          ? normalizePeerKey(options.expectedPeerKey).bytes
-          : bytes
     const conn = this.createConn(bytes, hex, true, rawDc, pin, options?.connConfig, protocol, options?.rxHighWaterBytes)
-    conn._dialPin = pin
     conn._dialConnConfig = options?.connConfig
     const now = nowNs()
     try {
@@ -1855,6 +1884,7 @@ export class PeerEndpoint {
     }
     if (handle === 0n) throw new Error("bp_conn_new_ex failed (engine full or invalid config)")
     const conn = new PeerConn(this, handle, remoteKey, remoteId, isInitiator, rawDc, protocol, rxHighWater)
+    conn._dialPin = expectedPeerKey.byteLength === 0 ? EMPTY : expectedPeerKey
     this.conns.set(remoteId, conn)
     return conn
   }

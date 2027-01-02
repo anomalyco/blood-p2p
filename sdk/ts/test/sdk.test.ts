@@ -1589,6 +1589,125 @@ describe("Pairing rendezvous (signal.ts) & native FFI", () => {
     }
   })
 
+  test("connect() validates rawDataChannel mode and expectedPeerKey before reusing existing or pending connections", async () => {
+    const expectIdentityMismatch = async (p: Promise<unknown>) => {
+      let caught: unknown
+      try {
+        await p
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeInstanceOf(ConnClosedError)
+      expect((caught as ConnClosedError).reason).toBe(CloseReason.IdentityMismatch)
+      expect((caught as ConnClosedError).retryable).toBe(false)
+    }
+
+    const wrongKey = (await identityFromSeed(randomSeed())).publicKey
+    const otherKey = (await identityFromSeed(randomSeed())).publicKey
+
+    // 1. Pending & established carrier connection reuse, mode mismatch, and pin mismatch.
+    const a = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
+    const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
+    const pendingGhosts: Promise<unknown>[] = []
+    try {
+      // Pending matching reuse resolves to the same PeerConn; mismatched mode/pin fail immediately.
+      const acceptP = b.accept()
+      const p1 = a.connect(b.id, { protocol: "reuse/1", timeoutMs: 5_000 })
+      const p2 = a.connect(b.id, { protocol: "reuse/1", expectedPeerKey: b.id, timeoutMs: 5_000 })
+      const p3 = a.connect(b.id, { protocol: "reuse/1", expectedPeerKey: false, timeoutMs: 5_000 })
+      const pPendingWrong = a.connect(b.id, { protocol: "reuse/1", expectedPeerKey: wrongKey })
+      const pPendingRaw = a.connect(b.id, { protocol: "reuse/1", rawDataChannel: true })
+
+      await expectIdentityMismatch(pPendingWrong)
+      await expect(pPendingRaw).rejects.toThrow(/already open with rawDataChannel=false \(requested true\)/)
+
+      const [ca, ca2, ca3, cb] = await Promise.all([p1, p2, p3, acceptP])
+      expect(ca2).toBe(ca)
+      expect(ca3).toBe(ca)
+      expect(cb).not.toBeNull()
+
+      // Established carrier reuse succeeds when mode and pin match (or pin is disabled).
+      expect(await a.connect(b.id, { protocol: "reuse/1" })).toBe(ca)
+      expect(await a.connect(b.id, { protocol: "reuse/1", expectedPeerKey: b.id })).toBe(ca)
+      expect(await a.connect(b.id, { protocol: "reuse/1", expectedPeerKey: ca.remoteKey })).toBe(ca)
+      expect(await a.connect(b.id, { protocol: "reuse/1", expectedPeerKey: false })).toBe(ca)
+
+      // Established carrier rejects invalid pin, mismatched pin, and rawDataChannel mismatch without closing ca.
+      await expect(a.connect(b.id, { protocol: "reuse/1", expectedPeerKey: "not-a-key" })).rejects.toThrow(RangeError)
+      await expectIdentityMismatch(a.connect(b.id, { protocol: "reuse/1", expectedPeerKey: wrongKey }))
+      await expect(a.connect(b.id, { protocol: "reuse/1", rawDataChannel: true })).rejects.toThrow(
+        /already open with rawDataChannel=false \(requested true\)/,
+      )
+      expect(ca.closed).toBe(false)
+
+      // Pending dial with explicit non-remote pin rejects default remoteKey pin and different explicit pin.
+      const ghost1 = (await identityFromSeed(randomSeed())).id
+      const g1 = a.connect(ghost1, { expectedPeerKey: wrongKey, timeoutMs: 5_000 }).catch(() => {})
+      pendingGhosts.push(g1)
+      await expectIdentityMismatch(a.connect(ghost1))
+      await expectIdentityMismatch(a.connect(ghost1, { expectedPeerKey: otherKey }))
+
+      // Pending unpinned dial (expectedPeerKey: false) rejects any pinned caller.
+      const ghost2 = (await identityFromSeed(randomSeed())).id
+      const g2 = a.connect(ghost2, { expectedPeerKey: false, timeoutMs: 5_000 }).catch(() => {})
+      pendingGhosts.push(g2)
+      await expectIdentityMismatch(a.connect(ghost2))
+      await expectIdentityMismatch(a.connect(ghost2, { expectedPeerKey: wrongKey }))
+
+      // Pending rawDataChannel dial rejects carrier-mode caller.
+      const ghost3 = (await identityFromSeed(randomSeed())).id
+      const g3 = a.connect(ghost3, { rawDataChannel: true, timeoutMs: 5_000 }).catch(() => {})
+      pendingGhosts.push(g3)
+      await expect(a.connect(ghost3)).rejects.toThrow(/already open with rawDataChannel=true \(requested false\)/)
+
+      // Established connection originally dialed with expectedPeerKey: false still validates the authenticated key.
+      const cbClosed = new Promise<void>((resolve) => {
+        cb!.onClose(() => resolve())
+      })
+      await ca.abort(CloseReason.LocalClose)
+      await cbClosed
+      const [unpinnedA] = await Promise.all([
+        a.connect(b.id, { expectedPeerKey: false, timeoutMs: 5_000 }),
+        b.accept(),
+      ])
+      expect(await a.connect(b.id)).toBe(unpinnedA)
+      await expectIdentityMismatch(a.connect(b.id, { expectedPeerKey: wrongKey }))
+      expect(unpinnedA.closed).toBe(false)
+    } finally {
+      await Promise.all([a.close(), b.close()])
+      await Promise.all(pendingGhosts)
+    }
+
+    // 2. Established rawDataChannel connection must not be returned to a carrier-mode caller.
+    const ra = await bind({
+      secretKey: randomSeed(),
+      relayUrl: relay.url,
+      stunAddr: false,
+      bindHost: "127.0.0.1",
+      rawDataChannel: true,
+    })
+    const rb = await bind({
+      secretKey: randomSeed(),
+      relayUrl: relay.url,
+      stunAddr: false,
+      bindHost: "127.0.0.1",
+      rawDataChannel: true,
+    })
+    try {
+      const acceptRaw = rb.accept()
+      const rawConn = await ra.connect(rb.id, { rawDataChannel: true, timeoutMs: 5_000 })
+      await acceptRaw
+      expect(await ra.connect(rb.id, { rawDataChannel: true })).toBe(rawConn)
+      await expect(ra.connect(rb.id)).rejects.toThrow(/already open with rawDataChannel=true \(requested false\)/)
+      await expect(ra.connect(rb.id, { rawDataChannel: false })).rejects.toThrow(
+        /already open with rawDataChannel=true \(requested false\)/,
+      )
+      expect(rawConn.closed).toBe(false)
+    } finally {
+      await Promise.all([ra.close(), rb.close()])
+    }
+  })
+
   test("updateRelays invokes bp_conn_update_relay(..., 1) exactly once per swap, including overlapping swaps and close()", async () => {
     const relay2 = startMockRelay()
     const relay3 = startMockRelay()
