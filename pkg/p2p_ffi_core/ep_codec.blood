@@ -1,0 +1,498 @@
+/// Wire-format constants, strict relay URL validation, packed input decoders, and
+/// batched output action codec for the sans-I/O `bp_ep_*` endpoint layer.
+namespace p2p_ffi_core
+
+/// Positive return value from `bp_ep_connect` when an existing connected session is reused.
+pub const BP_EP_ALREADY_CONNECTED: i32 = 1i32
+
+/// Fixed encoded byte length of `bp_ep_identity`: `[pub_key: 32][peer_id: 32]`.
+pub const BP_EP_IDENTITY_LEN: u64 = 64u64
+
+/// Endpoint-level TLV tags for `bp_ep_new`'s `cfg_tlv` (`[tag: u8][len: u16_le][val]*`).
+/// Tags `1..=18` (`BP_CFG_*`) are also accepted and set default per-connection config.
+pub const BP_EP_CFG_MAX_CONNS: u8 = 100u8
+pub const BP_EP_CFG_CONNECT_TIMEOUT_MS: u8 = 101u8
+pub const BP_EP_CFG_STUN_TIMEOUT_MS: u8 = 102u8
+pub const BP_EP_CFG_STUN_REFRESH_MS: u8 = 103u8
+pub const BP_EP_CFG_KEEPALIVE_MS: u8 = 104u8
+pub const BP_EP_CFG_MIN_BACKOFF_MS: u8 = 105u8
+pub const BP_EP_CFG_MAX_BACKOFF_MS: u8 = 106u8
+pub const BP_EP_CFG_ALLOW_INBOUND: u8 = 107u8
+pub const BP_EP_CFG_MAX_OUT_QUEUE_BYTES: u8 = 109u8
+pub const BP_EP_CFG_MAX_OUT_QUEUE_ITEMS: u8 = 110u8
+pub const BP_EP_CFG_PAIR_LOOKUP_TIMEOUT_MS: u8 = 111u8
+pub const BP_EP_CFG_PAIR_STEP_TIMEOUT_MS: u8 = 112u8
+pub const BP_EP_CFG_RAW_DC: u8 = 113u8
+pub const BP_EP_CFG_ACCEPT_CFG: u8 = 114u8
+pub const BP_EP_CFG_RECONNECT: u8 = 115u8
+
+/// Action/event record tags emitted by `bp_ep_poll`.
+/// Record layout: `[kind: u8][len: u32_le][payload: len bytes]`.
+pub const BP_EP_ACT_WS_CONNECT: u8 = 1u8
+pub const BP_EP_ACT_WS_SEND_TEXT: u8 = 2u8
+pub const BP_EP_ACT_WS_SEND_BIN: u8 = 3u8
+pub const BP_EP_ACT_WS_CLOSE: u8 = 4u8
+pub const BP_EP_ACT_UDP_SEND: u8 = 5u8
+pub const BP_EP_ACT_NEXT_WAKE: u8 = 6u8
+pub const BP_EP_ACT_CONNECTED: u8 = 7u8
+pub const BP_EP_ACT_DISCONNECTED: u8 = 8u8
+pub const BP_EP_ACT_PATH_CHANGED: u8 = 9u8
+pub const BP_EP_ACT_STREAM_OPENED: u8 = 10u8
+pub const BP_EP_ACT_STREAM_DATA: u8 = 11u8
+pub const BP_EP_ACT_STREAM_EOF: u8 = 12u8
+pub const BP_EP_ACT_STREAM_RESET: u8 = 13u8
+pub const BP_EP_ACT_PAIR_FOUND: u8 = 14u8
+pub const BP_EP_ACT_PAIR_DONE: u8 = 15u8
+pub const BP_EP_ACT_PAIR_FAILED: u8 = 16u8
+pub const BP_EP_ACT_RELAY_STATUS: u8 = 17u8
+pub const BP_EP_ACT_SRFLX_CHANGED: u8 = 18u8
+
+/// `BP_EP_ACT_RELAY_STATUS` state codes.
+pub const BP_EP_RELAY_OFFLINE: u8 = 0u8
+pub const BP_EP_RELAY_CONNECTING: u8 = 1u8
+pub const BP_EP_RELAY_AUTHED: u8 = 2u8
+pub const BP_EP_RELAY_BACKOFF: u8 = 3u8
+pub const BP_EP_RELAY_FATAL: u8 = 4u8
+
+/// `BP_EP_ACT_RELAY_STATUS` error codes.
+pub const BP_EP_RELAY_ERR_NONE: u8 = 0u8
+pub const BP_EP_RELAY_ERR_DISCONNECTED: u8 = 1u8
+pub const BP_EP_RELAY_ERR_TIMEOUT: u8 = 2u8
+pub const BP_EP_RELAY_ERR_INVALID_AUTHED: u8 = 3u8
+pub const BP_EP_RELAY_ERR_AUTH_FAILED: u8 = 4u8
+pub const BP_EP_RELAY_ERR_DUPLICATE_LOGIN: u8 = 5u8
+pub const BP_EP_RELAY_ERR_PROTOCOL: u8 = 6u8
+
+/// `BP_EP_ACT_PAIR_FAILED` error codes.
+pub const BP_EP_PAIR_ERR_NOT_FOUND: u8 = 1u8
+pub const BP_EP_PAIR_ERR_USED: u8 = 2u8
+pub const BP_EP_PAIR_ERR_CLOSED: u8 = 3u8
+pub const BP_EP_PAIR_ERR_AUTH: u8 = 4u8
+pub const BP_EP_PAIR_ERR_IDENTITY: u8 = 5u8
+pub const BP_EP_PAIR_ERR_TIMEOUT: u8 = 6u8
+pub const BP_EP_PAIR_ERR_CANCELLED: u8 = 7u8
+pub const BP_EP_PAIR_ERR_CONN: u8 = 8u8
+pub const BP_EP_PAIR_ERR_PROTOCOL: u8 = 9u8
+pub const BP_EP_PAIR_ERR_RELAY: u8 = 10u8
+
+/// Header byte length for `bp_ep_poll` records (`kind: u8` + `len: u32_le`).
+pub const BP_EP_POLL_HDR_LEN: u64 = 5u64
+
+/// Shared limits and timing defaults.
+priv const EP_NS_PER_MS: u64 = 1_000_000u64
+priv const EP_NS_PER_SEC: u64 = 1_000_000_000u64
+priv const EP_MAX_RELAYS: u64 = 16u64
+priv const EP_MAX_RELAY_URL_LEN: u64 = 512u64
+priv const EP_MAX_LOCAL_ADDRS_PER_FAM: u64 = 16u64
+priv const EP_MAX_UDP_BYTES: u64 = 65_535u64
+priv const EP_MAX_PENDING_CANDS: u64 = 128u64
+priv const EP_MAX_STREAMS_PER_CONN: u64 = 2048u64
+priv const EP_MAX_PAIR_OPS: u64 = 64u64
+priv const EP_CTRL_HEADROOM_BYTES: u64 = 1_048_576u64
+priv const EP_CTRL_HEADROOM_ITEMS: u64 = 1024u64
+priv const EP_MIN_OUT_QUEUE_BYTES: u64 = 262_144u64
+priv const EP_MIN_OUT_QUEUE_ITEMS: u64 = 64u64
+
+/// Outbound action or event emitted by `EndpointCore`.
+pub enum EpAction {
+    WsConnect { relay_idx: u32, url: str }
+    WsSendText { relay_idx: u32, json: str }
+    WsSendBin { relay_idx: u32, bytes: Vec<u8> }
+    WsClose { relay_idx: u32, code: u16 }
+    UdpSend { to: p2p_core.SocketAddr, from: Option<p2p_core.SocketAddr>, bytes: Vec<u8> }
+    Connected { conn_id: u64, peer_id: [u8; 32], mode: p2p_core.PathMode, is_initiator: bool, protocol: str }
+    Disconnected { conn_id: u64, peer_id: [u8; 32], reason: u8, retryable: bool, timed_out: bool }
+    PathChanged { conn_id: u64, mode: p2p_core.PathMode, rtt_ms: u64 }
+    StreamOpened { conn_id: u64, stream_id: u16 }
+    StreamData { conn_id: u64, stream_id: u16, bytes: Vec<u8> }
+    StreamEof { conn_id: u64, stream_id: u16 }
+    StreamReset { conn_id: u64, stream_id: u16, code: u16 }
+    PairFound { op_id: u64, lookup_id: [u8; 32], host_peer_id: [u8; 32], seq: u64, status: u8 }
+    PairDone { op_id: u64, host_peer_id: [u8; 32], body: Vec<u8> }
+    PairFailed { op_id: u64, err_code: u8, close_reason: u8 }
+    RelayStatus { relay_idx: u32, state: u8, err_code: u8, url: str }
+    SrflxChanged { addr: p2p_core.SocketAddr }
+}
+
+/// Validated relay URL with canonical deduplication key.
+@derive(Eq)
+priv struct EpRelayUrl {
+    raw: str
+    canon: str
+}
+
+@inline
+priv fn ep_after_ms(now_ns: u64, ms: u64) -> u64 {
+    p2p_core.mc_sat_add(now_ns, ms.saturating_mul(EP_NS_PER_MS))
+}
+
+@inline
+priv fn ep_earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .Some(x) && b is .Some(y) { return .Some(std.num.min(x, y)) }
+    if a is .Some(_) { a } else { b }
+}
+
+@inline
+priv fn ep_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ep_eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ep_ascii_lower(a.byte(i)) != ep_ascii_lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn ep_lower_ascii(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() { buf.push_byte(ep_ascii_lower(s.byte(i))) }
+    std.text.from_utf8_lossy(buf.into_vec())
+}
+
+priv fn ep_parse_port(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5u64 { return .None }
+    let v: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        v = v * 10u64 + (b - '0').to_u64()
+    }
+    if v == 0u64 || v > 65535u64 { return .None }
+    .Some(v.to_u16())
+}
+
+priv fn ep_valid_host(host: str) -> bool {
+    if host.is_empty() { return false }
+    for i in 0u64..host.len() {
+        let b = host.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return false }
+        if b == '@' || b == '#' || b == '/' || b == '?' || b == '[' || b == ']' || b == ':' {
+            return false
+        }
+    }
+    true
+}
+
+/// Strictly validates a `ws://` or `wss://` relay URL and produces its canonical dedup key.
+priv fn ep_parse_relay_url(raw: str) -> Option<EpRelayUrl> {
+    if raw.is_empty() || raw.len() > EP_MAX_RELAY_URL_LEN { return .None }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 { return .None }
+    }
+    if raw.contains("#") { return .None }
+    let sep = raw.find("://") catch { std.NotFound => return .None }
+    let scheme = raw[0u64..sep]
+    let tls = if ep_eq_ascii_ci(scheme, "wss") { true }
+        else if ep_eq_ascii_ci(scheme, "ws") { false }
+        else { return .None }
+    let rest = raw[sep + 3u64..raw.len()]
+    if rest.is_empty() { return .None }
+    let auth_end: u64 = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' { auth_end = i; break }
+    }
+    let authority = rest[0u64..auth_end]
+    if authority.is_empty() || authority.contains("@") { return .None }
+    let tail = rest[auth_end..rest.len()]
+    let target = if tail.is_empty() { "/" }
+        else if tail.starts_with("?") { "/${tail}" }
+        else { tail.clone() }
+    let default_port: u16 = if tls { 443u16 } else { 80u16 }
+    let host = ""
+    let port = default_port
+    let v6 = false
+    if authority.starts_with("[") {
+        let close = authority.find("]") catch { std.NotFound => return .None }
+        if close < 2u64 { return .None }
+        let inner = authority[1u64..close]
+        let .Some(ip) = p2p_ice.mi_parse_ip(inner) else { return .None }
+        if !ip.is_v6() { return .None }
+        host = p2p_ice.mi_format_ip(ip)
+        v6 = true
+        if close + 1u64 < authority.len() {
+            if authority.byte(close + 1u64) != ':' { return .None }
+            let .Some(p) = ep_parse_port(authority[close + 2u64..authority.len()]) else { return .None }
+            port = p
+        }
+    } else {
+        let colon = authority.find(":") catch { std.NotFound => authority.len() }
+        if colon == authority.len() {
+            host = ep_lower_ascii(authority)
+        } else {
+            let ps = authority[colon + 1u64..authority.len()]
+            if ps.contains(":") { return .None }
+            host = ep_lower_ascii(authority[0u64..colon])
+            let .Some(p) = ep_parse_port(ps) else { return .None }
+            port = p
+        }
+        if !ep_valid_host(host) { return .None }
+    }
+    let sch = if tls { "wss" } else { "ws" }
+    let canon = if v6 { "${sch}://[${host}]:${port}${target}" } else { "${sch}://${host}:${port}${target}" }
+    .Some(EpRelayUrl { raw: raw.clone(), canon })
+}
+
+/// Decodes and deduplicates packed `[len: u16_le][utf8_url]*` relay URLs.
+priv fn ep_decode_relay_urls(src: [u8]) -> Option<Vec<EpRelayUrl>> {
+    let out: Vec<EpRelayUrl> = []
+    let pos: u64 = 0u64
+    while pos < src.len() {
+        let .Some((raw, next)) = bp_read_u16_str(src, pos) else { return .None }
+        let .Some(parsed) = ep_parse_relay_url(raw) else { return .None }
+        let dup = for existing in out {
+            if existing.canon == parsed.canon { break true }
+        } else { false }
+        if !dup {
+            if out.len() >= EP_MAX_RELAYS { return .None }
+            out.push(move parsed)
+        }
+        pos = next
+    }
+    .Some(out)
+}
+
+/// Decodes packed `sockaddr*` (`[4][ip:4][port:u16_be]` or `[6][ip:16][port:u16_be]`).
+priv fn ep_decode_sockaddrs(src: [u8]) -> Option<Vec<p2p_core.SocketAddr>> {
+    let out: Vec<p2p_core.SocketAddr> = []
+    let pos: u64 = 0u64
+    while pos < src.len() {
+        let .Some((sa, used)) = bp_read_sockaddr(src, pos) else { return .None }
+        if sa.port == 0u16 { return .None }
+        if out.len() >= EP_MAX_LOCAL_ADDRS_PER_FAM * 2u64 { return .None }
+        out.push(sa)
+        pos += used
+    }
+    .Some(out)
+}
+
+/// Decodes an optional single `sockaddr` (empty -> `.Some(.None)`).
+priv fn ep_decode_opt_sockaddr(src: [u8]) -> Option<Option<p2p_core.SocketAddr>> {
+    if src.is_empty() { return .Some(.None) }
+    let .Some((sa, used)) = bp_read_sockaddr(src, 0u64) else { return .None }
+    if used != src.len() || sa.port == 0u16 || sa.ip.is_unspecified() || sa.ip.is_multicast() {
+        return .None
+    }
+    .Some(.Some(sa))
+}
+
+priv fn ep_action_is_discardable(a: EpAction) -> bool {
+    a is .UdpSend { .. } || a is .WsSendBin { .. }
+}
+
+priv fn ep_action_payload_len(a: EpAction) -> u64 {
+    match a {
+        .WsConnect { url, .. } => p2p_core.mc_sat_add(4u64, url.len())
+        .WsSendText { json, .. } => p2p_core.mc_sat_add(4u64, json.len())
+        .WsSendBin { bytes, .. } => p2p_core.mc_sat_add(4u64, bytes.len())
+        .WsClose { .. } => 6u64
+        .UdpSend { to, from, bytes } => {
+            let hdr = bp_sockaddr_len(to) + bp_opt_sockaddr_len(from)
+            p2p_core.mc_sat_add(hdr, bytes.len())
+        }
+        .Connected { protocol, .. } => p2p_core.mc_sat_add(44u64, protocol.len())
+        .Disconnected { .. } => 43u64
+        .PathChanged { .. } => 17u64
+        .StreamOpened { .. } => 10u64
+        .StreamData { bytes, .. } => p2p_core.mc_sat_add(10u64, bytes.len())
+        .StreamEof { .. } => 10u64
+        .StreamReset { .. } => 12u64
+        .PairFound { .. } => 81u64
+        .PairDone { body, .. } => p2p_core.mc_sat_add(40u64, body.len())
+        .PairFailed { .. } => 10u64
+        .RelayStatus { url, .. } => p2p_core.mc_sat_add(6u64, url.len())
+        .SrflxChanged { addr } => bp_sockaddr_len(addr)
+    }
+}
+
+priv fn ep_action_weight(a: EpAction) -> u64 {
+    p2p_core.mc_sat_add(BP_EP_POLL_HDR_LEN, ep_action_payload_len(a))
+}
+
+priv fn ep_wipe_action(move a: EpAction) {
+    match move a {
+        .WsSendBin { bytes, .. } => p2p_core.mc_wipe_vec(mut bytes)
+        .UdpSend { bytes, .. } => p2p_core.mc_wipe_vec(mut bytes)
+        .StreamData { bytes, .. } => p2p_core.mc_wipe_vec(mut bytes)
+        .PairDone { body, .. } => p2p_core.mc_wipe_vec(mut body)
+        _ => ()
+    }
+}
+
+@inline
+priv fn ep_put_hdr(mut out: [u8], at: u64, kind: u8, plen: u32) {
+    out[at] = kind
+    bp_put_u32_le(mut out, at + 1u64, plen)
+}
+
+/// Encodes `a` at `out[at..at + 5 + plen]` and wipes owned payload buffers.
+priv fn ep_encode_action_at(mut out: [u8], at: u64, move a: EpAction, plen: u32) {
+    let p = at + BP_EP_POLL_HDR_LEN
+    match move a {
+        .WsConnect { relay_idx, url } => {
+            ep_put_hdr(mut out, at, BP_EP_ACT_WS_CONNECT, plen)
+            bp_put_u32_le(mut out, p, relay_idx)
+            bp_copy_str_at(mut out, p + 4u64, url)
+        }
+        .WsSendText { relay_idx, json } => {
+            ep_put_hdr(mut out, at, BP_EP_ACT_WS_SEND_TEXT, plen)
+            bp_put_u32_le(mut out, p, relay_idx)
+            bp_copy_str_at(mut out, p + 4u64, json)
+        }
+        .WsSendBin { relay_idx, bytes } => {
+            ep_put_hdr(mut out, at, BP_EP_ACT_WS_SEND_BIN, plen)
+            bp_put_u32_le(mut out, p, relay_idx)
+            bp_copy_bytes_at(mut out, p + 4u64, bytes)
+            p2p_core.mc_wipe_vec(mut bytes)
+        }
+        .WsClose { relay_idx, code } => {
+            ep_put_hdr(mut out, at, BP_EP_ACT_WS_CLOSE, plen)
+            bp_put_u32_le(mut out, p, relay_idx)
+            bp_put_u16_le(mut out, p + 4u64, code)
+        }
+        .UdpSend { to, from, bytes } => {
+            ep_put_hdr(mut out, at, BP_EP_ACT_UDP_SEND, plen)
+            let tl = bp_put_sockaddr(mut out, p, to)
+            let fl = bp_put_opt_sockaddr(mut out, p + tl, from)
+            bp_copy_bytes_at(mut out, p + tl + fl, bytes)
+            p2p_core.mc_wipe_vec(mut bytes)
+        }
+        .Connected { conn_id, peer_id, mode, is_initiator, protocol } => {
+            ep_put_hdr(mut out, at, BP_EP_ACT_CONNECTED, plen)
+            bp_put_u64_le(mut out, p, conn_id)
+            bp_copy_bytes_at(mut out, p + 8u64, peer_id)
+            out[p + 40u64] = bp_path_mode_code(mode)
+            out[p + 41u64] = if is_initiator { 1u8 } else { 0u8 }
+            bp_put_u16_le(mut out, p + 42u64, protocol.len().to_u16())
+            bp_copy_str_at(mut out, p + 44u64, protocol)
+        }
+        .Disconnected { conn_id, peer_id, reason, retryable, timed_out } => {
+            ep_put_hdr(mut out, at, BP_EP_ACT_DISCONNECTED, plen)
+            bp_put_u64_le(mut out, p, conn_id)
+            bp_copy_bytes_at(mut out, p + 8u64, peer_id)
+            out[p + 40u64] = reason
+            out[p + 41u64] = if retryable { 1u8 } else { 0u8 }
+            out[p + 42u64] = if timed_out { 1u8 } else { 0u8 }
+        }
+        .PathChanged { conn_id, mode, rtt_ms } => {
+            ep_put_hdr(mut out, at, BP_EP_ACT_PATH_CHANGED, plen)
+            bp_put_u64_le(mut out, p, conn_id)
+            out[p + 8u64] = bp_path_mode_code(mode)
+            bp_put_u64_le(mut out, p + 9u64, rtt_ms)
+        }
+        .StreamOpened { conn_id, stream_id } => {
+            ep_put_hdr(mut out, at, BP_EP_ACT_STREAM_OPENED, plen)
+            bp_put_u64_le(mut out, p, conn_id)
+            bp_put_u16_le(mut out, p + 8u64, stream_id)
+        }
+        .StreamData { conn_id, stream_id, bytes } => {
+            ep_put_hdr(mut out, at, BP_EP_ACT_STREAM_DATA, plen)
+            bp_put_u64_le(mut out, p, conn_id)
+            bp_put_u16_le(mut out, p + 8u64, stream_id)
+            bp_copy_bytes_at(mut out, p + 10u64, bytes)
+            p2p_core.mc_wipe_vec(mut bytes)
+        }
+        .StreamEof { conn_id, stream_id } => {
+            ep_put_hdr(mut out, at, BP_EP_ACT_STREAM_EOF, plen)
+            bp_put_u64_le(mut out, p, conn_id)
+            bp_put_u16_le(mut out, p + 8u64, stream_id)
+        }
+        .StreamReset { conn_id, stream_id, code } => {
+            ep_put_hdr(mut out, at, BP_EP_ACT_STREAM_RESET, plen)
+            bp_put_u64_le(mut out, p, conn_id)
+            bp_put_u16_le(mut out, p + 8u64, stream_id)
+            bp_put_u16_le(mut out, p + 10u64, code)
+        }
+        .PairFound { op_id, lookup_id, host_peer_id, seq, status } => {
+            ep_put_hdr(mut out, at, BP_EP_ACT_PAIR_FOUND, plen)
+            bp_put_u64_le(mut out, p, op_id)
+            bp_copy_bytes_at(mut out, p + 8u64, lookup_id)
+            bp_copy_bytes_at(mut out, p + 40u64, host_peer_id)
+            bp_put_u64_le(mut out, p + 72u64, seq)
+            out[p + 80u64] = status
+        }
+        .PairDone { op_id, host_peer_id, body } => {
+            ep_put_hdr(mut out, at, BP_EP_ACT_PAIR_DONE, plen)
+            bp_put_u64_le(mut out, p, op_id)
+            bp_copy_bytes_at(mut out, p + 8u64, host_peer_id)
+            bp_copy_bytes_at(mut out, p + 40u64, body)
+            p2p_core.mc_wipe_vec(mut body)
+        }
+        .PairFailed { op_id, err_code, close_reason } => {
+            ep_put_hdr(mut out, at, BP_EP_ACT_PAIR_FAILED, plen)
+            bp_put_u64_le(mut out, p, op_id)
+            out[p + 8u64] = err_code
+            out[p + 9u64] = close_reason
+        }
+        .RelayStatus { relay_idx, state, err_code, url } => {
+            ep_put_hdr(mut out, at, BP_EP_ACT_RELAY_STATUS, plen)
+            bp_put_u32_le(mut out, p, relay_idx)
+            out[p + 4u64] = state
+            out[p + 5u64] = err_code
+            bp_copy_str_at(mut out, p + 6u64, url)
+        }
+        .SrflxChanged { addr } => {
+            ep_put_hdr(mut out, at, BP_EP_ACT_SRFLX_CHANGED, plen)
+            let _ = bp_put_sockaddr(mut out, p, addr)
+        }
+    }
+}
+
+/// Equal-jittered exponential backoff in `[cap/2, cap]`.
+priv fn ep_jittered_backoff_ms(attempt: u32, min_ms: u64, max_ms: u64, rand_u64: u64) -> u64 {
+    let exp = std.num.min(attempt.to_u64(), 30u64)
+    let grown = min_ms.saturating_mul(1u64 << exp)
+    let cap = std.num.min(max_ms, grown)
+    if cap == 0u64 { return 0u64 }
+    if rand_u64 == std.u64.MAX { return cap }
+    let half = cap / 2u64
+    let span = cap - half
+    let hi = rand_u64 >> 32u64
+    let extra = ((span >> 32u64) * hi) + (((span & 0xffff_ffffu64) * hi) >> 32u64)
+    half + extra
+}
+
+/// Lexicographic byte comparison of two 32-byte peer IDs (for glare tie-breaking).
+priv fn ep_key_lt(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0u64..32u64 {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    false
+}
+
+/// XOR of the four little-endian u64 words of a peer ID for `AcceptPool` source tagging.
+priv fn ep_source_tag(key: [u8; 32]) -> u64 {
+    let tag: u64 = 0u64
+    for w in 0u64..4u64 {
+        tag = tag ^ std.bytes.load_u64_le(key, w * 8u64)
+    }
+    tag
+}
+
+/// Extracts `ufrag <token>` from a trickle ICE candidate line, if present.
+priv fn ep_cand_ufrag(line: str) -> Option<str> {
+    let pos = line.find(" ufrag ") catch { std.NotFound => return .None }
+    let start = pos + 7u64
+    if start >= line.len() { return .None }
+    let end = start
+    while end < line.len() && line.byte(end) != ' ' && line.byte(end) != '\r' && line.byte(end) != '\n' {
+        end += 1u64
+    }
+    if end == start { return .None }
+    .Some(line[start..end].clone())
+}
+
+/// Extracts the first `a=ice-ufrag:<token>` from an SDP blob, if present.
+priv fn ep_sdp_ufrag(sdp: str) -> str {
+    let pos = sdp.find("a=ice-ufrag:") catch { std.NotFound => return "" }
+    let start = pos + 12u64
+    let end = start
+    while end < sdp.len() && sdp.byte(end) != '\r' && sdp.byte(end) != '\n' && sdp.byte(end) != ' ' {
+        end += 1u64
+    }
+    if end == start { return "" }
+    sdp[start..end].clone()
+}

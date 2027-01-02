@@ -14,7 +14,7 @@ priv struct BpNativeEngine {
     dtls: dtls.awslc.Store
 }
 
-/// Returns the ABI version (`0x00030000`, 3.0.0).
+/// Returns the ABI version (`0x00030100`, 3.1.0).
 @export("bp_version")
 pub fn bp_version() -> u32 { p2p_ffi_core.BP_VERSION }
 

@@ -11,7 +11,7 @@ import {
   type PathMode,
 } from "./types.ts"
 
-export const BP_VERSION = 0x0003_0000
+export const BP_VERSION = 0x0003_0100
 export const BP_NO_DEADLINE = 0xffff_ffff_ffff_ffffn
 
 export const BP_OK = 0
@@ -133,6 +133,32 @@ const SYMBOLS = {
   bp_pair_joiner_start: { args: [PTR, U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64], returns: I32 },
   bp_pair_joiner_finish: { args: [U64, PTR, U64, PTR, U64, PTR, U64], returns: I32 },
   bp_pair_joiner_free: { args: [U64], returns: I32 },
+  bp_ep_new: { args: [PTR, U64, PTR, U64, PTR, U64, U64, U64], returns: U64 },
+  bp_ep_free: { args: [U64], returns: I32 },
+  bp_ep_identity: { args: [U64, PTR, U64], returns: I32 },
+  bp_ep_reseed: { args: [U64, PTR, U64], returns: I32 },
+  bp_ep_set_relays: { args: [U64, PTR, U64, U64], returns: I32 },
+  bp_ep_set_local_addrs: { args: [U64, PTR, U64, PTR, U64, U64], returns: I32 },
+  bp_ep_refresh_network: { args: [U64, U32, U64], returns: I32 },
+  bp_ep_on_udp: { args: [U64, PTR, U64, PTR, U64, U64], returns: I32 },
+  bp_ep_on_ws_open: { args: [U64, U32, U64], returns: I32 },
+  bp_ep_on_ws_text: { args: [U64, U32, PTR, U64, U64], returns: I32 },
+  bp_ep_on_ws_bin: { args: [U64, U32, PTR, U64, U64], returns: I32 },
+  bp_ep_on_ws_closed: { args: [U64, U32, U16, PTR, U64, U64], returns: I32 },
+  bp_ep_connect: { args: [U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64, U64, U64, U64, PTR, U64], returns: I32 },
+  bp_ep_disconnect: { args: [U64, U64, U8, U32, U64], returns: I32 },
+  bp_ep_conn_describe: { args: [U64, U64, PTR, U64], returns: I32 },
+  bp_ep_stream_open: { args: [U64, U64], returns: I32 },
+  bp_ep_stream_send: { args: [U64, U64, U16, PTR, U64, U64], returns: I32 },
+  bp_ep_stream_close: { args: [U64, U64, U16, U64], returns: I32 },
+  bp_ep_stream_reset: { args: [U64, U64, U16, U16, U64], returns: I32 },
+  bp_ep_stream_credit: { args: [U64, U64, U16, U64, U64], returns: I32 },
+  bp_ep_pair_lookup: { args: [U64, PTR, U64, U64, U64, PTR, U64], returns: I32 },
+  bp_ep_pair_start: { args: [U64, PTR, U64, PTR, U64, PTR, U64, PTR, U64, U64, U64, U64, PTR, U64], returns: I32 },
+  bp_ep_pair_cancel: { args: [U64, U64, U64], returns: I32 },
+  bp_ep_tick: { args: [U64, U64], returns: I32 },
+  bp_ep_poll: { args: [U64, PTR, U64], returns: I32 },
+  bp_ep_next_deadline_ns: { args: [U64], returns: U64 },
   blood_thread_enter: { args: [], returns: I32 },
   blood_last_trap_code: { args: [], returns: I32 },
 } as const

@@ -63,7 +63,7 @@ priv fn t_bytes_eq(a: [u8], b: [u8]) -> bool {
 
 test "ffi: version, engine bounds, and handle lifecycle" {
     assert main() == 0i32
-    assert bp_version() == 0x00030000u32
+    assert bp_version() == 0x00030100u32
     assert bp_engine_new(0u32) == 0u64
     assert bp_engine_new(65536u32) == 0u64
     assert bp_engine_free(0u64) == p2p_ffi_core.BP_ERR_INVALID

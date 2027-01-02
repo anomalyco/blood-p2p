@@ -217,7 +217,7 @@ refreshed every 10 s from `/run/inferno/peers.hosts` or set via `CLUSTER_PEERS`)
 
 To prepare for the NIST post-quantum transition without breaking wire formats again later, all
 identity, signaling, rendezvous, relay-handshake, and token-pairing formats are versioned,
-algorithm-tagged, and length-prefixed (zero legacy v1 shims; C ABI `3.0.0` / `0x00030000`).
+algorithm-tagged, and length-prefixed (zero legacy v1 shims; C ABI `3.1.0` / `0x00030100`).
 
 ### Canonical algorithm registry (`pkg/p2p_core/identity.blood`, `sdk/ts/src/types.ts`)
 

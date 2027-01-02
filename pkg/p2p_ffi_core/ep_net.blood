@@ -1,0 +1,493 @@
+/// Pure sans-I/O STUN binding prober, local interface candidate builder, and
+/// bounded per-connection UDP/STUN/DTLS demultiplexer for `EndpointCore`.
+namespace p2p_ffi_core
+
+priv const EP_MAX_UDP_ROUTES: u64 = 4096u64
+priv const EP_MAX_UDP_UFRAGS: u64 = 1024u64
+priv const EP_MAX_STUN_TXIDS: u64 = 1024u64
+
+@derive(Copy, Eq)
+priv enum EpStunOutcome {
+    Ignored
+    Discovered { addr: p2p_core.SocketAddr, changed: bool }
+}
+
+priv struct EpStun {
+    target: Option<p2p_core.SocketAddr>
+    srflx: Option<p2p_core.SocketAddr>
+    timeout_ms: u64
+    refresh_ms: u64
+    inflight: bool
+    tx_id: [u8; 12]
+    attempts: u64
+    started_ns: u64
+    next_refresh_ns: Option<u64>
+}
+
+priv fn ep_stun_new(timeout_ms: u64, refresh_ms: u64) -> EpStun {
+    EpStun {
+        target: .None,
+        srflx: .None,
+        timeout_ms: if timeout_ms == 0u64 { 1_500u64 } else { timeout_ms },
+        refresh_ms,
+        inflight: false,
+        tx_id: [0u8; 12],
+        attempts: 0u64,
+        started_ns: 0u64,
+        next_refresh_ns: .None,
+    }
+}
+
+priv fn ep_stun_retry_ms(idx: u64) -> u64 {
+    if idx == 0u64 { 200u64 }
+    else if idx == 1u64 { 450u64 }
+    else { 900u64 }
+}
+
+priv fn ep_stun_start(
+    mut sp: EpStun,
+    mut prng: p2p_core.McPrng,
+    now_ns: u64,
+) -> Option<(p2p_core.SocketAddr, Vec<u8>)> needs { crypto.Crypto } {
+    let .Some(addr) = sp.target else { return .None }
+    let tx_id: [u8; 12] = [0u8; 12]
+    prng.fill(mut tx_id)
+    sp.tx_id = tx_id
+    sp.inflight = true
+    sp.attempts = 1u64
+    sp.started_ns = now_ns
+    sp.next_refresh_ns = .None
+    let pkt = p2p_stun.ms_encode(p2p_stun.ms_make_binding_req(tx_id))
+    .Some((addr, pkt))
+}
+
+priv fn ep_stun_on_packet(
+    mut sp: EpStun,
+    remote: p2p_core.SocketAddr,
+    raw: [u8],
+    now_ns: u64,
+) -> EpStunOutcome {
+    if !sp.inflight || sp.target != .Some(remote) { return .Ignored }
+    if !p2p_stun.ms_is_stun_packet(raw) { return .Ignored }
+    let msg = p2p_stun.ms_decode(raw) catch { err => { let _ = err; return .Ignored } }
+    if msg.class != p2p_stun.StunClass.Success || msg.method != p2p_stun.StunMethod.Binding {
+        return .Ignored
+    }
+    if msg.tx_id != sp.tx_id { return .Ignored }
+    let found: Option<p2p_core.SocketAddr> = .None
+    if p2p_stun.ms_find_xor_mapped(msg) is .Some(a) {
+        found = .Some(a)
+    } else {
+        for a in msg.attrs {
+            if a is p2p_stun.StunAttr.MappedAddr { addr } {
+                found = .Some(addr)
+                break
+            }
+        }
+    }
+    let .Some(addr) = found else { return .Ignored }
+    if addr.port == 0u16 || addr.ip.is_unspecified() || addr.ip.is_multicast() { return .Ignored }
+    let changed = sp.srflx != .Some(addr)
+    sp.srflx = .Some(addr)
+    sp.inflight = false
+    sp.attempts = 0u64
+    sp.next_refresh_ns = if sp.refresh_ms == 0u64 { .None } else { .Some(ep_after_ms(now_ns, sp.refresh_ms)) }
+    .Discovered { addr, changed }
+}
+
+priv fn ep_stun_on_timer(
+    mut sp: EpStun,
+    mut prng: p2p_core.McPrng,
+    can_send: bool,
+    now_ns: u64,
+) -> Option<(p2p_core.SocketAddr, Vec<u8>)> needs { crypto.Crypto } {
+    if sp.target is .None || !can_send { return .None }
+    if sp.inflight {
+        let end = ep_after_ms(sp.started_ns, sp.timeout_ms)
+        if now_ns >= end {
+            sp.inflight = false
+            sp.attempts = 0u64
+            sp.next_refresh_ns = if sp.refresh_ms == 0u64 { .None } else { .Some(ep_after_ms(now_ns, sp.refresh_ms)) }
+            return .None
+        }
+        if sp.attempts >= 1u64 && sp.attempts < 4u64 {
+            let due = ep_after_ms(sp.started_ns, ep_stun_retry_ms(sp.attempts - 1u64))
+            if now_ns >= due {
+                let .Some(target) = sp.target else { return .None }
+                sp.attempts = p2p_core.mc_sat_add(sp.attempts, 1u64)
+                let pkt = p2p_stun.ms_encode(p2p_stun.ms_make_binding_req(sp.tx_id))
+                return .Some((target, pkt))
+            }
+        }
+        return .None
+    }
+    if sp.next_refresh_ns is .Some(due) && now_ns >= due {
+        return ep_stun_start(mut sp, mut prng, now_ns)
+    }
+    .None
+}
+
+priv fn ep_stun_next_deadline_ns(sp: EpStun, can_send: bool) -> Option<u64> {
+    if sp.target is .None || !can_send { return .None }
+    if sp.inflight {
+        let end = ep_after_ms(sp.started_ns, sp.timeout_ms)
+        if sp.attempts >= 1u64 && sp.attempts < 4u64 {
+            let due = ep_after_ms(sp.started_ns, ep_stun_retry_ms(sp.attempts - 1u64))
+            if due < end { return .Some(due) }
+        }
+        return .Some(end)
+    }
+    sp.next_refresh_ns
+}
+
+priv fn ep_v4_tier(ip: p2p_core.IpAddr) -> u8 {
+    let .V4 { octets: o } = ip else { return 0u8 }
+    if o[0] == 127u8 { return 7u8 }
+    if o[0] == 100u8 && (o[1] & 0xc0u8) == 64u8 { return 4u8 }
+    if (o[0] == 192u8 && o[1] == 168u8) || o[0] == 10u8 { return 3u8 }
+    if o[0] == 172u8 && (o[1] & 0xf0u8) == 16u8 {
+        if o[2] == 0u8 && o[3] == 1u8 { return 6u8 }
+        return 5u8
+    }
+    2u8
+}
+
+/// Filters, deduplicates, and tier-orders host-provided local socket addresses.
+priv fn ep_split_local_addrs(addrs: [p2p_core.SocketAddr]) -> (Vec<p2p_core.SocketAddr>, Vec<p2p_core.SocketAddr>) {
+    let raw4: Vec<p2p_core.SocketAddr> = []
+    let v6: Vec<p2p_core.SocketAddr> = []
+    for sa in addrs {
+        if sa.port == 0u16 || sa.ip.is_unspecified() || sa.ip.is_multicast() || sa.ip.is_link_local() {
+            continue
+        }
+        if sa.ip.is_v4() {
+            if !raw4.contains(sa) && raw4.len() < EP_MAX_LOCAL_ADDRS_PER_FAM { raw4.push(sa) }
+        } else {
+            if !v6.contains(sa) && v6.len() < EP_MAX_LOCAL_ADDRS_PER_FAM { v6.push(sa) }
+        }
+    }
+    let v4: Vec<p2p_core.SocketAddr> = []
+    for tier in 2u8..=7u8 {
+        for sa in raw4 {
+            if ep_v4_tier(sa.ip) == tier { v4.push(sa) }
+        }
+    }
+    (v4, v6)
+}
+
+priv fn ep_foundation(prefix: str, n: u64) -> str {
+    let s = prefix.clone()
+    std.text.push_u64(mut s, n)
+    s
+}
+
+priv fn ep_make_cand(
+    foundation: str,
+    kind: p2p_ice.CandKind,
+    addr: p2p_core.SocketAddr,
+    related: Option<p2p_core.SocketAddr>,
+    gen: u32,
+) -> p2p_ice.Candidate {
+    p2p_ice.Candidate {
+        foundation: foundation.clone(),
+        component: 1u16,
+        priority: p2p_ice.mi_candidate_priority(kind, 1u16, addr.ip),
+        addr,
+        kind,
+        related,
+        generation: gen,
+    }
+}
+
+priv fn ep_build_candidates(
+    v4: [p2p_core.SocketAddr],
+    v6: [p2p_core.SocketAddr],
+    srflx: Option<p2p_core.SocketAddr>,
+    gen: u32,
+) -> Vec<p2p_ice.Candidate> {
+    let out: Vec<p2p_ice.Candidate> = []
+    let n4: u64 = 0u64
+    for sa in v4 {
+        n4 += 1u64
+        out.push(ep_make_cand(ep_foundation("h", n4), .Host, sa, .None, gen))
+    }
+    let n6: u64 = 0u64
+    for sa in v6 {
+        n6 += 1u64
+        out.push(ep_make_cand(ep_foundation("h6", n6), .Host, sa, .None, gen))
+    }
+    if srflx is .Some(s) {
+        let dup = for c in out {
+            if c.addr == s { break true }
+        } else { false }
+        if !dup {
+            let base: Option<p2p_core.SocketAddr> = if s.ip.is_v6() {
+                if v6.is_empty() { .None } else { .Some(v6[0u64]) }
+            } else {
+                if v4.is_empty() { .None } else { .Some(v4[0u64]) }
+            }
+            if base is .Some(b) {
+                out.push(ep_make_cand("s1", .Srflx, s, .Some(b), gen))
+            }
+        }
+    }
+    out
+}
+
+priv fn ep_match_local_addr(
+    v4: [p2p_core.SocketAddr],
+    v6: [p2p_core.SocketAddr],
+    remote: p2p_core.SocketAddr,
+) -> Option<p2p_core.SocketAddr> {
+    if remote.ip.is_v6() {
+        if v6.is_empty() { return .None }
+        if remote.ip.is_loopback() {
+            for sa in v6 { if sa.ip.is_loopback() { return .Some(sa) } }
+        }
+        for sa in v6 { if !sa.ip.is_loopback() { return .Some(sa) } }
+        return .Some(v6[0u64])
+    }
+    if v4.is_empty() { return .None }
+    if remote.ip.is_loopback() {
+        for sa in v4 { if sa.ip.is_loopback() { return .Some(sa) } }
+    }
+    let .V4 { octets: ro } = remote.ip else { return .Some(v4[0u64]) }
+    for sa in v4 {
+        if sa.ip is .V4 { octets: o } && o[0] == ro[0] && o[1] == ro[1] && o[2] == ro[2] {
+            return .Some(sa)
+        }
+    }
+    for sa in v4 {
+        if sa.ip is .V4 { octets: o } && o[0] == ro[0] && o[1] == ro[1] {
+            return .Some(sa)
+        }
+    }
+    .Some(v4[0u64])
+}
+
+@derive(Copy, Eq)
+priv struct EpUdpRoute {
+    conn_id: u64
+    from: Option<p2p_core.SocketAddr>
+    selected: bool
+}
+
+priv struct EpUdpDemux {
+    routes: std.SecureMap<Vec<u8>, EpUdpRoute>
+    route_keys: std.VecDeque<Vec<u8>>
+    ufrags: std.SecureMap<str, u64>
+    ufrag_keys: std.VecDeque<str>
+    txids: std.SecureMap<Vec<u8>, EpUdpRoute>
+    txid_keys: std.VecDeque<Vec<u8>>
+}
+
+priv fn ep_demux_new(seed: [u8; 16]) -> EpUdpDemux {
+    EpUdpDemux {
+        routes: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)),
+        route_keys: std.VecDeque.new(),
+        ufrags: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)),
+        ufrag_keys: std.VecDeque.new(),
+        txids: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)),
+        txid_keys: std.VecDeque.new(),
+    }
+}
+
+priv fn ep_addr_key(a: p2p_core.SocketAddr) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(19u64)
+    match a.ip {
+        .V4 { octets } => { b.push_byte(4u8); b.push_bytes(octets) }
+        .V6 { octets } => { b.push_byte(6u8); b.push_bytes(octets) }
+    }
+    b.push_u16_be(a.port)
+    b.into_vec()
+}
+
+priv fn ep_txid_key(raw: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    if raw.len() >= 20u64 { b.push_bytes(raw[8u64..20u64]) }
+    b.into_vec()
+}
+
+priv fn ep_q_remove_bytes(mut q: std.VecDeque<Vec<u8>>, key: Vec<u8>) {
+    let nq: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    while q.pop_front() is .Some(k) {
+        if k != key { nq.push_back(move k) }
+    }
+    q = nq
+}
+
+priv fn ep_q_remove_str(mut q: std.VecDeque<str>, key: str) {
+    let nq: std.VecDeque<str> = std.VecDeque.new()
+    while q.pop_front() is .Some(k) {
+        if k != key { nq.push_back(move k) }
+    }
+    q = nq
+}
+
+priv fn ep_route_put(mut d: EpUdpDemux, key: Vec<u8>, route: EpUdpRoute, replace_selected: bool) {
+    if d.routes.contains(key) {
+        if d.routes.get_cloned(key) is .Some(prev) {
+            // Never let a non-selected probe or a second connection's probe clobber a live selected route.
+            if prev.selected && !replace_selected { return }
+            if prev.selected && prev.conn_id != route.conn_id { return }
+        }
+        let _ = d.routes.remove(key)
+        ep_q_remove_bytes(mut d.route_keys, key)
+    } else {
+        while d.routes.len() >= EP_MAX_UDP_ROUTES {
+            let .Some(old) = d.route_keys.pop_front() else { break }
+            let _ = d.routes.remove(old)
+        }
+    }
+    let ok = key.clone()
+    d.routes.insert(key.clone(), route)
+    d.route_keys.push_back(move ok)
+}
+
+priv fn ep_txid_put(mut d: EpUdpDemux, key: Vec<u8>, route: EpUdpRoute) {
+    if d.txids.contains(key) {
+        let _ = d.txids.remove(key)
+        ep_q_remove_bytes(mut d.txid_keys, key)
+    } else {
+        while d.txids.len() >= EP_MAX_STUN_TXIDS {
+            let .Some(old) = d.txid_keys.pop_front() else { break }
+            let _ = d.txids.remove(old)
+        }
+    }
+    let ok = key.clone()
+    d.txids.insert(key.clone(), route)
+    d.txid_keys.push_back(move ok)
+}
+
+priv fn ep_demux_set_ufrag(mut d: EpUdpDemux, old_ufrag: str, new_ufrag: str, conn_id: u64) {
+    if !old_ufrag.is_empty() {
+        if d.ufrags.get_cloned_str(old_ufrag) is .Some(c) && c == conn_id {
+            let _ = d.ufrags.remove(old_ufrag)
+            ep_q_remove_str(mut d.ufrag_keys, old_ufrag)
+        }
+    }
+    if new_ufrag.is_empty() { return }
+    if d.ufrags.contains_str(new_ufrag) {
+        let _ = d.ufrags.remove(new_ufrag)
+        ep_q_remove_str(mut d.ufrag_keys, new_ufrag)
+    } else {
+        while d.ufrags.len() >= EP_MAX_UDP_UFRAGS {
+            let .Some(old) = d.ufrag_keys.pop_front() else { break }
+            let _ = d.ufrags.remove(old)
+        }
+    }
+    let ok = new_ufrag.clone()
+    d.ufrags.insert(new_ufrag.clone(), conn_id)
+    d.ufrag_keys.push_back(move ok)
+}
+
+priv fn ep_demux_note_selected(
+    mut d: EpUdpDemux,
+    conn_id: u64,
+    local_addr: p2p_core.SocketAddr,
+    remote: p2p_core.SocketAddr,
+) {
+    ep_route_put(mut d, ep_addr_key(remote), EpUdpRoute { conn_id, from: .Some(local_addr), selected: true }, true)
+}
+
+priv fn ep_demux_note_outbound(
+    mut d: EpUdpDemux,
+    conn_id: u64,
+    from: Option<p2p_core.SocketAddr>,
+    to: p2p_core.SocketAddr,
+    raw: [u8],
+) {
+    if p2p_stun.ms_is_stun_packet(raw) && raw.len() >= 20u64 {
+        let is_resp = (raw[0] & 0x01u8) != 0u8
+        let is_err = (raw[1] & 0x10u8) != 0u8
+        if !is_resp && !is_err {
+            ep_txid_put(mut d, ep_txid_key(raw), EpUdpRoute { conn_id, from, selected: false })
+        } else if is_resp && !is_err {
+            ep_route_put(mut d, ep_addr_key(to), EpUdpRoute { conn_id, from, selected: false }, false)
+        }
+    } else if p2p_core.mc_demux(raw) == p2p_core.DemuxKind.Dtls {
+        ep_route_put(mut d, ep_addr_key(to), EpUdpRoute { conn_id, from, selected: false }, false)
+    }
+}
+
+priv fn ep_demux_remove_conn(mut d: EpUdpDemux, conn_id: u64) {
+    let rkeys = d.routes.keys()
+    for k in rkeys {
+        if d.routes.get_cloned(k) is .Some(r) && r.conn_id == conn_id {
+            let _ = d.routes.remove(k)
+            ep_q_remove_bytes(mut d.route_keys, k)
+        }
+    }
+    let tkeys = d.txids.keys()
+    for k in tkeys {
+        if d.txids.get_cloned(k) is .Some(r) && r.conn_id == conn_id {
+            let _ = d.txids.remove(k)
+            ep_q_remove_bytes(mut d.txid_keys, k)
+        }
+    }
+    let ukeys = d.ufrags.keys()
+    for u in ukeys {
+        if d.ufrags.get_cloned_str(u) is .Some(c) && c == conn_id {
+            let _ = d.ufrags.remove(u)
+            ep_q_remove_str(mut d.ufrag_keys, u)
+        }
+    }
+}
+
+priv fn ep_stun_username_ufrag(raw: [u8]) -> Option<str> {
+    if !p2p_stun.ms_is_stun_packet(raw) { return .None }
+    let pos: u64 = 20u64
+    let len = raw.len()
+    while p2p_core.mc_sat_add(pos, 4u64) <= len {
+        let typ = std.bytes.load_u16_be(raw, pos)
+        let vlen = std.bytes.load_u16_be(raw, pos + 2u64).to_u64()
+        let vstart = p2p_core.mc_sat_add(pos, 4u64)
+        let vend = p2p_core.mc_sat_add(vstart, vlen)
+        if vend > len { break }
+        if typ == p2p_stun.ATTR_USERNAME {
+            let i: u64 = 0u64
+            while i < vlen {
+                if raw[vstart + i] == ':' {
+                    if i == 0u64 { return .None }
+                    let prefix = std.text.from_utf8_slice(raw[vstart..vstart + i]) catch {
+                        std.Malformed { .. } => return .None
+                    }
+                    return .Some(prefix)
+                }
+                i += 1u64
+            }
+            return .None
+        }
+        pos = p2p_core.mc_sat_add(vstart, p2p_stun.ms_pad4(vlen))
+    }
+    .None
+}
+
+priv fn ep_demux_lookup(
+    d: EpUdpDemux,
+    remote: p2p_core.SocketAddr,
+    raw: [u8],
+) -> Option<(u64, Option<p2p_core.SocketAddr>)> {
+    if p2p_stun.ms_is_stun_packet(raw) {
+        if raw.len() >= 20u64 {
+            if d.txids.get_cloned(ep_txid_key(raw)) is .Some(r) {
+                return .Some((r.conn_id, r.from))
+            }
+            if (raw[0] & 0x01u8) == 0u8 && (raw[1] & 0x10u8) == 0u8 {
+                if ep_stun_username_ufrag(raw) is .Some(ufrag) {
+                    if d.ufrags.get_cloned_str(ufrag) is .Some(c) { return .Some((c, .None)) }
+                }
+            }
+        }
+        if d.routes.get_cloned(ep_addr_key(remote)) is .Some(r) {
+            return .Some((r.conn_id, r.from))
+        }
+        return .None
+    }
+    if p2p_core.mc_demux(raw) == p2p_core.DemuxKind.Dtls {
+        if d.routes.get_cloned(ep_addr_key(remote)) is .Some(r) {
+            return .Some((r.conn_id, r.from))
+        }
+    }
+    .None
+}

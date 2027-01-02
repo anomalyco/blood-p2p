@@ -1,0 +1,1055 @@
+/// Pure sans-I/O integration tests for the exported `bp_ep_*` endpoint FFI,
+/// driving pairs of endpoints through real `p2p_relay.SigServer` instances,
+/// simulated UDP, and a mock STUN responder.
+namespace p2p_ffi
+
+priv const EP_T_SECS: u64 = 1797700000u64
+priv const EP_T_MS: u64 = 1_000_000u64
+
+priv fn ep_t_seed(tag: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { s[i] = tag.wrapping_add((i * 7u64 + 3u64).to_u8()) }
+    s
+}
+
+priv fn ep_t_pack_urls(urls: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for u in urls {
+        t_push_u16_le(mut b, u.len().to_u16())
+        b.push_str(u)
+    }
+    b.into_vec()
+}
+
+priv fn ep_t_pack_v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(7u64)
+    out.push_byte(4u8)
+    out.push_byte(a)
+    out.push_byte(b)
+    out.push_byte(c)
+    out.push_byte(d)
+    out.push_u16_be(port)
+    out.into_vec()
+}
+
+priv fn ep_t_cfg_inbound(allow: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(p2p_ffi_core.BP_EP_CFG_ALLOW_INBOUND)
+    t_push_u16_le(mut b, 1u16)
+    b.push_byte(if allow { 1u8 } else { 0u8 })
+    b.into_vec()
+}
+
+priv fn ep_t_id_raw(ep: u64) -> [u8; 64] {
+    let buf: [u8; 64] = [0u8; 64]
+    let .Claimed { value: w } = std.hot.try_box_claim<BpNativeEndpoint>(ep) else { assert false; return buf }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    assert p2p_ffi_core.bp_ep_identity_impl(w.core, mut buf) == 64i32
+    buf
+}
+
+priv fn ep_t_peer_id(ep: u64) -> [u8; 32] {
+    let buf = ep_t_id_raw(ep)
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, buf[32u64..64u64])
+    out
+}
+
+priv fn ep_t_pub_key(ep: u64) -> [u8; 32] {
+    let buf = ep_t_id_raw(ep)
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, buf[0u64..32u64])
+    out
+}
+
+priv fn ep_t_poll_one(ep: u64, mut buf: [u8]) -> i32 needs { dtls.awslc.Sys } {
+    let .Claimed { value: w } = std.hot.try_box_claim<BpNativeEndpoint>(ep) else { return -1i32 }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { dtls.awslc.WithStore(w.dtls) } { p2p_ffi_core.bp_ep_poll_impl(w.core, mut buf) }
+}
+
+priv fn ep_t_ws_open(ep: u64, ridx: u32, now_ns: u64) -> i32 {
+    let .Claimed { value: w } = std.hot.try_box_claim<BpNativeEndpoint>(ep) else { return -1i32 }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    p2p_ffi_core.bp_ep_on_ws_open_impl(w.core, ridx, now_ns)
+}
+
+priv fn ep_t_ws_text(ep: u64, ridx: u32, data: [u8], now_ns: u64) -> i32 needs { crypto.Crypto, dtls.awslc.Sys } {
+    let .Claimed { value: w } = std.hot.try_box_claim<BpNativeEndpoint>(ep) else { return -1i32 }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { dtls.awslc.WithStore(w.dtls) } { p2p_ffi_core.bp_ep_on_ws_text_impl(w.core, ridx, data, now_ns) }
+}
+
+priv fn ep_t_ws_bin(ep: u64, ridx: u32, data: [u8], now_ns: u64) -> i32 needs { crypto.Crypto, dtls.awslc.Sys } {
+    let .Claimed { value: w } = std.hot.try_box_claim<BpNativeEndpoint>(ep) else { return -1i32 }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { dtls.awslc.WithStore(w.dtls) } { p2p_ffi_core.bp_ep_on_ws_bin_impl(w.core, ridx, data, now_ns) }
+}
+
+priv fn ep_t_ws_closed(ep: u64, ridx: u32, code: u16, reason: [u8], now_ns: u64) -> i32 needs { crypto.Crypto, dtls.awslc.Sys } {
+    let .Claimed { value: w } = std.hot.try_box_claim<BpNativeEndpoint>(ep) else { return -1i32 }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { dtls.awslc.WithStore(w.dtls) } { p2p_ffi_core.bp_ep_on_ws_closed_impl(w.core, ridx, code, reason, now_ns) }
+}
+
+priv fn ep_t_udp(ep: u64, from_addr: [u8], data: [u8], now_ns: u64) -> i32 needs { crypto.Crypto, dtls.awslc.Sys } {
+    let .Claimed { value: w } = std.hot.try_box_claim<BpNativeEndpoint>(ep) else { return -1i32 }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { dtls.awslc.WithStore(w.dtls) } { p2p_ffi_core.bp_ep_on_udp_impl(w.core, from_addr, data, now_ns) }
+}
+
+priv fn ep_t_tick(ep: u64, now_ns: u64) -> i32 needs { crypto.Crypto, dtls.awslc.Sys } {
+    let .Claimed { value: w } = std.hot.try_box_claim<BpNativeEndpoint>(ep) else { return -1i32 }
+    defer { std.hot.box_put<BpNativeEndpoint>(ep, move w) }
+    provide { dtls.awslc.WithStore(w.dtls) } { p2p_ffi_core.bp_ep_tick_impl(w.core, now_ns) }
+}
+
+priv fn ep_t_free(ep: u64) needs { dtls.awslc.Sys } {
+    let .Some(w) = std.hot.try_box_into_inner<BpNativeEndpoint>(ep) else { return }
+    let BpNativeEndpoint { core, dtls: s } = move w
+    let _ = provide { dtls.awslc.WithStore(s) } { p2p_ffi_core.bp_ep_free_impl(core) }
+    dtls.awslc.Store.close(move s)
+}
+
+priv struct EpTRec {
+    kind: u8
+    payload: Vec<u8>
+}
+
+priv fn ep_t_poll_all(ep: u64) -> Vec<EpTRec> needs { dtls.awslc.Sys } {
+    let out: Vec<EpTRec> = []
+    let buf: Vec<u8> = std.Vec.filled(131_072u64, 0u8)
+    loop {
+        let n = ep_t_poll_one(ep, mut buf)
+        assert n >= 0i32
+        if n == 0i32 { break }
+        let total = n.to_u64()
+        let pos: u64 = 0u64
+        while pos < total {
+            assert total - pos >= 5u64
+            let kind = buf[pos]
+            let plen = t_get_u32_le(buf, pos + 1u64).to_u64()
+            assert pos + 5u64 + plen <= total
+            let p = t_vec(buf[pos + 5u64..pos + 5u64 + plen])
+            out.push(EpTRec { kind, payload: move p })
+            pos += 5u64 + plen
+        }
+    }
+    out
+}
+
+priv fn ep_t_sig_cfg() -> p2p_relay.SigConfig {
+    p2p_relay.SigConfig {
+        max_peers: 32u64,
+        max_queue_per_peer: 256u64,
+        rate_burst: 500u32,
+        rate_per_sec: 500u32,
+        auth_timeout_ms: 15_000u64,
+        idle_timeout_ms: 60_000u64,
+    }
+}
+
+@derive(Copy)
+priv struct EpTWsLink {
+    side: u8 // 0 = A, 1 = B
+    relay_idx: u32
+    srv_idx: u8 // 0 = r1, 1 = r2
+    peer: p2p_core.PeerId
+    open: bool
+}
+
+priv struct EpTNet {
+    a: u64
+    b: u64
+    a_addr: Option<Vec<u8>>
+    b_addr: Option<Vec<u8>>
+    stun_addr: Option<Vec<u8>>
+    stun_mapped_a: Option<p2p_core.SocketAddr>
+    r1: p2p_relay.SigServer
+    r2: p2p_relay.SigServer
+    r1_url: str
+    r2_url: str
+    r1_down: bool
+    links: Vec<EpTWsLink>
+    evs_a: Vec<EpTRec>
+    evs_b: Vec<EpTRec>
+    now_ns: u64
+    saw_ice_restart_a: bool
+    stun_reqs_a: u64
+    last_wake_a: u64
+}
+
+priv fn ep_t_net_new(a: u64, b: u64) -> EpTNet {
+    EpTNet {
+        a, b,
+        a_addr: .None,
+        b_addr: .None,
+        stun_addr: .None,
+        stun_mapped_a: .None,
+        r1: p2p_relay.mr_sig_new(ep_t_sig_cfg(), ep_t_seed(0x91u8)),
+        r2: p2p_relay.mr_sig_new(ep_t_sig_cfg(), ep_t_seed(0x92u8)),
+        r1_url: "wss://r1.example/ws",
+        r2_url: "wss://r2.example/ws",
+        r1_down: false,
+        links: [],
+        evs_a: [],
+        evs_b: [],
+        now_ns: 1_000_000_000u64,
+        saw_ice_restart_a: false,
+        stun_reqs_a: 0u64,
+        last_wake_a: p2p_ffi_core.BP_NO_DEADLINE,
+    }
+}
+
+priv fn ep_t_net_wipe(mut net: EpTNet) needs { dtls.awslc.Sys } {
+    p2p_relay.mr_sig_wipe(mut net.r1)
+    p2p_relay.mr_sig_wipe(mut net.r2)
+    ep_t_free(net.a)
+    ep_t_free(net.b)
+}
+
+priv fn ep_t_find_link_by_ws(net: EpTNet, side: u8, relay_idx: u32) -> Option<u64> {
+    for i in 0u64..net.links.len() {
+        let l = net.links[i]
+        if l.open && l.side == side && l.relay_idx == relay_idx { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ep_t_find_link_by_peer(net: EpTNet, srv_idx: u8, peer: p2p_core.PeerId) -> Option<u64> {
+    for i in 0u64..net.links.len() {
+        let l = net.links[i]
+        if l.open && l.srv_idx == srv_idx && l.peer == peer { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ep_t_deliver_sig_outs(mut net: EpTNet, srv_idx: u8, move outs: Vec<p2p_relay.SigOut>) needs { crypto.Crypto, dtls.awslc.Sys } {
+    for o in move outs {
+        match move o {
+            .SendJson { peer, json, .. } => {
+                if ep_t_find_link_by_peer(net, srv_idx, peer) is .Some(i) {
+                    let side = net.links[i].side
+                    let ridx = net.links[i].relay_idx
+                    let ep = if side == 0u8 { net.a } else { net.b }
+                    let raw = std.bytes.of_str(json)
+                    let _ = ep_t_ws_text(ep, ridx, raw, net.now_ns)
+                }
+            }
+            .SendBinary { peer, data } => {
+                if ep_t_find_link_by_peer(net, srv_idx, peer) is .Some(i) {
+                    let side = net.links[i].side
+                    let ridx = net.links[i].relay_idx
+                    let ep = if side == 0u8 { net.a } else { net.b }
+                    let _ = ep_t_ws_bin(ep, ridx, data, net.now_ns)
+                }
+            }
+            .Disconnect { peer, reason } => {
+                if ep_t_find_link_by_peer(net, srv_idx, peer) is .Some(i) {
+                    net.links[i].open = false
+                    let side = net.links[i].side
+                    let ridx = net.links[i].relay_idx
+                    let ep = if side == 0u8 { net.a } else { net.b }
+                    let raw = std.bytes.of_str(reason)
+                    let _ = ep_t_ws_closed(ep, ridx, 1008u16, raw, net.now_ns)
+                }
+            }
+            .ClusterSend { .. } => ()
+        }
+    }
+}
+
+priv fn ep_t_pump_side(mut net: EpTNet, side: u8) -> bool needs { crypto.Crypto, dtls.awslc.Sys } {
+    let ep = if side == 0u8 { net.a } else { net.b }
+    let recs = ep_t_poll_all(ep)
+    let did = false
+    for r in move recs {
+        let k = r.kind
+        let p = r.payload
+        if k == p2p_ffi_core.BP_EP_ACT_NEXT_WAKE {
+            if side == 0u8 { net.last_wake_a = t_get_u64_le(p, 0u64) }
+            continue
+        }
+        did = true
+        if k == p2p_ffi_core.BP_EP_ACT_WS_CONNECT {
+            let ridx = t_get_u32_le(p, 0u64)
+            let url = std.text.from_utf8_lossy(t_vec(p[4u64..p.len()]))
+            let srv_idx: u8 = if url == net.r2_url { 1u8 } else { 0u8 }
+            if srv_idx == 0u8 && net.r1_down {
+                let empty: [u8; 0] = []
+                let _ = ep_t_ws_closed(ep, ridx, 1006u16, empty, net.now_ns)
+                continue
+            }
+            let acc = {
+                if srv_idx == 0u8 {
+                    p2p_relay.mr_sig_accept(mut net.r1, net.now_ns)
+                } else {
+                    p2p_relay.mr_sig_accept(mut net.r2, net.now_ns)
+                }
+            }
+            let .Ok((peer, outs)) = acc else { assert false; continue }
+            net.links.push(EpTWsLink { side, relay_idx: ridx, srv_idx, peer, open: true })
+            assert ep_t_ws_open(ep, ridx, net.now_ns) == 0i32
+            ep_t_deliver_sig_outs(mut net, srv_idx, move outs)
+        } else if k == p2p_ffi_core.BP_EP_ACT_WS_SEND_TEXT {
+            let ridx = t_get_u32_le(p, 0u64)
+            let json = std.text.from_utf8_lossy(t_vec(p[4u64..p.len()]))
+            if side == 0u8 && json.contains("\"ice_restart\"") { net.saw_ice_restart_a = true }
+            if ep_t_find_link_by_ws(net, side, ridx) is .Some(i) {
+                let srv_idx = net.links[i].srv_idx
+                let peer = net.links[i].peer
+                let outs = {
+                    if srv_idx == 0u8 {
+                        p2p_relay.mr_sig_on_text(mut net.r1, peer, json, net.now_ns)
+                    } else {
+                        p2p_relay.mr_sig_on_text(mut net.r2, peer, json, net.now_ns)
+                    }
+                }
+                ep_t_deliver_sig_outs(mut net, srv_idx, move outs)
+            }
+        } else if k == p2p_ffi_core.BP_EP_ACT_WS_SEND_BIN {
+            let ridx = t_get_u32_le(p, 0u64)
+            if ep_t_find_link_by_ws(net, side, ridx) is .Some(i) {
+                let srv_idx = net.links[i].srv_idx
+                let peer = net.links[i].peer
+                let data = p[4u64..p.len()]
+                let outs = if srv_idx == 0u8 {
+                    p2p_relay.mr_sig_on_binary(mut net.r1, peer, data, net.now_ns)
+                } else {
+                    p2p_relay.mr_sig_on_binary(mut net.r2, peer, data, net.now_ns)
+                }
+                ep_t_deliver_sig_outs(mut net, srv_idx, move outs)
+            }
+        } else if k == p2p_ffi_core.BP_EP_ACT_WS_CLOSE {
+            let ridx = t_get_u32_le(p, 0u64)
+            if ep_t_find_link_by_ws(net, side, ridx) is .Some(i) {
+                net.links[i].open = false
+                let srv_idx = net.links[i].srv_idx
+                let peer = net.links[i].peer
+                if srv_idx == 0u8 { p2p_relay.mr_sig_disconnect(mut net.r1, peer) }
+                else { p2p_relay.mr_sig_disconnect(mut net.r2, peer) }
+            }
+        } else if k == p2p_ffi_core.BP_EP_ACT_UDP_SEND {
+            let to_len: u64 = if p[0] == 4u8 { 7u64 } else { 19u64 }
+            let to_bytes = p[0u64..to_len]
+            let from_len: u64 = if p[to_len] == 0u8 { 1u64 } else if p[to_len] == 4u8 { 7u64 } else { 19u64 }
+            let body = p[to_len + from_len..p.len()]
+            if side == 0u8 && net.stun_addr is .Some(sa) && t_bytes_eq(to_bytes, sa) {
+                net.stun_reqs_a += 1u64
+                if net.stun_mapped_a is .Some(mapped) && body.len() >= 20u64 {
+                    let tx: [u8; 12] = [0u8; 12]
+                    let _ = std.slice.copy_bytes(mut tx, body[8u64..20u64])
+                    let resp = p2p_stun.ms_encode(p2p_stun.ms_make_binding_resp(tx, mapped))
+                    let _ = ep_t_udp(net.a, sa, resp, net.now_ns)
+                }
+            } else if side == 0u8 && net.b_addr is .Some(ba) && net.a_addr is .Some(aa) && t_bytes_eq(to_bytes, ba) {
+                let _ = ep_t_udp(net.b, aa, body, net.now_ns)
+            } else if side == 1u8 && net.a_addr is .Some(aa) && net.b_addr is .Some(ba) && t_bytes_eq(to_bytes, aa) {
+                let _ = ep_t_udp(net.a, ba, body, net.now_ns)
+            }
+        } else {
+            let rec = EpTRec { kind: k, payload: move p }
+            if side == 0u8 { net.evs_a.push(move rec) } else { net.evs_b.push(move rec) }
+        }
+    }
+    did
+}
+
+priv fn ep_t_pump(mut net: EpTNet, rounds: u64, step_ms: u64) needs { crypto.Crypto, dtls.awslc.Sys } {
+    for _ in 0u64..rounds {
+        for _ in 0u64..16u64 {
+            let da = ep_t_pump_side(mut net, 0u8)
+            let db = ep_t_pump_side(mut net, 1u8)
+            if !da && !db { break }
+        }
+        if step_ms > 0u64 {
+            net.now_ns += step_ms * EP_T_MS
+            assert ep_t_tick(net.a, net.now_ns) == 0i32
+            assert ep_t_tick(net.b, net.now_ns) == 0i32
+        }
+    }
+    for _ in 0u64..16u64 {
+        let da = ep_t_pump_side(mut net, 0u8)
+        let db = ep_t_pump_side(mut net, 1u8)
+        if !da && !db { break }
+    }
+}
+
+priv fn ep_t_find_connected(evs: [EpTRec]) -> Option<u64> {
+    for e in evs {
+        if e.kind == p2p_ffi_core.BP_EP_ACT_CONNECTED {
+            return .Some(t_get_u64_le(e.payload, 0u64))
+        }
+    }
+    .None
+}
+
+priv fn ep_t_has_authed(evs: [EpTRec], url: str) -> bool {
+    for e in evs {
+        if e.kind == p2p_ffi_core.BP_EP_ACT_RELAY_STATUS && e.payload[4u64] == p2p_ffi_core.BP_EP_RELAY_AUTHED {
+            let u = std.text.from_utf8_lossy(t_vec(e.payload[6u64..e.payload.len()]))
+            if u == url { return true }
+        }
+    }
+    false
+}
+
+priv fn ep_t_find_disc(evs: [EpTRec], conn_id: u64) -> Option<(u8, u8, u8)> {
+    for e in evs {
+        if e.kind == p2p_ffi_core.BP_EP_ACT_DISCONNECTED && t_get_u64_le(e.payload, 0u64) == conn_id {
+            return .Some((e.payload[40u64], e.payload[41u64], e.payload[42u64]))
+        }
+    }
+    .None
+}
+
+priv fn ep_t_has_data(evs: [EpTRec], conn_id: u64, sid: u16, want: str) -> bool {
+    let wb = std.bytes.of_str(want)
+    for e in evs {
+        if e.kind == p2p_ffi_core.BP_EP_ACT_STREAM_DATA
+            && t_get_u64_le(e.payload, 0u64) == conn_id
+            && t_get_u16_le(e.payload, 8u64) == sid
+            && t_bytes_eq(e.payload[10u64..e.payload.len()], wb) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ep_t_has_eof(evs: [EpTRec], conn_id: u64, sid: u16) -> bool {
+    for e in evs {
+        if e.kind == p2p_ffi_core.BP_EP_ACT_STREAM_EOF
+            && t_get_u64_le(e.payload, 0u64) == conn_id
+            && t_get_u16_le(e.payload, 8u64) == sid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ep_t_find_reset(evs: [EpTRec], conn_id: u64, sid: u16) -> Option<u16> {
+    for e in evs {
+        if e.kind == p2p_ffi_core.BP_EP_ACT_STREAM_RESET
+            && t_get_u64_le(e.payload, 0u64) == conn_id
+            && t_get_u16_le(e.payload, 8u64) == sid {
+            return .Some(t_get_u16_le(e.payload, 10u64))
+        }
+    }
+    .None
+}
+
+priv fn ep_t_count_kind(evs: [EpTRec], kind: u8) -> u64 {
+    let n: u64 = 0u64
+    for e in evs { if e.kind == kind { n += 1u64 } }
+    n
+}
+
+test "ep: identity, url validation, single WS dedup, and strict challenge signing" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys } {
+    let empty: [u8; 0] = []
+    let bad16: [u8; 16] = [1u8; 16]
+    let seed = ep_t_seed(0x11u8)
+    let rseed = ep_t_seed(0x22u8)
+    assert bp_ep_new(bad16, rseed, empty, EP_T_SECS, 0u64) == 0u64
+    assert bp_ep_new(seed, bad16, empty, EP_T_SECS, 0u64) == 0u64
+    let bad_tlv: [u8; 4] = [250u8, 1u8, 0u8, 0u8]
+    assert bp_ep_new(seed, rseed, bad_tlv, EP_T_SECS, 0u64) == 0u64
+
+    let ep = bp_ep_new(seed, rseed, empty, EP_T_SECS, 100u64)
+    assert ep != 0u64
+    defer { let _ = bp_ep_free(ep) }
+
+    let (exp_pk, exp_pid) = {
+        let pk = p2p_core.mc_ed25519_public(seed)
+        (pk, p2p_core.mc_ed25519_peer_id(pk))
+    }
+    let short_id: [u8; 10] = [0u8; 10]
+    assert bp_ep_identity(ep, mut short_id) == p2p_ffi_core.BP_ERR_BUF_TOO_SMALL
+    assert t_bytes_eq(ep_t_pub_key(ep), exp_pk)
+    assert t_bytes_eq(ep_t_peer_id(ep), exp_pid)
+
+    let tiny_ent: [u8; 8] = [0u8; 8]
+    assert bp_ep_reseed(ep, tiny_ent) == p2p_ffi_core.BP_ERR_INVALID
+    assert bp_ep_reseed(ep, ep_t_seed(0x33u8)) == 0i32
+
+    // Reject non-ws/wss and malformed relay URLs.
+    let bad_urls: [str; 6] = [
+        "https://relay.example/ws",
+        "http://relay.example/ws",
+        "ws://user:pass@relay.example/ws",
+        "wss://relay.example/ws#frag",
+        "wss://relay.example:0/ws",
+        "wss://relay example/ws",
+    ]
+    for u in bad_urls {
+        let one: [str; 1] = [u.clone()]
+        assert bp_ep_set_relays(ep, ep_t_pack_urls(one), 200u64) == p2p_ffi_core.BP_ERR_INVALID_FORMAT
+    }
+
+    // Deduplicate canonical relay URLs and emit a single WsConnect.
+    let urls1: [str; 2] = ["wss://relay.example/ws", "WSS://RELAY.EXAMPLE:443/ws"]
+    assert bp_ep_set_relays(ep, ep_t_pack_urls(urls1), 200u64) == 0i32
+
+    // Sizing check: tiny buffer returns BP_ERR_BUF_TOO_SMALL without dropping the record.
+    let tiny_out: [u8; 4] = [0u8; 4]
+    assert bp_ep_poll(ep, mut tiny_out) == p2p_ffi_core.BP_ERR_BUF_TOO_SMALL
+
+    let r1 = ep_t_poll_all(ep)
+    assert ep_t_count_kind(r1, p2p_ffi_core.BP_EP_ACT_WS_CONNECT) == 1u64
+    let ws_id = t_get_u32_le(r1[0u64].payload, 0u64)
+    assert ws_id != 0u32
+
+    // Updating relays while keeping the active canonical URL must NOT close or reopen the WS.
+    let urls2: [str; 2] = ["wss://relay2.example/ws", "wss://relay.example:443/ws"]
+    assert bp_ep_set_relays(ep, ep_t_pack_urls(urls2), 300u64) == 0i32
+    let r2 = ep_t_poll_all(ep)
+    assert ep_t_count_kind(r2, p2p_ffi_core.BP_EP_ACT_WS_CONNECT) == 0u64
+    assert ep_t_count_kind(r2, p2p_ffi_core.BP_EP_ACT_WS_CLOSE) == 0u64
+
+    // Challenge before on_ws_open (Connecting) must NOT be signed.
+    let ch = std.bytes.of_str("{\"type\":\"challenge\",\"nonce_hex\":\"0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\"}")
+    assert bp_ep_on_ws_text(ep, ws_id, ch, 400u64) == 0i32
+    assert ep_t_count_kind(ep_t_poll_all(ep), p2p_ffi_core.BP_EP_ACT_WS_SEND_TEXT) == 0u64
+
+    // Challenge in AwaitingChallenge IS signed with sig_alg: 1.
+    assert bp_ep_on_ws_open(ep, ws_id, 500u64) == 0i32
+    assert bp_ep_on_ws_text(ep, ws_id, ch, 600u64) == 0i32
+    let r3 = ep_t_poll_all(ep)
+    assert ep_t_count_kind(r3, p2p_ffi_core.BP_EP_ACT_WS_SEND_TEXT) == 1u64
+    let auth_json = std.text.from_utf8_lossy(t_vec(r3[0u64].payload[4u64..r3[0u64].payload.len()]))
+    assert auth_json.contains("\"sig_alg\":1")
+
+    // Second challenge in AwaitingAuthed must NOT be signed.
+    assert bp_ep_on_ws_text(ep, ws_id, ch, 700u64) == 0i32
+    assert ep_t_count_kind(ep_t_poll_all(ep), p2p_ffi_core.BP_EP_ACT_WS_SEND_TEXT) == 0u64
+
+    // Valid authed transitions to Authed; subsequent challenge must NOT be signed.
+    let pid_hex = p2p_core.mc_hex_encode(exp_pid)
+    let authed_s = "{\"type\":\"authed\",\"peer_id_hex\":\"${pid_hex}\",\"max_relay_data_bytes\":65536,\"max_tx_buf_bytes\":458752,\"rate_per_sec\":60,\"rate_burst\":120}"
+    assert bp_ep_on_ws_text(ep, ws_id, std.bytes.of_str(authed_s), 800u64) == 0i32
+    let r4 = ep_t_poll_all(ep)
+    assert ep_t_has_authed(r4, "wss://relay.example:443/ws")
+    assert bp_ep_on_ws_text(ep, ws_id, ch, 900u64) == 0i32
+    assert ep_t_count_kind(ep_t_poll_all(ep), p2p_ffi_core.BP_EP_ACT_WS_SEND_TEXT) == 0u64
+
+    // Stale relay_idx close is ignored.
+    assert bp_ep_on_ws_closed(ep, ws_id + 256u32, 1006u16, empty, 1000u64) == 0i32
+    assert ep_t_count_kind(ep_t_poll_all(ep), p2p_ffi_core.BP_EP_ACT_RELAY_STATUS) == 0u64
+
+    // duplicate_login is fatal and never reconnects on tick or refresh_network.
+    assert bp_ep_on_ws_closed(ep, ws_id, 1008u16, std.bytes.of_str("duplicate_login"), 1100u64) == 0i32
+    let r5 = ep_t_poll_all(ep)
+    let saw_fatal = false
+    for e in r5 {
+        if e.kind == p2p_ffi_core.BP_EP_ACT_RELAY_STATUS
+            && e.payload[4u64] == p2p_ffi_core.BP_EP_RELAY_FATAL
+            && e.payload[5u64] == p2p_ffi_core.BP_EP_RELAY_ERR_DUPLICATE_LOGIN {
+            saw_fatal = true
+        }
+    }
+    assert saw_fatal
+    assert bp_ep_tick(ep, 60_000u64 * EP_T_MS) == 0i32
+    assert bp_ep_refresh_network(ep, 1u32, 61_000u64 * EP_T_MS) == 0i32
+    assert ep_t_count_kind(ep_t_poll_all(ep), p2p_ffi_core.BP_EP_ACT_WS_CONNECT) == 0u64
+} }
+
+test "ep: v2 auth, queued connect, multi-stream send/recv/EOF/reset, and EOF-before-reset" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys } {
+    let empty: [u8; 0] = []
+    let a = bp_ep_new(ep_t_seed(0x01u8), ep_t_seed(0x11u8), ep_t_cfg_inbound(false), EP_T_SECS, 1_000_000_000u64)
+    let b = bp_ep_new(ep_t_seed(0x02u8), ep_t_seed(0x22u8), ep_t_cfg_inbound(true), EP_T_SECS, 1_000_000_000u64)
+    let net = ep_t_net_new(a, b)
+    defer ep_t_net_wipe(mut net)
+
+    let aa = ep_t_pack_v4(10u8, 0u8, 0u8, 1u8, 40001u16)
+    let ba = ep_t_pack_v4(10u8, 0u8, 0u8, 2u8, 40002u16)
+    assert bp_ep_set_local_addrs(a, aa, empty, net.now_ns) == 0i32
+    assert bp_ep_set_local_addrs(b, ba, empty, net.now_ns) == 0i32
+    net.a_addr = .Some(aa)
+    net.b_addr = .Some(ba)
+
+    let urls: [str; 1] = ["wss://r1.example/ws"]
+    assert bp_ep_set_relays(a, ep_t_pack_urls(urls), net.now_ns) == 0i32
+    assert bp_ep_set_relays(b, ep_t_pack_urls(urls), net.now_ns) == 0i32
+
+    // Queue dial on A before relay auth completes; auth B first so B is online when A's offer lands.
+    let _ = ep_t_pump_side(mut net, 1u8)
+    let _ = ep_t_pump_side(mut net, 1u8)
+    let b_pid = ep_t_peer_id(b)
+    let cid_buf: [u8; 8] = [0u8; 8]
+    let proto = std.bytes.of_str("opencode-http/1")
+    assert bp_ep_connect(a, b_pid, proto, empty, empty, 5000u64, EP_T_SECS, net.now_ns, mut cid_buf) == 0i32
+    let ca = t_get_u64_le(cid_buf, 0u64)
+    assert ca != 0u64
+
+    ep_t_pump(mut net, 10u64, 20u64)
+    assert ep_t_has_authed(net.evs_a, "wss://r1.example/ws")
+    assert ep_t_has_authed(net.evs_b, "wss://r1.example/ws")
+    assert ep_t_find_connected(net.evs_a) == .Some(ca)
+    let .Some(cb) = ep_t_find_connected(net.evs_b) else { assert false; return }
+    assert net.last_wake_a != p2p_ffi_core.BP_NO_DEADLINE
+
+    let desc: [u8; 97] = [0u8; 97]
+    assert bp_ep_conn_describe(a, ca, mut desc) >= 29i32
+
+    // Multi-stream bidirectional send/recv.
+    let s0 = bp_ep_stream_open(a, ca)
+    let s1 = bp_ep_stream_open(a, ca)
+    assert s0 >= 0i32 && s1 >= 0i32 && s0 != s1
+    let sid0 = s0.to_u16()
+    let sid1 = s1.to_u16()
+    assert bp_ep_stream_send(a, ca, sid0, std.bytes.of_str("hello-0"), net.now_ns) == 0i32
+    assert bp_ep_stream_send(a, ca, sid1, std.bytes.of_str("hello-1"), net.now_ns) == 0i32
+    ep_t_pump(mut net, 6u64, 10u64)
+    assert ep_t_has_data(net.evs_b, cb, sid0, "hello-0")
+    assert ep_t_has_data(net.evs_b, cb, sid1, "hello-1")
+
+    assert bp_ep_stream_send(b, cb, sid0, std.bytes.of_str("reply-0"), net.now_ns) == 0i32
+    assert bp_ep_stream_close(a, ca, sid0, net.now_ns) == 0i32
+    assert bp_ep_stream_send(a, ca, sid0, std.bytes.of_str("after-fin"), net.now_ns) == p2p_ffi_core.BP_ERR_CLOSED
+    ep_t_pump(mut net, 6u64, 10u64)
+    assert ep_t_has_data(net.evs_a, ca, sid0, "reply-0")
+    assert ep_t_has_eof(net.evs_b, cb, sid0)
+
+    // Late reset after remote_eof must NOT emit a spurious StreamReset on B.
+    assert bp_ep_stream_reset(a, ca, sid0, 99u16, net.now_ns) == 0i32
+    ep_t_pump(mut net, 4u64, 10u64)
+    assert ep_t_find_reset(net.evs_b, cb, sid0) is .None
+
+    // Reset on open stream s1 IS delivered with exact code and closes both sides.
+    assert bp_ep_stream_reset(a, ca, sid1, 42u16, net.now_ns) == 0i32
+    assert bp_ep_stream_send(a, ca, sid1, std.bytes.of_str("x"), net.now_ns) == p2p_ffi_core.BP_ERR_CLOSED
+    ep_t_pump(mut net, 6u64, 10u64)
+    assert ep_t_find_reset(net.evs_b, cb, sid1) == .Some(42u16)
+    assert bp_ep_stream_send(b, cb, sid1, std.bytes.of_str("x"), net.now_ns) == p2p_ffi_core.BP_ERR_CLOSED
+} }
+
+test "ep: pair_lookup, pair_cancel, and full opencode-pair-token/2 pairing" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys } {
+    let empty: [u8; 0] = []
+    let b_seed = ep_t_seed(0x42u8)
+    let a = bp_ep_new(ep_t_seed(0x41u8), ep_t_seed(0x51u8), ep_t_cfg_inbound(false), EP_T_SECS, 1_000_000_000u64)
+    let b = bp_ep_new(b_seed, ep_t_seed(0x52u8), ep_t_cfg_inbound(true), EP_T_SECS, 1_000_000_000u64)
+    let net = ep_t_net_new(a, b)
+    defer ep_t_net_wipe(mut net)
+
+    let urls: [str; 1] = ["wss://r1.example/ws"]
+    assert bp_ep_set_relays(a, ep_t_pack_urls(urls), net.now_ns) == 0i32
+    assert bp_ep_set_relays(b, ep_t_pack_urls(urls), net.now_ns) == 0i32
+    ep_t_pump(mut net, 4u64, 5u64)
+    assert ep_t_has_authed(net.evs_a, "wss://r1.example/ws")
+    assert ep_t_has_authed(net.evs_b, "wss://r1.example/ws")
+
+    let b_pid = ep_t_peer_id(b)
+    let b_pub = ep_t_pub_key(b)
+    let raw_tok: [u8; 16] = [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8,
+                             0x90u8, 0xa0u8, 0xb0u8, 0xc0u8, 0xd0u8, 0xe0u8, 0xf0u8, 0x05u8]
+    let tok_str = p2p_pair.mp_encode_token(raw_tok)
+    let table = p2p_pair.mp_token_table_new(8u64)
+    defer table.wipe()
+    let (lookup_id, pub_json) = {
+        let (_tid, keys) = p2p_pair.mp_token_table_insert(mut table, tok_str, p2p_pair.MP_DEFAULT_TTL_NS, net.now_ns) catch {
+            _ => { assert false; return }
+        }
+        defer keys.wipe()
+        let pre = p2p_relay.mr_pair_sign_msg(p2p_core.MC_SIG_ALG_ED25519, 1u64, p2p_relay.MR_PAIR_STATUS_OPEN, b_pid)
+        let sig = p2p_core.mc_ed25519_sign(keys.lookup_seed, pre)
+        let m = p2p_relay.mr_sig_msg("pair_publish")
+        m.sig_alg = .Some(1u64)
+        m.lookup_pub_hex = .Some(p2p_core.mc_hex_encode(keys.lookup_pub))
+        m.seq = .Some(1u64)
+        m.status = .Some("open")
+        m.ttl_secs = .Some(120u64)
+        m.sig_hex = .Some(p2p_core.mc_hex_encode(sig))
+        (keys.lookup_id, std.json.encode(m))
+    }
+    // Publish directly from B's authenticated relay session.
+    let b_link_peer: Option<p2p_core.PeerId> = .None
+    for l in net.links { if l.open && l.side == 1u8 { b_link_peer = .Some(l.peer) } }
+    let .Some(bp) = b_link_peer else { assert false; return }
+    let pub_outs = {
+        p2p_relay.mr_sig_on_text(mut net.r1, bp, pub_json, net.now_ns)
+    }
+    let _ = pub_outs
+
+    // 1. pair_lookup hit + miss + cancel.
+    let op_buf: [u8; 8] = [0u8; 8]
+    assert bp_ep_pair_lookup(a, lookup_id, 2000u64, net.now_ns, mut op_buf) == 0i32
+    let op_hit = t_get_u64_le(op_buf, 0u64)
+    let miss_id = ep_t_seed(0xeeu8)
+    assert bp_ep_pair_lookup(a, miss_id, 2000u64, net.now_ns, mut op_buf) == 0i32
+    let op_miss = t_get_u64_le(op_buf, 0u64)
+    ep_t_pump(mut net, 3u64, 5u64)
+
+    let saw_found = false
+    let saw_miss = false
+    for e in net.evs_a {
+        if e.kind == p2p_ffi_core.BP_EP_ACT_PAIR_FOUND && t_get_u64_le(e.payload, 0u64) == op_hit {
+            assert t_bytes_eq(e.payload[40u64..72u64], b_pid)
+            assert t_get_u64_le(e.payload, 72u64) == 1u64
+            assert e.payload[80u64] == p2p_relay.MR_PAIR_STATUS_OPEN
+            saw_found = true
+        }
+        if e.kind == p2p_ffi_core.BP_EP_ACT_PAIR_FAILED && t_get_u64_le(e.payload, 0u64) == op_miss {
+            assert e.payload[8u64] == p2p_ffi_core.BP_EP_PAIR_ERR_NOT_FOUND
+            saw_miss = true
+        }
+    }
+    assert saw_found && saw_miss
+
+    assert bp_ep_pair_lookup(a, miss_id, 2000u64, net.now_ns, mut op_buf) == 0i32
+    let op_cancel = t_get_u64_le(op_buf, 0u64)
+    assert bp_ep_pair_cancel(a, op_cancel, net.now_ns) == 0i32
+    ep_t_pump(mut net, 2u64, 5u64)
+    let saw_cancel = false
+    for e in net.evs_a {
+        if e.kind == p2p_ffi_core.BP_EP_ACT_PAIR_FAILED && t_get_u64_le(e.payload, 0u64) == op_cancel {
+            assert e.payload[8u64] == p2p_ffi_core.BP_EP_PAIR_ERR_CANCELLED
+            saw_cancel = true
+        }
+    }
+    assert saw_cancel
+
+    // 2. Full pair_start joiner flow (URL-wrapped token).
+    net.evs_a = []
+    net.evs_b = []
+    let tok_url = "https://opencode.ai/pair#${tok_str}"
+    assert bp_ep_pair_start(
+        a, std.bytes.of_str(tok_url), std.bytes.of_str("client"),
+        std.bytes.of_str("laptop"), std.bytes.of_str("macos"),
+        10_000u64, EP_T_SECS, net.now_ns, mut op_buf,
+    ) == 0i32
+    let op_join = t_get_u64_le(op_buf, 0u64)
+    ep_t_pump(mut net, 10u64, 15u64)
+
+    // Host B receives TokenReq on its accepted pairing connection and replies with TokenResp.
+    let .Some(cb) = ep_t_find_connected(net.evs_b) else { assert false; return }
+    let req_frame: Option<(u16, Vec<u8>)> = .None
+    for e in net.evs_b {
+        if e.kind == p2p_ffi_core.BP_EP_ACT_STREAM_DATA && t_get_u64_le(e.payload, 0u64) == cb {
+            req_frame = .Some((t_get_u16_le(e.payload, 8u64), t_vec(e.payload[10u64..e.payload.len()])))
+            break
+        }
+    }
+    let .Some((sid, rframe)) = req_frame else { assert false; return }
+    let resp_frame = {
+        let claim = p2p_pair.mp_token_table_claim_and_verify(mut table, rframe, net.now_ns) catch {
+            _ => { assert false; return }
+        }
+        assert claim.req.role == "client" && claim.req.name == "laptop"
+        let er = p2p_pair.EnrollResp {
+            server_sig_alg: p2p_pair.MP_SIG_ALG_ED25519,
+            server_pub: p2p_pair.mp_copy_vec(b_pub),
+            device_id: "dev-123",
+            assigned_name: "laptop",
+            relay_urls: ["wss://r1.example/ws"],
+            server_name: "box",
+            ext: [],
+        }
+        let r64: [u8; 64] = [0x77u8; 64]
+        p2p_pair.mp_token_table_finish_resp(mut table, claim.id, b_seed, er, r64, net.now_ns) catch {
+            _ => { assert false; return }
+        }
+    }
+    assert bp_ep_stream_send(b, cb, sid, resp_frame, net.now_ns) == 0i32
+    ep_t_pump(mut net, 8u64, 15u64)
+
+    let saw_done = false
+    for e in net.evs_a {
+        if e.kind == p2p_ffi_core.BP_EP_ACT_PAIR_DONE && t_get_u64_le(e.payload, 0u64) == op_join {
+            assert t_bytes_eq(e.payload[8u64..40u64], b_pid)
+            let dec = p2p_pair.mp_decode_enroll_resp_body(e.payload[40u64..e.payload.len()]) catch {
+                _ => { assert false; return }
+            }
+            assert dec.device_id == "dev-123" && dec.server_name == "box"
+            saw_done = true
+        }
+    }
+    assert saw_done
+    // Internal pairing connection must not leak app-level Connected events on the joiner.
+    assert ep_t_count_kind(net.evs_a, p2p_ffi_core.BP_EP_ACT_CONNECTED) == 0u64
+    let _ = empty
+} }
+
+test "ep: glare resolution and second dial never clobbers live connection" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys } {
+    let empty: [u8; 0] = []
+    let a = bp_ep_new(ep_t_seed(0x61u8), ep_t_seed(0x71u8), ep_t_cfg_inbound(true), EP_T_SECS, 1_000_000_000u64)
+    let b = bp_ep_new(ep_t_seed(0x62u8), ep_t_seed(0x72u8), ep_t_cfg_inbound(true), EP_T_SECS, 1_000_000_000u64)
+    let net = ep_t_net_new(a, b)
+    defer ep_t_net_wipe(mut net)
+
+    let urls: [str; 1] = ["wss://r1.example/ws"]
+    assert bp_ep_set_relays(a, ep_t_pack_urls(urls), net.now_ns) == 0i32
+    assert bp_ep_set_relays(b, ep_t_pack_urls(urls), net.now_ns) == 0i32
+    ep_t_pump(mut net, 4u64, 5u64)
+
+    // Simultaneous dial (glare): both issue connect before pumping.
+    let a_pid = ep_t_peer_id(a)
+    let b_pid = ep_t_peer_id(b)
+    let proto = std.bytes.of_str("opencode-http/1")
+    let ba_buf: [u8; 8] = [0u8; 8]
+    let bb_buf: [u8; 8] = [0u8; 8]
+    assert bp_ep_connect(a, b_pid, proto, empty, empty, 5000u64, EP_T_SECS, net.now_ns, mut ba_buf) == 0i32
+    assert bp_ep_connect(b, a_pid, proto, empty, empty, 5000u64, EP_T_SECS, net.now_ns, mut bb_buf) == 0i32
+    let ca = t_get_u64_le(ba_buf, 0u64)
+    let cb = t_get_u64_le(bb_buf, 0u64)
+
+    ep_t_pump(mut net, 15u64, 20u64)
+    assert ep_t_find_connected(net.evs_a) == .Some(ca)
+    assert ep_t_find_connected(net.evs_b) == .Some(cb)
+
+    // Same-protocol reuse returns BP_EP_ALREADY_CONNECTED and same conn_id.
+    let reuse_buf: [u8; 8] = [0u8; 8]
+    assert bp_ep_connect(a, b_pid, proto, b_pid, empty, 5000u64, EP_T_SECS, net.now_ns, mut reuse_buf)
+        == p2p_ffi_core.BP_EP_ALREADY_CONNECTED
+    assert t_get_u64_le(reuse_buf, 0u64) == ca
+
+    // Same-protocol with mismatched expected_peer_id fails with BP_ERR_IDENTITY.
+    let wrong_pid = ep_t_seed(0xfeu8)
+    assert bp_ep_connect(a, b_pid, proto, wrong_pid, empty, 5000u64, EP_T_SECS, net.now_ns, mut reuse_buf)
+        == p2p_ffi_core.BP_ERR_IDENTITY
+
+    // Different-protocol second dial (e.g. re-pair) gets a distinct conn_id, is rejected Busy (13),
+    // and leaves the live connection ca <-> cb completely intact and routable.
+    let p2 = std.bytes.of_str("opencode-pair-token/2")
+    let c2_buf: [u8; 8] = [0u8; 8]
+    assert bp_ep_connect(a, b_pid, p2, empty, empty, 5000u64, EP_T_SECS, net.now_ns, mut c2_buf) == 0i32
+    let ca2 = t_get_u64_le(c2_buf, 0u64)
+    assert ca2 != 0u64 && ca2 != ca
+    ep_t_pump(mut net, 6u64, 10u64)
+    assert ep_t_find_disc(net.evs_a, ca2) == .Some((13u8, 1u8, 0u8))
+    assert ep_t_find_disc(net.evs_a, ca) is .None
+
+    let s = bp_ep_stream_open(a, ca)
+    assert s >= 0i32
+    assert bp_ep_stream_send(a, ca, s.to_u16(), std.bytes.of_str("still-alive"), net.now_ns) == 0i32
+    ep_t_pump(mut net, 6u64, 10u64)
+    assert ep_t_has_data(net.evs_b, cb, s.to_u16(), "still-alive")
+} }
+
+test "ep: relay failover, dial timeout abort, and distinct Revoked/PolicyDenied" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys } {
+    let empty: [u8; 0] = []
+    let a = bp_ep_new(ep_t_seed(0x81u8), ep_t_seed(0x91u8), ep_t_cfg_inbound(false), EP_T_SECS, 1_000_000_000u64)
+    let b = bp_ep_new(ep_t_seed(0x82u8), ep_t_seed(0x92u8), ep_t_cfg_inbound(true), EP_T_SECS, 1_000_000_000u64)
+    let net = ep_t_net_new(a, b)
+    defer ep_t_net_wipe(mut net)
+
+    // r1 is down -> immediate failover to r2.
+    net.r1_down = true
+    let urls: [str; 2] = ["wss://r1.example/ws", "wss://r2.example/ws"]
+    assert bp_ep_set_relays(a, ep_t_pack_urls(urls), net.now_ns) == 0i32
+    assert bp_ep_set_relays(b, ep_t_pack_urls(urls), net.now_ns) == 0i32
+    ep_t_pump(mut net, 6u64, 10u64)
+    assert ep_t_has_authed(net.evs_a, "wss://r2.example/ws")
+    assert ep_t_has_authed(net.evs_b, "wss://r2.example/ws")
+
+    // Dial timeout abort against an offline peer.
+    let ghost = ep_t_seed(0xddu8)
+    let cid_buf: [u8; 8] = [0u8; 8]
+    let proto = std.bytes.of_str("opencode-http/1")
+    assert bp_ep_connect(a, ghost, proto, empty, empty, 300u64, EP_T_SECS, net.now_ns, mut cid_buf) == 0i32
+    let cg = t_get_u64_le(cid_buf, 0u64)
+    ep_t_pump(mut net, 5u64, 100u64)
+    assert ep_t_find_disc(net.evs_a, cg) == .Some((11u8, 1u8, 1u8))
+    let desc: [u8; 97] = [0u8; 97]
+    assert bp_ep_conn_describe(a, cg, mut desc) == p2p_ffi_core.BP_ERR_NOT_FOUND
+
+    // PolicyDenied (10, non-retryable): B dials A which has allow_inbound = false.
+    let a_pid = ep_t_peer_id(a)
+    assert bp_ep_connect(b, a_pid, proto, empty, empty, 5000u64, EP_T_SECS, net.now_ns, mut cid_buf) == 0i32
+    let c_denied = t_get_u64_le(cid_buf, 0u64)
+    ep_t_pump(mut net, 4u64, 10u64)
+    assert ep_t_find_disc(net.evs_b, c_denied) == .Some((10u8, 0u8, 0u8))
+
+    // Revoked (9, non-retryable): A connects to B, then B aborts with Revoked.
+    let b_pid = ep_t_peer_id(b)
+    assert bp_ep_connect(a, b_pid, proto, empty, empty, 5000u64, EP_T_SECS, net.now_ns, mut cid_buf) == 0i32
+    let ca = t_get_u64_le(cid_buf, 0u64)
+    ep_t_pump(mut net, 10u64, 20u64)
+    assert ep_t_find_connected(net.evs_a) == .Some(ca)
+    let .Some(cb) = ep_t_find_connected(net.evs_b) else { assert false; return }
+
+    assert bp_ep_disconnect(b, cb, 9u8, 1u32, net.now_ns) == 0i32
+    ep_t_pump(mut net, 6u64, 10u64)
+    assert ep_t_find_disc(net.evs_a, ca) == .Some((9u8, 0u8, 0u8))
+} }
+
+test "ep: STUN srflx discovery and refresh_network re-STUN + ICE restart + WS bounce" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys } {
+    let empty: [u8; 0] = []
+    let a = bp_ep_new(ep_t_seed(0xa1u8), ep_t_seed(0xb1u8), ep_t_cfg_inbound(false), EP_T_SECS, 1_000_000_000u64)
+    let b = bp_ep_new(ep_t_seed(0xa2u8), ep_t_seed(0xb2u8), ep_t_cfg_inbound(true), EP_T_SECS, 1_000_000_000u64)
+    let net = ep_t_net_new(a, b)
+    defer ep_t_net_wipe(mut net)
+
+    let aa1 = ep_t_pack_v4(10u8, 0u8, 0u8, 10u8, 41001u16)
+    let ba = ep_t_pack_v4(10u8, 0u8, 0u8, 20u8, 41002u16)
+    let stun = ep_t_pack_v4(198u8, 51u8, 100u8, 1u8, 3478u16)
+    net.a_addr = .Some(aa1.clone())
+    net.b_addr = .Some(ba.clone())
+    net.stun_addr = .Some(stun.clone())
+    net.stun_mapped_a = .Some(p2p_core.SocketAddr {
+        ip: p2p_core.IpAddr.V4 { octets: [203u8, 0u8, 113u8, 10u8] },
+        port: 50001u16,
+    })
+
+    assert bp_ep_set_local_addrs(a, aa1, stun, net.now_ns) == 0i32
+    assert bp_ep_set_local_addrs(b, ba, empty, net.now_ns) == 0i32
+    let urls: [str; 1] = ["wss://r1.example/ws"]
+    assert bp_ep_set_relays(a, ep_t_pack_urls(urls), net.now_ns) == 0i32
+    assert bp_ep_set_relays(b, ep_t_pack_urls(urls), net.now_ns) == 0i32
+    ep_t_pump(mut net, 4u64, 10u64)
+    assert net.stun_reqs_a >= 1u64
+    assert ep_t_count_kind(net.evs_a, p2p_ffi_core.BP_EP_ACT_SRFLX_CHANGED) == 1u64
+
+    let b_pid = ep_t_peer_id(b)
+    let cid_buf: [u8; 8] = [0u8; 8]
+    assert bp_ep_connect(a, b_pid, std.bytes.of_str("opencode-http/1"), empty, empty, 5000u64, EP_T_SECS, net.now_ns, mut cid_buf) == 0i32
+    let ca = t_get_u64_le(cid_buf, 0u64)
+    ep_t_pump(mut net, 10u64, 20u64)
+    assert ep_t_find_connected(net.evs_a) == .Some(ca)
+    let .Some(cb) = ep_t_find_connected(net.evs_b) else { assert false; return }
+
+    // Simulate Wi-Fi switch: new local addr + new srflx + refresh_network.
+    let prev_stun = net.stun_reqs_a
+    let aa2 = ep_t_pack_v4(10u8, 0u8, 1u8, 10u8, 42001u16)
+    net.a_addr = .Some(aa2.clone())
+    net.stun_mapped_a = .Some(p2p_core.SocketAddr {
+        ip: p2p_core.IpAddr.V4 { octets: [203u8, 0u8, 113u8, 20u8] },
+        port: 50002u16,
+    })
+    assert bp_ep_set_local_addrs(a, aa2, stun, net.now_ns) == 0i32
+    assert bp_ep_refresh_network(a, 0u32, net.now_ns) == 0i32
+    ep_t_pump(mut net, 8u64, 20u64)
+    assert net.stun_reqs_a > prev_stun
+    assert ep_t_count_kind(net.evs_a, p2p_ffi_core.BP_EP_ACT_SRFLX_CHANGED) == 2u64
+    assert net.saw_ice_restart_a
+
+    // Bounce relay WS on refresh_network(reconnect_relay = 1) and verify data still flows.
+    net.evs_a = []
+    assert bp_ep_refresh_network(a, 1u32, net.now_ns) == 0i32
+    ep_t_pump(mut net, 8u64, 20u64)
+    assert ep_t_has_authed(net.evs_a, "wss://r1.example/ws")
+    let s = bp_ep_stream_open(a, ca)
+    assert s >= 0i32
+    assert bp_ep_stream_send(a, ca, s.to_u16(), std.bytes.of_str("post-refresh"), net.now_ns) == 0i32
+    ep_t_pump(mut net, 8u64, 20u64)
+    assert ep_t_has_data(net.evs_b, cb, s.to_u16(), "post-refresh")
+} }
+
+test "ep: invalid authed, auth_failed, tampered pair_found, and bounded outbound queue" { provide { crypto.awslc.Sys, crypto.awslc.Live, dtls.awslc.Sys } {
+    let empty: [u8; 0] = []
+    let ep = bp_ep_new(ep_t_seed(0xc1u8), ep_t_seed(0xd1u8), empty, EP_T_SECS, 100u64)
+    assert ep != 0u64
+    defer { let _ = bp_ep_free(ep) }
+    assert bp_ep_next_deadline_ns(ep) == p2p_ffi_core.BP_NO_DEADLINE
+
+    let urls: [str; 2] = ["wss://r1.example/ws", "wss://r2.example/ws"]
+    assert bp_ep_set_relays(ep, ep_t_pack_urls(urls), 100u64) == 0i32
+    let r1 = ep_t_poll_all(ep)
+    let ws1 = t_get_u32_le(r1[0u64].payload, 0u64)
+    assert bp_ep_on_ws_open(ep, ws1, 110u64) == 0i32
+    let ch = std.bytes.of_str("{\"type\":\"challenge\",\"nonce_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}")
+    assert bp_ep_on_ws_text(ep, ws1, ch, 120u64) == 0i32
+    let _ = ep_t_poll_all(ep)
+
+    // Mismatched peer_id_hex in authed closes WS and fails over to r2.
+    let bad_authed = "{\"type\":\"authed\",\"peer_id_hex\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"max_relay_data_bytes\":65536,\"max_tx_buf_bytes\":458752,\"rate_per_sec\":60,\"rate_burst\":120}"
+    assert bp_ep_on_ws_text(ep, ws1, std.bytes.of_str(bad_authed), 130u64) == 0i32
+    let r2 = ep_t_poll_all(ep)
+    assert ep_t_count_kind(r2, p2p_ffi_core.BP_EP_ACT_WS_CLOSE) == 1u64
+    let saw_inv = false
+    let ws2: u32 = 0u32
+    for e in r2 {
+        if e.kind == p2p_ffi_core.BP_EP_ACT_RELAY_STATUS && e.payload[5u64] == p2p_ffi_core.BP_EP_RELAY_ERR_INVALID_AUTHED {
+            saw_inv = true
+        }
+        if e.kind == p2p_ffi_core.BP_EP_ACT_WS_CONNECT { ws2 = t_get_u32_le(e.payload, 0u64) }
+    }
+    assert saw_inv && ws2 != 0u32 && ws2 != ws1
+
+    // Authenticate ws2, then send a tampered pair_found record.
+    assert bp_ep_on_ws_open(ep, ws2, 140u64) == 0i32
+    assert bp_ep_on_ws_text(ep, ws2, ch, 150u64) == 0i32
+    let _ = ep_t_poll_all(ep)
+    let pid_hex = p2p_core.mc_hex_encode(ep_t_peer_id(ep))
+    let ok_authed = "{\"type\":\"authed\",\"peer_id_hex\":\"${pid_hex}\",\"max_relay_data_bytes\":65536,\"max_tx_buf_bytes\":458752,\"rate_per_sec\":60,\"rate_burst\":120}"
+    assert bp_ep_on_ws_text(ep, ws2, std.bytes.of_str(ok_authed), 160u64) == 0i32
+    let _ = ep_t_poll_all(ep)
+
+    let lpub = p2p_core.mc_ed25519_public(ep_t_seed(0x55u8))
+    let lid = p2p_core.mc_ed25519_peer_id(lpub)
+    let op_buf: [u8; 8] = [0u8; 8]
+    assert bp_ep_pair_lookup(ep, lid, 2000u64, 170u64, mut op_buf) == 0i32
+    let op_id = t_get_u64_le(op_buf, 0u64)
+    let _ = ep_t_poll_all(ep)
+    let lid_hex = p2p_core.mc_hex_encode(lid)
+    let lpub_hex = p2p_core.mc_hex_encode(lpub)
+    let bad_sig = p2p_core.mc_hex_encode([0u8; 64])
+    let pf = "{\"type\":\"pair_found\",\"lookup_id_hex\":\"${lid_hex}\",\"sig_alg\":1,\"lookup_pub_hex\":\"${lpub_hex}\",\"peer_id_hex\":\"${pid_hex}\",\"seq\":1,\"status\":\"open\",\"sig_hex\":\"${bad_sig}\"}"
+    assert bp_ep_on_ws_text(ep, ws2, std.bytes.of_str(pf), 180u64) == 0i32
+    let r3 = ep_t_poll_all(ep)
+    let saw_auth_err = false
+    for e in r3 {
+        if e.kind == p2p_ffi_core.BP_EP_ACT_PAIR_FAILED
+            && t_get_u64_le(e.payload, 0u64) == op_id
+            && e.payload[8u64] == p2p_ffi_core.BP_EP_PAIR_ERR_AUTH {
+            saw_auth_err = true
+        }
+    }
+    assert saw_auth_err
+
+    // JSON error auth_failed is fatal.
+    assert bp_ep_on_ws_text(ep, ws2, std.bytes.of_str("{\"type\":\"error\",\"code\":\"auth_failed\"}"), 190u64) == 0i32
+    let r4 = ep_t_poll_all(ep)
+    let saw_fatal = false
+    for e in r4 {
+        if e.kind == p2p_ffi_core.BP_EP_ACT_RELAY_STATUS
+            && e.payload[4u64] == p2p_ffi_core.BP_EP_RELAY_FATAL
+            && e.payload[5u64] == p2p_ffi_core.BP_EP_RELAY_ERR_AUTH_FAILED {
+            saw_fatal = true
+        }
+    }
+    assert saw_fatal
+
+    // Clearing relays moves to Offline.
+    assert bp_ep_set_relays(ep, empty, 200u64) == 0i32
+    let r5 = ep_t_poll_all(ep)
+    let saw_off = false
+    for e in r5 {
+        if e.kind == p2p_ffi_core.BP_EP_ACT_RELAY_STATUS && e.payload[4u64] == p2p_ffi_core.BP_EP_RELAY_OFFLINE {
+            saw_off = true
+        }
+    }
+    assert saw_off
+
+    // Bounded outbound queue + manual RX credit.
+    let cfg_b = std.bytes.Bytes.new()
+    cfg_b.push_byte(p2p_ffi_core.BP_EP_CFG_MAX_OUT_QUEUE_ITEMS)
+    t_push_u16_le(mut cfg_b, 4u16)
+    t_push_u32_le(mut cfg_b, 64u32)
+    cfg_b.push_byte(p2p_ffi_core.BP_CFG_MANUAL_RX_CREDIT)
+    t_push_u16_le(mut cfg_b, 1u16)
+    cfg_b.push_byte(1u8)
+    let a = bp_ep_new(ep_t_seed(0xe1u8), ep_t_seed(0xf1u8), cfg_b.into_vec(), EP_T_SECS, 1_000_000_000u64)
+    let b = bp_ep_new(ep_t_seed(0xe2u8), ep_t_seed(0xf2u8), ep_t_cfg_inbound(true), EP_T_SECS, 1_000_000_000u64)
+    let net = ep_t_net_new(a, b)
+    defer ep_t_net_wipe(mut net)
+    let u1: [str; 1] = ["wss://r1.example/ws"]
+    assert bp_ep_set_relays(a, ep_t_pack_urls(u1), net.now_ns) == 0i32
+    assert bp_ep_set_relays(b, ep_t_pack_urls(u1), net.now_ns) == 0i32
+    ep_t_pump(mut net, 4u64, 5u64)
+    let cid_buf: [u8; 8] = [0u8; 8]
+    assert bp_ep_connect(a, ep_t_peer_id(b), std.bytes.of_str("opencode-http/1"), empty, empty, 5000u64, EP_T_SECS, net.now_ns, mut cid_buf) == 0i32
+    let ca = t_get_u64_le(cid_buf, 0u64)
+    ep_t_pump(mut net, 10u64, 20u64)
+    let .Some(cb) = ep_t_find_connected(net.evs_b) else { assert false; return }
+    let s = bp_ep_stream_open(a, ca)
+    assert s >= 0i32
+    let sid = s.to_u16()
+    let hit_wb = false
+    for _ in 0u64..128u64 {
+        let rc = bp_ep_stream_send(a, ca, sid, std.bytes.of_str("pkt"), net.now_ns)
+        if rc == p2p_ffi_core.BP_ERR_WOULD_BLOCK { hit_wb = true; break }
+        assert rc == 0i32
+    }
+    assert hit_wb
+    assert bp_ep_stream_credit(a, ca, sid, 3u64, net.now_ns) == 0i32
+    let _ = cb
+} }
