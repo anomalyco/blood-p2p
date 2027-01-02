@@ -1,5 +1,6 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
 import { toArrayBuffer } from "bun:ffi"
+import * as os from "node:os"
 import { BROWSER_CHUNK_BYTES, BrowserConn, bindBrowser, splitChunks } from "../src/browser.ts"
 import {
   CloseReason,
@@ -12,6 +13,7 @@ import {
   type CloseReasonCode,
   type PathMode,
   type PeerConn,
+  type PeerEndpoint,
   type PeerStream,
 } from "../src/bun.ts"
 import {
@@ -795,6 +797,87 @@ describe("Bun native PeerEndpoint (bun:ffi)", () => {
     } finally {
       await Promise.all([a.close(), b.close()])
     }
+  })
+
+  test("relay-only bind and onNetworkChange do not call os.networkInterfaces()", async () => {
+    const spy = spyOn(os, "networkInterfaces").mockImplementation(() => {
+      throw Object.assign(
+        new Error("A system error occurred: uv_interface_addresses returned EPERM (operation not permitted)"),
+        { code: "EPERM", errno: -os.constants.errno.EPERM, syscall: "uv_interface_addresses" },
+      )
+    })
+    const endpoints: PeerEndpoint[] = []
+    try {
+      const a = await bind({ secretKey: randomSeed(), relayUrl: relay.url, stunAddr: false, udp: false })
+      endpoints.push(a)
+      const b = await bind({ secretKey: randomSeed(), relayUrl: relay.url, udp: false })
+      endpoints.push(b)
+      const offline = await bind({ secretKey: randomSeed(), relayUrl: false, udp: false })
+      endpoints.push(offline)
+
+      expect(spy).not.toHaveBeenCalled()
+      expect(a.udpPort).toBe(0)
+      expect(a.udpPortV6).toBe(0)
+      expect(b.udpPort).toBe(0)
+      expect(b.udpPortV6).toBe(0)
+      expect(offline.udpPort).toBe(0)
+      expect(offline.udpPortV6).toBe(0)
+
+      const acceptP = b.accept()
+      const ca = await a.connect(b.id)
+      const cb = (await acceptP)!
+      expect(ca.mode).toBe("relay")
+      expect(cb.remoteId).toBe(a.id)
+
+      const sa = ca.openStream()
+      const carrierA = toCarrier(sa, () => ca.describe())
+      await carrierA.send(enc.encode("ping-sandboxed-relay"))
+
+      const sb = (await cb.acceptStream())!
+      const carrierB = sb.toCarrier()
+      expect(dec.decode(await carrierB.receive())).toBe("ping-sandboxed-relay")
+
+      await carrierB.send(enc.encode("pong-sandboxed-relay"))
+      expect(dec.decode(await carrierA.receive())).toBe("pong-sandboxed-relay")
+      expect(ca.stats().relayFramesTx).toBeGreaterThan(0)
+      expect(ca.stats().udpPacketsTx).toBe(0)
+
+      expect(() => a.onNetworkChange()).not.toThrow()
+      expect(spy).not.toHaveBeenCalled()
+      expect(ca.stats().iceRestarts).toBe(0)
+
+      await carrierA.send(enc.encode("after-network-change"))
+      expect(dec.decode(await carrierB.receive())).toBe("after-network-change")
+    } finally {
+      try {
+        await Promise.all(endpoints.map((ep) => ep.close()))
+      } finally {
+        spy.mockRestore()
+      }
+    }
+  })
+
+  test("UDP-enabled wildcard bind calls os.networkInterfaces() and validates explicit bindHost/bindHostV6", async () => {
+    const spy = spyOn(os, "networkInterfaces").mockReturnValue({})
+    let ep: PeerEndpoint | null = null
+    try {
+      ep = await bind({ secretKey: randomSeed(), relayUrl: false })
+      expect(spy).toHaveBeenCalled()
+      expect(ep.udpPort).toBeGreaterThan(0)
+    } finally {
+      try {
+        await ep?.close()
+      } finally {
+        spy.mockRestore()
+      }
+    }
+
+    await expect(
+      bind({ secretKey: randomSeed(), relayUrl: false, bindHost: "not-an-ip" }),
+    ).rejects.toThrow(RangeError)
+    await expect(
+      bind({ secretKey: randomSeed(), relayUrl: false, bindHost: "127.0.0.1", bindHostV6: "not-an-ipv6" }),
+    ).rejects.toThrow(RangeError)
   })
 
   test("relayLimits reflects authed limits and relay_bp backpressure is accepted", async () => {
