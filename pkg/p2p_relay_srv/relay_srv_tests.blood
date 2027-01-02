@@ -494,7 +494,7 @@ priv fn mrst_tcp_pair(mut poller: std.sys.Poller, mut ct: ConnTable, now_ns: u64
     }
     let before = ct.slots.len() - ct.free.len()
     for _ in 0u64..50 {
-        mrs_accept_conns(listener, true, mut ct, mut poller, now_ns)
+        mrs_accept_conns(listener, true, mut ct, 0u64, mut poller, now_ns)
         if ct.slots.len() - ct.free.len() > before { break }
     }
     let _ = try { std.sys.Net.connect_finish(cli)?; true } catch { std.sys.IoError { .. } => false }
@@ -517,6 +517,44 @@ priv fn mrst_ct_drop(move ct: ConnTable, mut sig: p2p_relay.SigServer, mut polle
     for i in 0u64..ct.slots.len() { mrs_conn_close(mut ct, i, mut sig, mut poller) }
     let ConnTable { slots, .. } = move ct
     slots.drain_with(|move opt| { match move opt { .Some(c) => mrs_conn_drop(move c), .None => () } })
+}
+
+test "conn_io counts pre-upgrade HttpHead sockets against max_unauthed" {
+    provide { std.os.Libc, std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let poller = std.sys.Poll.open() catch { _ => { assert false; return } }
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+        let sig = p2p_relay.mr_sig_new(mrst_sig_cfg(), [0x45; 32])
+        defer p2p_relay.mr_sig_wipe(mut sig)
+        let ct = mrs_ct_new(16)
+        ct.max_unauthed = 2
+        defer mrst_ct_drop(move ct, mut sig, mut poller)
+
+        let t0: u64 = 1_000_000_000
+        let .Some((c1, i1)) = mrst_tcp_pair(mut poller, mut ct, t0) else { assert false; return }
+        defer std.sys.Net.close_quiet(move c1)
+        assert ct.http_head_count == 1
+        assert mrs_ct_can_accept_unauthed(ct, 0)
+        assert !mrs_ct_can_accept_unauthed(ct, 1)
+
+        let .Some((c2, _i2)) = mrst_tcp_pair(mut poller, mut ct, t0) else { assert false; return }
+        defer std.sys.Net.close_quiet(move c2)
+        assert ct.http_head_count == 2
+        assert !mrs_ct_can_accept_unauthed(ct, 0)
+
+        // Third pre-upgrade socket is rejected even though max_conns (16) has plenty of room.
+        match mrst_tcp_pair(mut poller, mut ct, t0) {
+            .Some((extra, _)) => { std.sys.Net.close_quiet(move extra); assert false }
+            .None => ()
+        }
+        assert ct.http_head_count == 2
+
+        // Closing one HttpHead socket restores headroom.
+        mrs_conn_close(mut ct, i1, mut sig, mut poller)
+        assert ct.http_head_count == 1
+        let .Some((c3, _i3)) = mrst_tcp_pair(mut poller, mut ct, t0) else { assert false; return }
+        defer std.sys.Net.close_quiet(move c3)
+        assert ct.http_head_count == 2
+    }
 }
 
 test "conn_io sends close reason, sweeps stalled HttpHead/Closing, and drops overflowing relay_data" {

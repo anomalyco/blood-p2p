@@ -1284,15 +1284,26 @@ test "signaling binary frame rejects unauthenticated peer and enforces rate limi
     // Stale PeerId ignored.
     assert mr_sig_on_binary(mut s, pu, frame, 20 * T_MS).is_empty()
 
-    // Rate limit: burst=2, 1 spent on auth -> 1 binary frame succeeds, 2nd is rate_limited, refills after 1s.
+    // Separate data bucket (burst=2): auth spent 1 control token, so 2 binary frames succeed,
+    // 3rd is rate_limited, 4th within 100 ms is silently suppressed (no amplification),
+    // control signaling (ping) is NOT starved, and 1 data token refills after 1s.
     let (pa, _) = mrt_auth_peer(mut s, [0x11; 32], 100 * T_MS)?
     let (pb, _) = mrt_auth_peer(mut s, [0x22; 32], 100 * T_MS)?
     let pk_b = p2p_core.mc_ed25519_peer_id(p2p_core.mc_ed25519_public([0x22; 32]))
     let f = mr_sig_encode_relay_bin(pk_b, [0xaa])
     let r1 = mr_sig_on_binary(mut s, pa, f, 105 * T_MS)
     assert r1.len() == 1 && (r1[0] is SigOut.SendBinary { peer: tp, .. } && tp == pb)
+    let r1b = mr_sig_on_binary(mut s, pa, f, 105 * T_MS)
+    assert r1b.len() == 1 && (r1b[0] is SigOut.SendBinary { peer: tpb, .. } && tpb == pb)
     let r2 = mr_sig_on_binary(mut s, pa, f, 105 * T_MS)
     assert mrt_expect_json(r2, 0, pa)?.code == .Some("rate_limited")
+    // Throttled within 100 ms cooldown, emitted again once cooldown elapses.
+    assert mr_sig_on_binary(mut s, pa, f, 150 * T_MS).is_empty()
+    let r2b = mr_sig_on_binary(mut s, pa, f, 205 * T_MS)
+    assert mrt_expect_json(r2b, 0, pa)?.code == .Some("rate_limited")
+    // Control bucket still has 1 token left from burst=2 (1 spent on auth).
+    let pong = mr_sig_on_text(mut s, pa, "{\"type\":\"ping\"}", 205 * T_MS)
+    assert mrt_expect_json(pong, 0, pa)?.kind == "pong"
     let r3 = mr_sig_on_binary(mut s, pa, f, 1_105 * T_MS)
     assert r3.len() == 1 && (r3[0] is SigOut.SendBinary { peer: tp2, .. } && tp2 == pb)
 }}

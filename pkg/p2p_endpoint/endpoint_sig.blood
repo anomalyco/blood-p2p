@@ -241,22 +241,24 @@ pub fn me_authorize_offer(mut ep: Endpoint, token: u64, reject_reason: Option<p2
     )
 }
 
+/// Returns `true` if the offer was handled, or `false` if a stale session was retired
+/// and the caller should admit `sdp` as a fresh inbound offer.
 priv fn me_handle_offer_existing(
     mut ep: Endpoint, cid: p2p_core.ConnId, from: [u8; 32], sdp: str, protocol: str, now_ns: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let taken = me_store_take(mut ep.store, cid)
-    let .Some(entry_mut) = taken else { return }
-    if entry_mut.closed { return }
+    let .Some(entry_mut) = taken else { return false }
+    if entry_mut.closed { return false }
     if entry_mut.protocol != protocol {
         me_store_restore(mut ep.store, move entry_mut)
         me_send_reject(mut ep, from, .Busy, protocol, now_ns)
-        return
+        return true
     }
     if entry_mut.is_initiator && !entry_mut.connected {
         if me_key_lt(ep.peer_id, from) {
             entry_mut.ignore_relay_until_answer = true
             me_store_restore(mut ep.store, move entry_mut)
-            return
+            return true
         }
         if me_key_lt(from, ep.peer_id) {
             let old_id = cid
@@ -283,8 +285,25 @@ priv fn me_handle_offer_existing(
                     me_send_reject(mut ep, from, .Transient, protocol, now_ns)
                 }
             }
-            return
+            return true
         }
+    }
+    if p2p_conn.mn_offer_is_new_session(entry_mut.conn, sdp) {
+        // Peer restarted and opened a fresh session; retire the stale connection locally
+        // without emitting outbound abort frames toward the new session.
+        me_entry_sample(mut entry_mut)
+        let ab = p2p_conn.mn_abort(mut entry_mut.conn, .RemoteClose)
+        let evs: Vec<p2p_conn.P2pAction> = []
+        for a in move ab {
+            if a is .Event { .. } { evs.push(move a) }
+        }
+        me_dispatch(mut ep, mut entry_mut, move evs, now_ns)
+        if !entry_mut.closed {
+            me_release_accept_token_raw(mut ep, entry_mut.accept_token)
+            me_entry_wipe_streams(mut entry_mut)
+            p2p_conn.mn_wipe(mut entry_mut.conn)
+        }
+        return false
     }
     let gen = p2p_conn.mn_describe(entry_mut.conn).ice_gen.to_u32()
     me_attach_current_candidates(ep, mut entry_mut.conn, gen, now_ns)
@@ -303,14 +322,14 @@ priv fn me_handle_offer_existing(
             if !entry_mut.closed { me_store_restore(mut ep.store, move entry_mut) }
         }
     }
+    true
 }
 
 priv fn me_handle_sig_offer(mut ep: Endpoint, from: [u8; 32], sdp: str, protocol: str, now_ns: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls, dtls.Dtls } {
     let hex = me_key_hex(from)
     if me_store_find_live_hex(ep.store, hex) is .Some(cid) {
-        me_handle_offer_existing(mut ep, cid, from, sdp, protocol, now_ns)
-        return
+        if me_handle_offer_existing(mut ep, cid, from, sdp, protocol, now_ns) { return }
     }
     if me_auth_has_peer(ep.pending_auth.view_of(), from) {
         me_send_reject(mut ep, from, .Busy, protocol, now_ns)

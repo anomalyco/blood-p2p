@@ -39,13 +39,17 @@ hosts key their active WebSocket map by `relay_idx`, and stale callbacks are ign
   `authed` is accepted **only** in `AwaitingAuthed` with constant-time `peer_id_hex` and
   `RelayLimits` validation. `duplicate_login` and `auth_failed` transition to `Fatal` without
   auto-reconnect.
-- **Routing by `(peer_id, conn_id)`:** connections live in generation-stamped slots (never a
-  single-valued `by_peer` map). A second dial with the same `(peer_id, protocol, raw_dc)` validates
+- **One active connection per `peer_id` (generation-stamped `conn_id`):** because `relay_data`,
+  `answer`, and `ice_restart` carry only `peer_id` on the wire, at most one non-closed connection
+  may exist per `peer_id`. A second dial with the same `(peer_id, protocol, raw_dc)` validates
   `expected_peer_id` and reuses the slot (`1` = `BP_EP_ALREADY_CONNECTED`, `0` = in-flight). A
-  different-protocol dial or `bp_ep_pair_start` gets a distinct `conn_id` and never overwrites or
-  deletes the live connection's signaling, relay, or UDP demux routes. Simultaneous same-protocol
-  dials resolve glare lexicographically on `peer_id`, yielding in-place under the caller's
-  existing `conn_id`.
+  concurrent outbound dial with a different protocol/mode (or while pairing/draining) fails with
+  `BP_ERR_BUSY` (`-3`) without disturbing the live connection; `bp_ep_pair_start` against an
+  already-connected host emits `PAIR_FAILED` (`Conn`, `Busy`). Simultaneous same-protocol dials
+  resolve glare lexicographically on `peer_id`, yielding in-place under the caller's existing
+  `conn_id`. A fresh inbound same-protocol `offer` from a restarted peer (new SDP `o=` session ID
+  or DTLS fingerprint) retires the stale connection locally (`DISCONNECTED`, `RemoteClose`) and
+  admits the new session under a fresh `conn_id` (when `ALLOW_INBOUND` is enabled).
 - **Streams & EOF ordering:** `remote_eof` is checked before `StreamReset` so a late reset never
   masks a clean EOF. Closed/reset stream entries are evicted immediately.
 - **Bounded queues:** data actions (`UdpSend`, `WsSendBin`, `StreamData`) are capped by

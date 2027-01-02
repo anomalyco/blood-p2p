@@ -27,16 +27,38 @@ priv fn mrs_ct_has_budget(ct: ConnTable, conn: HttpConn, add: u64, extra_reserve
     p2p_core.mc_sat_add(used, add) <= p2p_core.mc_sat_add(ct.max_buf_bytes, extra_reserve)
 }
 
-/// Removes `ct.slots[idx]` and subtracts its retained buffer capacity from `ct.buf_bytes`.
+/// Removes `ct.slots[idx]` and updates `ct.buf_bytes` and `ct.http_head_count`.
 priv fn mrs_conn_take(mut ct: ConnTable, idx: u64) -> Option<HttpConn> {
     let taken = std.mem.replace(mut ct.slots[idx], .None)
     match move taken {
         .Some(c) => {
             ct.buf_bytes = p2p_core.mc_sat_sub(ct.buf_bytes, mrs_conn_buf_bytes(c))
+            if c.phase is .HttpHead { .. } { ct.http_head_count = p2p_core.mc_sat_sub(ct.http_head_count, 1) }
             .Some(move c)
         }
         .None => .None
     }
+}
+
+/// Stores `conn` into `ct.slots[idx]` and updates `ct.buf_bytes` and `ct.http_head_count`.
+priv fn mrs_conn_put(mut ct: ConnTable, idx: u64, move conn: HttpConn) needs { std.sys.Net } {
+    ct.buf_bytes = p2p_core.mc_sat_add(ct.buf_bytes, mrs_conn_buf_bytes(conn))
+    if conn.phase is .HttpHead { .. } { ct.http_head_count = p2p_core.mc_sat_add(ct.http_head_count, 1) }
+    let prev = std.mem.replace(mut ct.slots[idx], .Some(move conn))
+    match move prev {
+        .Some(old) => {
+            ct.buf_bytes = p2p_core.mc_sat_sub(ct.buf_bytes, mrs_conn_buf_bytes(old))
+            if old.phase is .HttpHead { .. } { ct.http_head_count = p2p_core.mc_sat_sub(ct.http_head_count, 1) }
+            mrs_conn_drop(move old)
+        }
+        .None => ()
+    }
+}
+
+/// Returns `true` when admitting one more pre-upgrade `.HttpHead` socket stays within `max_unauthed`.
+priv fn mrs_ct_can_accept_unauthed(ct: ConnTable, sig_unauthed: u64) -> bool {
+    let cap = std.num.min(ct.max_conns, ct.max_unauthed)
+    p2p_core.mc_sat_add(ct.http_head_count, sig_unauthed) < cap
 }
 
 priv fn mrs_partial_clear(mut ct: ConnTable, idx: u64) {

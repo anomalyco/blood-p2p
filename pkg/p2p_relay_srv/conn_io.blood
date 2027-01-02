@@ -59,9 +59,11 @@ priv struct ConnTable {
     free: Vec<u64>
     peer_to_conn: Vec<u64>
     max_conns: u64
+    max_unauthed: u64
     max_data_tx_bytes: u64
     max_tx_bytes: u64
     timed_count: u64
+    http_head_count: u64
     next_sweep_ns: u64
     dropped_data_tx: u64
     buf_bytes: u64
@@ -83,9 +85,11 @@ priv fn mrs_ct_new_with_tx(max_conns: u64, max_data_tx_bytes: u64) -> ConnTable 
         free: [],
         peer_to_conn: [],
         max_conns,
+        max_unauthed: p2p_relay.MR_SIG_DEFAULT_MAX_UNAUTHED,
         max_data_tx_bytes: data_cap,
         max_tx_bytes: p2p_core.mc_sat_add(data_cap, MRS_TX_CTRL_RESERVE),
         timed_count: 0,
+        http_head_count: 0,
         next_sweep_ns: 0,
         dropped_data_tx: 0,
         buf_bytes: 0,
@@ -116,17 +120,6 @@ priv fn mrs_conn_drop(move conn: HttpConn) needs { std.sys.Net } {
     }
 }
 
-priv fn mrs_conn_put(mut ct: ConnTable, idx: u64, move conn: HttpConn) needs { std.sys.Net } {
-    ct.buf_bytes = p2p_core.mc_sat_add(ct.buf_bytes, mrs_conn_buf_bytes(conn))
-    let prev = std.mem.replace(mut ct.slots[idx], .Some(move conn))
-    match move prev {
-        .Some(old) => {
-            ct.buf_bytes = p2p_core.mc_sat_sub(ct.buf_bytes, mrs_conn_buf_bytes(old))
-            mrs_conn_drop(move old)
-        }
-        .None => ()
-    }
-}
 
 priv fn mrs_bind_peer(mut ct: ConnTable, peer: p2p_core.PeerId, idx: u64) {
     let ps = peer.slot.to_u64()
@@ -636,7 +629,7 @@ priv fn mrs_ct_on_timer(
 }
 
 priv fn mrs_accept_conns(
-    listener: std.os.Fd, is_tcp: bool, mut ct: ConnTable, mut poller: std.sys.Poller, now_ns: u64,
+    listener: std.os.Fd, is_tcp: bool, mut ct: ConnTable, sig_unauthed: u64, mut poller: std.sys.Poller, now_ns: u64,
 ) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     for _ in 0u64..MRS_ACCEPT_BATCH {
         let fd = if is_tcp {
@@ -645,6 +638,10 @@ priv fn mrs_accept_conns(
             try { std.os.unix_accept(listener)? } catch { std.os.Errno { .. } => break }
         } else {
             break
+        }
+        if !mrs_ct_can_accept_unauthed(ct, sig_unauthed) {
+            std.sys.Net.close_quiet(move fd)
+            continue
         }
         try { std.sys.Net.set_nonblocking(fd, true)? } catch {
             std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd); continue }

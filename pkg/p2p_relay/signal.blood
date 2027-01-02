@@ -104,9 +104,8 @@ priv struct SigSlot {
     epoch: u64
     accepted_ns: u64
     last_active_ns: u64
-    tokens: u32
-    rem_num: u64
-    last_refill_ns: u64
+    ctrl_rl: SigBucket
+    data_rl: SigBucket
     t_prev: u32
     t_next: u32
 }
@@ -150,7 +149,8 @@ priv fn mr_min_opt(cur: Option<u64>, v: u64) -> Option<u64> {
 priv fn mr_empty_sig_slot() -> SigSlot {
     SigSlot {
         occupied: false, gen: 0, authed: false, nonce: [0u8; 32], peer_id: [0u8; 32],
-        epoch: 0, accepted_ns: 0, last_active_ns: 0, tokens: 0, rem_num: 0, last_refill_ns: 0,
+        epoch: 0, accepted_ns: 0, last_active_ns: 0,
+        ctrl_rl: mr_sig_bucket_new(0, 0), data_rl: mr_sig_bucket_new(0, 0),
         t_prev: MR_NO_SLOT, t_next: MR_NO_SLOT,
     }
 }
@@ -204,6 +204,9 @@ pub fn mr_sig_wipe(mut s: SigServer) {
 
 /// Returns the number of currently authenticated peers.
 pub fn mr_sig_authed_count(s: SigServer) -> u64 { s.authed_count }
+
+/// Returns the number of currently connected unauthenticated peers.
+pub fn mr_sig_unauthed_count(s: SigServer) -> u64 { p2p_core.mc_sat_sub(s.active_count, s.authed_count) }
 
 priv fn mr_sig_send(mut out: Vec<SigOut>, peer: p2p_core.PeerId, msg: SigMsg) {
     out.push(SigOut.SendJson { peer, json: std.json.encode(msg), discardable: false })
@@ -301,32 +304,6 @@ priv fn mr_sig_drop_peer(mut s: SigServer, idx: u64, peer: p2p_core.PeerId, code
     mr_sig_remove_slot(mut s, idx, true)
 }
 
-priv fn mr_sig_take_token(mut s: SigServer, idx: u64, now_ns: u64) -> bool {
-    let burst: u64 = s.cfg.rate_burst.to_u64()
-    let rate: u64 = s.cfg.rate_per_sec.to_u64()
-    if now_ns > s.slots[idx].last_refill_ns && rate > 0 {
-        let dt_ns: u64 = p2p_core.mc_sat_sub(now_ns, s.slots[idx].last_refill_ns)
-        let dt_secs: u64 = dt_ns / MR_NS_PER_SEC
-        let dt_rem: u64 = dt_ns % MR_NS_PER_SEC
-        let add_secs: u64 = dt_secs.saturating_mul(rate)
-        let num: u64 = s.slots[idx].rem_num.saturating_add(dt_rem.saturating_mul(rate))
-        let add_sub: u64 = num / MR_NS_PER_SEC
-        let rem2: u64 = num % MR_NS_PER_SEC
-        let total: u64 = s.slots[idx].tokens.to_u64().saturating_add(add_secs).saturating_add(add_sub)
-        if total >= burst {
-            s.slots[idx].tokens = s.cfg.rate_burst
-            s.slots[idx].rem_num = 0
-        } else {
-            s.slots[idx].tokens = total.to_u32()
-            s.slots[idx].rem_num = rem2
-        }
-        s.slots[idx].last_refill_ns = now_ns
-    }
-    if s.slots[idx].tokens == 0 { return false }
-    s.slots[idx].tokens -= 1
-    true
-}
-
 /// Accepts a new peer connection, allocates a generation-stamped `PeerId`, and emits a challenge.
 pub fn mr_sig_accept(mut s: SigServer, now_ns: u64) -> Result<(p2p_core.PeerId, Vec<SigOut>), p2p_core.P2pErr> needs { crypto.Crypto } {
     let unauthed_cap = std.num.min(s.cfg.max_peers, s.cfg.max_unauthed)
@@ -348,8 +325,10 @@ pub fn mr_sig_accept(mut s: SigServer, now_ns: u64) -> Result<(p2p_core.PeerId, 
     let idx: u64 = slot_u32.to_u64()
     s.slots[idx] = SigSlot {
         occupied: true, gen, authed: false, nonce, peer_id: [0u8; 32], epoch: 0,
-        accepted_ns: now_ns, last_active_ns: now_ns, tokens: s.cfg.rate_burst,
-        rem_num: 0, last_refill_ns: now_ns, t_prev: MR_NO_SLOT, t_next: MR_NO_SLOT,
+        accepted_ns: now_ns, last_active_ns: now_ns,
+        ctrl_rl: mr_sig_bucket_new(s.cfg.rate_burst, now_ns),
+        data_rl: mr_sig_bucket_new(s.cfg.rate_burst, now_ns),
+        t_prev: MR_NO_SLOT, t_next: MR_NO_SLOT,
     }
     mr_sig_timer_push(mut s, idx, false)
     s.active_count += 1
@@ -519,8 +498,9 @@ pub fn mr_sig_on_text(mut s: SigServer, peer: p2p_core.PeerId, json: str, now_ns
         mr_sig_drop_peer(mut s, idx, peer, "too_large", "message exceeds 192 KiB", mut out)
         return out
     }
-    if !mr_sig_take_token(mut s, idx, now_ns) {
-        mr_sig_send_err(mut out, peer, "rate_limited", "rate limit exceeded")
+    let (ok_rl, emit_rl) = mr_sig_bucket_take(mut s.slots[idx].ctrl_rl, s.cfg.rate_burst, s.cfg.rate_per_sec, now_ns)
+    if !ok_rl {
+        if emit_rl { mr_sig_send_err(mut out, peer, "rate_limited", "rate limit exceeded") }
         return out
     }
     let msg: SigMsg = std.json.decode<SigMsg>(json) catch {
@@ -557,8 +537,9 @@ pub fn mr_sig_on_binary(mut s: SigServer, peer: p2p_core.PeerId, data: [u8], now
         mr_sig_drop_peer(mut s, idx, peer, "unauthenticated", "authentication required", mut out)
         return out
     }
-    if !mr_sig_take_token(mut s, idx, now_ns) {
-        mr_sig_send_err(mut out, peer, "rate_limited", "rate limit exceeded")
+    let (ok_rl, emit_rl) = mr_sig_bucket_take(mut s.slots[idx].data_rl, s.cfg.rate_burst, s.cfg.rate_per_sec, now_ns)
+    if !ok_rl {
+        if emit_rl { mr_sig_send_err(mut out, peer, "rate_limited", "rate limit exceeded") }
         return out
     }
     mr_sig_touch_idle(mut s, idx, now_ns)

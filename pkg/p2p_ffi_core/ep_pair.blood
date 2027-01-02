@@ -109,7 +109,13 @@ priv fn ep_pair_on_sig_error(mut ep: EndpointCore, code: str) {
     let op = ep.pair_ops.remove(i) catch { std.NotFound => return }
     let id = op.id
     ep_pair_op_wipe(mut op)
-    let ec = if code == "not_found" { BP_EP_PAIR_ERR_NOT_FOUND } else { BP_EP_PAIR_ERR_PROTOCOL }
+    let ec = if code == "not_found" {
+        BP_EP_PAIR_ERR_NOT_FOUND
+    } else if code == "invalid_message" {
+        BP_EP_PAIR_ERR_PROTOCOL
+    } else {
+        BP_EP_PAIR_ERR_RELAY
+    }
     ep_pair_emit_fail(mut ep, id, ec, 0u8)
 }
 
@@ -168,10 +174,11 @@ priv fn ep_pair_on_found(mut ep: EndpointCore, move rec: EpPairFoundRec, now_ns:
                 ep.pair_ops[idx].conn_id = cid
             }
         }
-        .Err(_) => {
+        .Err(rc) => {
             if ep_pair_take(mut ep, id) is .Some(dead) {
                 ep_pair_op_wipe(mut dead)
-                ep_pair_emit_fail(mut ep, id, BP_EP_PAIR_ERR_CONN, bp_close_reason_code(.Transient))
+                let reason = if rc == BP_ERR_BUSY { p2p_conn.CloseReason.Busy } else { p2p_conn.CloseReason.Transient }
+                ep_pair_emit_fail(mut ep, id, BP_EP_PAIR_ERR_CONN, bp_close_reason_code(reason))
             }
         }
     }

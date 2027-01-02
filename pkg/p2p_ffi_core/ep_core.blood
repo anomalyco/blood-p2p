@@ -168,11 +168,13 @@ priv struct EpConnEntry {
     closed: bool
     timed_out: bool
     ignore_relay_until_answer: bool
+    pending_ice_restart: bool
     remote_ufrag: str
     accept_token: u64
     pair_op_id: u64
     dial_deadline_ns: Option<u64>
     pending_remote_cands: std.VecDeque<str>
+    pending_remote_cand_bytes: u64
     streams: Vec<EpStreamState>
 }
 
